@@ -1,0 +1,354 @@
+syntax = "proto3";
+
+package nerv.v1;
+
+import "google/protobuf/timestamp.proto";
+import "nerv/v1/envelope.proto";
+import "nerv/v1/mesh.proto";
+
+// 会话进程所有权三分法（Link 属于启动升格流程而非第四种所有权）。
+enum OwnershipMode {
+  OWNERSHIP_MODE_UNSPECIFIED = 0;
+  // 平台经 nerv-holder 拉起受管子进程树（或托管多客户端 Server 受管会话）。
+  OWNERSHIP_MODE_SPAWNED = 1;
+  // 纳管既有独立多客户端服务端（典型如 opencode serve）。
+  OWNERSHIP_MODE_ADOPTED = 2;
+  // 人类原生 TUI / IDE 进程内插件上行桥（无下行 SubmitTurn 口）。
+  OWNERSHIP_MODE_BRIDGED = 3;
+}
+
+// 出生即永久锁定的会话信任层级（严禁生命周期内升级）。
+enum TrustTier {
+  TRUST_TIER_UNSPECIFIED = 0;
+  TRUST_TIER_SAME_OWNER_OPEN = 1;
+  TRUST_TIER_GUARDED = 2;
+  TRUST_TIER_QUARANTINED = 3;
+}
+
+// 内置极简角色基线模式（仅允许在 Owner Profile / CLI 声明，仓库 nerv.toml 严禁携带）。
+enum PromptMode {
+  PROMPT_MODE_UNSPECIFIED = 0;
+  PROMPT_MODE_DEFAULT = 1;
+  PROMPT_MODE_CUSTOM = 2;
+  PROMPT_MODE_NONE = 3;
+}
+
+// 进程组与后台活动静止状态（正交于 turn_open，仅约束回收与交接）。
+enum QuiesceState {
+  QUIESCE_STATE_UNSPECIFIED = 0;
+  QUIESCE_STATE_QUIESCENT = 1;
+  QUIESCE_STATE_BACKGROUND_ACTIVE = 2;
+  QUIESCE_STATE_UNOBSERVABLE = 3;
+}
+
+// Emergency STOP 可观测状态机。
+enum StopPhase {
+  STOP_PHASE_UNSPECIFIED = 0;
+  STOP_PHASE_RUNNING = 1;
+  STOP_PHASE_STOP_REQUESTED = 2;
+  STOP_PHASE_LOCAL_ADMISSION_CLOSED = 3;
+  STOP_PHASE_STOPPING = 4;
+  STOP_PHASE_STOPPED = 5;
+  STOP_PHASE_PARTIAL = 6;
+  STOP_PHASE_UNKNOWN = 7;
+}
+
+// Wave 1 确定性控制动作（卡住四件套：explain / cancel / steer / kill + respawn）。
+enum AgentControlAction {
+  AGENT_CONTROL_ACTION_UNSPECIFIED = 0;
+  AGENT_CONTROL_ACTION_SPAWN = 1;
+  AGENT_CONTROL_ACTION_CANCEL_TURN = 2;
+  AGENT_CONTROL_ACTION_STEER = 3;
+  AGENT_CONTROL_ACTION_KILL = 4;
+  AGENT_CONTROL_ACTION_RESPAWN_FROM_HANDOFF = 5;
+  AGENT_CONTROL_ACTION_RETIRE = 6;
+  AGENT_CONTROL_ACTION_DETACH = 7;
+}
+
+// Wave 1 分角色静态 MCP 端点映射（7 / 8 / 10 / 13；/mcp/v1/operator 推至 Wave 2）。
+enum McpEndpointRole {
+  MCP_ENDPOINT_ROLE_UNSPECIFIED = 0;
+  // /mcp/v1/worker（7 工具：Focus Worker、verifier、monitor）
+  MCP_ENDPOINT_ROLE_WORKER = 1;
+  // /mcp/v1/worker-search（8 工具：研究/规划 Worker）
+  MCP_ENDPOINT_ROLE_WORKER_SEARCH = 2;
+  // /mcp/v1/gardener（10 工具：doc-gardener 与独立隔离 envoy）
+  MCP_ENDPOINT_ROLE_GARDENER = 3;
+  // /mcp/v1/gatekeeper（13 工具：coordinator，含 grant_direct_link/swarm_ctl/room_ctl）
+  MCP_ENDPOINT_ROLE_GATEKEEPER = 4;
+}
+
+// 最高层逻辑协作域与知识边界。
+message Project {
+  string project_id = 1;
+  string name = 2;
+  string owner_id = 3;
+  repeated string repo_ids = 4;
+  string forum_scope_ref = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+// 版本化 Swarm 正式目标文档（唯一通过多签 Propose 推进，绑独立 signer_set_rev）。
+message SwarmBrief {
+  string swarm_id = 1;
+  uint64 rev = 2;
+  string title = 3;
+  string body = 4;
+  repeated string constraints = 5;
+  uint64 governance_rev = 6;
+  uint64 signer_set_rev = 7;
+  EventRef committed_ref = 8;
+  google.protobuf.Timestamp updated_at = 9;
+}
+
+// 隶属单个 Project 的自治任务执行群（1:1 绑定唯一 Home JetStream Stream）。
+message Swarm {
+  string swarm_id = 1;
+  string project_id = 2;
+  string authority_id = 3;
+  StreamKey home_stream = 4;
+  SwarmBrief brief = 5;
+  uint64 membership_rev = 6;
+  uint64 signer_set_rev = 7;
+  uint64 governance_rev = 8;
+  TrustMode trust_mode = 9;
+  bool envoy_isolated = 10;
+  google.protobuf.Timestamp created_at = 11;
+}
+
+// 语义状态与纯展示元数据物理分离：展示字段绝不反向触发调度状态机。
+message AgentDisplayMeta {
+  string display_title = 1;
+  string display_agent = 2;
+  string state_label = 3;
+  map<string, string> tokens = 4;
+}
+
+// Swarm 内的具体执行单元。
+message Agent {
+  string agent_id = 1;
+  string swarm_id = 2;
+  string name = 3;
+  // coordinator | worker | verifier | monitor | envoy | doc-gardener
+  string role = 4;
+  // 角色标志位（如 ["envoy"]，使小中型群 coordinator 兼任门禁零中转税）。
+  repeated string role_flags = 5;
+  string harness = 6;
+  string model = 7;
+  string owner_id = 8;
+  string node_id = 9;
+  string instance_id = 10;
+  uint64 run_epoch = 11;
+  OwnershipMode ownership = 12;
+  TrustTier trust_tier = 13;
+  McpEndpointRole mcp_role = 14;
+  PromptMode prompt_mode = 15;
+  uint64 baseline_rev = 16;
+  WorkspaceBinding workspace_binding = 17;
+  RuntimeState runtime_state = 18;
+  bool turn_open = 19;
+  QuiesceState quiesce_state = 20;
+  BlockedKind blocked_kind = 21;
+  string blocked_reason = 22;
+  uint64 stop_epoch = 23;
+  AgentDisplayMeta display_meta = 24;
+}
+
+// 厂商无关确定性交接快照（handoff.json 规范结构；optional_notes 永远以 authority_class=peer 交付）。
+message HandoffSnapshot {
+  string schema_version = 1;
+  string handoff_id = 2;
+  google.protobuf.Timestamp created_at = 3;
+  string source_agent_id = 4;
+  string role = 5;
+  PromptMode prompt_mode = 6;
+  uint64 baseline_rev = 7;
+  string harness = 8;
+  string model = 9;
+  string node_id = 10;
+  TrustTier trust_tier = 11;
+  WorkspaceBinding workspace_binding = 12;
+  string brief_ref = 13;
+  string uncommitted_patch_artifact_uri = 14;
+  repeated string active_leases = 15;
+  repeated string recent_key_refs = 16;
+  repeated string ref_uris = 17;
+  map<string, string> acknowledged_coverage = 18;
+  string optional_notes = 19;
+}
+
+// L1 概览行摘要（高密度渐进披露，严禁静默截断待批主权卡）。
+message SwarmSummary {
+  string swarm_id = 1;
+  string project_id = 2;
+  string status_badge = 3;
+  uint32 working_agents = 4;
+  uint32 waiting_agents = 5;
+  uint32 blocked_agents = 6;
+  uint32 unread_inbox_count = 7;
+  uint32 pending_sovereign_cards = 8;
+  optional int64 estimated_usd_micros = 9;
+}
+
+message CreateProjectRequest {
+  OpKey op_key = 1;
+  string name = 2;
+  repeated string repo_ids = 3;
+}
+
+message CreateProjectResponse {
+  OpResult result = 1;
+  Project project = 2;
+}
+
+message ListProjectsRequest {
+  EventRef min_event_ref = 1;
+}
+
+message ListProjectsResponse {
+  repeated Project projects = 1;
+  repeated EventRef applied_through = 2;
+}
+
+message StartSwarmRequest {
+  OpKey op_key = 1;
+  string project_id = 2;
+  string profile_name = 3;
+  // CLI --no-default-prompt 覆写（优先级高于 Owner Profile prompt_mode）。
+  bool no_default_prompt = 4;
+  string initial_brief_title = 5;
+  string initial_brief_body = 6;
+  string repo_config_path = 7;
+  // 是否为无仓库短期执行群（如 nervctl room start 自动创建）。
+  bool repo_less = 8;
+}
+
+message StartSwarmResponse {
+  OpResult result = 1;
+  Swarm swarm = 2;
+  // 若超出节点 Delegation 包络，返回待人类签字的 Card ID。
+  string pending_card_id = 3;
+}
+
+message PromoteSessionRequest {
+  OpKey op_key = 1;
+  string project_id = 2;
+  string profile_name = 3;
+  HandoffSnapshot handoff = 4;
+  // 默认 false：执行 ForkFromHandoff + 可选 Link；显式 true 仅允许经 Probe 实证 Adopt(Exclusive)。
+  bool adopt = 5;
+  string adopt_endpoint = 6;
+  bool no_default_prompt = 7;
+}
+
+message PromoteSessionResponse {
+  OpResult result = 1;
+  Swarm swarm = 2;
+  Agent coordinator = 3;
+  // 仅当原会话确已挂载可验证宿主上行桥时为 true，绝不伪报。
+  bool original_session_linked = 4;
+  string link_note = 5;
+  string pending_card_id = 6;
+}
+
+message ControlAgentRequest {
+  OpKey op_key = 1;
+  string agent_id = 2;
+  AgentControlAction action = 3;
+  string turn_id = 4;
+  string steer_body = 5;
+  HandoffSnapshot handoff = 6;
+  string reason = 7;
+}
+
+message ControlAgentResponse {
+  OpResult result = 1;
+  Agent agent = 2;
+  string pending_card_id = 3;
+}
+
+message CancelTurnRequest {
+  OpKey op_key = 1;
+  string agent_id = 2;
+  string turn_id = 3;
+  string reason = 4;
+}
+
+message CancelTurnResponse {
+  OpResult result = 1;
+}
+
+message StopTargetOutcome {
+  string target_id = 1;
+  StopPhase phase = 2;
+  repeated int32 remaining_child_pids = 3;
+  string detail = 4;
+}
+
+message EmergencyStopRequest {
+  OpKey op_key = 1;
+  // 支持按节点、Swarm 或单个 Agent 紧急刹车（至少填一项）。
+  string node_id = 2;
+  string swarm_id = 3;
+  string agent_id = 4;
+  string reason = 5;
+}
+
+message EmergencyStopResponse {
+  OpResult result = 1;
+  StopPhase overall_phase = 2;
+  uint64 stop_epoch = 3;
+  repeated StopTargetOutcome targets = 4;
+}
+
+message GetMeshOverviewRequest {
+  EventRef min_event_ref = 1;
+  uint32 page_size = 2;
+  string page_token = 3;
+}
+
+message GetMeshOverviewResponse {
+  repeated SwarmSummary swarms = 1;
+  string next_page_token = 2;
+  // 显式溢出提示与待批主权卡总数，确保待批卡永不被静默截断遗漏。
+  uint32 truncated_count = 3;
+  uint32 pending_cards_total = 4;
+  bool local_trust_only = 5;
+  repeated EventRef applied_through = 6;
+}
+
+message GetSwarmSnapshotRequest {
+  string swarm_id = 1;
+  EventRef min_event_ref = 2;
+}
+
+message GetSwarmSnapshotResponse {
+  Swarm swarm = 1;
+  repeated Agent agents = 2;
+  repeated EventRef applied_through = 3;
+}
+
+message NotifySelfRequest {
+  OpKey op_key = 1;
+  string instance_id = 2;
+  uint64 run_epoch = 3;
+  string note = 4;
+}
+
+message NotifySelfResponse {
+  OpResult result = 1;
+}
+
+// Project / Swarm / Agent 编排、就地升格、取消与紧急刹车服务。
+service SwarmService {
+  rpc CreateProject(CreateProjectRequest) returns (CreateProjectResponse);
+  rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse);
+  rpc StartSwarm(StartSwarmRequest) returns (StartSwarmResponse);
+  rpc PromoteSession(PromoteSessionRequest) returns (PromoteSessionResponse);
+  rpc ControlAgent(ControlAgentRequest) returns (ControlAgentResponse);
+  rpc CancelTurn(CancelTurnRequest) returns (CancelTurnResponse);
+  rpc EmergencyStop(EmergencyStopRequest) returns (EmergencyStopResponse);
+  rpc GetMeshOverview(GetMeshOverviewRequest) returns (GetMeshOverviewResponse);
+  rpc GetSwarmSnapshot(GetSwarmSnapshotRequest) returns (GetSwarmSnapshotResponse);
+  rpc NotifySelf(NotifySelfRequest) returns (NotifySelfResponse);
+}

@@ -1,0 +1,68 @@
+# .github/CODEOWNERS — 7 条并行开发泳道 + 独立 V 验证 1:1 物理映射（对齐 nerv v3.2.1 Doc 04 §4.3）
+
+# Lane A: 核心契约与架构锚点（M0）
+/SPEC.md                                @nerv-lane-a
+/buf.yaml                               @nerv-lane-a
+/buf.gen.yaml                           @nerv-lane-a
+/docs/rfcs/                             @nerv-lane-a
+/proto/nerv/v1/envelope.proto           @nerv-lane-a
+/proto/nerv/holder/v1/                  @nerv-lane-a @nerv-lane-d2
+/proto/nerv/v1/collab*.proto            @nerv-lane-a @nerv-lane-b2
+/proto/nerv/v1/policy*.proto            @nerv-lane-a @nerv-lane-c
+/proto/nerv/                            @nerv-lane-a
+/pkg/nervpb/                            @nerv-lane-a
+/pkg/spi/                               @nerv-lane-a
+/internal/archtest/                     @nerv-lane-a @nerv-lane-v
+/cmd/probe/                             @nerv-lane-a
+
+# 测试基座与独立验证门禁（Lane A / Lane V）
+/testkit/compliance/                    @nerv-lane-a
+/testkit/harness/                       @nerv-lane-a
+/testkit/chaos/                         @nerv-lane-a @nerv-lane-v
+/testdata/traces/                       @nerv-lane-v
+/scripts/verify/                        @nerv-lane-v
+
+# Lane B1: 组网与底层传输（M1）
+/internal/mesh/                         @nerv-lane-b1
+/testkit/fakes/transport/               @nerv-lane-b1
+
+# Lane B2: 权威定序、协作引擎与零业务存储底座（M3 + localstore）
+/internal/collab/                       @nerv-lane-b2
+/internal/platform/localstore/          @nerv-lane-b2
+/testkit/fakes/collab/                  @nerv-lane-b2
+
+# Lane C: 零存储纯策略状态机（M2）
+/internal/policy/                       @nerv-lane-c
+/testkit/fakes/policy/                  @nerv-lane-c
+
+# Lane D1: MCP 2.0 端点池、双谓词投递状态机与监督器（M4）
+/internal/runtime/                      @nerv-lane-d1
+/testkit/fakes/runtime/                 @nerv-lane-d1
+
+# Lane D2: nerv-holder 与异构原生驱动（M5）
+/internal/drivers/shared/               @nerv-lane-d2
+/internal/drivers/codex/                @nerv-lane-d2
+/internal/drivers/opencode/             @nerv-lane-d2
+/internal/drivers/acp/                  @nerv-lane-d2
+/internal/drivers/sdk/                  @nerv-lane-d2
+/internal/drivers/claude/               @nerv-driver-claude
+/internal/drivers/antigravity/          @nerv-driver-antigravity
+/internal/drivers/pi/                   @nerv-driver-pi
+/internal/drivers/dsh/                  @nerv-driver-dsh
+/testkit/fakes/driver/                  @nerv-lane-d2
+
+# Lane E: 零存储 Headless 网关、多角色组合根与解耦多端客户端（M6 / app / M7）
+/internal/gateway/                      @nerv-lane-e
+/internal/app/                          @nerv-lane-e
+/cmd/nervd/                             @nerv-lane-e
+/cmd/nervhub/                           @nerv-lane-e
+/cmd/nervctl/                           @nerv-lane-e
+/sdk/                                   @nerv-lane-e @nerv-lane-a
+/clients/cli-tui/                       @nerv-lane-e
+/clients/packages/ui-core/              @nerv-lane-e
+/clients/web-console/                   @nerv-lane-e
+/clients/plugin-antigravity/            @nerv-plugin-antigravity
+/clients/plugin-pi/                     @nerv-plugin-pi
+/clients/plugin-dsh/                    @nerv-plugin-dsh
+/clients/plugin-claude/                 @nerv-plugin-claude
+/clients/app-tauri/                     @nerv-client-tauri

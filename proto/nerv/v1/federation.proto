@@ -1,0 +1,179 @@
+syntax = "proto3";
+
+package nerv.v1;
+
+import "google/protobuf/timestamp.proto";
+import "nerv/v1/envelope.proto";
+import "nerv/v1/inbox.proto";
+import "nerv/v1/mesh.proto";
+
+// 统一多签原语覆盖的 4 类受治理资源。
+enum GovernedResourceKind {
+  GOVERNED_RESOURCE_KIND_UNSPECIFIED = 0;
+  GOVERNED_RESOURCE_KIND_SWARM_BRIEF = 1;
+  // 跨 Owner 建房/邀人（含统一为两人 free_floor Room 预设的跨群 grant_direct_link）。
+  GOVERNED_RESOURCE_KIND_CROSS_OWNER_ROOM = 2;
+  GOVERNED_RESOURCE_KIND_FEDERATION_PAIRING = 3;
+  // 治理规则自身（必须同时满足旧规则与新规则中更严格的一方）。
+  GOVERNED_RESOURCE_KIND_GOVERNANCE_POLICY = 4;
+}
+
+// 可证伪撤权提交线四阶段状态机（ACTIVE(e) -> DENIED(e+1) -> CLEANUP_PENDING -> LOCAL_CLEANUP_VERIFIED）。
+enum RevocationPhase {
+  REVOCATION_PHASE_UNSPECIFIED = 0;
+  REVOCATION_PHASE_ACTIVE = 1;
+  REVOCATION_PHASE_DENIED = 2;
+  REVOCATION_PHASE_CLEANUP_PENDING = 3;
+  REVOCATION_PHASE_LOCAL_CLEANUP_VERIFIED = 4;
+}
+
+// 统一版本化多签提案对象（绑定独立 signer_set_rev，不受 Worker 扩缩容干扰）。
+message ProposalChange {
+  string change_id = 1;
+  GovernedResourceKind resource_kind = 2;
+  string resource_key = 3;
+  uint64 base_rev = 4;
+  bytes typed_delta = 5;
+  bytes change_digest = 6;
+  uint64 governance_rev = 7;
+  // 独立于含 Worker 的 membership_rev，仅跟踪人类主权签字人集合。
+  uint64 signer_set_rev = 8;
+  bytes approval_rule_digest = 9;
+  repeated string required_signers = 10;
+  repeated string signed_by = 11;
+  ProposalState state = 12;
+  string winner_change_id = 13;
+  google.protobuf.Timestamp expires_at = 14;
+  google.protobuf.Timestamp created_at = 15;
+}
+
+// 撤权并行清理单执行点结构化回执。
+message CleanupPointReceipt {
+  string peer_owner_id = 1;
+  uint64 auth_epoch = 2;
+  string component = 3;
+  string observed_state = 4;
+  bool confirmed = 5;
+  google.protobuf.Timestamp reported_at = 6;
+  string error_message = 7;
+}
+
+// 撤权完整可审计状态（严格分列 access_closed / history_available_through / execution_outstanding）。
+message RevocationStatus {
+  string authority_id = 1;
+  string peer_owner_id = 2;
+  // 按 (authority_id, peer_owner_id) 配对独立递增，绝不误伤同主权私域或其他合作者。
+  uint64 auth_epoch = 3;
+  RevocationPhase phase = 4;
+  bool access_closed = 5;
+  EventRef history_available_through = 6;
+  repeated string execution_outstanding = 7;
+  repeated CleanupPointReceipt cleanup_receipts = 8;
+  uint32 unconfirmed_endpoints = 9;
+  google.protobuf.Timestamp committed_at = 10;
+}
+
+message ProposeRequest {
+  OpKey op_key = 1;
+  GovernedResourceKind resource_kind = 2;
+  string resource_key = 3;
+  uint64 base_rev = 4;
+  bytes typed_delta = 5;
+  google.protobuf.Timestamp expires_at = 6;
+}
+
+message ProposeResponse {
+  OpResult result = 1;
+  ProposalChange proposal = 2;
+  repeated string opened_card_ids = 3;
+}
+
+message SignProposalRequest {
+  OpKey op_key = 1;
+  string change_id = 2;
+  string card_id = 3;
+  uint64 expected_card_rev = 4;
+  bytes change_digest = 5;
+  PresenceProof presence_proof = 6;
+}
+
+message SignProposalResponse {
+  OpResult result = 1;
+  ProposalChange proposal = 2;
+}
+
+message GetProposalRequest {
+  string change_id = 1;
+  EventRef min_event_ref = 2;
+}
+
+message GetProposalResponse {
+  ProposalChange proposal = 1;
+  repeated EventRef applied_through = 2;
+}
+
+message GrantDelegationRequest {
+  OpKey op_key = 1;
+  Delegation delegation = 2;
+}
+
+message GrantDelegationResponse {
+  OpResult result = 1;
+  Delegation delegation = 2;
+  // 签发或放宽委托必经第 3 类人类物理签字，未签前返回 OPEN 卡片 ID。
+  string pending_card_id = 3;
+}
+
+message RevokeDelegationRequest {
+  OpKey op_key = 1;
+  string delegation_id = 2;
+  string reason = 3;
+}
+
+message RevokeDelegationResponse {
+  OpResult result = 1;
+}
+
+message ListDelegationsRequest {
+  string owner_id = 1;
+  EventRef min_event_ref = 2;
+}
+
+message ListDelegationsResponse {
+  repeated Delegation delegations = 1;
+  repeated EventRef applied_through = 2;
+}
+
+message RevokePeerRequest {
+  OpKey op_key = 1;
+  string peer_owner_id = 2;
+  uint64 expected_auth_epoch = 3;
+  string reason = 4;
+}
+
+message RevokePeerResponse {
+  OpResult result = 1;
+  RevocationStatus status = 2;
+}
+
+message GetRevocationStatusRequest {
+  string peer_owner_id = 1;
+  EventRef min_event_ref = 2;
+}
+
+message GetRevocationStatusResponse {
+  RevocationStatus status = 1;
+  repeated EventRef applied_through = 2;
+}
+
+// 统一多签治理、节点级委托与可证伪撤权服务（SignedIntent/Receipt 稳定消息体定义于 nerv.v1）。
+service FederationService {
+  rpc Propose(ProposeRequest) returns (ProposeResponse);
+  rpc SignProposal(SignProposalRequest) returns (SignProposalResponse);
+  rpc GetProposal(GetProposalRequest) returns (GetProposalResponse);
+  rpc GrantDelegation(GrantDelegationRequest) returns (GrantDelegationResponse);
+  rpc RevokeDelegation(RevokeDelegationRequest) returns (RevokeDelegationResponse);
+  rpc ListDelegations(ListDelegationsRequest) returns (ListDelegationsResponse);
+  rpc RevokePeer(RevokePeerRequest) returns (RevokePeerResponse);
+  rpc GetRevocationStatus(GetRevocationStatusRequest) returns (GetRevocationStatusResponse);
+}

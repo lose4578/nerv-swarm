@@ -1,0 +1,153 @@
+syntax = "proto3";
+
+package nerv.v1;
+
+import "google/protobuf/timestamp.proto";
+import "nerv/v1/collab.proto";
+import "nerv/v1/envelope.proto";
+
+// ============================================================================
+// M3 协作领域事件（经 CanonicalEnvelope.payload_type 开放注册，免单文件争抢）
+// ============================================================================
+
+// 已决常规发帖事件（Board / Channel / free_floor Room / Forum）。
+message MessagePostedEvent {
+  IntentKind intent = 1;
+  string title = 2;
+  string body = 3;
+  uint32 round = 4;
+}
+
+// 已决群内私聊事件（位于同 Swarm 流 dm.<pair_id>）。
+message DirectMessageSentEvent {
+  string pair_id = 1;
+  string body = 2;
+}
+
+// 频道生命周期事件（create / subscribe / unsubscribe / archive）。
+message ChannelChangedEvent {
+  string channel = 1;
+  ChannelAction action = 2;
+  string member_id = 3;
+}
+
+// 会议室创建决定事件（含 direct_link_room 两人预设）。
+message RoomCreatedEvent {
+  ScopeConfig config = 1;
+  string project_id = 2;
+}
+
+// 盲评开轮锁定控制事件（ctl.room_round_opened）。
+message RoomRoundOpenedEvent {
+  BlindRoundOpenSpec spec = 1;
+}
+
+// 盲评公开扇出流提交承诺（room.commit：严禁含明文、严禁含 salt、严禁含未加盐明文哈希）。
+message RoomCommitEvent {
+  uint32 round = 1;
+  string participant_id = 2;
+  // commitment = SHA-256(salt || canonical(body_or_artifact_ref))
+  bytes commitment = 3;
+  string opaque_commit_id = 4;
+}
+
+// Home 私有非导出托管流条目（仅存 Home 本地 escrow 流，严禁 Export/Mirror/节点订阅）。
+message RoomEscrowEntry {
+  uint32 round = 1;
+  string participant_id = 2;
+  bytes salt = 3;
+  string body = 4;
+  string artifact_uri = 5;
+  bytes commitment = 6;
+  string opaque_commit_id = 7;
+  google.protobuf.Timestamp committed_at = 8;
+}
+
+// 原子两步揭晓步骤 1：预写不可见正文（翻面事件落盘前对投影/查询/FTS5 严格不可见）。
+message RoomRevealBodyEvent {
+  uint32 round = 1;
+  string participant_id = 2;
+  EventRef commit_ref = 3;
+  bytes salt = 4;
+  string body = 5;
+  string artifact_uri = 6;
+}
+
+// 原子两步揭晓步骤 2：单条原子翻面事件（ctl.room_round_revealed），一次性解锁 included_refs[]。
+message RoomRoundRevealedEvent {
+  uint32 round = 1;
+  repeated EventRef included_refs = 2;
+  repeated string missing_voters = 3;
+  string reason = 4;
+}
+
+// 盲评截止不足法定人数失败关闭事件（ctl.room_round_voided：正文永不公开，仅作者本人可读回）。
+message RoomRoundVoidedEvent {
+  uint32 round = 1;
+  repeated string committed_voters = 2;
+  repeated string missing_voters = 3;
+  ErrorCode reason_code = 4;
+}
+
+// 会议室毕业外发记录（promote_to_board / promote_to_forum）。
+message RoomGraduatedEvent {
+  string target_scope_ref = 1;
+  EventRef target_event_ref = 2;
+  string summary_title = 3;
+  string summary_body = 4;
+  repeated EventRef included_refs = 5;
+}
+
+// 会议室只读归档事件。
+message RoomArchivedEvent {
+  string reason = 1;
+}
+
+// Swarm / Room 级入流扇出预留与扣额决定（Layer 1 回路联锁权威账本）。
+message FanoutDecisionEvent {
+  EventRef source_ref = 1;
+  repeated string resolved_mentions = 2;
+  repeated string wake_granted = 3;
+  repeated string suppressed = 4;
+  uint32 remaining_budget = 5;
+}
+
+// 一等触发器唯一决定事件（先落 Fire 再推 local-state.db 消费位点）。
+message TriggerFiredEvent {
+  string home_authority_id = 1;
+  string rule_id = 2;
+  uint64 rule_rev = 3;
+  // on_event / on_artifact 填 source_ref；cron 填 scheduled_slot。
+  EventRef source_ref = 4;
+  string scheduled_slot = 5;
+  // 由 Fire 四元组确定性派生的下游执行 op_id。
+  string derived_op_id = 6;
+  string target_role = 7;
+  string artifact_uri = 8;
+}
+
+// 合作式 Home 封存控制事件（data_tail=120 -> seal_seq=121 -> next=122）。
+message HomeSealedEvent {
+  uint64 home_epoch = 1;
+  uint64 data_tail = 2;
+  uint64 seal_seq = 3;
+  bytes prefix_digest = 4;
+  string new_authority_id = 5;
+}
+
+// 仓库租约变更事件。
+message LeaseChangedEvent {
+  LeaseAction action = 1;
+  LeaseRecord lease = 2;
+}
+
+// 受管仓库集成点发布完成事件（git update-ref CAS 终点证据）。
+message RefPublishedEvent {
+  string repo_id = 1;
+  string target_ref = 2;
+  string previous_head = 3;
+  string new_commit = 4;
+  string tree_digest = 5;
+  uint64 grant_epoch = 6;
+  EventRef verification_ref = 7;
+}

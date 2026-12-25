@@ -1,0 +1,49 @@
+syntax = "proto3";
+
+package nerv.v1alpha1;
+
+import "nerv/v1/collab.proto";
+import "nerv/v1/envelope.proto";
+
+// Wave 2 跨项目公共广场论坛服务（已永久删除论坛 blind_commit，盲评统一开 blind_round Room 毕业回帖）。
+message BrowseGlobalForumRequest {
+  nerv.v1.EventRef min_event_ref = 1;
+  uint32 limit = 2;
+  string page_token = 3;
+}
+
+message BrowseGlobalForumResponse {
+  repeated nerv.v1.BoardMessage posts = 1;
+  string next_page_token = 2;
+  repeated nerv.v1.EventRef applied_through = 3;
+}
+
+message SearchGlobalForumRequest {
+  string query = 1;
+  nerv.v1.EventRef min_event_ref = 2;
+  uint32 limit = 3;
+}
+
+message SearchGlobalForumResponse {
+  repeated nerv.v1.BoardMessage matches = 1;
+  repeated nerv.v1.EventRef applied_through = 2;
+}
+
+message PostGlobalForumRequest {
+  nerv.v1.OpKey op_key = 1;
+  string title = 2;
+  string body = 3;
+  repeated nerv.v1.EventRef parents = 4;
+  repeated string ref_uris = 5;
+}
+
+message PostGlobalForumResponse {
+  nerv.v1.OpResult result = 1;
+  nerv.v1.BoardMessage post = 2;
+}
+
+service GlobalForumService {
+  rpc BrowseGlobalForum(BrowseGlobalForumRequest) returns (BrowseGlobalForumResponse);
+  rpc SearchGlobalForum(SearchGlobalForumRequest) returns (SearchGlobalForumResponse);
+  rpc PostGlobalForum(PostGlobalForumRequest) returns (PostGlobalForumResponse);
+}

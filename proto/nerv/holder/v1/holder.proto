@@ -1,0 +1,243 @@
+syntax = "proto3";
+
+package nerv.holder.v1;
+
+import "nerv/v1/envelope.proto";
+
+// ============================================================================
+// nerv-holder（nervd holder）长度前缀 UDS IPC 协议（独立最严锁定）
+// 严格限定 5 项极窄职责：
+//   1. 一 Agent 一 holder，永不停读 stdout/stderr 双路分泵
+//   2. 落盘协议帧对齐环形日志与显式 Gap 故障边界
+//   3. 权威 control_rev 单附着抢占、进程组隔离/STOP 清理与 quiescent 存活观测
+//   4. 专属 UDS 环境变量注入、启动保活自检与 Profile 驱动 orphan_grace
+//   5. 上行长度前缀完整帧交付与持久化写日志 WRITTEN@up_offset
+// 零业务逻辑、不碰 local-state.db、绝不因消费慢停读 stdout。
+// ============================================================================
+
+// 下行协议传输组帧方式（仅按帧边界对齐淘汰，不解析业务语义）。
+enum FramingMode {
+  FRAMING_MODE_UNSPECIFIED = 0;
+  FRAMING_MODE_NDJSON = 1;
+  FRAMING_MODE_CONTENT_LENGTH = 2;
+  FRAMING_MODE_RAW = 3;
+}
+
+// 下行输出流通道分类（stdout 与 stderr 双路分泵，stderr 绝不反压协议通道）。
+enum OutputChannel {
+  OUTPUT_CHANNEL_UNSPECIFIED = 0;
+  OUTPUT_CHANNEL_STDOUT = 1;
+  OUTPUT_CHANNEL_STDERR = 2;
+}
+
+// nervd 失联超过 orphan_grace 时的 Profile 驱动处置策略。
+enum OrphanGracePolicy {
+  ORPHAN_GRACE_POLICY_UNSPECIFIED = 0;
+  // preset: open 默认保留运行。
+  ORPHAN_GRACE_POLICY_KEEP = 1;
+  ORPHAN_GRACE_POLICY_SIGSTOP = 2;
+  // temporary 节点与设定硬预算上限的无人值守任务强制 SIGTERM。
+  ORPHAN_GRACE_POLICY_SIGTERM = 3;
+}
+
+// 进程组受管清理信号。
+enum SignalKind {
+  SIGNAL_KIND_UNSPECIFIED = 0;
+  SIGNAL_KIND_SIGTERM = 1;
+  SIGNAL_KIND_SIGKILL = 2;
+  SIGNAL_KIND_SIGSTOP = 3;
+  SIGNAL_KIND_SIGINT = 4;
+}
+
+// 上行写日志核对状态（缺乏明确未转发写日志且旧 control_rev 失效证据时严禁推定 NEVER_SEEN）。
+enum UpstreamWriteState {
+  UPSTREAM_WRITE_STATE_UNSPECIFIED = 0;
+  // 严格举证：未转发且旧 control_rev 写者已失效。
+  UPSTREAM_WRITE_STATE_NEVER_SEEN = 1;
+  // 完整帧已由唯一写者写入 Harness stdin 并落盘 WRITTEN@up_offset。
+  UPSTREAM_WRITE_STATE_WRITTEN = 2;
+  // 超过 PIPE_BUF 发生部分写导致字节流失步，该字节流已立即隔离禁止继续拼接。
+  UPSTREAM_WRITE_STATE_PARTIAL_STREAM_ISOLATED = 3;
+  // 日志截断、未落完或状态不可证：诚实上报 Unknown。
+  UPSTREAM_WRITE_STATE_UNKNOWN = 4;
+}
+
+// 启动 nerv-holder 时的不可变出生规格（经命令行/启动句柄传入，不依赖 DB）。
+message HolderSpawnSpec {
+  string instance_id = 1;
+  uint64 run_epoch = 2;
+  // Harness 原生协议连接代（nervd 重连存活 holder 绝不递增 conn_epoch）。
+  uint64 conn_epoch = 3;
+  FramingMode framing_mode = 4;
+  uint64 ring_capacity_bytes = 5;
+  uint64 stderr_capacity_bytes = 6;
+  uint32 max_frame_bytes = 7;
+  OrphanGracePolicy orphan_grace_policy = 8;
+  uint64 orphan_grace_ms = 9;
+  string command = 10;
+  repeated string args = 11;
+  string work_dir = 12;
+  // 必含 NERV_AGENT_UDS / NERV_INSTANCE_ID / NERV_RUN_EPOCH 等专属归因环境变量。
+  map<string, string> injected_env = 13;
+  bool use_pty = 14;
+}
+
+// 职责 4：启动保活自检报告（须在真实 systemctl restart / launchctl kickstart -k 下验真）。
+message StartupSelfCheckReport {
+  bool setsid_ok = 1;
+  bool stdio_redirected = 2;
+  bool sigpipe_ignored = 3;
+  bool sighup_ignored = 4;
+  bool cgroup_escaped = 5;
+  int32 holder_pid = 6;
+  int32 child_pid = 7;
+  int32 child_pgid = 8;
+  string holder_version = 9;
+  // 滚动 Drain 标识：true 为当前版本，false 为等待自然退出的旧版 holder。
+  bool current = 10;
+}
+
+// 职责 2：落盘协议帧对齐环形日志记录。
+message DownstreamEventFrame {
+  uint64 offset = 1;
+  OutputChannel channel = 2;
+  FramingMode framing_mode = 3;
+  bytes payload = 4;
+  int64 recorded_at_unix_ns = 5;
+}
+
+// 职责 2：淘汰未确认帧或无法对齐下一合法帧时诚实上报的显式缺口通知。
+// M4 收到 Gap 后必须立即进入 BLOCKED(turn_state_unknown)，封锁新 SubmitTurn / Steer。
+message GapNotice {
+  uint64 requested_offset = 1;
+  uint64 first_available_offset = 2;
+  string reason = 3;
+}
+
+// 职责 3：单附着抢占重连请求（holder 权威分配新 control_rev，严禁客户端自报强抢）。
+message AttachRequest {
+  string instance_id = 1;
+  // 客户端期望看到的当前 control_rev（首次附着为 0）；校验通过后由 holder 递增并使旧写端失效。
+  uint64 expected_control_rev = 2;
+  uint64 last_event_offset = 3;
+  string caller_id = 4;
+}
+
+message AttachResponse {
+  // holder 权威分配的新单调 control_rev。
+  uint64 granted_control_rev = 1;
+  // 保持不变的原生协议连接代（区分于 control_rev，消除 T5/T8 冲突）。
+  uint64 conn_epoch = 2;
+  StartupSelfCheckReport self_check = 3;
+  // 若 last_event_offset 已被环形日志淘汰，直接附带 GapNotice。
+  GapNotice gap = 4;
+  bool accepted = 5;
+  string reject_reason = 6;
+}
+
+// 职责 2：nervd 在 local-state.db 同事务落完导出事实后再推进的下游确认偏移。
+message AckDownstreamRequest {
+  uint64 control_rev = 1;
+  uint64 acked_offset = 2;
+}
+
+message AckDownstreamResponse {
+  bool accepted = 1;
+  uint64 effective_acked_offset = 2;
+  string reject_reason = 3;
+}
+
+// 职责 5：上行长度前缀完整帧写入请求（收齐整帧并验 frame_digest 后由唯一写者串行写 stdin）。
+message UpstreamWriteRequest {
+  uint64 control_rev = 1;
+  nerv.v1.OpKey op_key = 2;
+  // SHA-256(payload)，防半帧或传输损坏。
+  bytes frame_digest = 3;
+  bytes payload = 4;
+}
+
+message UpstreamWriteResponse {
+  UpstreamWriteState state = 1;
+  // WRITTEN@up_offset 持久化写日志偏移。
+  uint64 up_offset = 2;
+  bool stream_isolated = 3;
+  string error_message = 4;
+}
+
+// 职责 5：不依赖存活连接的上行写日志核对（支撑 HarnessDriver.Lookup(ctx, OpKey)）。
+message LookupUpstreamRequest {
+  nerv.v1.OpKey op_key = 1;
+}
+
+message LookupUpstreamResponse {
+  UpstreamWriteState state = 1;
+  uint64 up_offset = 2;
+  bytes frame_digest = 3;
+  bool old_control_rev_invalidated = 4;
+  int64 recorded_at_unix_ns = 5;
+  string detail = 6;
+}
+
+// 职责 3：受管进程组级清理指令（向 Setpgid 独立子进程组发信号并核对存活数为 0）。
+message SignalProcessGroupRequest {
+  uint64 control_rev = 1;
+  SignalKind signal = 2;
+  uint32 grace_ms = 3;
+}
+
+message SignalProcessGroupResponse {
+  bool accepted = 1;
+  repeated int32 remaining_child_pids = 2;
+  bool all_exited = 3;
+  string error_message = 4;
+}
+
+// 职责 3：受管进程组活跃子进程查询（驱动 M4 quiescent 谓词）。
+message QueryProcessGroupRequest {
+  uint64 control_rev = 1;
+}
+
+message QueryProcessGroupResponse {
+  int32 pgid = 1;
+  repeated int32 live_child_pids = 2;
+  // 脱组或 OS 不可观测时诚实上报 false（驱动 M4 标 Unobservable）。
+  bool observable = 3;
+  string reason = 4;
+}
+
+// 受管子进程退出客观通知。
+message ProcessExitedNotice {
+  int32 exit_code = 1;
+  string signal_name = 2;
+  int64 exited_at_unix_ns = 3;
+}
+
+// 心跳帧（监控 nervd 失联与触发 orphan_grace）。
+message HeartbeatFrame {
+  uint64 control_rev = 1;
+  int64 sent_at_unix_ns = 2;
+}
+
+// UDS 长度前缀帧统一包装（4 字节大端长度 + 序列化 HolderFrame）。
+message HolderFrame {
+  uint64 frame_seq = 1;
+  uint64 control_rev = 2;
+  oneof body {
+    AttachRequest attach_request = 10;
+    AttachResponse attach_response = 11;
+    AckDownstreamRequest ack_downstream_request = 12;
+    AckDownstreamResponse ack_downstream_response = 13;
+    UpstreamWriteRequest upstream_write_request = 14;
+    UpstreamWriteResponse upstream_write_response = 15;
+    LookupUpstreamRequest lookup_upstream_request = 16;
+    LookupUpstreamResponse lookup_upstream_response = 17;
+    SignalProcessGroupRequest signal_process_group_request = 18;
+    SignalProcessGroupResponse signal_process_group_response = 19;
+    QueryProcessGroupRequest query_process_group_request = 20;
+    QueryProcessGroupResponse query_process_group_response = 21;
+    DownstreamEventFrame downstream_event = 22;
+    GapNotice gap_notice = 23;
+    ProcessExitedNotice process_exited = 24;
+    HeartbeatFrame heartbeat = 25;
+  }
+}

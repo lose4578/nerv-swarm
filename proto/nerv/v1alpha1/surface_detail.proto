@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package nerv.v1alpha1;
+
+import "google/protobuf/timestamp.proto";
+import "nerv/v1/envelope.proto";
+import "nerv/v1/stream.proto";
+
+// Wave 2 L2 按需聚焦详细流载荷（跨 Owner 时他人 Agent 详细流一律不可见，严禁绕过 blind_round 遮蔽）。
+message SurfaceDetailChunk {
+  string scope_ref = 1;
+  string agent_id = 2;
+  // token_delta | tool_diff | pty_viewport | transient_gap
+  string chunk_kind = 3;
+  bytes payload = 4;
+  bool transient_gap = 5;
+  nerv.v1.EventRef barrier = 6;
+  google.protobuf.Timestamp emitted_at = 7;
+}
+
+message WatchSurfaceDetailRequest {
+  string subscription_id = 1;
+  uint64 interest_rev = 2;
+  repeated string scope_refs = 3;
+  repeated string agent_ids = 4;
+}
+
+message WatchSurfaceDetailResponse {
+  string subscription_id = 1;
+  uint64 interest_rev = 2;
+  oneof frame {
+    nerv.v1.MissedEvents initial_barriers = 3;
+    SurfaceDetailChunk chunk = 4;
+    nerv.v1.MissedEvents missed = 5;
+  }
+}
+
+message UpdateSurfaceInterestRequest {
+  string subscription_id = 1;
+  // 单调递增兴趣修订号，防止多标签重连竞态与旧兴趣覆写。
+  uint64 interest_rev = 2;
+  repeated string scope_refs = 3;
+  repeated string agent_ids = 4;
+}
+
+message UpdateSurfaceInterestResponse {
+  string subscription_id = 1;
+  uint64 accepted_interest_rev = 2;
+}
+
+// Wave 2 L2 按需详细流服务（与 L1 WatchMeshSummary 物理分离）。
+service SurfaceDetailService {
+  rpc WatchSurfaceDetail(WatchSurfaceDetailRequest) returns (stream WatchSurfaceDetailResponse);
+  rpc UpdateSurfaceInterest(UpdateSurfaceInterestRequest) returns (UpdateSurfaceInterestResponse);
+}
