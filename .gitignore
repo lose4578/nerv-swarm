@@ -5,3 +5,13 @@ sdk/ts/src/gen/
 *.db
 *.db-wal
 *.db-shm
+
+# Build artifacts & local caches
+/bin/
+dist/
+node_modules/
+.pnpm-store/
+coverage.out
+*.test
+*.out
+.DS_Store
