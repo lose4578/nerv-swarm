@@ -1,0 +1,527 @@
+// Package codex 实现面向 codex app-server --stdio 的 M5 HarnessDriver。
+package codex
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/nerv-project/nerv/internal/drivers/shared"
+	"github.com/nerv-project/nerv/internal/drivers/shared/holder"
+	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
+	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	"github.com/nerv-project/nerv/pkg/spi"
+)
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *rpcError) Error() string {
+	return fmt.Sprintf("JSON-RPC 错误(%d): %s", e.Code, e.Message)
+}
+
+type rpcEnvelope struct {
+	ID     json.RawMessage `json:"id,omitempty"`
+	Method string          `json:"method,omitempty"`
+	Params json.RawMessage `json:"params,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  *rpcError       `json:"error,omitempty"`
+}
+
+type pendingApproval struct {
+	rawID            json.RawMessage
+	nativeID         string
+	method           string
+	amendmentPayload json.RawMessage
+	req              spi.PendingNativeRequest
+}
+
+type codexSession struct {
+	ownerID    string
+	nodeID     string
+	instanceID string
+	runEpoch   uint64
+	connEpoch  uint64
+	controlRev uint64
+	udsPath    string
+	threadID   string
+	handoffID  string
+
+	server *holder.Server
+	client *holder.Client
+
+	rpcSeq  atomic.Uint64
+	reqGen  atomic.Uint64
+	factSeq atomic.Uint64
+
+	rpcMu      sync.Mutex
+	rpcWaiters map[string]chan rpcEnvelope
+
+	stateMu         sync.Mutex
+	activeTurnID    spi.TurnID
+	openedTurns     map[spi.TurnID]bool
+	pending         map[string]*pendingApproval
+	resolvedWaiters map[string]chan struct{}
+	facts           *shared.FactBroadcaster
+	closed          bool
+
+	doneCh chan struct{}
+}
+
+func newCodexSession(ownerID, nodeID, instanceID string, runEpoch uint64, udsPath string, srv *holder.Server, cli *holder.Client) *codexSession {
+	s := &codexSession{
+		ownerID:         ownerID,
+		nodeID:          nodeID,
+		instanceID:      instanceID,
+		runEpoch:        runEpoch,
+		connEpoch:       cli.ConnEpoch(),
+		controlRev:      cli.ControlRev(),
+		udsPath:         udsPath,
+		server:          srv,
+		client:          cli,
+		rpcWaiters:      make(map[string]chan rpcEnvelope),
+		openedTurns:     make(map[spi.TurnID]bool),
+		pending:         make(map[string]*pendingApproval),
+		resolvedWaiters: make(map[string]chan struct{}),
+		facts:           shared.NewFactBroadcaster(),
+		doneCh:          make(chan struct{}),
+	}
+	go s.readLoop()
+	return s
+}
+
+func (s *codexSession) readLoop() {
+	defer close(s.doneCh)
+	for item := range s.client.Events() {
+		switch {
+		case item.Gap != nil:
+			s.emitFact(spi.DriverFact{
+				Offset:     s.nextOffset(0),
+				Kind:       spi.FactGap,
+				InstanceID: s.instanceID,
+				RunEpoch:   s.runEpoch,
+				ConnEpoch:  s.connEpoch,
+				Gap:        item.Gap,
+				ObservedAt: time.Now(),
+			})
+		case item.Exited != nil:
+			s.emitFact(spi.DriverFact{
+				Offset:     s.nextOffset(0),
+				Kind:       spi.FactProcExited,
+				InstanceID: s.instanceID,
+				RunEpoch:   s.runEpoch,
+				ConnEpoch:  s.connEpoch,
+				ExitCode:   int(item.Exited.GetExitCode()),
+				SignalName: item.Exited.GetSignalName(),
+				ObservedAt: time.Now(),
+			})
+		case item.Event != nil:
+			s.handleDownstreamFrame(item.Event)
+		}
+	}
+
+	// 连接关闭，唤醒全部等待中的 RPC 调用，避免阻塞死锁
+	s.rpcMu.Lock()
+	for id, ch := range s.rpcWaiters {
+		close(ch)
+		delete(s.rpcWaiters, id)
+	}
+	s.rpcMu.Unlock()
+}
+
+func (s *codexSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFrame) {
+	raw := frame.GetPayload()
+	var env rpcEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return
+	}
+
+	hasID := len(env.ID) > 0 && string(env.ID) != "null"
+	// 1. 服务端发回的 JSON-RPC 响应（含 id 且无 method）
+	if hasID && env.Method == "" {
+		idKey := canonicalJSONID(env.ID)
+		s.rpcMu.Lock()
+		ch, ok := s.rpcWaiters[idKey]
+		if ok {
+			delete(s.rpcWaiters, idKey)
+		}
+		s.rpcMu.Unlock()
+		if ok {
+			ch <- env
+			close(ch)
+		}
+		return
+	}
+
+	// 2. 服务端发起的 JSON-RPC 请求（含 id 与 method）：识别命令/补丁审批及 MCP elicitation 请求
+	if hasID && env.Method != "" {
+		lowerMethod := strings.ToLower(env.Method)
+		if strings.Contains(lowerMethod, "approval") || strings.Contains(lowerMethod, "permission") || strings.Contains(lowerMethod, "elicitation") {
+			s.handleApprovalRequest(frame.GetOffset(), raw, env)
+		}
+		return
+	}
+
+	// 3. 服务端推送的通知（无 id，有 method）
+	switch env.Method {
+	case "turn/started":
+		var params struct {
+			Turn struct {
+				ID string `json:"id"`
+			} `json:"turn"`
+		}
+		if json.Unmarshal(env.Params, &params) == nil && params.Turn.ID != "" {
+			s.emitTurnOpenedOnce(frame.GetOffset(), spi.TurnID(params.Turn.ID))
+		}
+
+	case "turn/completed":
+		var params struct {
+			ThreadID string `json:"threadId"`
+			Turn     struct {
+				ID     string          `json:"id"`
+				Status string          `json:"status"`
+				Error  json.RawMessage `json:"error"`
+			} `json:"turn"`
+		}
+		if err := json.Unmarshal(env.Params, &params); err != nil {
+			return
+		}
+		turnID := spi.TurnID(params.Turn.ID)
+		s.stateMu.Lock()
+		if turnID == "" {
+			turnID = s.activeTurnID
+		}
+		if s.activeTurnID == turnID {
+			s.activeTurnID = ""
+		}
+		s.stateMu.Unlock()
+
+		s.emitFact(spi.DriverFact{
+			Offset:      s.nextOffset(frame.GetOffset()),
+			Kind:        spi.FactTurnClosed,
+			InstanceID:  s.instanceID,
+			RunEpoch:    s.runEpoch,
+			ConnEpoch:   s.connEpoch,
+			TurnID:      turnID,
+			CloseReason: mapCodexTurnStatus(params.Turn.Status),
+			ObservedAt:  time.Now(),
+		})
+
+	case "serverRequest/resolved":
+		var params struct {
+			RequestID json.RawMessage `json:"requestId"`
+		}
+		if json.Unmarshal(env.Params, &params) == nil && len(params.RequestID) > 0 {
+			reqID := canonicalJSONID(params.RequestID)
+			s.stateMu.Lock()
+			delete(s.pending, reqID)
+			if ch, ok := s.resolvedWaiters[reqID]; ok {
+				close(ch)
+				delete(s.resolvedWaiters, reqID)
+			}
+			s.stateMu.Unlock()
+		}
+	}
+}
+
+func (s *codexSession) handleApprovalRequest(frameOffset uint64, rawPayload []byte, env rpcEnvelope) {
+	var params struct {
+		Kind               string            `json:"kind"`
+		Command            string            `json:"command"`
+		Cwd                string            `json:"cwd"`
+		AvailableDecisions []json.RawMessage `json:"availableDecisions"`
+	}
+	_ = json.Unmarshal(env.Params, &params)
+
+	var amendment json.RawMessage
+	options := buildCodexPermissionOptions(params.AvailableDecisions, &amendment)
+	reqDigest, optsDigest := shared.ComputeRequestKeyDigests(rawPayload, options)
+
+	nativeID := canonicalJSONID(env.ID)
+	gen := s.reqGen.Add(1)
+	rk := &nervv1.RequestKey{
+		OwnerId:           s.ownerID,
+		NodeId:            s.nodeID,
+		InstanceId:        s.instanceID,
+		RunEpoch:          s.runEpoch,
+		ConnEpoch:         s.connEpoch,
+		NativeRequestId:   nativeID,
+		RequestGeneration: gen,
+		RequestDigest:     reqDigest,
+		OptionsDigest:     optsDigest,
+		CardRev:           1,
+	}
+
+	summary := env.Method
+	if params.Command != "" {
+		summary = fmt.Sprintf("%s: %s", env.Method, params.Command)
+	}
+	now := time.Now()
+	pendingReq := spi.PendingNativeRequest{
+		RequestKey: rk,
+		Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+		Summary:    summary,
+		RawPayload: append([]byte(nil), rawPayload...),
+		Options:    options,
+		CreatedAt:  now,
+	}
+
+	rawIDCopy := append(json.RawMessage(nil), env.ID...)
+	s.stateMu.Lock()
+	s.pending[nativeID] = &pendingApproval{
+		rawID:            rawIDCopy,
+		nativeID:         nativeID,
+		method:           env.Method,
+		amendmentPayload: amendment,
+		req:              pendingReq,
+	}
+	s.stateMu.Unlock()
+
+	reqCopy := pendingReq
+	s.emitFact(spi.DriverFact{
+		Offset:         s.nextOffset(frameOffset),
+		Kind:           spi.FactNativeRequestPending,
+		InstanceID:     s.instanceID,
+		RunEpoch:       s.runEpoch,
+		ConnEpoch:      s.connEpoch,
+		PendingRequest: &reqCopy,
+		ObservedAt:     now,
+	})
+}
+
+func (s *codexSession) emitTurnOpenedOnce(frameOffset uint64, turnID spi.TurnID) {
+	if turnID == "" {
+		return
+	}
+	s.stateMu.Lock()
+	if s.openedTurns[turnID] {
+		s.stateMu.Unlock()
+		return
+	}
+	s.openedTurns[turnID] = true
+	s.activeTurnID = turnID
+	s.stateMu.Unlock()
+
+	s.emitFact(spi.DriverFact{
+		Offset:     s.nextOffset(frameOffset),
+		Kind:       spi.FactTurnOpened,
+		InstanceID: s.instanceID,
+		RunEpoch:   s.runEpoch,
+		ConnEpoch:  s.connEpoch,
+		TurnID:     turnID,
+		ObservedAt: time.Now(),
+	})
+}
+
+func (s *codexSession) nextOffset(hint uint64) spi.EventOffset {
+	for {
+		cur := s.factSeq.Load()
+		next := cur + 1
+		if hint > next {
+			next = hint
+		}
+		if s.factSeq.CompareAndSwap(cur, next) {
+			return spi.EventOffset(next)
+		}
+	}
+}
+
+func (s *codexSession) emitFact(fact spi.DriverFact) {
+	s.facts.Emit(fact)
+}
+
+func (s *codexSession) subscribe(after spi.EventOffset) spi.DriverFactsStream {
+	return s.facts.Subscribe(after)
+}
+
+func (s *codexSession) listPending() []spi.PendingNativeRequest {
+	s.stateMu.Lock()
+	out := make([]spi.PendingNativeRequest, 0, len(s.pending))
+	for _, p := range s.pending {
+		out = append(out, p.req)
+	}
+	s.stateMu.Unlock()
+	slices.SortFunc(out, func(a, b spi.PendingNativeRequest) int {
+		ag, bg := a.RequestKey.GetRequestGeneration(), b.RequestKey.GetRequestGeneration()
+		if ag < bg {
+			return -1
+		}
+		if ag > bg {
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+// callRPC 经 holder.WriteUpstream 发送 JSON-RPC 请求并等待同 ID 响应。
+func (s *codexSession) callRPC(ctx context.Context, key *nervv1.OpKey, method string, params any) (rpcEnvelope, *holderv1.UpstreamWriteResponse, error) {
+	id := s.rpcSeq.Add(1)
+	idKey := fmt.Sprintf("%d", id)
+
+	reqObj := map[string]any{
+		"id":     id,
+		"method": method,
+	}
+	if params != nil {
+		reqObj["params"] = params
+	}
+	raw, err := json.Marshal(reqObj)
+	if err != nil {
+		return rpcEnvelope{}, nil, fmt.Errorf("编码 JSON-RPC 请求 %s 失败: %w", method, err)
+	}
+	raw = append(raw, '\n')
+
+	ch := make(chan rpcEnvelope, 1)
+	s.rpcMu.Lock()
+	s.rpcWaiters[idKey] = ch
+	s.rpcMu.Unlock()
+
+	wResp, err := s.client.WriteUpstream(ctx, key, raw)
+	if err != nil {
+		s.rpcMu.Lock()
+		delete(s.rpcWaiters, idKey)
+		s.rpcMu.Unlock()
+		return rpcEnvelope{}, nil, err
+	}
+	if wResp.GetState() != holderv1.UpstreamWriteState_UPSTREAM_WRITE_STATE_WRITTEN {
+		s.rpcMu.Lock()
+		delete(s.rpcWaiters, idKey)
+		s.rpcMu.Unlock()
+		return rpcEnvelope{}, wResp, nil
+	}
+
+	select {
+	case env, ok := <-ch:
+		if !ok {
+			return rpcEnvelope{}, wResp, errors.New("等待 JSON-RPC 响应期间 holder 连接已关闭")
+		}
+		return env, wResp, nil
+	case <-ctx.Done():
+		s.rpcMu.Lock()
+		delete(s.rpcWaiters, idKey)
+		s.rpcMu.Unlock()
+		return rpcEnvelope{}, wResp, ctx.Err()
+	}
+}
+
+// sendNotification 发送无 id 的 JSON-RPC 通知帧。
+func (s *codexSession) sendNotification(ctx context.Context, key *nervv1.OpKey, method string, params any) (*holderv1.UpstreamWriteResponse, error) {
+	reqObj := map[string]any{
+		"method": method,
+	}
+	if params != nil {
+		reqObj["params"] = params
+	}
+	raw, err := json.Marshal(reqObj)
+	if err != nil {
+		return nil, fmt.Errorf("编码 JSON-RPC 通知 %s 失败: %w", method, err)
+	}
+	raw = append(raw, '\n')
+	return s.client.WriteUpstream(ctx, key, raw)
+}
+
+func buildCodexPermissionOptions(available []json.RawMessage, amendmentOut *json.RawMessage) []*nervv1.PermissionOption {
+	hasOnce := false
+	hasSession := false
+	hasAlways := false
+	hasDecline := false
+	hasCancel := false
+
+	for _, item := range available {
+		var s string
+		if json.Unmarshal(item, &s) == nil {
+			switch s {
+			case "accept":
+				hasOnce = true
+			case "acceptForSession":
+				hasSession = true
+			case "decline":
+				hasDecline = true
+			case "cancel":
+				hasCancel = true
+			}
+			continue
+		}
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(item, &obj) == nil {
+			if _, ok := obj["acceptWithExecpolicyAmendment"]; ok {
+				hasAlways = true
+				if amendmentOut != nil {
+					*amendmentOut = append(json.RawMessage(nil), item...)
+				}
+			}
+		}
+	}
+
+	var opts []*nervv1.PermissionOption
+	if hasOnce || len(available) == 0 {
+		opts = append(opts, &nervv1.PermissionOption{
+			OptionId: "allow_once",
+			Label:    "仅本次允许 (accept)",
+			Scope:    nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_ONCE,
+		})
+	}
+	if hasSession || len(available) == 0 {
+		opts = append(opts, &nervv1.PermissionOption{
+			OptionId:                "allow_session",
+			Label:                   "本会话内允许 (acceptForSession)",
+			Scope:                   nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_PERSISTENT_SESSION,
+			RequiresSovereignSignoff: true,
+		})
+	}
+	if hasAlways {
+		opts = append(opts, &nervv1.PermissionOption{
+			OptionId:                "allow_always",
+			Label:                   "永久放行策略 (acceptWithExecpolicyAmendment)",
+			Scope:                   nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_PERSISTENT_WORKSPACE,
+			RequiresSovereignSignoff: true,
+		})
+	}
+	if hasDecline {
+		opts = append(opts, &nervv1.PermissionOption{
+			OptionId: "decline",
+			Label:    "拒绝但继续回合 (decline)",
+			Scope:    nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_DENY,
+		})
+	}
+	if hasCancel || len(available) == 0 {
+		opts = append(opts, &nervv1.PermissionOption{
+			OptionId: "deny",
+			Label:    "拒绝并中断 (cancel)",
+			Scope:    nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_DENY,
+		})
+	}
+	return opts
+}
+
+func mapCodexTurnStatus(status string) nervv1.TurnCloseReason {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed":
+		return nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED
+	case "interrupted", "cancelled", "canceled":
+		return nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED
+	case "failed", "error":
+		return nervv1.TurnCloseReason_TURN_CLOSE_REASON_CRASHED
+	case "truncated":
+		return nervv1.TurnCloseReason_TURN_CLOSE_REASON_TRUNCATED
+	default:
+		return nervv1.TurnCloseReason_TURN_CLOSE_REASON_UNKNOWN
+	}
+}
+
+func canonicalJSONID(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	return strings.TrimSpace(string(raw))
+}

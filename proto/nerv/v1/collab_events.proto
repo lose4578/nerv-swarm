@@ -16,6 +16,8 @@ message MessagePostedEvent {
   string title = 2;
   string body = 3;
   uint32 round = 4;
+  // 可选：与本条消息原子同提交的 Swarm/Room 扇出预算与唤醒抑制裁决（消灭双事件半提交撕裂）。
+  FanoutDecisionEvent fanout_decision = 5;
 }
 
 // 已决群内私聊事件（位于同 Swarm 流 dm.<pair_id>）。

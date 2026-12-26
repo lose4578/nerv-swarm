@@ -19,7 +19,10 @@ var (
 	ErrOutboxBlocked       = errors.New("OUTBOX_BLOCKED_UNKNOWN")
 	ErrMonotonicRegression = errors.New("MONOTONIC_REGRESSION")
 	ErrProjectionLagging   = errors.New("PROJECTION_LAGGING")
+	ErrProjectionClosed    = errors.New("PROJECTION_CLOSED")
+	ErrCheckpointGap       = errors.New("CHECKPOINT_GAP")
 	ErrScopeViolation      = errors.New("SCOPE_VIOLATION")
+	ErrWatchOverflow       = errors.New("WATCH_OVERFLOW")
 )
 
 // DefaultDamagedCategories 列出 local-state.db 损坏或回滚时受影响的不可重建本地状态类别。

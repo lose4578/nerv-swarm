@@ -2,6 +2,8 @@ package spi
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"time"
 
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
@@ -116,4 +118,28 @@ func ValidateScopeConfig(cfg *nervv1.ScopeConfig) error {
 		return NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "未命中 v1 白名单预设：%q", cfg.GetPreset())
 	}
 	return nil
+}
+
+// AllocateFanoutBudget 按与 ComputeIntentDigest 一致的 UTF-8 规范排序集合语义确定性分配扇出预算。
+// 先去重并按字典序排序 explicitMentions，再依序分配 remainingBudget，确保输入顺序绝不改变获准唤醒者集合。
+func AllocateFanoutBudget(explicitMentions []string, remainingBudget uint32) (granted, suppressed []string, newRemaining uint32) {
+	canonical := make([]string, 0, len(explicitMentions))
+	for _, m := range explicitMentions {
+		if t := strings.TrimSpace(m); t != "" {
+			canonical = append(canonical, t)
+		}
+	}
+	slices.Sort(canonical)
+	canonical = slices.Compact(canonical)
+
+	rem := remainingBudget
+	for _, m := range canonical {
+		if rem > 0 {
+			granted = append(granted, m)
+			rem--
+		} else {
+			suppressed = append(suppressed, m)
+		}
+	}
+	return granted, suppressed, rem
 }

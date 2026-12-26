@@ -1044,6 +1044,9 @@ func (x *UpstreamWriteRequest) GetPayload() []byte {
 	return nil
 }
 
+// 上行写日志响应：
+// - UPSTREAM_WRITE_STATE_WRITTEN 仅证明完整帧已写入本地 stdin 并落盘 WRITTEN@up_offset（非远端 L4 EFFECT_CONFIRMED）；
+// - 同 OpKey 但 frame_digest 冲突时必须返回 ERROR_CODE_IDEMPOTENCY_CONFLICT 与 op_result(REJECTED)，绝不与 UNKNOWN 混淆。
 type UpstreamWriteResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	State UpstreamWriteState     `protobuf:"varint,1,opt,name=state,proto3,enum=nerv.holder.v1.UpstreamWriteState" json:"state,omitempty"`
@@ -1051,8 +1054,12 @@ type UpstreamWriteResponse struct {
 	UpOffset       uint64 `protobuf:"varint,2,opt,name=up_offset,json=upOffset,proto3" json:"up_offset,omitempty"`
 	StreamIsolated bool   `protobuf:"varint,3,opt,name=stream_isolated,json=streamIsolated,proto3" json:"stream_isolated,omitempty"`
 	ErrorMessage   string `protobuf:"bytes,4,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// 结构化规范错误码（如 IDEMPOTENCY_CONFLICT / OUTCOME_UNKNOWN / FRAME_TOO_LARGE）。
+	ErrorCode v1.ErrorCode `protobuf:"varint,5,opt,name=error_code,json=errorCode,proto3,enum=nerv.v1.ErrorCode" json:"error_code,omitempty"`
+	// 与全系统对齐的统一三态操作结果（Receipt.effect_evidence.holder_up_offset 记录 up_offset）。
+	OpResult      *v1.OpResult `protobuf:"bytes,6,opt,name=op_result,json=opResult,proto3" json:"op_result,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *UpstreamWriteResponse) Reset() {
@@ -1113,6 +1120,20 @@ func (x *UpstreamWriteResponse) GetErrorMessage() string {
 	return ""
 }
 
+func (x *UpstreamWriteResponse) GetErrorCode() v1.ErrorCode {
+	if x != nil {
+		return x.ErrorCode
+	}
+	return v1.ErrorCode(0)
+}
+
+func (x *UpstreamWriteResponse) GetOpResult() *v1.OpResult {
+	if x != nil {
+		return x.OpResult
+	}
+	return nil
+}
+
 // 职责 5：不依赖存活连接的上行写日志核对（支撑 HarnessDriver.Lookup(ctx, OpKey)）。
 type LookupUpstreamRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1166,6 +1187,8 @@ type LookupUpstreamResponse struct {
 	OldControlRevInvalidated bool                   `protobuf:"varint,4,opt,name=old_control_rev_invalidated,json=oldControlRevInvalidated,proto3" json:"old_control_rev_invalidated,omitempty"`
 	RecordedAtUnixNs         int64                  `protobuf:"varint,5,opt,name=recorded_at_unix_ns,json=recordedAtUnixNs,proto3" json:"recorded_at_unix_ns,omitempty"`
 	Detail                   string                 `protobuf:"bytes,6,opt,name=detail,proto3" json:"detail,omitempty"`
+	ErrorCode                v1.ErrorCode           `protobuf:"varint,7,opt,name=error_code,json=errorCode,proto3,enum=nerv.v1.ErrorCode" json:"error_code,omitempty"`
+	OpResult                 *v1.OpResult           `protobuf:"bytes,8,opt,name=op_result,json=opResult,proto3" json:"op_result,omitempty"`
 	unknownFields            protoimpl.UnknownFields
 	sizeCache                protoimpl.SizeCache
 }
@@ -1240,6 +1263,20 @@ func (x *LookupUpstreamResponse) GetDetail() string {
 		return x.Detail
 	}
 	return ""
+}
+
+func (x *LookupUpstreamResponse) GetErrorCode() v1.ErrorCode {
+	if x != nil {
+		return x.ErrorCode
+	}
+	return v1.ErrorCode(0)
+}
+
+func (x *LookupUpstreamResponse) GetOpResult() *v1.OpResult {
+	if x != nil {
+		return x.OpResult
+	}
+	return nil
 }
 
 // 职责 3：受管进程组级清理指令（向 Setpgid 独立子进程组发信号并核对存活数为 0）。
@@ -2000,21 +2037,27 @@ const file_nerv_holder_v1_holder_proto_rawDesc = "" +
 	"controlRev\x12%\n" +
 	"\x06op_key\x18\x02 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12!\n" +
 	"\fframe_digest\x18\x03 \x01(\fR\vframeDigest\x12\x18\n" +
-	"\apayload\x18\x04 \x01(\fR\apayload\"\xbc\x01\n" +
+	"\apayload\x18\x04 \x01(\fR\apayload\"\x9f\x02\n" +
 	"\x15UpstreamWriteResponse\x128\n" +
 	"\x05state\x18\x01 \x01(\x0e2\".nerv.holder.v1.UpstreamWriteStateR\x05state\x12\x1b\n" +
 	"\tup_offset\x18\x02 \x01(\x04R\bupOffset\x12'\n" +
 	"\x0fstream_isolated\x18\x03 \x01(\bR\x0estreamIsolated\x12#\n" +
-	"\rerror_message\x18\x04 \x01(\tR\ferrorMessage\">\n" +
+	"\rerror_message\x18\x04 \x01(\tR\ferrorMessage\x121\n" +
+	"\n" +
+	"error_code\x18\x05 \x01(\x0e2\x12.nerv.v1.ErrorCodeR\terrorCode\x12.\n" +
+	"\top_result\x18\x06 \x01(\v2\x11.nerv.v1.OpResultR\bopResult\">\n" +
 	"\x15LookupUpstreamRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\"\x98\x02\n" +
+	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\"\xfb\x02\n" +
 	"\x16LookupUpstreamResponse\x128\n" +
 	"\x05state\x18\x01 \x01(\x0e2\".nerv.holder.v1.UpstreamWriteStateR\x05state\x12\x1b\n" +
 	"\tup_offset\x18\x02 \x01(\x04R\bupOffset\x12!\n" +
 	"\fframe_digest\x18\x03 \x01(\fR\vframeDigest\x12=\n" +
 	"\x1bold_control_rev_invalidated\x18\x04 \x01(\bR\x18oldControlRevInvalidated\x12-\n" +
 	"\x13recorded_at_unix_ns\x18\x05 \x01(\x03R\x10recordedAtUnixNs\x12\x16\n" +
-	"\x06detail\x18\x06 \x01(\tR\x06detail\"\x8b\x01\n" +
+	"\x06detail\x18\x06 \x01(\tR\x06detail\x121\n" +
+	"\n" +
+	"error_code\x18\a \x01(\x0e2\x12.nerv.v1.ErrorCodeR\terrorCode\x12.\n" +
+	"\top_result\x18\b \x01(\v2\x11.nerv.v1.OpResultR\bopResult\"\x8b\x01\n" +
 	"\x19SignalProcessGroupRequest\x12\x1f\n" +
 	"\vcontrol_rev\x18\x01 \x01(\x04R\n" +
 	"controlRev\x122\n" +
@@ -2138,6 +2181,8 @@ var file_nerv_holder_v1_holder_proto_goTypes = []any{
 	(*HolderFrame)(nil),                // 23: nerv.holder.v1.HolderFrame
 	nil,                                // 24: nerv.holder.v1.HolderSpawnSpec.InjectedEnvEntry
 	(*v1.OpKey)(nil),                   // 25: nerv.v1.OpKey
+	(v1.ErrorCode)(0),                  // 26: nerv.v1.ErrorCode
+	(*v1.OpResult)(nil),                // 27: nerv.v1.OpResult
 }
 var file_nerv_holder_v1_holder_proto_depIdxs = []int32{
 	0,  // 0: nerv.holder.v1.HolderSpawnSpec.framing_mode:type_name -> nerv.holder.v1.FramingMode
@@ -2149,30 +2194,34 @@ var file_nerv_holder_v1_holder_proto_depIdxs = []int32{
 	8,  // 6: nerv.holder.v1.AttachResponse.gap:type_name -> nerv.holder.v1.GapNotice
 	25, // 7: nerv.holder.v1.UpstreamWriteRequest.op_key:type_name -> nerv.v1.OpKey
 	4,  // 8: nerv.holder.v1.UpstreamWriteResponse.state:type_name -> nerv.holder.v1.UpstreamWriteState
-	25, // 9: nerv.holder.v1.LookupUpstreamRequest.op_key:type_name -> nerv.v1.OpKey
-	4,  // 10: nerv.holder.v1.LookupUpstreamResponse.state:type_name -> nerv.holder.v1.UpstreamWriteState
-	3,  // 11: nerv.holder.v1.SignalProcessGroupRequest.signal:type_name -> nerv.holder.v1.SignalKind
-	9,  // 12: nerv.holder.v1.HolderFrame.attach_request:type_name -> nerv.holder.v1.AttachRequest
-	10, // 13: nerv.holder.v1.HolderFrame.attach_response:type_name -> nerv.holder.v1.AttachResponse
-	11, // 14: nerv.holder.v1.HolderFrame.ack_downstream_request:type_name -> nerv.holder.v1.AckDownstreamRequest
-	12, // 15: nerv.holder.v1.HolderFrame.ack_downstream_response:type_name -> nerv.holder.v1.AckDownstreamResponse
-	13, // 16: nerv.holder.v1.HolderFrame.upstream_write_request:type_name -> nerv.holder.v1.UpstreamWriteRequest
-	14, // 17: nerv.holder.v1.HolderFrame.upstream_write_response:type_name -> nerv.holder.v1.UpstreamWriteResponse
-	15, // 18: nerv.holder.v1.HolderFrame.lookup_upstream_request:type_name -> nerv.holder.v1.LookupUpstreamRequest
-	16, // 19: nerv.holder.v1.HolderFrame.lookup_upstream_response:type_name -> nerv.holder.v1.LookupUpstreamResponse
-	17, // 20: nerv.holder.v1.HolderFrame.signal_process_group_request:type_name -> nerv.holder.v1.SignalProcessGroupRequest
-	18, // 21: nerv.holder.v1.HolderFrame.signal_process_group_response:type_name -> nerv.holder.v1.SignalProcessGroupResponse
-	19, // 22: nerv.holder.v1.HolderFrame.query_process_group_request:type_name -> nerv.holder.v1.QueryProcessGroupRequest
-	20, // 23: nerv.holder.v1.HolderFrame.query_process_group_response:type_name -> nerv.holder.v1.QueryProcessGroupResponse
-	7,  // 24: nerv.holder.v1.HolderFrame.downstream_event:type_name -> nerv.holder.v1.DownstreamEventFrame
-	8,  // 25: nerv.holder.v1.HolderFrame.gap_notice:type_name -> nerv.holder.v1.GapNotice
-	21, // 26: nerv.holder.v1.HolderFrame.process_exited:type_name -> nerv.holder.v1.ProcessExitedNotice
-	22, // 27: nerv.holder.v1.HolderFrame.heartbeat:type_name -> nerv.holder.v1.HeartbeatFrame
-	28, // [28:28] is the sub-list for method output_type
-	28, // [28:28] is the sub-list for method input_type
-	28, // [28:28] is the sub-list for extension type_name
-	28, // [28:28] is the sub-list for extension extendee
-	0,  // [0:28] is the sub-list for field type_name
+	26, // 9: nerv.holder.v1.UpstreamWriteResponse.error_code:type_name -> nerv.v1.ErrorCode
+	27, // 10: nerv.holder.v1.UpstreamWriteResponse.op_result:type_name -> nerv.v1.OpResult
+	25, // 11: nerv.holder.v1.LookupUpstreamRequest.op_key:type_name -> nerv.v1.OpKey
+	4,  // 12: nerv.holder.v1.LookupUpstreamResponse.state:type_name -> nerv.holder.v1.UpstreamWriteState
+	26, // 13: nerv.holder.v1.LookupUpstreamResponse.error_code:type_name -> nerv.v1.ErrorCode
+	27, // 14: nerv.holder.v1.LookupUpstreamResponse.op_result:type_name -> nerv.v1.OpResult
+	3,  // 15: nerv.holder.v1.SignalProcessGroupRequest.signal:type_name -> nerv.holder.v1.SignalKind
+	9,  // 16: nerv.holder.v1.HolderFrame.attach_request:type_name -> nerv.holder.v1.AttachRequest
+	10, // 17: nerv.holder.v1.HolderFrame.attach_response:type_name -> nerv.holder.v1.AttachResponse
+	11, // 18: nerv.holder.v1.HolderFrame.ack_downstream_request:type_name -> nerv.holder.v1.AckDownstreamRequest
+	12, // 19: nerv.holder.v1.HolderFrame.ack_downstream_response:type_name -> nerv.holder.v1.AckDownstreamResponse
+	13, // 20: nerv.holder.v1.HolderFrame.upstream_write_request:type_name -> nerv.holder.v1.UpstreamWriteRequest
+	14, // 21: nerv.holder.v1.HolderFrame.upstream_write_response:type_name -> nerv.holder.v1.UpstreamWriteResponse
+	15, // 22: nerv.holder.v1.HolderFrame.lookup_upstream_request:type_name -> nerv.holder.v1.LookupUpstreamRequest
+	16, // 23: nerv.holder.v1.HolderFrame.lookup_upstream_response:type_name -> nerv.holder.v1.LookupUpstreamResponse
+	17, // 24: nerv.holder.v1.HolderFrame.signal_process_group_request:type_name -> nerv.holder.v1.SignalProcessGroupRequest
+	18, // 25: nerv.holder.v1.HolderFrame.signal_process_group_response:type_name -> nerv.holder.v1.SignalProcessGroupResponse
+	19, // 26: nerv.holder.v1.HolderFrame.query_process_group_request:type_name -> nerv.holder.v1.QueryProcessGroupRequest
+	20, // 27: nerv.holder.v1.HolderFrame.query_process_group_response:type_name -> nerv.holder.v1.QueryProcessGroupResponse
+	7,  // 28: nerv.holder.v1.HolderFrame.downstream_event:type_name -> nerv.holder.v1.DownstreamEventFrame
+	8,  // 29: nerv.holder.v1.HolderFrame.gap_notice:type_name -> nerv.holder.v1.GapNotice
+	21, // 30: nerv.holder.v1.HolderFrame.process_exited:type_name -> nerv.holder.v1.ProcessExitedNotice
+	22, // 31: nerv.holder.v1.HolderFrame.heartbeat:type_name -> nerv.holder.v1.HeartbeatFrame
+	32, // [32:32] is the sub-list for method output_type
+	32, // [32:32] is the sub-list for method input_type
+	32, // [32:32] is the sub-list for extension type_name
+	32, // [32:32] is the sub-list for extension extendee
+	0,  // [0:32] is the sub-list for field type_name
 }
 
 func init() { file_nerv_holder_v1_holder_proto_init() }

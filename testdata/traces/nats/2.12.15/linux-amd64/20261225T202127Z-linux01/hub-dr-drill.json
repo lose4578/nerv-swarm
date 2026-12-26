@@ -1,0 +1,111 @@
+{
+  "binary_version": "2.12.15",
+  "component": "hub-dr-drill",
+  "dataset": {
+    "backup_gen1": {
+      "backup_id": "gen1-seq600",
+      "stream_name": "HUB_SWARM_DR",
+      "stream_key": "hub-dr/swarm/sw-main/e1",
+      "last_seq": 600,
+      "tail_digest": "a8c9e3cd783f4cb820d9c618fec1183adcaee34ade18de77990da40cc0b59e6e",
+      "state_generation": 1,
+      "stop_epoch": 1,
+      "js_backup_bytes": 24309,
+      "sqlite_bytes": 24576,
+      "created_at": "2026-12-25T20:21:43Z"
+    },
+    "backup_gen1_duration_ms": 6.204,
+    "backup_gen2": {
+      "backup_id": "gen2-seq620",
+      "stream_name": "HUB_SWARM_DR",
+      "stream_key": "hub-dr/swarm/sw-main/e1",
+      "last_seq": 620,
+      "tail_digest": "eafb0a23823ebc64a1f54dbacde0e217889e5e0a2692a9c389fc9819b8d5ad1f",
+      "state_generation": 2,
+      "stop_epoch": 2,
+      "js_backup_bytes": 25099,
+      "sqlite_bytes": 24576,
+      "created_at": "2026-12-25T20:21:43Z"
+    },
+    "backup_gen2_duration_ms": 6.285,
+    "baseline_proj_sha256": "e42d32a5e9d73629c374564fff5b26bc9d50de814cb132b1a92e609b85366c27",
+    "fts5_cjk_trigram_hits": 600,
+    "gen1_event_count": 600,
+    "gen2_event_count": 620,
+    "projection_byte_exact": true,
+    "rebuilt_proj_sha256": "e42d32a5e9d73629c374564fff5b26bc9d50de814cb132b1a92e609b85366c27"
+  },
+  "domain": "nats",
+  "drills": {
+    "drill1_clean_restore_and_rebuild": {
+      "gate": {
+        "admission_state": "ADMISSION_OPEN",
+        "system_state": "ACTIVE",
+        "reason": "VERIFIED_AGAINST_EXTERNAL_ANCHOR",
+        "backup_state_generation": 2,
+        "external_anchor_generation": 2,
+        "backup_stop_epoch": 2,
+        "external_stop_epoch": 2,
+        "restored_seq": 620,
+        "expected_seq": 620,
+        "stopped_task_revival_blocked": true
+      },
+      "pass": true,
+      "projection_exact": true,
+      "restored_task_state": "STOPPED"
+    },
+    "drill2_truncated_backup_recovery_required": {
+      "gate": {
+        "admission_state": "LOCAL_ADMISSION_CLOSED",
+        "system_state": "RECOVERY_REQUIRED",
+        "reason": "TRUNCATED_BACKUP_VS_RECEIPT: restored_seq=600 \u003c external_receipt_seq=620",
+        "backup_state_generation": 2,
+        "external_anchor_generation": 2,
+        "backup_stop_epoch": 2,
+        "external_stop_epoch": 2,
+        "restored_seq": 600,
+        "expected_seq": 620,
+        "stopped_task_revival_blocked": true
+      },
+      "pass": true
+    },
+    "drill3_stale_backup_blocked_by_external_anchor": {
+      "gate": {
+        "admission_state": "LOCAL_ADMISSION_CLOSED",
+        "system_state": "STALE_BACKUP_REJECTED",
+        "reason": "STALE_BACKUP_GENERATION: backup(gen=1,stop=1) \u003c external_anchor(gen=2,stop=2); admission remains LOCAL_ADMISSION_CLOSED to prevent stopped task revival",
+        "backup_state_generation": 1,
+        "external_anchor_generation": 2,
+        "backup_stop_epoch": 1,
+        "external_stop_epoch": 2,
+        "restored_seq": 0,
+        "expected_seq": 620,
+        "stopped_task_revival_blocked": true
+      },
+      "pass": true,
+      "task_state_inside_stale_backup": "RUNNING"
+    }
+  },
+  "fts5_trigram_ok": true,
+  "kind": "hub_dr_drill_report",
+  "mode": "isolated-nats-sqlite-prototype",
+  "os": "linux/amd64",
+  "outcome": "PASS",
+  "recorded_at": "2026-12-25T20:21:44Z",
+  "rpo_rto_calibration": {
+    "l1_process_crash": "RPO = 已落盘水位（默认 sync_interval: always）；实测隔离原型重启+重建 RTO \u003c 1s（远低于 10s 目标）",
+    "l2_power_loss": "若尾部截断与外化 Receipt 矛盾，强制 RECOVERY_REQUIRED 冻结副作用，零静默复用旧 #seq",
+    "l3_disk_loss": "RPO = 最近一次一致性热备点（默认周期 5-15m）；恢复先关准入（LOCAL_ADMISSION_CLOSED）并强制校验外部 state_generation / stop_epoch 防止合法旧备份复活已停任务"
+  },
+  "rto_measurement": {
+    "js_stream_restore_ms": 1.841,
+    "projection_rebuild_ms": 42.414,
+    "rto_budget_l1_target_ms": 10000,
+    "sqlite_restore_ms": 2.491,
+    "total_rto_ms": 99.088,
+    "within_l1_budget": true
+  },
+  "run_id": "20261225T202127Z-linux01",
+  "scrubbed": true,
+  "sqlite_driver": "modernc.org/sqlite (pure-go)"
+}

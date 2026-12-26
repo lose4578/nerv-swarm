@@ -47,6 +47,15 @@ type AuthorityLog interface {
 	Tail(ctx context.Context, stream *nervv1.StreamKey) (*nervv1.EventRef, error)
 }
 
+// AtomicBatchAuthorityLog 是可选的原子批量追加扩展端口。
+// 凡业务不变量要求原子同生效的决定，优先编码为单条权威事件（如 MessagePostedEvent.fanout_decision）；
+// 若确需多事件原子生效，仅当底层日志实现本接口提供全成/全败原子语义时方可批量提交，严禁静默拆分为多次非原子 Append。
+// 端口分类：inproc / submit。
+type AtomicBatchAuthorityLog interface {
+	AuthorityLog
+	AppendBatch(ctx context.Context, stream *nervv1.StreamKey, expectedLastSeq uint64, envs []*nervv1.CanonicalEnvelope) ([]*nervv1.EventRef, error)
+}
+
 // KVEntry 表示 KVStore 单条带修订号的键值记录。
 type KVEntry struct {
 	Bucket    string

@@ -256,14 +256,15 @@ func (x *SearchGlobalForumResponse) GetAppliedThrough() []*v1.EventRef {
 }
 
 type PostGlobalForumRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	OpKey         *v1.OpKey              `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	Title         string                 `protobuf:"bytes,2,opt,name=title,proto3" json:"title,omitempty"`
-	Body          string                 `protobuf:"bytes,3,opt,name=body,proto3" json:"body,omitempty"`
-	Parents       []*v1.EventRef         `protobuf:"bytes,4,rep,name=parents,proto3" json:"parents,omitempty"`
-	RefUris       []string               `protobuf:"bytes,5,rep,name=ref_uris,json=refUris,proto3" json:"ref_uris,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *v1.OpKey              `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	Title            string                 `protobuf:"bytes,2,opt,name=title,proto3" json:"title,omitempty"`
+	Body             string                 `protobuf:"bytes,3,opt,name=body,proto3" json:"body,omitempty"`
+	Parents          []*v1.EventRef         `protobuf:"bytes,4,rep,name=parents,proto3" json:"parents,omitempty"`
+	RefUris          []string               `protobuf:"bytes,5,rep,name=ref_uris,json=refUris,proto3" json:"ref_uris,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,6,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *PostGlobalForumRequest) Reset() {
@@ -327,6 +328,13 @@ func (x *PostGlobalForumRequest) GetParents() []*v1.EventRef {
 func (x *PostGlobalForumRequest) GetRefUris() []string {
 	if x != nil {
 		return x.RefUris
+	}
+	return nil
+}
+
+func (x *PostGlobalForumRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
 	}
 	return nil
 }
@@ -403,13 +411,14 @@ const file_nerv_v1alpha1_global_forum_proto_rawDesc = "" +
 	"\x05limit\x18\x03 \x01(\rR\x05limit\"\x88\x01\n" +
 	"\x19SearchGlobalForumResponse\x12/\n" +
 	"\amatches\x18\x01 \x03(\v2\x15.nerv.v1.BoardMessageR\amatches\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xb1\x01\n" +
+	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xde\x01\n" +
 	"\x16PostGlobalForumRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x14\n" +
 	"\x05title\x18\x02 \x01(\tR\x05title\x12\x12\n" +
 	"\x04body\x18\x03 \x01(\tR\x04body\x12+\n" +
 	"\aparents\x18\x04 \x03(\v2\x11.nerv.v1.EventRefR\aparents\x12\x19\n" +
-	"\bref_uris\x18\x05 \x03(\tR\arefUris\"o\n" +
+	"\bref_uris\x18\x05 \x03(\tR\arefUris\x12+\n" +
+	"\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\"o\n" +
 	"\x17PostGlobalForumResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12)\n" +
 	"\x04post\x18\x02 \x01(\v2\x15.nerv.v1.BoardMessageR\x04post2\xc6\x02\n" +

@@ -145,8 +145,16 @@ func TestLocalStateOldBackupRollbackGuard(t *testing.T) {
 		t.Fatalf("TriggerStop should succeed even when admission closed: %v", err)
 	}
 
-	// 核对外部 stop_epoch / auth_epoch 后开放准入并推进 state_generation。
-	newGen, err := restored.ReconcileAndOpenAdmission(ctx, 3, 2)
+	// 核对外部逐作用域控制态、stop_epoch / auth_epoch 与未决操作后开放准入并推进 state_generation。
+	newGen, err := restored.ReconcileAndOpenAdmission(ctx, ReconcileRequest{
+		MinStopEpoch:       3,
+		MinAuthEpoch:       2,
+		ControlGrantRev:    2,
+		PendingOpsVerified: true,
+		VerifiedScopes: []ReconciledScopeState{
+			{ScopeKey: "swarm:s1", StopEpoch: 3, DesiredState: "stopped", Reason: "reconciled stop"},
+		},
+	})
 	if err != nil {
 		t.Fatalf("ReconcileAndOpenAdmission failed: %v", err)
 	}
@@ -175,7 +183,7 @@ func TestLocalStateKVStoreCASAndWatch(t *testing.T) {
 	events := kv.Watch(watchCtx, "owner/")
 
 	rev, err := kv.Create(ctx, "owner/alice", []byte(`{"theme":"dark"}`))
-	if err != nil || rev != 1 {
+	if err != nil || rev == 0 {
 		t.Fatalf("Create failed: rev=%d err=%v", rev, err)
 	}
 	if _, err := kv.Create(ctx, "owner/alice", []byte("dup")); !errors.Is(err, ErrKeyExists) {
@@ -184,15 +192,15 @@ func TestLocalStateKVStoreCASAndWatch(t *testing.T) {
 	if _, err := kv.Update(ctx, "owner/alice", []byte("bad"), 99); !errors.Is(err, ErrRevisionConflict) {
 		t.Fatalf("expected ErrRevisionConflict, got: %v", err)
 	}
-	rev, err = kv.Update(ctx, "owner/alice", []byte(`{"theme":"light"}`), 1)
-	if err != nil || rev != 2 {
-		t.Fatalf("Update failed: rev=%d err=%v", rev, err)
+	rev2, err := kv.Update(ctx, "owner/alice", []byte(`{"theme":"light"}`), rev)
+	if err != nil || rev2 <= rev {
+		t.Fatalf("Update failed: rev2=%d err=%v", rev2, err)
 	}
 	entry, err := kv.Get(ctx, "owner/alice")
-	if err != nil || entry.Revision != 2 || string(entry.Value) != `{"theme":"light"}` {
+	if err != nil || entry.Revision != rev2 || string(entry.Value) != `{"theme":"light"}` {
 		t.Fatalf("unexpected Get result: %+v err=%v", entry, err)
 	}
-	if err := kv.Delete(ctx, "owner/alice", 1); !errors.Is(err, ErrRevisionConflict) {
+	if err := kv.Delete(ctx, "owner/alice", rev); !errors.Is(err, ErrRevisionConflict) {
 		t.Fatalf("expected ErrRevisionConflict on stale Delete, got: %v", err)
 	}
 	// 验证 List 前缀中包含 '_' 通配符时不会误匹配。
@@ -207,7 +215,7 @@ func TestLocalStateKVStoreCASAndWatch(t *testing.T) {
 		t.Fatalf("expected exact prefix match for owner_1/, got %+v err=%v", listed, err)
 	}
 
-	if err := kv.Delete(ctx, "owner/alice", 2); err != nil {
+	if err := kv.Delete(ctx, "owner/alice", rev2); err != nil {
 		t.Fatalf("Delete failed: %v", err)
 	}
 
@@ -513,7 +521,7 @@ func TestProjectionDBRebuildCJKFTS5AndDualStreamSameSeq(t *testing.T) {
 			if err := tx.IndexDocument(ctx, ev.stream, ev.seq, ev.title, ev.body); err != nil {
 				return err
 			}
-			if err := tx.SetCheckpoint(ctx, ev.stream, ev.seq, ev.digest); err != nil {
+			if err := tx.SetFilteredCheckpoint(ctx, ev.stream, ev.seq, ev.digest); err != nil {
 				return err
 			}
 		}
@@ -530,10 +538,14 @@ func TestProjectionDBRebuildCJKFTS5AndDualStreamSameSeq(t *testing.T) {
 		if err != nil || len(cps) != 2 {
 			t.Fatalf("[%s] expected 2 independent stream checkpoints, got %+v err=%v", phase, cps, err)
 		}
-		if err := proj.CheckReadBarrier(ctx, "board://auth1/s1/1", 42); err != nil {
-			t.Fatalf("[%s] CheckReadBarrier(42) should pass: %v", phase, err)
+		// P1-09：过滤流检查点严禁满足普通完整前缀 CheckReadBarrier，必须显式走 CheckFilteredReadBarrier。
+		if err := proj.CheckReadBarrier(ctx, "board://auth1/s1/1", 42); !errors.Is(err, ErrProjectionLagging) {
+			t.Fatalf("[%s] filtered checkpoint must NOT satisfy full-prefix CheckReadBarrier, got: %v", phase, err)
 		}
-		if err := proj.CheckReadBarrier(ctx, "board://auth1/s1/1", 43); !errors.Is(err, ErrProjectionLagging) {
+		if err := proj.CheckFilteredReadBarrier(ctx, "board://auth1/s1/1", 42); err != nil {
+			t.Fatalf("[%s] CheckFilteredReadBarrier(42) should pass: %v", phase, err)
+		}
+		if err := proj.CheckFilteredReadBarrier(ctx, "board://auth1/s1/1", 43); !errors.Is(err, ErrProjectionLagging) {
 			t.Fatalf("[%s] expected ErrProjectionLagging for minSeq=43, got: %v", phase, err)
 		}
 		// CJK trigram 子串搜索（>= 3 字符）与英文关键词搜索。

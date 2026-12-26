@@ -1,0 +1,1333 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/nerv-project/nerv/internal/platform/localstore"
+	"github.com/nerv-project/nerv/internal/runtime/delivery"
+	"github.com/nerv-project/nerv/internal/runtime/refget"
+	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	"github.com/nerv-project/nerv/pkg/spi"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// SwarmEnvelopePolicy 定义 Gatekeeper swarm_ctl(add) 的 Owner Profile 包络约束。
+type SwarmEnvelopePolicy struct {
+	MaxMembers       int
+	AllowedTemplates map[string]bool
+}
+
+// PoolConfig 配置分角色静态 MCP 2026-07-28 端点池。
+type PoolConfig struct {
+	AuthorityID string
+	NodeID      string
+	// EnableOperatorEndpoint 为 Wave 2 开关，Wave 1 默认 false 确保 4 活跃端点 Golden 哈希纯净。
+	EnableOperatorEndpoint bool
+	// AllowedOrigins 允许跨域 Origin 白名单（默认仅放行回环与无 Origin 的本机客户端，防 DNS Rebinding）。
+	AllowedOrigins []string
+	Store          *localstore.LocalStateDB
+	Runner         *delivery.Runner
+	Collab         spi.CollabEngine
+	RefResolver    spi.RefResolver
+	Workspace      spi.WorkspaceManager
+	SwarmEnvelope  SwarmEnvelopePolicy
+	Now            func() time.Time
+}
+
+// Pool 是共享单个低内存 HTTP 服务的按角色静态 MCP 端点池（7/8/10/13 + 可选 Wave 2 operator）。
+type Pool struct {
+	authorityID            string
+	nodeID                 string
+	enableOperatorEndpoint bool
+	allowedOrigins         map[string]bool
+	runner                 *delivery.Runner
+	collab                 spi.CollabEngine
+	refGuard               *refget.Guard
+	workspace              spi.WorkspaceManager
+	opDeriver              *OpIDDeriver
+	envelope               SwarmEnvelopePolicy
+	now                    func() time.Time
+
+	// 启动即冻结各活跃端点工具允许集与规范 JSON 字节。
+	allowedTools map[string]map[string]bool
+	toolsJSON    map[string][]byte
+	toolsSHA     map[string]string
+}
+
+// NewPool 创建并预冻结静态 MCP 端点池。
+func NewPool(cfg PoolConfig) (*Pool, error) {
+	if cfg.AuthorityID == "" {
+		cfg.AuthorityID = "local-authority"
+	}
+	if cfg.NodeID == "" {
+		cfg.NodeID = "local-node"
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	deriver, err := NewOpIDDeriver(cfg.Store, cfg.Now)
+	if err != nil {
+		return nil, err
+	}
+
+	origins := make(map[string]bool, len(cfg.AllowedOrigins))
+	for _, o := range cfg.AllowedOrigins {
+		origins[strings.ToLower(strings.TrimRight(o, "/"))] = true
+	}
+
+	p := &Pool{
+		authorityID:            cfg.AuthorityID,
+		nodeID:                 cfg.NodeID,
+		enableOperatorEndpoint: cfg.EnableOperatorEndpoint,
+		allowedOrigins:         origins,
+		runner:                 cfg.Runner,
+		collab:                 cfg.Collab,
+		refGuard:               refget.NewGuard(cfg.RefResolver),
+		workspace:              cfg.Workspace,
+		opDeriver:              deriver,
+		envelope:               cfg.SwarmEnvelope,
+		now:                    cfg.Now,
+		allowedTools:           make(map[string]map[string]bool),
+		toolsJSON:              make(map[string][]byte),
+		toolsSHA:               make(map[string]string),
+	}
+
+	paths := Wave1EndpointPaths()
+	if cfg.EnableOperatorEndpoint {
+		paths = append(paths, PathOperator)
+	}
+	for _, ep := range paths {
+		raw, err := CanonicalToolsListJSON(ep)
+		if err != nil {
+			return nil, err
+		}
+		sha, err := EndpointToolsSHA256(ep)
+		if err != nil {
+			return nil, err
+		}
+		p.toolsJSON[ep] = raw
+		p.toolsSHA[ep] = sha
+		set := make(map[string]bool)
+		for _, t := range ToolsForEndpoint(ep) {
+			set[t.Name] = true
+		}
+		p.allowedTools[ep] = set
+	}
+	return p, nil
+}
+
+// ActiveEndpoints 返回当前已挂载的全部活跃静态端点路径。
+func (p *Pool) ActiveEndpoints() []string {
+	paths := Wave1EndpointPaths()
+	if p.enableOperatorEndpoint {
+		paths = append(paths, PathOperator)
+	}
+	return paths
+}
+
+// EndpointMeta 返回指定角色对应的静态端点路径与冻结 tools/list SHA-256（供 ExplainAgent 展示）。
+func (p *Pool) EndpointMeta(role nervv1.McpEndpointRole) (string, string) {
+	ep := EndpointPathForRole(role)
+	return ep, p.toolsSHA[ep]
+}
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+// ServeHTTP 实现双栈 MCP 2026-07-28 + 旧 initialize/server/discover 握手处理器。
+func (p *Pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 1. Origin 强校验（防浏览器 DNS Rebinding 攻击，Doc 02 §3.1 #2）。
+	if origin := r.Header.Get("Origin"); origin != "" && !p.isAllowedOrigin(origin) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+
+	ep := r.URL.Path
+	if _, ok := p.allowedTools[ep]; !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, DefaultBridgeMaxFrameBytes+1))
+	if err != nil {
+		writeRPCError(w, nil, -32700, "读取请求失败: "+err.Error(), nil)
+		return
+	}
+	if len(body) > DefaultBridgeMaxFrameBytes {
+		writeRPCError(w, nil, -32600, "请求超过最大帧限制", map[string]string{"error_code": nervv1.ErrorCode_ERROR_CODE_FRAME_TOO_LARGE.String()})
+		return
+	}
+
+	var req rpcRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeRPCError(w, nil, -32700, "非法 JSON-RPC 载荷: "+err.Error(), nil)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("MCP-Protocol-Version", ProtocolVersion20260728)
+
+	// 2. 双栈协议分发：
+	//   - 经 Pre-Wave-0 探针 11（#61/#63）实证：codex stdio 首帧发 server/discover 且强校验 resultType，
+	//     返回 -32601 可使 codex/claude/agy/opencode 四家统一确定性回退至 initialize 握手；
+	//   - 同时完全支持 MCP 2026-07-28 无状态直调 tools/list 与 tools/call（停启重连免重握手）。
+	switch req.Method {
+	case "server/discover":
+		writeRPCError(w, req.ID, -32601, "server/discover not enabled in dual-stack compat mode; use initialize or stateless tools/list", nil)
+	case "initialize":
+		// 兼容旧 MCP 客户端（Pre-Wave-0 探针 11 实证 claude/agy/opencode 2025-11-25 与 codex 2025-06-18）。
+		var initParams struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		_ = json.Unmarshal(req.Params, &initParams)
+		negotiated := ProtocolVersion20260728
+		switch initParams.ProtocolVersion {
+		case ProtocolVersionLegacyCompat, "2025-06-18", "2024-11-05":
+			negotiated = initParams.ProtocolVersion
+		}
+		writeRPCResult(w, req.ID, map[string]any{
+			"protocolVersion": negotiated,
+			"serverInfo":      map[string]any{"name": "nerv-mcp", "version": "1.0.0"},
+			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
+		})
+	case "notifications/initialized", "notifications/roots/list_changed":
+		// 纯通知帧无需返回结果。
+		w.WriteHeader(http.StatusAccepted)
+	case "ping":
+		writeRPCResult(w, req.ID, map[string]any{})
+	case "resources/list":
+		writeRPCResult(w, req.ID, map[string]any{"resources": []any{}})
+	case "resources/templates/list":
+		writeRPCResult(w, req.ID, map[string]any{"resourceTemplates": []any{}})
+	case "prompts/list":
+		writeRPCResult(w, req.ID, map[string]any{"prompts": []any{}})
+	case "tools/list":
+		// 直接输出预冻结的规范字节，100% 保护 Prompt Cache 字节不变性。
+		writeRPCResult(w, req.ID, json.RawMessage(p.toolsJSON[ep]))
+	case "tools/call":
+		p.handleToolsCall(w, r, ep, req)
+	default:
+		writeRPCError(w, req.ID, -32601, "未支持的方法: "+req.Method, nil)
+	}
+}
+
+func (p *Pool) handleToolsCall(w http.ResponseWriter, r *http.Request, ep string, req rpcRequest) {
+	var params struct {
+		Name       string          `json:"name"`
+		Arguments  json.RawMessage `json:"arguments"`
+		ToolCallID string          `json:"tool_call_id,omitempty"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		writeRPCError(w, req.ID, -32602, "非法 tools/call 参数: "+err.Error(), nil)
+		return
+	}
+	if !p.allowedTools[ep][params.Name] {
+		writeRPCError(w, req.ID, -32601, fmt.Sprintf("端点 %s 未暴露工具 %q", ep, params.Name), map[string]string{
+			"error_code": nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED.String(),
+		})
+		return
+	}
+
+	attr := parseAttributionFromRequest(r)
+	if attr.ToolCallID == "" && params.ToolCallID != "" {
+		attr.ToolCallID = params.ToolCallID
+	}
+
+	result, err := p.executeTool(r.Context(), ep, attr, params.Name, params.Arguments)
+	if err != nil {
+		code := spi.ErrorCodeOf(err)
+		writeRPCError(w, req.ID, -32000, err.Error(), map[string]string{
+			"error_code": code.String(),
+		})
+		return
+	}
+
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		writeRPCError(w, req.ID, -32603, err.Error(), nil)
+		return
+	}
+	writeRPCResult(w, req.ID, map[string]any{
+		"content": []map[string]any{
+			{"type": "text", "text": string(encoded)},
+		},
+		"structuredContent": result,
+	})
+}
+
+func (p *Pool) executeTool(ctx context.Context, ep string, attr CallAttribution, toolName string, rawArgs json.RawMessage) (any, error) {
+	if len(rawArgs) == 0 {
+		rawArgs = []byte("{}")
+	}
+
+	switch toolName {
+	case "board_post":
+		return p.toolBoardPost(ctx, attr, rawArgs)
+	case "board_read":
+		return p.toolBoardRead(ctx, attr, rawArgs)
+	case "swarm_park":
+		return p.toolSwarmPark(ctx, attr, rawArgs)
+	case "dm_send":
+		return p.toolDMSend(ctx, attr, rawArgs)
+	case "ref_get":
+		return p.toolRefGet(ctx, attr, rawArgs)
+	case "artifact_put":
+		return p.toolArtifactPut(ctx, attr, rawArgs)
+	case "lease_op":
+		return p.toolLeaseOp(ctx, attr, rawArgs)
+	case "forum_browse":
+		return p.toolForumBrowse(ctx, attr, rawArgs)
+	case "forum_search":
+		return p.toolForumSearch(ctx, attr, rawArgs)
+	case "forum_post":
+		return p.toolForumPost(ctx, attr, rawArgs)
+	case "grant_direct_link":
+		return p.toolGrantDirectLink(ctx, attr, rawArgs)
+	case "swarm_ctl":
+		return p.toolSwarmCtl(ctx, attr, rawArgs)
+	case "room_ctl":
+		return p.toolRoomCtl(ctx, attr, rawArgs)
+	case "mesh_overview":
+		if ep != PathOperator {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "仅 operator 端点可用")
+		}
+		return p.toolOperatorOverview(ctx)
+	case "draft_sign_card":
+		if ep != PathOperator {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "仅 operator 端点可用")
+		}
+		return map[string]any{"status": "drafted_pending_human_signoff"}, nil
+	default:
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "未知工具 %q", toolName)
+	}
+}
+
+func (p *Pool) toolBoardPost(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		ScopeRef string   `json:"scope_ref"`
+		Selector string   `json:"selector"`
+		Intent   string   `json:"intent"`
+		Body     string   `json:"body"`
+		Mentions []string `json:"mentions"`
+		Parents  []string `json:"parents"`
+		Round    uint32   `json:"round"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	if args.Body == "" {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "board_post 缺少 body")
+	}
+
+	intentKind := nervv1.IntentKind_INTENT_KIND_MESSAGE
+	switch args.Intent {
+	case "", "message":
+		intentKind = nervv1.IntentKind_INTENT_KIND_MESSAGE
+	case "done":
+		intentKind = nervv1.IntentKind_INTENT_KIND_DONE
+	case "round_entry":
+		intentKind = nervv1.IntentKind_INTENT_KIND_ROUND_ENTRY
+		if args.Round == 0 {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_ROUND_MISMATCH, "round_entry 必须提供有效的当前开放盲评 round >= 1")
+		}
+	default:
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 board_post.intent=%q", args.Intent)
+	}
+
+	principal, swarmID, err := p.resolveCallerIdentity(ctx, attr)
+	if err != nil {
+		return nil, err
+	}
+	scopeRef := args.ScopeRef
+	if scopeRef == "" {
+		scopeRef = fmt.Sprintf("board://%s/%s/1", p.authorityID, swarmID)
+	}
+	parsed, err := spi.ParseScopeRef(scopeRef)
+	if err != nil {
+		return nil, err
+	}
+
+	opID, err := p.deriveOpID(ctx, attr, "board_post", rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	payloadBytes, err := proto.Marshal(&nervv1.MessagePostedEvent{
+		Intent: intentKind,
+		Body:   args.Body,
+		Round:  args.Round,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	parentRefs, err := p.resolveEventRefURIs(ctx, attr, principal, args.Parents)
+	if err != nil {
+		return nil, err
+	}
+
+	return p.submitEnvelope(ctx, principal, opID, parsed.StreamKey, args.Selector, args.Mentions, parentRefs, nil, "nerv.v1.MessagePostedEvent", payloadBytes)
+}
+
+func (p *Pool) toolBoardRead(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		ScopeRef string   `json:"scope_ref"`
+		Selector string   `json:"selector"`
+		Seqs     []uint64 `json:"seqs"`
+		Limit    uint32   `json:"limit"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	if args.Limit == 0 {
+		args.Limit = 20
+	}
+
+	_, swarmID, err := p.resolveCallerIdentity(ctx, attr)
+	if err != nil {
+		return nil, err
+	}
+	scopeRef := args.ScopeRef
+	if scopeRef == "" && swarmID != "" {
+		scopeRef = fmt.Sprintf("board://%s/%s/1", p.authorityID, swarmID)
+	}
+
+	// 定点 seqs[] 拉取：直走 CollabEngine.ReadMessages，绝不推进服务端增量游标！
+	if len(args.Seqs) > 0 {
+		if p.collab == nil {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "CollabEngine 未装配")
+		}
+		resp, err := p.collab.ReadMessages(ctx, &nervv1.ReadMessagesRequest{
+			ScopeRef: scopeRef,
+			Channel:  args.Selector,
+			Seqs:     args.Seqs,
+			Limit:    args.Limit,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"messages":        resp.GetMessages(),
+			"applied_through": resp.GetAppliedThrough(),
+			"room_state":      resp.GetRoomState(),
+			"cursor_advanced": false,
+		}, nil
+	}
+
+	// 不带 seqs：按服务端托管游标（last_offered_seq）翻页未读批次，模型无需手填 since；
+	// 子代理读绝不推进父会话游标，且生成读响应绝不推进 acknowledged_coverage。
+	if p.collab != nil {
+		var afterRef *nervv1.EventRef
+		if p.runner != nil && attr.AgentID != "" && scopeRef != "" {
+			if lastSeq, err := p.runner.ReadCursorSeq(ctx, attr.AgentID, scopeRef); err == nil && lastSeq > 0 {
+				if parsed, pErr := spi.ParseScopeRef(scopeRef); pErr == nil {
+					afterRef = &nervv1.EventRef{StreamKey: parsed.StreamKey, Seq: lastSeq}
+				}
+			}
+		}
+		resp, err := p.collab.ReadMessages(ctx, &nervv1.ReadMessagesRequest{
+			ScopeRef: scopeRef,
+			Channel:  args.Selector,
+			AfterRef: afterRef,
+			Limit:    args.Limit,
+		})
+		if err != nil {
+			return nil, err
+		}
+		var maxSeq uint64
+		for _, m := range resp.GetMessages() {
+			if s := m.GetRef().GetSeq(); s > maxSeq {
+				maxSeq = s
+			}
+		}
+		advanced := false
+		if !attr.IsSubagent && maxSeq > 0 && p.runner != nil && attr.AgentID != "" {
+			if err := p.runner.AdvanceOfferedCursor(ctx, attr.AgentID, scopeRef, maxSeq, false); err == nil {
+				advanced = true
+			}
+		}
+		return map[string]any{
+			"messages":        resp.GetMessages(),
+			"applied_through": resp.GetAppliedThrough(),
+			"room_state":      resp.GetRoomState(),
+			"subagent_read":   attr.IsSubagent,
+			"cursor_advanced": advanced,
+		}, nil
+	}
+	if p.runner != nil && attr.AgentID != "" {
+		frames, err := p.runner.ReadUnread(ctx, attr.AgentID, scopeRef, int(args.Limit), attr.IsSubagent)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"frames":          frames,
+			"scope_ref":       scopeRef,
+			"subagent_read":   attr.IsSubagent,
+			"cursor_advanced": false,
+		}, nil
+	}
+	return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "CollabEngine 未装配")
+}
+
+func (p *Pool) toolSwarmPark(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
+	if p.runner == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "AgentRunner 未装配")
+	}
+	if attr.AgentID == "" {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "swarm_park 缺少 Agent 归因身份")
+	}
+
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(rawArgs, &rawMap); err != nil {
+		return nil, err
+	}
+	var watches []spi.WatchScope
+	if rawWatches, hasWatches := rawMap["watches"]; hasWatches && string(rawWatches) != "null" {
+		var parsed []struct {
+			ScopeRef     string `json:"scope_ref"`
+			Selector     string `json:"selector"`
+			MentionsOnly *bool  `json:"mentions_only"`
+		}
+		if err := json.Unmarshal(rawWatches, &parsed); err != nil {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 watches 格式: %v", err)
+		}
+		// 显式传空列表 watches:[] 按 Doc 02 §3.2 显式拒绝。
+		if len(parsed) == 0 {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "watches 不允许为空列表，省略该参数即监听全部已授权订阅")
+		}
+		for _, item := range parsed {
+			watches = append(watches, spi.WatchScope{
+				ScopeRef:     item.ScopeRef,
+				Selector:     item.Selector,
+				MentionsOnly: item.MentionsOnly,
+			})
+		}
+	}
+
+	mentionsOnly := true
+	if rawMO, ok := rawMap["mentions_only"]; ok && string(rawMO) != "null" {
+		if err := json.Unmarshal(rawMO, &mentionsOnly); err != nil {
+			return nil, err
+		}
+	}
+
+	res, err := p.runner.ParkWithActor(ctx, attr.AgentID, spi.ParkRequest{
+		Watches:      watches,
+		MentionsOnly: mentionsOnly,
+	}, attr.IsSubagent)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"status":          string(res.Status),
+		"wait_generation": res.WaitGeneration,
+		"frames":          res.Frames,
+	}, nil
+}
+
+func (p *Pool) toolDMSend(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		To   string `json:"to"`
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	if args.To == "" || args.Body == "" {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "dm_send 必须指定 to 与 body")
+	}
+	principal, swarmID, err := p.resolveCallerIdentity(ctx, attr)
+	if err != nil {
+		return nil, err
+	}
+	opID, err := p.deriveOpID(ctx, attr, "dm_send", rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	sk := &nervv1.StreamKey{
+		AuthorityId: p.authorityID,
+		ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_SWARM,
+		ScopeId:     swarmID,
+		HomeEpoch:   1,
+	}
+	payloadBytes, err := proto.Marshal(&nervv1.DirectMessageSentEvent{
+		PairId: fmt.Sprintf("%s:%s", principal.GetSubjectId(), args.To),
+		Body:   args.Body,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return p.submitEnvelope(ctx, principal, opID, sk, "dm."+args.To, nil, nil, nil, "nerv.v1.DirectMessageSentEvent", payloadBytes)
+}
+
+func (p *Pool) toolRefGet(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		URI string `json:"uri"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	principal, _, err := p.resolveCallerIdentity(ctx, attr)
+	if err != nil {
+		return nil, err
+	}
+	return p.refGuard.Resolve(ctx, refget.CallerContext{
+		Viewer:        principal,
+		TrustTier:     p.callerTrustTier(ctx, attr),
+		HomeAuthority: p.authorityID,
+	}, args.URI, nil)
+}
+
+func (p *Pool) toolArtifactPut(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
+	if p.workspace == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "WorkspaceManager 未装配")
+	}
+	var args struct {
+		Bytes      string `json:"bytes"`
+		ContentRef string `json:"content_ref"`
+		MediaType  string `json:"media_type"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	principal, _, err := p.resolveCallerIdentity(ctx, attr)
+	if err != nil {
+		return nil, err
+	}
+	opID, err := p.deriveOpID(ctx, attr, "artifact_put", rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	desc, opRes, err := p.workspace.PutArtifact(ctx, &nervv1.PutArtifactRequest{
+		OpKey: &nervv1.OpKey{
+			Issuer:      principal.GetIssuer(),
+			SubjectId:   principal.GetSubjectId(),
+			TargetScope: "artifact:cas",
+			OpId:        opID,
+		},
+		Data:      []byte(args.Bytes),
+		MediaType: args.MediaType,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"descriptor": desc, "result": opRes}, nil
+}
+
+func (p *Pool) toolLeaseOp(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
+	if p.workspace == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "WorkspaceManager 未装配")
+	}
+	var args struct {
+		Action          string `json:"action"`
+		RepoID          string `json:"repo_id"`
+		TargetRef       string `json:"target_ref"`
+		ExpectedHead    string `json:"expected_head"`
+		NewCommit       string `json:"new_commit"`
+		TreeDigest      string `json:"tree_digest"`
+		VerificationRef string `json:"verification_ref"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	principal, _, err := p.resolveCallerIdentity(ctx, attr)
+	if err != nil {
+		return nil, err
+	}
+	opID, err := p.deriveOpID(ctx, attr, "lease_op", rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	opKey := &nervv1.OpKey{
+		Issuer:      principal.GetIssuer(),
+		SubjectId:   principal.GetSubjectId(),
+		TargetScope: fmt.Sprintf("repo:%s:%s", args.RepoID, args.TargetRef),
+		OpId:        opID,
+	}
+
+	var verRef *nervv1.EventRef
+	if args.VerificationRef != "" {
+		verRef, err = p.resolveEventRefURI(ctx, attr, principal, args.VerificationRef)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// v3.2.1：publish 动作直连 WorkspaceManager.PublishRef 受管 git update-ref CAS。
+	if args.Action == "publish" {
+		res, err := p.workspace.PublishRef(ctx, &nervv1.PublishRefRequest{
+			Key:             opKey,
+			RepoId:          args.RepoID,
+			TargetRef:       args.TargetRef,
+			ExpectedHead:    args.ExpectedHead,
+			NewCommit:       args.NewCommit,
+			TreeDigest:      args.TreeDigest,
+			VerificationRef: verRef,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"result": res}, nil
+	}
+
+	var action nervv1.LeaseAction
+	switch args.Action {
+	case "acquire":
+		action = nervv1.LeaseAction_LEASE_ACTION_ACQUIRE
+	case "renew":
+		action = nervv1.LeaseAction_LEASE_ACTION_RENEW
+	case "release":
+		action = nervv1.LeaseAction_LEASE_ACTION_RELEASE
+	default:
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 lease_op.action=%q", args.Action)
+	}
+	rec, res, err := p.workspace.OperateLease(ctx, &nervv1.OperateLeaseRequest{
+		OpKey:           opKey,
+		Action:          action,
+		RepoId:          args.RepoID,
+		TargetRef:       args.TargetRef,
+		ExpectedHead:    args.ExpectedHead,
+		NewCommit:       args.NewCommit,
+		TreeDigest:      args.TreeDigest,
+		VerificationRef: verRef,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"lease": rec, "result": res}, nil
+}
+
+func (p *Pool) toolForumBrowse(ctx context.Context, _ CallAttribution, rawArgs json.RawMessage) (any, error) {
+	if p.collab == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "CollabEngine 未装配")
+	}
+	var args struct {
+		Scope string `json:"scope"`
+		Limit uint32 `json:"limit"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	scopeRef, err := p.normalizeForumScopeRef(args.Scope)
+	if err != nil {
+		return nil, err
+	}
+	if args.Limit == 0 {
+		args.Limit = 20
+	}
+	return p.collab.ReadMessages(ctx, &nervv1.ReadMessagesRequest{ScopeRef: scopeRef, Limit: args.Limit})
+}
+
+func (p *Pool) toolForumSearch(ctx context.Context, _ CallAttribution, rawArgs json.RawMessage) (any, error) {
+	if p.collab == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "CollabEngine 未装配")
+	}
+	var args struct {
+		Scope string `json:"scope"`
+		Query string `json:"query"`
+		Limit uint32 `json:"limit"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	scopeRef, err := p.normalizeForumScopeRef(args.Scope)
+	if err != nil {
+		return nil, err
+	}
+	if args.Limit == 0 {
+		args.Limit = 20
+	}
+	return p.collab.SearchForum(ctx, &nervv1.SearchForumRequest{ScopeRef: scopeRef, Query: args.Query, Limit: args.Limit})
+}
+
+func (p *Pool) toolForumPost(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		Scope      string   `json:"scope"`
+		Title      string   `json:"title"`
+		Body       string   `json:"body"`
+		Parents    []string `json:"parents"`
+		SourceRefs []string `json:"source_refs"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	scopeRef, err := p.normalizeForumScopeRef(args.Scope)
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := spi.ParseScopeRef(scopeRef)
+	if err != nil {
+		return nil, err
+	}
+	principal, _, err := p.resolveCallerIdentity(ctx, attr)
+	if err != nil {
+		return nil, err
+	}
+	parentRefs, err := p.resolveEventRefURIs(ctx, attr, principal, args.Parents)
+	if err != nil {
+		return nil, err
+	}
+	for _, su := range args.SourceRefs {
+		if _, err := spi.ParseRefGetURI(su); err != nil {
+			return nil, err
+		}
+	}
+	opID, err := p.deriveOpID(ctx, attr, "forum_post", rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	payloadBytes, err := proto.Marshal(&nervv1.MessagePostedEvent{
+		Intent: nervv1.IntentKind_INTENT_KIND_MESSAGE,
+		Title:  args.Title,
+		Body:   args.Body,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return p.submitEnvelope(ctx, principal, opID, parsed.StreamKey, "", nil, parentRefs, args.SourceRefs, "nerv.v1.MessagePostedEvent", payloadBytes)
+}
+
+func (p *Pool) toolGrantDirectLink(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		PeerRef string `json:"peer_ref"`
+		TTL     uint64 `json:"ttl"`
+		MaxMsgs uint32 `json:"max_msgs"`
+		Reason  string `json:"reason"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	principal, _, err := p.resolveCallerIdentity(ctx, attr)
+	if err != nil {
+		return nil, err
+	}
+	// 底层统一收口为两人 free_floor Room 预设（direct_link_room），经 spi.ValidateScopeConfig 强制校验。
+	roomID := fmt.Sprintf("dl-%s-%s", sanitizeSegment(principal.GetSubjectId()), sanitizeSegment(args.PeerRef))
+	cfg := &nervv1.ScopeConfig{
+		Preset:         "direct_link_room",
+		ScopeKind:      nervv1.ScopeKind_SCOPE_KIND_ROOM,
+		ScopeId:        roomID,
+		Topic:          args.Reason,
+		MembershipMode: nervv1.MembershipMode_MEMBERSHIP_MODE_EXPLICIT_INVITE,
+		WakePolicy:     nervv1.WakePolicy_WAKE_POLICY_MENTIONS_ONLY,
+		Rhythm:         nervv1.RoomRhythm_ROOM_RHYTHM_FREE_FLOOR,
+		EscrowEnabled:  false,
+		MaxMsgs:        args.MaxMsgs,
+		TtlSeconds:     args.TTL,
+		Participants: []*nervv1.RoomParticipant{
+			{ParticipantId: principal.GetSubjectId(), Principal: principal, Role: nervv1.RoomRole_ROOM_ROLE_VOTER},
+			{ParticipantId: args.PeerRef, Role: nervv1.RoomRole_ROOM_ROLE_VOTER},
+		},
+	}
+	if err := spi.ValidateScopeConfig(cfg); err != nil {
+		return nil, err
+	}
+	opID, err := p.deriveOpID(ctx, attr, "grant_direct_link", rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	sk := &nervv1.StreamKey{
+		AuthorityId: p.authorityID,
+		ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_ROOM,
+		ScopeId:     roomID,
+		HomeEpoch:   1,
+	}
+	payloadBytes, err := proto.Marshal(&nervv1.RoomCreatedEvent{Config: cfg})
+	if err != nil {
+		return nil, err
+	}
+	return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.RoomCreatedEvent", payloadBytes)
+}
+
+func (p *Pool) toolSwarmCtl(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
+	// 严禁接受原始 OS PID 或任意 argv 命令（Doc 02 §3.2 C）。
+	var rawMap map[string]any
+	if err := json.Unmarshal(rawArgs, &rawMap); err != nil {
+		return nil, err
+	}
+	for _, forbidden := range []string{"pid", "pgid", "argv", "command", "cmd"} {
+		if _, ok := rawMap[forbidden]; ok {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_PROFILE_POLICY_VIOLATION, "swarm_ctl 严禁接受原始进程参数 %q", forbidden)
+		}
+	}
+
+	var args struct {
+		Action   string `json:"action"`
+		Name     string `json:"name"`
+		Template string `json:"template"`
+		Brief    string `json:"brief"`
+		TurnID   string `json:"turn_id"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	if p.runner == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "AgentRunner 未装配")
+	}
+
+	switch args.Action {
+	case "status":
+		agents, err := p.runner.ListAgents(ctx)
+		if err != nil {
+			return nil, err
+		}
+		summaries := make([]map[string]any, 0, len(agents))
+		for _, a := range agents {
+			summaries = append(summaries, map[string]any{
+				"agent_id":       a.Agent.GetAgentId(),
+				"role":           a.Agent.GetRole(),
+				"ownership":      a.Agent.GetOwnership().String(),
+				"runtime_state":  a.Agent.GetRuntimeState().String(),
+				"turn_open":      a.Agent.GetTurnOpen(),
+				"quiesce_state":  a.Agent.GetQuiesceState().String(),
+				"blocked_reason": a.Agent.GetBlockedReason(),
+			})
+		}
+		return map[string]any{"members": summaries}, nil
+
+	case "add":
+		// 严格执行 Owner Profile 包络限制：超最大人数或非白名单模板强制转主权待签卡。
+		agents, err := p.runner.ListAgents(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if p.envelope.MaxMembers > 0 && len(agents) >= p.envelope.MaxMembers {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_SOVEREIGN_SIGNOFF_REQUIRED, "swarm_ctl add 超出 Owner Profile 最大成员包络(%d)，需主权签字卡片", p.envelope.MaxMembers)
+		}
+		if len(p.envelope.AllowedTemplates) > 0 && !p.envelope.AllowedTemplates[args.Template] {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_SOVEREIGN_SIGNOFF_REQUIRED, "模板 %q 不在 Owner Profile 白名单包络内，需主权签字卡片", args.Template)
+		}
+		return map[string]any{"status": "admitted_within_profile_envelope", "name": args.Name, "template": args.Template}, nil
+
+	case "cancel_turn":
+		principal, _, err := p.resolveCallerIdentity(ctx, attr)
+		if err != nil {
+			return nil, err
+		}
+		opID, err := p.deriveOpID(ctx, attr, "swarm_ctl", rawArgs)
+		if err != nil {
+			return nil, err
+		}
+		return p.runner.CancelTurn(ctx, &nervv1.OpKey{
+			Issuer:      principal.GetIssuer(),
+			SubjectId:   principal.GetSubjectId(),
+			TargetScope: "agent:" + args.Name,
+			OpId:        opID,
+		}, args.Name, spi.TurnID(args.TurnID))
+
+	case "retire":
+		principal, _, err := p.resolveCallerIdentity(ctx, attr)
+		if err != nil {
+			return nil, err
+		}
+		opID, err := p.deriveOpID(ctx, attr, "swarm_ctl", rawArgs)
+		if err != nil {
+			return nil, err
+		}
+		return p.runner.KillAgent(ctx, &nervv1.OpKey{
+			Issuer:      principal.GetIssuer(),
+			SubjectId:   principal.GetSubjectId(),
+			TargetScope: "agent:" + args.Name,
+			OpId:        opID,
+		}, args.Name, "")
+
+	default:
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 swarm_ctl.action=%q", args.Action)
+	}
+}
+
+func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		Action       string   `json:"action"`
+		RoomID       string   `json:"room_id"`
+		Rhythm       string   `json:"rhythm"`
+		Participants []string `json:"participants"`
+		Rounds       uint32   `json:"rounds"`
+		Deadline     string   `json:"deadline"`
+		TargetForum  string   `json:"target_forum"`
+		SummaryBody  string   `json:"summary_body"`
+		IncludedRefs []string `json:"included_refs"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	// Wave 1 显式拒绝 moderated 持麦模式与授麦动作。
+	if args.Rhythm == "moderated" || args.Action == "grant_floor" || args.Action == "revoke_floor" {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "Wave 1 未启用 moderated 持麦模式")
+	}
+
+	principal, _, err := p.resolveCallerIdentity(ctx, attr)
+	if err != nil {
+		return nil, err
+	}
+	opID, err := p.deriveOpID(ctx, attr, "room_ctl", rawArgs)
+	if err != nil {
+		return nil, err
+	}
+
+	roomID := args.RoomID
+	if roomID == "" {
+		roomID = fmt.Sprintf("room-%d", p.now().Unix())
+	}
+	sk := &nervv1.StreamKey{
+		AuthorityId: p.authorityID,
+		ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_ROOM,
+		ScopeId:     roomID,
+		HomeEpoch:   1,
+	}
+	switch args.Action {
+	case "create":
+		cfg := &nervv1.ScopeConfig{
+			Preset:         "room_free_floor",
+			ScopeKind:      nervv1.ScopeKind_SCOPE_KIND_ROOM,
+			ScopeId:        roomID,
+			MembershipMode: nervv1.MembershipMode_MEMBERSHIP_MODE_EXPLICIT_INVITE,
+			WakePolicy:     nervv1.WakePolicy_WAKE_POLICY_MENTIONS_ONLY,
+			Rhythm:         nervv1.RoomRhythm_ROOM_RHYTHM_FREE_FLOOR,
+			EscrowEnabled:  false,
+		}
+		if args.Rhythm == "blind_round" {
+			cfg.Preset = "room_blind_round"
+			cfg.WakePolicy = nervv1.WakePolicy_WAKE_POLICY_ALL_MEMBERS
+			cfg.Rhythm = nervv1.RoomRhythm_ROOM_RHYTHM_BLIND_ROUND
+			cfg.EscrowEnabled = true
+		}
+		for _, pid := range args.Participants {
+			cfg.Participants = append(cfg.Participants, &nervv1.RoomParticipant{
+				ParticipantId: pid,
+				Role:          nervv1.RoomRole_ROOM_ROLE_VOTER,
+			})
+		}
+		if err := spi.ValidateScopeConfig(cfg); err != nil {
+			return nil, err
+		}
+		payloadBytes, err := proto.Marshal(&nervv1.RoomCreatedEvent{Config: cfg})
+		if err != nil {
+			return nil, err
+		}
+		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.RoomCreatedEvent", payloadBytes)
+
+	case "open_round":
+		roundNum := args.Rounds
+		if roundNum == 0 {
+			roundNum = 1
+		}
+		spec := &nervv1.BlindRoundOpenSpec{
+			Round:       roundNum,
+			PhaseRev:    1,
+			Voters:      args.Participants,
+			MinQuorum:   uint32(len(args.Participants)),
+			OnShortfall: nervv1.ShortfallPolicy_SHORTFALL_POLICY_VOID,
+			EarlyReveal: nervv1.EarlyRevealPolicy_EARLY_REVEAL_POLICY_NONE,
+		}
+		if args.Deadline != "" {
+			if ts, err := time.Parse(time.RFC3339, args.Deadline); err == nil {
+				spec.Deadline = timestamppb.New(ts)
+			}
+		}
+		payloadBytes, err := proto.Marshal(&nervv1.RoomRoundOpenedEvent{Spec: spec})
+		if err != nil {
+			return nil, err
+		}
+		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.RoomRoundOpenedEvent", payloadBytes)
+
+	case "reveal_round":
+		payloadBytes, err := proto.Marshal(&nervv1.RoomRoundRevealedEvent{Round: args.Rounds})
+		if err != nil {
+			return nil, err
+		}
+		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.RoomRoundRevealedEvent", payloadBytes)
+
+	case "promote_to_forum":
+		targetRef, err := p.normalizeForumScopeRef(args.TargetForum)
+		if err != nil {
+			return nil, err
+		}
+		includedRefs, err := p.resolveEventRefURIs(ctx, attr, principal, args.IncludedRefs)
+		if err != nil {
+			return nil, err
+		}
+		payloadBytes, err := proto.Marshal(&nervv1.RoomGraduatedEvent{
+			TargetScopeRef: targetRef,
+			SummaryBody:    args.SummaryBody,
+			IncludedRefs:   includedRefs,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.RoomGraduatedEvent", payloadBytes)
+
+	case "invite", "close":
+		payloadBytes, err := proto.Marshal(&nervv1.RoomArchivedEvent{Reason: args.Action})
+		if err != nil {
+			return nil, err
+		}
+		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.RoomArchivedEvent", payloadBytes)
+
+	default:
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 room_ctl.action=%q", args.Action)
+	}
+}
+
+func (p *Pool) toolOperatorOverview(ctx context.Context) (any, error) {
+	if p.runner == nil {
+		return map[string]any{"agents": 0}, nil
+	}
+	agents, err := p.runner.ListAgents(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"agents": len(agents)}, nil
+}
+
+func (p *Pool) callerTrustTier(ctx context.Context, attr CallAttribution) nervv1.TrustTier {
+	trustTier := nervv1.TrustTier_TRUST_TIER_SAME_OWNER_OPEN
+	if p.runner != nil && attr.AgentID != "" {
+		if rec, err := p.runner.GetAgent(ctx, attr.AgentID); err == nil {
+			trustTier = rec.Agent.GetTrustTier()
+		}
+	}
+	return trustTier
+}
+
+// resolveEventRefURI 经 refGuard/RefResolver 只读解析事件 URI 并补齐 32B 链式 event_digest（P2-02 父引用完整性）。
+func (p *Pool) resolveEventRefURI(ctx context.Context, attr CallAttribution, principal *nervv1.Principal, rawURI string) (*nervv1.EventRef, error) {
+	pr, err := spi.ParseEventRefURI(rawURI)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := p.refGuard.Resolve(ctx, refget.CallerContext{
+		Viewer:        principal,
+		TrustTier:     p.callerTrustTier(ctx, attr),
+		HomeAuthority: p.authorityID,
+	}, rawURI, nil)
+	if err != nil {
+		return nil, err
+	}
+	ref := resp.GetMessage().GetRef()
+	if ref == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF, "事件引用 %q 未解析出有效 EventRef", rawURI)
+	}
+	if err := spi.ValidateEventRef(ref); err != nil {
+		return nil, err
+	}
+	if ref.GetSeq() != pr.Seq || !proto.Equal(ref.GetStreamKey(), pr.StreamKey) {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF, "事件引用 %q 解析出的 StreamKey/Seq 与目标 URI 不一致", rawURI)
+	}
+	return proto.Clone(ref).(*nervv1.EventRef), nil
+}
+
+func (p *Pool) resolveEventRefURIs(ctx context.Context, attr CallAttribution, principal *nervv1.Principal, rawURIs []string) ([]*nervv1.EventRef, error) {
+	if len(rawURIs) == 0 {
+		return nil, nil
+	}
+	out := make([]*nervv1.EventRef, 0, len(rawURIs))
+	for _, uri := range rawURIs {
+		ref, err := p.resolveEventRefURI(ctx, attr, principal, uri)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ref)
+	}
+	return out, nil
+}
+
+func (p *Pool) submitEnvelope(
+	ctx context.Context,
+	principal *nervv1.Principal,
+	opID string,
+	stream *nervv1.StreamKey,
+	channel string,
+	mentions []string,
+	parents []*nervv1.EventRef,
+	refURIs []string,
+	payloadType string,
+	payload []byte,
+) (*nervv1.OpResult, error) {
+	if p.collab == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "CollabEngine 未装配")
+	}
+	targetScope, err := spi.StableStreamTargetScope(stream)
+	if err != nil {
+		return nil, err
+	}
+	opKey := &nervv1.OpKey{
+		Issuer:      principal.GetIssuer(),
+		SubjectId:   principal.GetSubjectId(),
+		TargetScope: targetScope,
+		OpId:        opID,
+	}
+	if err := spi.ValidateOpKey(opKey); err != nil {
+		return nil, err
+	}
+	reqFeatures := spi.RequiredFeaturesFromContext(ctx)
+	env := &nervv1.CanonicalEnvelope{
+		ProtocolVersion:  "v1",
+		RequiredFeatures: reqFeatures,
+		TargetStream:     stream,
+		OpId:             opID,
+		OpKey:            opKey,
+		Parents:          parents,
+		Principal:        principal,
+		AuthorityId:      stream.GetAuthorityId(),
+		From:             principal.GetSubjectId(),
+		Channel:          channel,
+		ExplicitMentions: mentions,
+		RefUris:          refURIs,
+		PayloadType:      payloadType,
+		Payload:          payload,
+	}
+	digest, err := spi.ComputeIntentDigest(env)
+	if err != nil {
+		return nil, err
+	}
+	env.IntentDigest = digest
+	rawEnv, err := proto.Marshal(env)
+	if err != nil {
+		return nil, err
+	}
+	signed := &nervv1.SignedIntent{
+		ProtocolVersion:   "v1",
+		RequiredFeatures:  reqFeatures,
+		OpKey:             opKey,
+		IntentDigest:      digest,
+		RawEnvelopeBytes:  rawEnv,
+		Signer:            principal,
+		TargetAuthorityId: stream.GetAuthorityId(),
+		SignedAt:          timestamppb.New(p.now()),
+	}
+	return p.collab.Submit(ctx, signed)
+}
+
+func (p *Pool) resolveCallerIdentity(ctx context.Context, attr CallAttribution) (*nervv1.Principal, string, error) {
+	if p.runner != nil && attr.AgentID != "" {
+		if rec, err := p.runner.GetAgent(ctx, attr.AgentID); err == nil {
+			return &nervv1.Principal{
+				Issuer:     p.authorityID,
+				SubjectId:  rec.Agent.GetAgentId(),
+				Kind:       nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT,
+				OwnerId:    rec.Agent.GetOwnerId(),
+				NodeId:     rec.Agent.GetNodeId(),
+				InstanceId: rec.Agent.GetInstanceId(),
+				RunEpoch:   rec.Agent.GetRunEpoch(),
+			}, rec.Agent.GetSwarmId(), nil
+		}
+	}
+	sub := attr.AgentID
+	if sub == "" {
+		sub = "anonymous-agent"
+	}
+	return &nervv1.Principal{
+		Issuer:     p.authorityID,
+		SubjectId:  sub,
+		Kind:       nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT,
+		OwnerId:    "local-owner",
+		NodeId:     p.nodeID,
+		InstanceId: attr.InstanceID,
+		RunEpoch:   attr.RunEpoch,
+	}, "default-swarm", nil
+}
+
+func (p *Pool) deriveOpID(ctx context.Context, attr CallAttribution, toolName string, rawArgs json.RawMessage) (string, error) {
+	if p.opDeriver == nil {
+		tmp := &OpIDDeriver{now: p.now}
+		return tmp.Derive(ctx, attr, toolName, rawArgs)
+	}
+	return p.opDeriver.Derive(ctx, attr, toolName, rawArgs)
+}
+
+func (p *Pool) normalizeForumScopeRef(scope string) (string, error) {
+	if strings.HasPrefix(scope, "forum://") {
+		if _, err := spi.ParseScopeRef(scope); err != nil {
+			return "", err
+		}
+		return scope, nil
+	}
+	if scope == "" {
+		return "", spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "论坛 scope 不能为空")
+	}
+	full := fmt.Sprintf("forum://%s/%s/1", p.authorityID, scope)
+	if _, err := spi.ParseScopeRef(full); err != nil {
+		return "", err
+	}
+	return full, nil
+}
+
+func (p *Pool) isAllowedOrigin(origin string) bool {
+	norm := strings.ToLower(strings.TrimRight(origin, "/"))
+	if p.allowedOrigins[norm] {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+func sanitizeSegment(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+func writeRPCResult(w http.ResponseWriter, id json.RawMessage, result any) {
+	resp := rpcResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result:  result,
+	}
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func writeRPCError(w http.ResponseWriter, id json.RawMessage, code int, msg string, data any) {
+	resp := rpcResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error: &rpcError{
+			Code:    code,
+			Message: msg,
+			Data:    data,
+		},
+	}
+	_ = json.NewEncoder(w).Encode(resp)
+}

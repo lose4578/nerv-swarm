@@ -1,0 +1,85 @@
+{
+  "kind": "probe_report",
+  "domain": "network",
+  "component": "headscale-https-webauthn",
+  "os": "linux/amd64",
+  "run_id": "20261225T201500Z-cs8000d",
+  "scrubbed": true,
+  "recorded_at": "2026-12-25T20:17:00Z",
+  "control_plane": {
+    "active_type": "tailscale_saas",
+    "control_url": "https://controlplane.tailscale.com",
+    "headscale_installed_locally": false,
+    "headscale_tested_live": false,
+    "headscale_notes": "本机与远端 l20x-2 均未部署私有 Headscale，当前实际接入 Tailscale SaaS；私有 Headscale 场景按 §1.3 规则归类为无公信证书默认回落至 DEVICE_BOUND（非 SESSION_ONLY）。"
+  },
+  "https_certificate_probes": [
+    {
+      "node": "cs8000d",
+      "tailscale_version": "1.104.6",
+      "cert_domain_redacted": "cs8000d.<redacted-tailnet>.ts.net",
+      "method": "tailscale cert",
+      "outcome": "PASS",
+      "issuer": "C=US, O=Let's Encrypt, CN=YE2",
+      "not_before": "2026-12-25T18:56:54Z",
+      "not_after": "2027-03-25T18:56:53Z",
+      "publicly_trusted_ca": true,
+      "temp_files_cleaned": true
+    },
+    {
+      "node": "l20x-2",
+      "tailscale_version": "1.104.7",
+      "cert_domain_redacted": "l20x-2.<redacted-tailnet>.ts.net",
+      "method": "tailscale cert (via wrapper --socket=/tmp/tailscale/tailscaled.sock)",
+      "outcome": "PASS",
+      "issuer": "C=US, O=Let's Encrypt, CN=YE2",
+      "not_before": "2026-12-25T19:18:02Z",
+      "not_after": "2027-03-25T19:18:01Z",
+      "publicly_trusted_ca": true,
+      "temp_files_cleaned": true
+    }
+  ],
+  "webauthn_hardware_probes": [
+    {
+      "node": "cs8000d",
+      "environment": "headless_linux_server",
+      "display_env": "unset",
+      "wayland_display_env": "unset",
+      "hidraw_user_accessible": false,
+      "platform_authenticator_available": false,
+      "local_browser_webauthn_available": false,
+      "notes": "/dev/hidraw0,/dev/hidraw1 仅 root 可读写 (0600)，且无图形会话与平台认证器。"
+    },
+    {
+      "node": "l20x-2",
+      "environment": "headless_linux_container",
+      "display_env": "unset",
+      "wayland_display_env": "unset",
+      "hidraw_user_accessible": false,
+      "platform_authenticator_available": false,
+      "local_browser_webauthn_available": false,
+      "notes": "容器环境无图形界面与硬件 FIDO2 透传。"
+    }
+  ],
+  "presence_evidence_calibration": {
+    "policy_ref": "docs/nerv-v3.2.1-package/05-PRE-WAVE0-PROBES-AND-DELIVERY-GATES.md §1.3",
+    "browser_client_with_platform_authenticator": {
+      "level": "VERIFIED",
+      "available": true,
+      "condition": "用户通过具备平台认证器/FIDO2 硬件密钥的桌面或移动浏览器访问 https://cs8000d.<redacted-tailnet>.ts.net（已验证可由 tailscale cert 签发 Let's Encrypt 公信证书）。"
+    },
+    "headless_linux_only_or_private_headscale_without_ca": {
+      "level": "DEVICE_BOUND",
+      "available": true,
+      "wave1_carrier": "nervctl device sign (另一台已登记机器上的非对称密钥签名，如 cs8000d <-> l20x-2 或用户笔记本)",
+      "wave2_carrier": "app-tauri",
+      "condition": "纯无头 Linux 节点（无本地浏览器与 FIDO2 硬件）或私有 Headscale 无公信证书场景的默认定标级别。"
+    },
+    "session_only_guardrail": {
+      "auto_downgrade_allowed": false,
+      "same_owner_manual_override_only": true,
+      "cross_owner_permanently_forbidden": true,
+      "fail_closed_behavior": "若当前部署既无 VERIFIED 也无独立 DEVICE_BOUND 载体，必须关闭高保证动作，严禁自动回落至 SESSION_ONLY。"
+    }
+  }
+}

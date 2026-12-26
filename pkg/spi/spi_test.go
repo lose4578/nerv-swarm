@@ -2,6 +2,7 @@ package spi
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"reflect"
@@ -140,6 +141,19 @@ func TestCanonicalURIValidation(t *testing.T) {
 	}
 	if fmtArt, err := FormatArtifactURI(shaHex); err != nil || fmtArt != artRaw {
 		t.Fatalf("FormatArtifactURI 失败: got=%q err=%v", fmtArt, err)
+	}
+
+	// ParseRefGetURI 仅允许 event_ref 或 artifact://，拒绝裸 scope_ref 与缺权威段短写
+	if _, err := ParseRefGetURI("board://hub-a/sw-api/1/42"); err != nil {
+		t.Fatalf("ParseRefGetURI 应接受合法 event_ref: %v", err)
+	}
+	if _, err := ParseRefGetURI(artRaw); err != nil {
+		t.Fatalf("ParseRefGetURI 应接受合法 artifact://: %v", err)
+	}
+	for _, rejected := range []string{"board://hub-a/sw-api/1", "board://sw-api/1/42", "dm://alice", "board://hub-a/sw-api/1#42"} {
+		if _, err := ParseRefGetURI(rejected); ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF {
+			t.Fatalf("ParseRefGetURI 必须拒绝 %q 并返 INVALID_EVENT_REF，实际: %v", rejected, err)
+		}
 	}
 
 	// 本地受限上下文短写展开（仅在明确 boundAuthority 时允许）
@@ -290,6 +304,46 @@ func TestIntentDigestSemantics(t *testing.T) {
 	badAuth.AuthorityId = "hub-evil"
 	if _, err := ComputeIntentDigest(badAuth); err == nil {
 		t.Fatal("authority_id 与 target_stream.authority_id 失配时必须报错")
+	}
+
+	// 5. P2-02：parents / basis 父引用完整性硬校验（拒绝 nil、seq=0、缺/截断 32 字节 event_digest）
+	badParentCases := []struct {
+		name string
+		mut  func(*nervv1.CanonicalEnvelope)
+	}{
+		{
+			name: "nil_parent",
+			mut:  func(e *nervv1.CanonicalEnvelope) { e.Parents = []*nervv1.EventRef{nil} },
+		},
+		{
+			name: "parent_seq_zero",
+			mut: func(e *nervv1.CanonicalEnvelope) {
+				e.Parents = []*nervv1.EventRef{{StreamKey: e.TargetStream, Seq: 0, EventDigest: bytes.Repeat([]byte{0xaa}, 32)}}
+			},
+		},
+		{
+			name: "parent_missing_digest",
+			mut: func(e *nervv1.CanonicalEnvelope) {
+				e.Parents = []*nervv1.EventRef{{StreamKey: e.TargetStream, Seq: 7}}
+			},
+		},
+		{
+			name: "basis_short_digest",
+			mut: func(e *nervv1.CanonicalEnvelope) {
+				e.Basis = []*nervv1.EventRef{{StreamKey: e.TargetStream, Seq: 7, EventDigest: []byte{0x01, 0x02}}}
+			},
+		},
+	}
+	for _, tc := range badParentCases {
+		badEnv := makeSampleEnvelope()
+		tc.mut(badEnv)
+		if _, err := ComputeIntentDigest(badEnv); ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF {
+			t.Fatalf("P2-02 [%s] ComputeIntentDigest 必须拒绝非法父/基线引用并返 INVALID_EVENT_REF，实际 err=%v", tc.name, err)
+		}
+		badEnv.Ref = &nervv1.EventRef{StreamKey: badEnv.TargetStream, Seq: 1}
+		if _, err := ComputeEventDigest(bytes.Repeat([]byte{0x11}, 32), badEnv); ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF {
+			t.Fatalf("P2-02 [%s] ComputeEventDigest 必须拒绝非法父/基线引用并返 INVALID_EVENT_REF，实际 err=%v", tc.name, err)
+		}
 	}
 }
 
@@ -455,5 +509,162 @@ func TestValidateScopeConfigAndRequestKey(t *testing.T) {
 	rk.ConnEpoch = 0
 	if ValidateRequestKey(rk) == nil {
 		t.Fatal("conn_epoch=0 的 RequestKey 必须被拒绝")
+	}
+}
+
+// TestStableTargetScopeAndOpKey 验证 OpKey.target_scope 严格拒绝含易变 home_epoch 的 URI，且跨代次收敛至同一稳定键（P1-13）。
+func TestStableTargetScopeAndOpKey(t *testing.T) {
+	s1, err := StableScopeFromURI("board://hub-a/sw-core/1")
+	if err != nil {
+		t.Fatalf("StableScopeFromURI(epoch=1) 失败: %v", err)
+	}
+	s2, err := StableScopeFromURI("board://hub-a/sw-core/2")
+	if err != nil {
+		t.Fatalf("StableScopeFromURI(epoch=2) 失败: %v", err)
+	}
+	if s1 != "hub-a/swarm/sw-core" || s1 != s2 {
+		t.Fatalf("跨 home_epoch 必须映射至相同稳定 target_scope: e1=%q e2=%q", s1, s2)
+	}
+
+	// ValidateOpKey 必须拒绝将带 home_epoch 的 URI 直接写入 target_scope
+	for _, badScope := range []string{"board://hub-a/sw-core/1", "board://hub-a/sw-core/2", "room://hub/r/1", "hub-a/../evil", "hub-a/sw#1"} {
+		err := ValidateOpKey(&nervv1.OpKey{
+			Issuer:      "hub-a",
+			SubjectId:   "agent-1",
+			TargetScope: badScope,
+			OpId:        "op-1",
+		})
+		if ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF {
+			t.Fatalf("ValidateOpKey 必须拒绝非稳定 target_scope %q，实际: %v", badScope, err)
+		}
+	}
+
+	// 合法稳定流作用域与资源根均应通过
+	for _, goodScope := range []string{"hub-a/swarm/sw-core", "hub-a/room/rm-1", "agent:w1", "repo:core:refs/heads/main"} {
+		if err := ValidateOpKey(&nervv1.OpKey{
+			Issuer:      "hub-a",
+			SubjectId:   "agent-1",
+			TargetScope: goodScope,
+			OpId:        "op-1",
+		}); err != nil {
+			t.Fatalf("合法稳定 target_scope %q 不应被拒: %v", goodScope, err)
+		}
+	}
+}
+
+// TestCardDecidedBindingVerification 验证 CardDecidedEvent 开卡版本、决定版本及 resource/policy/pairing 漂移核验（P1-12）。
+func TestCardDecidedBindingVerification(t *testing.T) {
+	pending := &nervv1.RequestKey{
+		OwnerId:           "owner-alice",
+		NodeId:            "node-1",
+		InstanceId:        "inst-1",
+		RunEpoch:          1,
+		ConnEpoch:         7,
+		NativeRequestId:   "req-42",
+		RequestGeneration: 1,
+		RequestDigest:     bytes.Repeat([]byte{0x11}, 32),
+		OptionsDigest:     bytes.Repeat([]byte{0x22}, 32),
+		CardRev:           1,
+	}
+	ev := &nervv1.CardDecidedEvent{
+		CardId:       "card-1",
+		CardRev:      2, // Home 决定推进后版本为 2
+		OpenCardRev:  1, // 开卡时绑定在 pending RequestKey 的版本为 1
+		ResourceRev:  10,
+		PolicyRev:    5,
+		PairingEpoch: 3,
+		RequestKey:   pending,
+	}
+	if err := ValidateCardDecidedBinding(ev, pending, 10, 5, 3); err != nil {
+		t.Fatalf("一致版本绑定应通过校验: %v", err)
+	}
+	// resource_rev 漂移必须返回 EXPECTED_REV_MISMATCH
+	if ErrorCodeOf(ValidateCardDecidedBinding(ev, pending, 11, 5, 3)) != nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+		t.Fatal("resource_rev 漂移必须被拒绝")
+	}
+	// policy_rev 漂移必须返回 EXPECTED_REV_MISMATCH
+	if ErrorCodeOf(ValidateCardDecidedBinding(ev, pending, 10, 6, 3)) != nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+		t.Fatal("policy_rev 漂移必须被拒绝")
+	}
+	// open_card_rev 漂移必须返回 EXPECTED_REV_MISMATCH
+	evBadOpen := &nervv1.CardDecidedEvent{
+		CardId:      "card-1",
+		CardRev:     3,
+		OpenCardRev: 2,
+		RequestKey:  pending,
+	}
+	if ErrorCodeOf(ValidateCardDecidedBinding(evBadOpen, pending, 10, 5, 3)) != nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+		t.Fatal("open_card_rev 与 pending.card_rev 失配必须被拒绝")
+	}
+}
+
+// TestRequiredFeaturesAndFanoutAllocation 验证北向 required_features 传播（P1-14）与规范排序集合扇出预算分配（P1-15）。
+func TestRequiredFeaturesAndFanoutAllocation(t *testing.T) {
+	ctx := WithRequiredFeatures(context.Background(), []string{"feat-b", "feat-a", "feat-a"})
+	ctx = WithRequiredFeatures(ctx, []string{"feat-c", "feat-b"})
+	got := RequiredFeaturesFromContext(ctx)
+	want := []string{"feat-a", "feat-b", "feat-c"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("RequiredFeaturesFromContext 期望 %v，实际 %v", want, got)
+	}
+	if err := CheckRequiredFeatures(got, map[string]struct{}{"feat-a": {}, "feat-b": {}}); ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_REQUIRED_FEATURE {
+		t.Fatalf("未知必选特性必须返 UNSUPPORTED_REQUIRED_FEATURE，实际: %v", err)
+	}
+
+	// 输入顺序不同但集合相同时，扇出预算获准与抑制集合必须完全一致
+	g1, s1, rem1 := AllocateFanoutBudget([]string{"@charlie", "@alice", "@bob", "@alice"}, 2)
+	g2, s2, rem2 := AllocateFanoutBudget([]string{"@bob", "@charlie", "@alice"}, 2)
+	if !slices.Equal(g1, []string{"@alice", "@bob"}) || !slices.Equal(g1, g2) {
+		t.Fatalf("扇出获准集合须按规范字典序一致: g1=%v g2=%v", g1, g2)
+	}
+	if !slices.Equal(s1, []string{"@charlie"}) || !slices.Equal(s1, s2) || rem1 != 0 || rem2 != 0 {
+		t.Fatalf("扇出抑制集合与余量不匹配: s1=%v s2=%v rem1=%d rem2=%d", s1, s2, rem1, rem2)
+	}
+}
+
+// TestVerifyEventChainAtTailAndEventRef 验证完整 StreamKey 与可信流尾防截断核验（P2-02）。
+func TestVerifyEventChainAtTailAndEventRef(t *testing.T) {
+	sk := &nervv1.StreamKey{
+		AuthorityId: "hub-alice",
+		ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_SWARM,
+		ScopeId:     "sw-core",
+		HomeEpoch:   1,
+	}
+	genesis, err := GenesisDigest(sk)
+	if err != nil {
+		t.Fatalf("GenesisDigest 失败: %v", err)
+	}
+	var chain []*nervv1.CanonicalEnvelope
+	prev := genesis
+	for seq := uint64(1); seq <= 3; seq++ {
+		ev := makeSampleEnvelope()
+		ev.Payload = []byte("tail-msg-" + string(rune('0'+seq)))
+		ev.IntentDigest, _ = ComputeIntentDigest(ev)
+		ev.Ref = &nervv1.EventRef{StreamKey: sk, Seq: seq}
+		d, err := ComputeEventDigest(prev, ev)
+		if err != nil {
+			t.Fatalf("ComputeEventDigest 失败: %v", err)
+		}
+		ev.Ref.EventDigest = d
+		prev = d
+		chain = append(chain, ev)
+	}
+
+	trustedTail := chain[2].GetRef()
+	if err := ValidateEventRef(trustedTail); err != nil {
+		t.Fatalf("合法 EventRef 校验失败: %v", err)
+	}
+	// 完整链匹配可信流尾应通过
+	if _, err := VerifyEventChainAtTail(sk, genesis, 1, chain, trustedTail); err != nil {
+		t.Fatalf("完整链 VerifyEventChainAtTail 失败: %v", err)
+	}
+	// 仅传入前 2 条（截断前缀）必须触发 RECOVERY_REQUIRED
+	if _, err := VerifyEventChainAtTail(sk, genesis, 1, chain[:2], trustedTail); ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_RECOVERY_REQUIRED {
+		t.Fatalf("截断前缀必须触发 RECOVERY_REQUIRED，实际: %v", err)
+	}
+	// 同长度但可信流尾摘要不同（分叉）必须触发 RECOVERY_REQUIRED
+	forkedTail := &nervv1.EventRef{StreamKey: sk, Seq: 3, EventDigest: bytes.Repeat([]byte{0xff}, 32)}
+	if _, err := VerifyEventChainAtTail(sk, genesis, 1, chain, forkedTail); ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_RECOVERY_REQUIRED {
+		t.Fatalf("分叉流尾必须触发 RECOVERY_REQUIRED，实际: %v", err)
 	}
 }

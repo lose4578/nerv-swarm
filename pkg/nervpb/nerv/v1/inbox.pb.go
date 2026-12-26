@@ -1091,6 +1091,7 @@ type PrepareSignRequestRequest struct {
 	TypedParamsBytes        []byte                 `protobuf:"bytes,3,opt,name=typed_params_bytes,json=typedParamsBytes,proto3" json:"typed_params_bytes,omitempty"`
 	ExpectedResourceRev     uint64                 `protobuf:"varint,4,opt,name=expected_resource_rev,json=expectedResourceRev,proto3" json:"expected_resource_rev,omitempty"`
 	OperatorSummaryUnsigned string                 `protobuf:"bytes,5,opt,name=operator_summary_unsigned,json=operatorSummaryUnsigned,proto3" json:"operator_summary_unsigned,omitempty"`
+	RequiredFeatures        []string               `protobuf:"bytes,6,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
@@ -1158,6 +1159,13 @@ func (x *PrepareSignRequestRequest) GetOperatorSummaryUnsigned() string {
 		return x.OperatorSummaryUnsigned
 	}
 	return ""
+}
+
+func (x *PrepareSignRequestRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
 }
 
 // SSH Device-Code 响应契约：故意不包含任何确认 URL 字段，彻底杜绝钓鱼链接注入。
@@ -1269,6 +1277,7 @@ type DecideCardRequest struct {
 	ActionDigest     []byte                 `protobuf:"bytes,4,opt,name=action_digest,json=actionDigest,proto3" json:"action_digest,omitempty"`
 	DecisionOptionId string                 `protobuf:"bytes,5,opt,name=decision_option_id,json=decisionOptionId,proto3" json:"decision_option_id,omitempty"`
 	PresenceProof    *PresenceProof         `protobuf:"bytes,6,opt,name=presence_proof,json=presenceProof,proto3" json:"presence_proof,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,7,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -1341,6 +1350,13 @@ func (x *DecideCardRequest) GetDecisionOptionId() string {
 func (x *DecideCardRequest) GetPresenceProof() *PresenceProof {
 	if x != nil {
 		return x.PresenceProof
+	}
+	return nil
+}
+
+func (x *DecideCardRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
 	}
 	return nil
 }
@@ -1534,12 +1550,15 @@ func (x *GetNativePayloadResponse) GetExpiresAt() *timestamppb.Timestamp {
 }
 
 type MarkSeenRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ClientId      string                 `protobuf:"bytes,1,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
-	ItemId        string                 `protobuf:"bytes,2,opt,name=item_id,json=itemId,proto3" json:"item_id,omitempty"`
-	Seen          bool                   `protobuf:"varint,3,opt,name=seen,proto3" json:"seen,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	ClientId string                 `protobuf:"bytes,1,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
+	ItemId   string                 `protobuf:"bytes,2,opt,name=item_id,json=itemId,proto3" json:"item_id,omitempty"`
+	Seen     bool                   `protobuf:"varint,3,opt,name=seen,proto3" json:"seen,omitempty"`
+	// 幂等操作键（防迟到重试覆写状态）。
+	OpKey            *OpKey   `protobuf:"bytes,4,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	RequiredFeatures []string `protobuf:"bytes,5,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *MarkSeenRequest) Reset() {
@@ -1593,10 +1612,26 @@ func (x *MarkSeenRequest) GetSeen() bool {
 	return false
 }
 
+func (x *MarkSeenRequest) GetOpKey() *OpKey {
+	if x != nil {
+		return x.OpKey
+	}
+	return nil
+}
+
+func (x *MarkSeenRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
+}
+
 type MarkSeenResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Seen          bool                   `protobuf:"varint,1,opt,name=seen,proto3" json:"seen,omitempty"`
-	KvRevision    uint64                 `protobuf:"varint,2,opt,name=kv_revision,json=kvRevision,proto3" json:"kv_revision,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Seen       bool                   `protobuf:"varint,1,opt,name=seen,proto3" json:"seen,omitempty"`
+	KvRevision uint64                 `protobuf:"varint,2,opt,name=kv_revision,json=kvRevision,proto3" json:"kv_revision,omitempty"`
+	// 统一三态副作用回执（与全仓 OpResult 契约一致）。
+	Result        *OpResult `protobuf:"bytes,3,opt,name=result,proto3" json:"result,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1643,6 +1678,13 @@ func (x *MarkSeenResponse) GetKvRevision() uint64 {
 		return x.KvRevision
 	}
 	return 0
+}
+
+func (x *MarkSeenResponse) GetResult() *OpResult {
+	if x != nil {
+		return x.Result
+	}
+	return nil
 }
 
 var File_nerv_v1_inbox_proto protoreflect.FileDescriptor
@@ -1736,14 +1778,15 @@ const file_nerv_v1_inbox_proto_rawDesc = "" +
 	"\rmin_event_ref\x18\x03 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\x83\x01\n" +
 	"\x0fGetCardResponse\x124\n" +
 	"\x04card\x18\x01 \x01(\v2 .nerv.v1.PendingConfirmationCardR\x04card\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x81\x02\n" +
+	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xae\x02\n" +
 	"\x19PrepareSignRequestRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1f\n" +
 	"\vaction_type\x18\x02 \x01(\tR\n" +
 	"actionType\x12,\n" +
 	"\x12typed_params_bytes\x18\x03 \x01(\fR\x10typedParamsBytes\x122\n" +
 	"\x15expected_resource_rev\x18\x04 \x01(\x04R\x13expectedResourceRev\x12:\n" +
-	"\x19operator_summary_unsigned\x18\x05 \x01(\tR\x17operatorSummaryUnsigned\"\xed\x02\n" +
+	"\x19operator_summary_unsigned\x18\x05 \x01(\tR\x17operatorSummaryUnsigned\x12+\n" +
+	"\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\"\xed\x02\n" +
 	"\x1aPrepareSignRequestResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12\x17\n" +
 	"\acard_id\x18\x02 \x01(\tR\x06cardId\x12\x1d\n" +
@@ -1754,14 +1797,15 @@ const file_nerv_v1_inbox_proto_rawDesc = "" +
 	"\raction_digest\x18\x06 \x01(\fR\factionDigest\x12B\n" +
 	"\x11required_presence\x18\a \x01(\x0e2\x15.nerv.v1.PresenceTierR\x10requiredPresence\x129\n" +
 	"\n" +
-	"expires_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"\x91\x02\n" +
+	"expires_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"\xbe\x02\n" +
 	"\x11DecideCardRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x17\n" +
 	"\acard_id\x18\x02 \x01(\tR\x06cardId\x12*\n" +
 	"\x11expected_card_rev\x18\x03 \x01(\x04R\x0fexpectedCardRev\x12#\n" +
 	"\raction_digest\x18\x04 \x01(\fR\factionDigest\x12,\n" +
 	"\x12decision_option_id\x18\x05 \x01(\tR\x10decisionOptionId\x12=\n" +
-	"\x0epresence_proof\x18\x06 \x01(\v2\x16.nerv.v1.PresenceProofR\rpresenceProof\"\x94\x01\n" +
+	"\x0epresence_proof\x18\x06 \x01(\v2\x16.nerv.v1.PresenceProofR\rpresenceProof\x12+\n" +
+	"\x11required_features\x18\a \x03(\tR\x10requiredFeatures\"\x94\x01\n" +
 	"\x12DecideCardResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x121\n" +
 	"\n" +
@@ -1777,15 +1821,18 @@ const file_nerv_v1_inbox_proto_rawDesc = "" +
 	"\x0eoptions_digest\x18\x03 \x01(\fR\roptionsDigest\x12A\n" +
 	"\rdelivery_mode\x18\x04 \x01(\x0e2\x1c.nerv.v1.PayloadDeliveryModeR\fdeliveryMode\x129\n" +
 	"\n" +
-	"expires_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"[\n" +
+	"expires_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"\xaf\x01\n" +
 	"\x0fMarkSeenRequest\x12\x1b\n" +
 	"\tclient_id\x18\x01 \x01(\tR\bclientId\x12\x17\n" +
 	"\aitem_id\x18\x02 \x01(\tR\x06itemId\x12\x12\n" +
-	"\x04seen\x18\x03 \x01(\bR\x04seen\"G\n" +
+	"\x04seen\x18\x03 \x01(\bR\x04seen\x12%\n" +
+	"\x06op_key\x18\x04 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12+\n" +
+	"\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"r\n" +
 	"\x10MarkSeenResponse\x12\x12\n" +
 	"\x04seen\x18\x01 \x01(\bR\x04seen\x12\x1f\n" +
 	"\vkv_revision\x18\x02 \x01(\x04R\n" +
-	"kvRevision*\x8a\x02\n" +
+	"kvRevision\x12)\n" +
+	"\x06result\x18\x03 \x01(\v2\x11.nerv.v1.OpResultR\x06result*\x8a\x02\n" +
 	"\x14SovereignActionClass\x12&\n" +
 	"\"SOVEREIGN_ACTION_CLASS_UNSPECIFIED\x10\x00\x12'\n" +
 	"#SOVEREIGN_ACTION_CLASS_APPROVE_NODE\x10\x01\x12,\n" +
@@ -1894,23 +1941,25 @@ var file_nerv_v1_inbox_proto_depIdxs = []int32{
 	21, // 30: nerv.v1.DecideCardResponse.card_state:type_name -> nerv.v1.CardState
 	2,  // 31: nerv.v1.GetNativePayloadResponse.delivery_mode:type_name -> nerv.v1.PayloadDeliveryMode
 	24, // 32: nerv.v1.GetNativePayloadResponse.expires_at:type_name -> google.protobuf.Timestamp
-	8,  // 33: nerv.v1.InboxService.ListInbox:input_type -> nerv.v1.ListInboxRequest
-	10, // 34: nerv.v1.InboxService.GetCard:input_type -> nerv.v1.GetCardRequest
-	12, // 35: nerv.v1.InboxService.PrepareSignRequest:input_type -> nerv.v1.PrepareSignRequestRequest
-	14, // 36: nerv.v1.InboxService.DecideCard:input_type -> nerv.v1.DecideCardRequest
-	16, // 37: nerv.v1.InboxService.GetNativePayload:input_type -> nerv.v1.GetNativePayloadRequest
-	18, // 38: nerv.v1.InboxService.MarkSeen:input_type -> nerv.v1.MarkSeenRequest
-	9,  // 39: nerv.v1.InboxService.ListInbox:output_type -> nerv.v1.ListInboxResponse
-	11, // 40: nerv.v1.InboxService.GetCard:output_type -> nerv.v1.GetCardResponse
-	13, // 41: nerv.v1.InboxService.PrepareSignRequest:output_type -> nerv.v1.PrepareSignRequestResponse
-	15, // 42: nerv.v1.InboxService.DecideCard:output_type -> nerv.v1.DecideCardResponse
-	17, // 43: nerv.v1.InboxService.GetNativePayload:output_type -> nerv.v1.GetNativePayloadResponse
-	19, // 44: nerv.v1.InboxService.MarkSeen:output_type -> nerv.v1.MarkSeenResponse
-	39, // [39:45] is the sub-list for method output_type
-	33, // [33:39] is the sub-list for method input_type
-	33, // [33:33] is the sub-list for extension type_name
-	33, // [33:33] is the sub-list for extension extendee
-	0,  // [0:33] is the sub-list for field type_name
+	26, // 33: nerv.v1.MarkSeenRequest.op_key:type_name -> nerv.v1.OpKey
+	27, // 34: nerv.v1.MarkSeenResponse.result:type_name -> nerv.v1.OpResult
+	8,  // 35: nerv.v1.InboxService.ListInbox:input_type -> nerv.v1.ListInboxRequest
+	10, // 36: nerv.v1.InboxService.GetCard:input_type -> nerv.v1.GetCardRequest
+	12, // 37: nerv.v1.InboxService.PrepareSignRequest:input_type -> nerv.v1.PrepareSignRequestRequest
+	14, // 38: nerv.v1.InboxService.DecideCard:input_type -> nerv.v1.DecideCardRequest
+	16, // 39: nerv.v1.InboxService.GetNativePayload:input_type -> nerv.v1.GetNativePayloadRequest
+	18, // 40: nerv.v1.InboxService.MarkSeen:input_type -> nerv.v1.MarkSeenRequest
+	9,  // 41: nerv.v1.InboxService.ListInbox:output_type -> nerv.v1.ListInboxResponse
+	11, // 42: nerv.v1.InboxService.GetCard:output_type -> nerv.v1.GetCardResponse
+	13, // 43: nerv.v1.InboxService.PrepareSignRequest:output_type -> nerv.v1.PrepareSignRequestResponse
+	15, // 44: nerv.v1.InboxService.DecideCard:output_type -> nerv.v1.DecideCardResponse
+	17, // 45: nerv.v1.InboxService.GetNativePayload:output_type -> nerv.v1.GetNativePayloadResponse
+	19, // 46: nerv.v1.InboxService.MarkSeen:output_type -> nerv.v1.MarkSeenResponse
+	41, // [41:47] is the sub-list for method output_type
+	35, // [35:41] is the sub-list for method input_type
+	35, // [35:35] is the sub-list for extension type_name
+	35, // [35:35] is the sub-list for extension extendee
+	0,  // [0:35] is the sub-list for field type_name
 }
 
 func init() { file_nerv_v1_inbox_proto_init() }

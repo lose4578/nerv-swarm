@@ -24,13 +24,15 @@ const (
 
 // 已决常规发帖事件（Board / Channel / free_floor Room / Forum）。
 type MessagePostedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Intent        IntentKind             `protobuf:"varint,1,opt,name=intent,proto3,enum=nerv.v1.IntentKind" json:"intent,omitempty"`
-	Title         string                 `protobuf:"bytes,2,opt,name=title,proto3" json:"title,omitempty"`
-	Body          string                 `protobuf:"bytes,3,opt,name=body,proto3" json:"body,omitempty"`
-	Round         uint32                 `protobuf:"varint,4,opt,name=round,proto3" json:"round,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Intent IntentKind             `protobuf:"varint,1,opt,name=intent,proto3,enum=nerv.v1.IntentKind" json:"intent,omitempty"`
+	Title  string                 `protobuf:"bytes,2,opt,name=title,proto3" json:"title,omitempty"`
+	Body   string                 `protobuf:"bytes,3,opt,name=body,proto3" json:"body,omitempty"`
+	Round  uint32                 `protobuf:"varint,4,opt,name=round,proto3" json:"round,omitempty"`
+	// 可选：与本条消息原子同提交的 Swarm/Room 扇出预算与唤醒抑制裁决（消灭双事件半提交撕裂）。
+	FanoutDecision *FanoutDecisionEvent `protobuf:"bytes,5,opt,name=fanout_decision,json=fanoutDecision,proto3" json:"fanout_decision,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *MessagePostedEvent) Reset() {
@@ -89,6 +91,13 @@ func (x *MessagePostedEvent) GetRound() uint32 {
 		return x.Round
 	}
 	return 0
+}
+
+func (x *MessagePostedEvent) GetFanoutDecision() *FanoutDecisionEvent {
+	if x != nil {
+		return x.FanoutDecision
+	}
+	return nil
 }
 
 // 已决群内私聊事件（位于同 Swarm 流 dm.<pair_id>）。
@@ -1226,12 +1235,13 @@ var File_nerv_v1_collab_events_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_collab_events_proto_rawDesc = "" +
 	"\n" +
-	"\x1bnerv/v1/collab_events.proto\x12\anerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x14nerv/v1/collab.proto\x1a\x16nerv/v1/envelope.proto\"\x81\x01\n" +
+	"\x1bnerv/v1/collab_events.proto\x12\anerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x14nerv/v1/collab.proto\x1a\x16nerv/v1/envelope.proto\"\xc8\x01\n" +
 	"\x12MessagePostedEvent\x12+\n" +
 	"\x06intent\x18\x01 \x01(\x0e2\x13.nerv.v1.IntentKindR\x06intent\x12\x14\n" +
 	"\x05title\x18\x02 \x01(\tR\x05title\x12\x12\n" +
 	"\x04body\x18\x03 \x01(\tR\x04body\x12\x14\n" +
-	"\x05round\x18\x04 \x01(\rR\x05round\"E\n" +
+	"\x05round\x18\x04 \x01(\rR\x05round\x12E\n" +
+	"\x0ffanout_decision\x18\x05 \x01(\v2\x1c.nerv.v1.FanoutDecisionEventR\x0efanoutDecision\"E\n" +
 	"\x16DirectMessageSentEvent\x12\x17\n" +
 	"\apair_id\x18\x01 \x01(\tR\x06pairId\x12\x12\n" +
 	"\x04body\x18\x02 \x01(\tR\x04body\"|\n" +
@@ -1377,25 +1387,26 @@ var file_nerv_v1_collab_events_proto_goTypes = []any{
 }
 var file_nerv_v1_collab_events_proto_depIdxs = []int32{
 	17, // 0: nerv.v1.MessagePostedEvent.intent:type_name -> nerv.v1.IntentKind
-	18, // 1: nerv.v1.ChannelChangedEvent.action:type_name -> nerv.v1.ChannelAction
-	19, // 2: nerv.v1.RoomCreatedEvent.config:type_name -> nerv.v1.ScopeConfig
-	20, // 3: nerv.v1.RoomRoundOpenedEvent.spec:type_name -> nerv.v1.BlindRoundOpenSpec
-	21, // 4: nerv.v1.RoomEscrowEntry.committed_at:type_name -> google.protobuf.Timestamp
-	22, // 5: nerv.v1.RoomRevealBodyEvent.commit_ref:type_name -> nerv.v1.EventRef
-	22, // 6: nerv.v1.RoomRoundRevealedEvent.included_refs:type_name -> nerv.v1.EventRef
-	23, // 7: nerv.v1.RoomRoundVoidedEvent.reason_code:type_name -> nerv.v1.ErrorCode
-	22, // 8: nerv.v1.RoomGraduatedEvent.target_event_ref:type_name -> nerv.v1.EventRef
-	22, // 9: nerv.v1.RoomGraduatedEvent.included_refs:type_name -> nerv.v1.EventRef
-	22, // 10: nerv.v1.FanoutDecisionEvent.source_ref:type_name -> nerv.v1.EventRef
-	22, // 11: nerv.v1.TriggerFiredEvent.source_ref:type_name -> nerv.v1.EventRef
-	24, // 12: nerv.v1.LeaseChangedEvent.action:type_name -> nerv.v1.LeaseAction
-	25, // 13: nerv.v1.LeaseChangedEvent.lease:type_name -> nerv.v1.LeaseRecord
-	22, // 14: nerv.v1.RefPublishedEvent.verification_ref:type_name -> nerv.v1.EventRef
-	15, // [15:15] is the sub-list for method output_type
-	15, // [15:15] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	12, // 1: nerv.v1.MessagePostedEvent.fanout_decision:type_name -> nerv.v1.FanoutDecisionEvent
+	18, // 2: nerv.v1.ChannelChangedEvent.action:type_name -> nerv.v1.ChannelAction
+	19, // 3: nerv.v1.RoomCreatedEvent.config:type_name -> nerv.v1.ScopeConfig
+	20, // 4: nerv.v1.RoomRoundOpenedEvent.spec:type_name -> nerv.v1.BlindRoundOpenSpec
+	21, // 5: nerv.v1.RoomEscrowEntry.committed_at:type_name -> google.protobuf.Timestamp
+	22, // 6: nerv.v1.RoomRevealBodyEvent.commit_ref:type_name -> nerv.v1.EventRef
+	22, // 7: nerv.v1.RoomRoundRevealedEvent.included_refs:type_name -> nerv.v1.EventRef
+	23, // 8: nerv.v1.RoomRoundVoidedEvent.reason_code:type_name -> nerv.v1.ErrorCode
+	22, // 9: nerv.v1.RoomGraduatedEvent.target_event_ref:type_name -> nerv.v1.EventRef
+	22, // 10: nerv.v1.RoomGraduatedEvent.included_refs:type_name -> nerv.v1.EventRef
+	22, // 11: nerv.v1.FanoutDecisionEvent.source_ref:type_name -> nerv.v1.EventRef
+	22, // 12: nerv.v1.TriggerFiredEvent.source_ref:type_name -> nerv.v1.EventRef
+	24, // 13: nerv.v1.LeaseChangedEvent.action:type_name -> nerv.v1.LeaseAction
+	25, // 14: nerv.v1.LeaseChangedEvent.lease:type_name -> nerv.v1.LeaseRecord
+	22, // 15: nerv.v1.RefPublishedEvent.verification_ref:type_name -> nerv.v1.EventRef
+	16, // [16:16] is the sub-list for method output_type
+	16, // [16:16] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_nerv_v1_collab_events_proto_init() }

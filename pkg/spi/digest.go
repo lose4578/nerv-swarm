@@ -144,6 +144,16 @@ func ComputeIntentDigest(env *nervv1.CanonicalEnvelope) ([]byte, error) {
 	if err := ValidatePrincipal(env.GetPrincipal()); err != nil {
 		return nil, err
 	}
+	for i, parent := range env.GetParents() {
+		if err := ValidateEventRef(parent); err != nil {
+			return nil, NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF, "parents[%d] 非法: %s", i, err.Error())
+		}
+	}
+	for i, basis := range env.GetBasis() {
+		if err := ValidateEventRef(basis); err != nil {
+			return nil, NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF, "basis[%d] 非法: %s", i, err.Error())
+		}
+	}
 
 	h := newCanonicalHasher(domainIntentV1)
 	h.writeString(env.GetProtocolVersion())
@@ -197,6 +207,16 @@ func ComputeEventDigest(prevDigest []byte, env *nervv1.CanonicalEnvelope) ([]byt
 	}
 	if env.GetAuthorityId() == "" || env.GetAuthorityId() != env.GetRef().GetStreamKey().GetAuthorityId() {
 		return nil, NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF, "authority_id 必须与 ref.stream_key.authority_id 一致")
+	}
+	for i, parent := range env.GetParents() {
+		if err := ValidateEventRef(parent); err != nil {
+			return nil, NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF, "parents[%d] 非法: %s", i, err.Error())
+		}
+	}
+	for i, basis := range env.GetBasis() {
+		if err := ValidateEventRef(basis); err != nil {
+			return nil, NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF, "basis[%d] 非法: %s", i, err.Error())
+		}
 	}
 
 	rawHash := sha256.New()
@@ -258,6 +278,51 @@ func VerifyEventChain(startPrevDigest []byte, expectedFirstSeq uint64, events []
 		wantSeq++
 	}
 	return prev, nil
+}
+
+// VerifyEventChainAtTail 在链式摘要核验基础上进一步校验所有事件严格属于预期 StreamKey，
+// 且最终核验到达并精确匹配外部可信流尾 trustedTail（防传回截断前缀绕过检验）。
+func VerifyEventChainAtTail(expectedStream *nervv1.StreamKey, startPrevDigest []byte, expectedFirstSeq uint64, events []*nervv1.CanonicalEnvelope, trustedTail *nervv1.EventRef) ([]byte, error) {
+	if err := ValidateStreamKey(expectedStream); err != nil {
+		return nil, NewError(nervv1.ErrorCode_ERROR_CODE_RECOVERY_REQUIRED, "%s", err.Error())
+	}
+	if trustedTail != nil {
+		if err := ValidateEventRef(trustedTail); err != nil {
+			return nil, NewError(nervv1.ErrorCode_ERROR_CODE_RECOVERY_REQUIRED, "可信流尾引用非法: %s", err.Error())
+		}
+		if !streamKeysEqual(expectedStream, trustedTail.GetStreamKey()) {
+			return nil, NewError(nervv1.ErrorCode_ERROR_CODE_RECOVERY_REQUIRED, "可信流尾 StreamKey 与目标流不一致")
+		}
+	}
+	for _, ev := range events {
+		if ev == nil || ev.GetRef() == nil || !streamKeysEqual(expectedStream, ev.GetRef().GetStreamKey()) {
+			return nil, NewError(nervv1.ErrorCode_ERROR_CODE_RECOVERY_REQUIRED, "事件链中包含不属于目标 StreamKey 的事件")
+		}
+	}
+	tailDigest, err := VerifyEventChain(startPrevDigest, expectedFirstSeq, events)
+	if err != nil {
+		return nil, err
+	}
+	if trustedTail != nil {
+		if len(events) == 0 {
+			return nil, NewError(nervv1.ErrorCode_ERROR_CODE_RECOVERY_REQUIRED, "事件链为空，未覆盖可信流尾 #%d", trustedTail.GetSeq())
+		}
+		lastSeq := events[len(events)-1].GetRef().GetSeq()
+		if lastSeq < trustedTail.GetSeq() {
+			return nil, NewError(nervv1.ErrorCode_ERROR_CODE_RECOVERY_REQUIRED, "事件链截断：最后序号 #%d 落后于可信流尾 #%d", lastSeq, trustedTail.GetSeq())
+		}
+		if lastSeq == trustedTail.GetSeq() && !bytes.Equal(tailDigest, trustedTail.GetEventDigest()) {
+			return nil, NewError(nervv1.ErrorCode_ERROR_CODE_RECOVERY_REQUIRED, "同长度异内容分叉：序号 #%d 链尾摘要与可信流尾不一致", lastSeq)
+		}
+		if lastSeq > trustedTail.GetSeq() {
+			// 在已校验链中精确定位 trustedTail.Seq 复核历史前缀摘要，防分叉覆盖。
+			idx := int(trustedTail.GetSeq() - expectedFirstSeq)
+			if idx < 0 || idx >= len(events) || !bytes.Equal(events[idx].GetRef().GetEventDigest(), trustedTail.GetEventDigest()) {
+				return nil, NewError(nervv1.ErrorCode_ERROR_CODE_RECOVERY_REQUIRED, "历史前缀序号 #%d 摘要与可信流尾不一致", trustedTail.GetSeq())
+			}
+		}
+	}
+	return tailDigest, nil
 }
 
 // ComputeBlindCommitment 计算盲评扇出流加盐承诺：SHA-256("nerv.blind_commit.v1\x00" || salt || canonical_payload)。

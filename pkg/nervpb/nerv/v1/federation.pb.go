@@ -506,15 +506,16 @@ func (x *RevocationStatus) GetCommittedAt() *timestamppb.Timestamp {
 }
 
 type ProposeRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	OpKey         *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	ResourceKind  GovernedResourceKind   `protobuf:"varint,2,opt,name=resource_kind,json=resourceKind,proto3,enum=nerv.v1.GovernedResourceKind" json:"resource_kind,omitempty"`
-	ResourceKey   string                 `protobuf:"bytes,3,opt,name=resource_key,json=resourceKey,proto3" json:"resource_key,omitempty"`
-	BaseRev       uint64                 `protobuf:"varint,4,opt,name=base_rev,json=baseRev,proto3" json:"base_rev,omitempty"`
-	TypedDelta    []byte                 `protobuf:"bytes,5,opt,name=typed_delta,json=typedDelta,proto3" json:"typed_delta,omitempty"`
-	ExpiresAt     *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	ResourceKind     GovernedResourceKind   `protobuf:"varint,2,opt,name=resource_kind,json=resourceKind,proto3,enum=nerv.v1.GovernedResourceKind" json:"resource_kind,omitempty"`
+	ResourceKey      string                 `protobuf:"bytes,3,opt,name=resource_key,json=resourceKey,proto3" json:"resource_key,omitempty"`
+	BaseRev          uint64                 `protobuf:"varint,4,opt,name=base_rev,json=baseRev,proto3" json:"base_rev,omitempty"`
+	TypedDelta       []byte                 `protobuf:"bytes,5,opt,name=typed_delta,json=typedDelta,proto3" json:"typed_delta,omitempty"`
+	ExpiresAt        *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,7,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ProposeRequest) Reset() {
@@ -589,6 +590,13 @@ func (x *ProposeRequest) GetExpiresAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *ProposeRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
+}
+
 type ProposeResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Result        *OpResult              `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"`
@@ -650,15 +658,16 @@ func (x *ProposeResponse) GetOpenedCardIds() []string {
 }
 
 type SignProposalRequest struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	OpKey           *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	ChangeId        string                 `protobuf:"bytes,2,opt,name=change_id,json=changeId,proto3" json:"change_id,omitempty"`
-	CardId          string                 `protobuf:"bytes,3,opt,name=card_id,json=cardId,proto3" json:"card_id,omitempty"`
-	ExpectedCardRev uint64                 `protobuf:"varint,4,opt,name=expected_card_rev,json=expectedCardRev,proto3" json:"expected_card_rev,omitempty"`
-	ChangeDigest    []byte                 `protobuf:"bytes,5,opt,name=change_digest,json=changeDigest,proto3" json:"change_digest,omitempty"`
-	PresenceProof   *PresenceProof         `protobuf:"bytes,6,opt,name=presence_proof,json=presenceProof,proto3" json:"presence_proof,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	ChangeId         string                 `protobuf:"bytes,2,opt,name=change_id,json=changeId,proto3" json:"change_id,omitempty"`
+	CardId           string                 `protobuf:"bytes,3,opt,name=card_id,json=cardId,proto3" json:"card_id,omitempty"`
+	ExpectedCardRev  uint64                 `protobuf:"varint,4,opt,name=expected_card_rev,json=expectedCardRev,proto3" json:"expected_card_rev,omitempty"`
+	ChangeDigest     []byte                 `protobuf:"bytes,5,opt,name=change_digest,json=changeDigest,proto3" json:"change_digest,omitempty"`
+	PresenceProof    *PresenceProof         `protobuf:"bytes,6,opt,name=presence_proof,json=presenceProof,proto3" json:"presence_proof,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,7,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *SignProposalRequest) Reset() {
@@ -729,6 +738,13 @@ func (x *SignProposalRequest) GetChangeDigest() []byte {
 func (x *SignProposalRequest) GetPresenceProof() *PresenceProof {
 	if x != nil {
 		return x.PresenceProof
+	}
+	return nil
+}
+
+func (x *SignProposalRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
 	}
 	return nil
 }
@@ -890,11 +906,12 @@ func (x *GetProposalResponse) GetAppliedThrough() []*EventRef {
 }
 
 type GrantDelegationRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	OpKey         *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	Delegation    *Delegation            `protobuf:"bytes,2,opt,name=delegation,proto3" json:"delegation,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	Delegation       *Delegation            `protobuf:"bytes,2,opt,name=delegation,proto3" json:"delegation,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,3,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *GrantDelegationRequest) Reset() {
@@ -937,6 +954,13 @@ func (x *GrantDelegationRequest) GetOpKey() *OpKey {
 func (x *GrantDelegationRequest) GetDelegation() *Delegation {
 	if x != nil {
 		return x.Delegation
+	}
+	return nil
+}
+
+func (x *GrantDelegationRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
 	}
 	return nil
 }
@@ -1003,12 +1027,13 @@ func (x *GrantDelegationResponse) GetPendingCardId() string {
 }
 
 type RevokeDelegationRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	OpKey         *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	DelegationId  string                 `protobuf:"bytes,2,opt,name=delegation_id,json=delegationId,proto3" json:"delegation_id,omitempty"`
-	Reason        string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	DelegationId     string                 `protobuf:"bytes,2,opt,name=delegation_id,json=delegationId,proto3" json:"delegation_id,omitempty"`
+	Reason           string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,4,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *RevokeDelegationRequest) Reset() {
@@ -1060,6 +1085,13 @@ func (x *RevokeDelegationRequest) GetReason() string {
 		return x.Reason
 	}
 	return ""
+}
+
+func (x *RevokeDelegationRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
 }
 
 type RevokeDelegationResponse struct {
@@ -1216,6 +1248,7 @@ type RevokePeerRequest struct {
 	PeerOwnerId       string                 `protobuf:"bytes,2,opt,name=peer_owner_id,json=peerOwnerId,proto3" json:"peer_owner_id,omitempty"`
 	ExpectedAuthEpoch uint64                 `protobuf:"varint,3,opt,name=expected_auth_epoch,json=expectedAuthEpoch,proto3" json:"expected_auth_epoch,omitempty"`
 	Reason            string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
+	RequiredFeatures  []string               `protobuf:"bytes,5,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -1276,6 +1309,13 @@ func (x *RevokePeerRequest) GetReason() string {
 		return x.Reason
 	}
 	return ""
+}
+
+func (x *RevokePeerRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
 }
 
 type RevokePeerResponse struct {
@@ -1481,7 +1521,7 @@ const file_nerv_v1_federation_proto_rawDesc = "" +
 	"\x10cleanup_receipts\x18\b \x03(\v2\x1c.nerv.v1.CleanupPointReceiptR\x0fcleanupReceipts\x123\n" +
 	"\x15unconfirmed_endpoints\x18\t \x01(\rR\x14unconfirmedEndpoints\x12=\n" +
 	"\fcommitted_at\x18\n" +
-	" \x01(\v2\x1a.google.protobuf.TimestampR\vcommittedAt\"\x95\x02\n" +
+	" \x01(\v2\x1a.google.protobuf.TimestampR\vcommittedAt\"\xc2\x02\n" +
 	"\x0eProposeRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12B\n" +
 	"\rresource_kind\x18\x02 \x01(\x0e2\x1d.nerv.v1.GovernedResourceKindR\fresourceKind\x12!\n" +
@@ -1490,18 +1530,20 @@ const file_nerv_v1_federation_proto_rawDesc = "" +
 	"\vtyped_delta\x18\x05 \x01(\fR\n" +
 	"typedDelta\x129\n" +
 	"\n" +
-	"expires_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"\x99\x01\n" +
+	"expires_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12+\n" +
+	"\x11required_features\x18\a \x03(\tR\x10requiredFeatures\"\x99\x01\n" +
 	"\x0fProposeResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x123\n" +
 	"\bproposal\x18\x02 \x01(\v2\x17.nerv.v1.ProposalChangeR\bproposal\x12&\n" +
-	"\x0fopened_card_ids\x18\x03 \x03(\tR\ropenedCardIds\"\x82\x02\n" +
+	"\x0fopened_card_ids\x18\x03 \x03(\tR\ropenedCardIds\"\xaf\x02\n" +
 	"\x13SignProposalRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1b\n" +
 	"\tchange_id\x18\x02 \x01(\tR\bchangeId\x12\x17\n" +
 	"\acard_id\x18\x03 \x01(\tR\x06cardId\x12*\n" +
 	"\x11expected_card_rev\x18\x04 \x01(\x04R\x0fexpectedCardRev\x12#\n" +
 	"\rchange_digest\x18\x05 \x01(\fR\fchangeDigest\x12=\n" +
-	"\x0epresence_proof\x18\x06 \x01(\v2\x16.nerv.v1.PresenceProofR\rpresenceProof\"v\n" +
+	"\x0epresence_proof\x18\x06 \x01(\v2\x16.nerv.v1.PresenceProofR\rpresenceProof\x12+\n" +
+	"\x11required_features\x18\a \x03(\tR\x10requiredFeatures\"v\n" +
 	"\x14SignProposalResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x123\n" +
 	"\bproposal\x18\x02 \x01(\v2\x17.nerv.v1.ProposalChangeR\bproposal\"h\n" +
@@ -1510,22 +1552,24 @@ const file_nerv_v1_federation_proto_rawDesc = "" +
 	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\x86\x01\n" +
 	"\x13GetProposalResponse\x123\n" +
 	"\bproposal\x18\x01 \x01(\v2\x17.nerv.v1.ProposalChangeR\bproposal\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"t\n" +
+	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xa1\x01\n" +
 	"\x16GrantDelegationRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x123\n" +
 	"\n" +
 	"delegation\x18\x02 \x01(\v2\x13.nerv.v1.DelegationR\n" +
-	"delegation\"\xa1\x01\n" +
+	"delegation\x12+\n" +
+	"\x11required_features\x18\x03 \x03(\tR\x10requiredFeatures\"\xa1\x01\n" +
 	"\x17GrantDelegationResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x123\n" +
 	"\n" +
 	"delegation\x18\x02 \x01(\v2\x13.nerv.v1.DelegationR\n" +
 	"delegation\x12&\n" +
-	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\"}\n" +
+	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\"\xaa\x01\n" +
 	"\x17RevokeDelegationRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12#\n" +
 	"\rdelegation_id\x18\x02 \x01(\tR\fdelegationId\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\"E\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\x12+\n" +
+	"\x11required_features\x18\x04 \x03(\tR\x10requiredFeatures\"E\n" +
 	"\x18RevokeDelegationResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"j\n" +
 	"\x16ListDelegationsRequest\x12\x19\n" +
@@ -1533,12 +1577,13 @@ const file_nerv_v1_federation_proto_rawDesc = "" +
 	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\x8c\x01\n" +
 	"\x17ListDelegationsResponse\x125\n" +
 	"\vdelegations\x18\x01 \x03(\v2\x13.nerv.v1.DelegationR\vdelegations\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xa6\x01\n" +
+	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xd3\x01\n" +
 	"\x11RevokePeerRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\"\n" +
 	"\rpeer_owner_id\x18\x02 \x01(\tR\vpeerOwnerId\x12.\n" +
 	"\x13expected_auth_epoch\x18\x03 \x01(\x04R\x11expectedAuthEpoch\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason\"r\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reason\x12+\n" +
+	"\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"r\n" +
 	"\x12RevokePeerResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x121\n" +
 	"\x06status\x18\x02 \x01(\v2\x19.nerv.v1.RevocationStatusR\x06status\"w\n" +

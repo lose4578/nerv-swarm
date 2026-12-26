@@ -1,0 +1,281 @@
+package clitui
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+)
+
+// DaemonLauncher 用于 nervctl up 在本机 standalone 守护进程未运行时拉起 nervd。
+type DaemonLauncher func(ctx context.Context, bin, endpoint string) error
+
+// App 封装 nervctl 命令行执行器，支持单测注入 HTTP 客户端、IO 流与守护进程启动器。
+type App struct {
+	IO         IOStreams
+	HTTPClient *http.Client
+	Launcher   DaemonLauncher
+	NowUnix    func() int64
+}
+
+// NewApp 创建默认配置的 App 实例。
+func NewApp(ioStreams IOStreams) *App {
+	return &App{
+		IO:       ioStreams,
+		Launcher: defaultLaunchStandaloneDaemon,
+	}
+}
+
+// Run 使用默认 App 执行命令并返回 Doc 04 §1.5 确定性退出码。
+func Run(ctx context.Context, args []string, ioStreams IOStreams) int {
+	return NewApp(ioStreams).Run(ctx, args)
+}
+
+// Run 解析参数、派发子命令，并以确定性退出码返回。
+func (a *App) Run(ctx context.Context, args []string) int {
+	g := DefaultGlobalConfig()
+	showSkill := false
+	showHelp := false
+
+	// 解析前置全局参数（遇到首个非 flag 子命令即停止，子命令仍可再次接收共享 flag）
+	var rest []string
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "--" {
+			rest = append(rest, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			rest = args[i:]
+			break
+		}
+		name, val, hasVal := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		consumeNext := func() (string, *CLIError) {
+			if hasVal {
+				return val, nil
+			}
+			if i+1 >= len(args) {
+				return "", NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("参数 --%s 缺少取值", name), "请提供完整参数值", "")
+			}
+			i++
+			return args[i], nil
+		}
+		switch name {
+		case "endpoint":
+			v, err := consumeNext()
+			if err != nil {
+				WriteError(a.IO, ResolveFormat(g, a.IO), err)
+				return err.Code
+			}
+			g.Endpoint = v
+		case "socks5":
+			v, err := consumeNext()
+			if err != nil {
+				WriteError(a.IO, ResolveFormat(g, a.IO), err)
+				return err.Code
+			}
+			g.Socks5 = v
+		case "issuer":
+			v, err := consumeNext()
+			if err != nil {
+				WriteError(a.IO, ResolveFormat(g, a.IO), err)
+				return err.Code
+			}
+			g.Issuer = v
+		case "subject":
+			v, err := consumeNext()
+			if err != nil {
+				WriteError(a.IO, ResolveFormat(g, a.IO), err)
+				return err.Code
+			}
+			g.Subject = v
+		case "owner":
+			v, err := consumeNext()
+			if err != nil {
+				WriteError(a.IO, ResolveFormat(g, a.IO), err)
+				return err.Code
+			}
+			g.Owner = v
+		case "json":
+			g.JSON = true
+			g.Table = false
+		case "table":
+			g.Table = true
+			g.JSON = false
+		case "skill":
+			showSkill = true
+		case "h", "help":
+			showHelp = true
+		default:
+			cliErr := NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("未知全局选项: %s", arg), "运行 nervctl --help 查看支持的命令与选项", "")
+			WriteError(a.IO, ResolveFormat(g, a.IO), cliErr)
+			return cliErr.Code
+		}
+		i++
+	}
+
+	if showSkill {
+		if err := a.runSkill(g); err != nil {
+			cliErr := ErrorFromRPC(err, "")
+			WriteError(a.IO, ResolveFormat(g, a.IO), cliErr)
+			return cliErr.Code
+		}
+		return ExitOK
+	}
+
+	if showHelp || len(rest) == 0 {
+		a.printHelp()
+		if len(rest) == 0 && !showHelp {
+			return ExitInvalidArgument
+		}
+		return ExitOK
+	}
+
+	cmd := rest[0]
+	subArgs := rest[1:]
+
+	var err error
+	switch cmd {
+	case "help":
+		a.printHelp()
+		return ExitOK
+	case "up":
+		err = a.runUp(ctx, &g, subArgs)
+	case "swarm":
+		err = a.runSwarm(ctx, &g, subArgs)
+	case "chat":
+		err = a.runChat(ctx, &g, subArgs)
+	case "room":
+		err = a.runRoom(ctx, &g, subArgs)
+	case "agent":
+		err = a.runAgent(ctx, &g, subArgs)
+	case "promote":
+		err = a.runPromote(ctx, &g, subArgs)
+	case "api":
+		err = a.runAPI(ctx, &g, subArgs)
+	case "inbox":
+		err = a.runInbox(ctx, &g, subArgs)
+	case "device":
+		err = a.runDevice(ctx, &g, subArgs)
+	case "prepare", "sign-request":
+		err = a.runSignRequest(ctx, &g, subArgs)
+	case "hooks":
+		err = a.runHooks(ctx, &g, subArgs)
+	case "federation":
+		err = a.runFederation(ctx, &g, subArgs)
+	case "operation":
+		err = a.runOperation(ctx, &g, subArgs)
+	case "stop":
+		err = a.runStop(ctx, &g, subArgs)
+	case "notify":
+		err = a.runNotify(ctx, &g, subArgs)
+	default:
+		err = NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("未知子命令: %s", cmd), "运行 nervctl --help 查看可用子命令", "")
+	}
+
+	if err != nil {
+		cliErr := ErrorFromRPC(err, "")
+		WriteError(a.IO, ResolveFormat(g, a.IO), cliErr)
+		return cliErr.Code
+	}
+	return ExitOK
+}
+
+func (a *App) clients(g GlobalConfig) (*Clients, error) {
+	return NewClients(g, a.HTTPClient)
+}
+
+func (a *App) printHelp() {
+	fmt.Fprintln(a.IO.Out, `nervctl — nerv 平台统一命令行控制面（Headless ConnectRPC）
+
+全局选项:
+  --endpoint <url>   服务地址（http://、https:// 或 unix:///path.sock，默认 NERV_ENDPOINT）
+  --socks5 <addr>    显式 SOCKS5 代理地址（覆盖 ALL_PROXY/HTTP_PROXY，默认读 NERV_SOCKS5_PROXY）
+  --json / --table   强制输出格式（默认终端表格、管道自动 JSON）
+  --issuer <id>      调用方签发域（默认 NERV_ISSUER 或 local）
+  --subject <id>     调用方主体标识（默认 NERV_SUBJECT）
+  --owner <id>       调用方主权者 ID（默认 NERV_OWNER）
+  --skill            输出单源内置角色卡与 MCP 工具卫生基线
+
+常用子命令:
+  up                                幂等探测或拉起本机 standalone nervd（LOCAL_TRUST_ONLY）
+  swarm start                       一键启动 Swarm
+  chat <swarm> post|read|tail       群体直聊、读取、尾随与 draft_wait 状态上报
+  room start                        创建自由讨论室或盲评室（blind_round 自动开轮）
+  agent explain|cancel|steer|kill|respawn  卡住处置与白盒归因
+  promote                           就地升格（默认 ForkFromHandoff + Link）
+  api schema                        查询网关能力与支持服务清单
+  inbox list|show|answer            无头 Attention Inbox 查看与答复
+  device init|sign                  Ed25519 独立设备密钥初始化与 DEVICE_BOUND 签字
+  prepare / sign-request            无头端发起 SSH Device-Code 签字请求（仅输出短码与权威名）
+  hooks install|uninstall <harness> 显式可逆托管 Hook 安装与卸载（T15 零残留）
+  federation propose|sign|delegate|revoke|status  多签治理、委托与可证伪撤权
+  operation get <op_id>             查询操作最终回执（LookupOperation）
+  stop                              紧急刹车（EmergencyStop）
+  notify self                       本地会话自报通知（NotifySelf）`)
+}
+
+// newFlagSet 创建静默的 FlagSet，避免默认向 stderr 打印混乱英文用法。
+func newFlagSet(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	return fs
+}
+
+// bindGlobalFlags 允许全局选项出现在子命令之后（如 nervctl agent explain ag-1 --json）。
+func bindGlobalFlags(fs *flag.FlagSet, g *GlobalConfig, includeEndpoint bool) {
+	if includeEndpoint {
+		fs.StringVar(&g.Endpoint, "endpoint", g.Endpoint, "服务端点")
+	}
+	fs.StringVar(&g.Socks5, "socks5", g.Socks5, "显式 SOCKS5 代理地址")
+	fs.BoolVar(&g.JSON, "json", g.JSON, "JSON 输出")
+	fs.BoolVar(&g.Table, "table", g.Table, "表格输出")
+	fs.StringVar(&g.Issuer, "issuer", g.Issuer, "签发域")
+	fs.StringVar(&g.Subject, "subject", g.Subject, "主体标识")
+	fs.StringVar(&g.Owner, "owner", g.Owner, "主权者标识")
+}
+
+// parseFlagsInterleaved 支持位置参数与 flag 任意交错（解决标准库 flag 遇位置参数即停止的问题）。
+func parseFlagsInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	var flagArgs []string
+
+	isBoolFlag := func(name string) bool {
+		f := fs.Lookup(name)
+		if f == nil {
+			return false
+		}
+		type boolFlagger interface{ IsBoolFlag() bool }
+		bf, ok := f.Value.(boolFlagger)
+		return ok && bf.IsBoolFlag()
+	}
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			pos = append(pos, arg)
+			continue
+		}
+		trimmed := strings.TrimLeft(arg, "-")
+		name, _, hasEq := strings.Cut(trimmed, "=")
+		flagArgs = append(flagArgs, arg)
+		if !hasEq && !isBoolFlag(name) {
+			if i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+		}
+	}
+
+	if err := fs.Parse(flagArgs); err != nil {
+		return nil, NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("参数解析失败: %v", err), "请检查命令行选项拼写与取值", "")
+	}
+	return pos, nil
+}

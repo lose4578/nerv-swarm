@@ -6,6 +6,109 @@ settings:
 
 importers:
 
+  clients/app-tauri:
+    dependencies:
+      '@bufbuild/protobuf':
+        specifier: ^2.17.0
+        version: 2.17.0
+      '@nerv/sdk-ts':
+        specifier: workspace:*
+        version: link:../../sdk/ts
+      '@nerv/ui-core':
+        specifier: workspace:*
+        version: link:../packages/ui-core
+    devDependencies:
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
+  clients/packages/ui-core:
+    dependencies:
+      '@bufbuild/protobuf':
+        specifier: ^2.17.0
+        version: 2.17.0
+      '@nerv/sdk-ts':
+        specifier: workspace:*
+        version: link:../../../sdk/ts
+    devDependencies:
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
+  clients/plugin-antigravity:
+    dependencies:
+      '@nerv/sdk-ts':
+        specifier: workspace:*
+        version: link:../../sdk/ts
+      '@nerv/ui-core':
+        specifier: workspace:*
+        version: link:../packages/ui-core
+    devDependencies:
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
+  clients/plugin-claude:
+    dependencies:
+      '@nerv/sdk-ts':
+        specifier: workspace:*
+        version: link:../../sdk/ts
+      '@nerv/ui-core':
+        specifier: workspace:*
+        version: link:../packages/ui-core
+    devDependencies:
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
+  clients/plugin-dsh:
+    dependencies:
+      '@bufbuild/protobuf':
+        specifier: ^2.17.0
+        version: 2.17.0
+      '@nerv/sdk-ts':
+        specifier: workspace:*
+        version: link:../../sdk/ts
+      '@nerv/ui-core':
+        specifier: workspace:*
+        version: link:../packages/ui-core
+    devDependencies:
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
+  clients/plugin-pi:
+    dependencies:
+      '@nerv/sdk-ts':
+        specifier: workspace:*
+        version: link:../../sdk/ts
+      '@nerv/ui-core':
+        specifier: workspace:*
+        version: link:../packages/ui-core
+    devDependencies:
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
+  clients/web-console:
+    dependencies:
+      '@bufbuild/protobuf':
+        specifier: ^2.17.0
+        version: 2.17.0
+      '@nerv/sdk-ts':
+        specifier: workspace:*
+        version: link:../../sdk/ts
+      '@nerv/ui-core':
+        specifier: workspace:*
+        version: link:../packages/ui-core
+    devDependencies:
+      esbuild-wasm:
+        specifier: ^0.25.0
+        version: 0.25.12
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
   sdk/ts:
     dependencies:
       '@bufbuild/protobuf':
@@ -29,6 +132,11 @@ packages:
     peerDependencies:
       '@bufbuild/protobuf': ^2.7.0
 
+  esbuild-wasm@0.25.12:
+    resolution: {integrity: sha512-rZqkjL3Y6FwLpSHzLnaEy8Ps6veCNo1kZa9EOfJvmWtBq5dJH4iVjfmOO6Mlkv9B0tt9WFPFmb/VxlgJOnueNg==}
+    engines: {node: '>=18'}
+    hasBin: true
+
   typescript@5.9.3:
     resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
     engines: {node: '>=14.17'}
@@ -41,5 +149,7 @@ snapshots:
   '@connectrpc/connect@2.4.2(@bufbuild/protobuf@2.17.0)':
     dependencies:
       '@bufbuild/protobuf': 2.17.0
+
+  esbuild-wasm@0.25.12: {}
 
   typescript@5.9.3: {}

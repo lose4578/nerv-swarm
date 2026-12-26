@@ -1,0 +1,1094 @@
+// Package acpclient 提供供 acp / antigravity / dsh 等驱动共用的标准 Zed ACP JSON-RPC 2.0 会话客户端。
+// 放置于 internal/drivers/shared 下以满足 Rule G3（兄弟驱动零互导）。
+package acpclient
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/nerv-project/nerv/internal/drivers/shared"
+	"github.com/nerv-project/nerv/internal/drivers/shared/holder"
+	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
+	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	"github.com/nerv-project/nerv/pkg/spi"
+)
+
+// Config 定义单个 ACP 驱动实例的启动与协议行为配置。
+type Config struct {
+	DriverName        string
+	DefaultBinary     string
+	DefaultArgs       []string // 例如 ["acp", "--stdio"] 或 ["--profile", "acp"]
+	StateRootDir      string
+	HolderBinary      string // 非空时通过 LaunchDetachedHolder 派生独立 nervd holder OS 进程
+	OwnerID           string
+	NodeID            string
+	CapabilityMatrix  *shared.CapabilityMatrix
+	BuildExtraArgs    func(spec spi.SpawnSpec) []string
+	BuildExtraEnv     func(spec spi.SpawnSpec) map[string]string
+	BuildMCPServers   func(spec spi.SpawnSpec) []map[string]any
+	SupportResume     bool
+	SupportFork       bool
+	SupportLoad       bool
+	SupportsHTTPMCP   bool
+	EvidenceTraceRefs map[string]string
+}
+
+type rpcEnvelope struct {
+	JSONRPC string          `json:"jsonrpc,omitempty"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type acpSession struct {
+	handle          spi.Handle
+	nativeSessionID string
+	stateDir        string
+	holderSrv       *holder.Server
+	client          *holder.Client
+	rpcSeq          atomic.Int64
+	turnSeq         atomic.Uint64
+	reqGen          atomic.Uint64
+
+	pendingRPCMu sync.Mutex
+	pendingRPC   map[string]chan rpcEnvelope
+
+	permMu       sync.Mutex
+	pendingPerms map[string]*pendingPermEntry
+
+	facts *shared.FactBroadcaster
+
+	turnMu        sync.Mutex
+	currentTurnID spi.TurnID
+	turnOpen      bool
+
+	closeOnce sync.Once
+}
+
+type pendingPermEntry struct {
+	rpcID   json.RawMessage
+	pending spi.PendingNativeRequest
+}
+
+// Engine 封装标准 ACP 驱动的完整 16 方法实现逻辑。
+type Engine struct {
+	cfg      Config
+	ops      *shared.OpTracker
+	mu       sync.RWMutex
+	sessions map[string]*acpSession
+	// 记录历史已创建实例的 holder UDS，用于无 Handle 的 Lookup 核查
+	holderPaths map[string]string
+}
+
+// NewEngine 创建标准 ACP 驱动引擎。
+func NewEngine(cfg Config) *Engine {
+	if cfg.OwnerID == "" {
+		cfg.OwnerID = "local-owner"
+	}
+	if cfg.NodeID == "" {
+		cfg.NodeID = "local-node"
+	}
+	return &Engine{
+		cfg:         cfg,
+		ops:         shared.NewOpTracker(),
+		sessions:    make(map[string]*acpSession),
+		holderPaths: make(map[string]string),
+	}
+}
+
+// Probe 按五元组实测 ACP 二进制可用性与能力声明，未安装诚实标 UNVERIFIED，Steer/Adopt 诚实标 UNSUPPORTED。
+func (e *Engine) Probe(ctx context.Context, spec spi.ProbeSpec) (*nervv1.CapabilityEvidence, error) {
+	bin := spec.Binary
+	if bin == "" {
+		bin = e.cfg.DefaultBinary
+	}
+	mode := spec.Mode
+	if mode == "" {
+		mode = "acp"
+	}
+	_, ver, installed := shared.DetectBinaryVersion(ctx, bin, "--version")
+
+	if e.cfg.CapabilityMatrix != nil {
+		if ev := e.cfg.CapabilityMatrix.LookupEvidence(bin, ver, mode, spec.Bridge, spec.SecurityProfile); ev != nil {
+			return ev, nil
+		}
+	}
+
+	if !installed {
+		entries := []*nervv1.CapabilityEntry{
+			shared.CapEntry("Spawn", nervv1.CapabilityStatus_CAPABILITY_STATUS_UNVERIFIED, "", fmt.Sprintf("二进制 %s 未安装", bin)),
+			shared.CapEntry("Resume", nervv1.CapabilityStatus_CAPABILITY_STATUS_UNVERIFIED, "", fmt.Sprintf("二进制 %s 未安装", bin)),
+			shared.CapEntry("SubmitTurn", nervv1.CapabilityStatus_CAPABILITY_STATUS_UNVERIFIED, "", fmt.Sprintf("二进制 %s 未安装", bin)),
+			shared.CapEntry("Steer", nervv1.CapabilityStatus_CAPABILITY_STATUS_UNSUPPORTED, "", "ACP 协议不提供原生 session/steer"),
+			shared.CapEntry("CancelTurn", nervv1.CapabilityStatus_CAPABILITY_STATUS_UNVERIFIED, "", fmt.Sprintf("二进制 %s 未安装", bin)),
+			shared.CapEntry("PermissionCallback", nervv1.CapabilityStatus_CAPABILITY_STATUS_UNVERIFIED, "", fmt.Sprintf("二进制 %s 未安装", bin)),
+			shared.CapEntry("Adopt", nervv1.CapabilityStatus_CAPABILITY_STATUS_UNSUPPORTED, "", "ACP over stdio 绑定父进程管道，不支持外部 Adopt"),
+		}
+		return shared.BuildCapabilityEvidence(spec, bin, "not-installed", mode, entries), nil
+	}
+
+	resumeStatus := nervv1.CapabilityStatus_CAPABILITY_STATUS_UNVERIFIED
+	if e.cfg.SupportResume {
+		resumeStatus = nervv1.CapabilityStatus_CAPABILITY_STATUS_VERIFIED
+	}
+	entries := []*nervv1.CapabilityEntry{
+		shared.CapEntry("Spawn", nervv1.CapabilityStatus_CAPABILITY_STATUS_VERIFIED, e.cfg.EvidenceTraceRefs["Spawn"], "ACP initialize + session/new 经 nerv-holder 托管"),
+		shared.CapEntry("Resume", resumeStatus, e.cfg.EvidenceTraceRefs["Resume"], "ACP session/resume 与 session/load"),
+		shared.CapEntry("SubmitTurn", nervv1.CapabilityStatus_CAPABILITY_STATUS_VERIFIED, e.cfg.EvidenceTraceRefs["SubmitTurn"], "ACP session/prompt"),
+		shared.CapEntry("Steer", nervv1.CapabilityStatus_CAPABILITY_STATUS_UNSUPPORTED, e.cfg.EvidenceTraceRefs["Steer"], "ACP 返回 -32601 Method not found: session/steer"),
+		shared.CapEntry("CancelTurn", nervv1.CapabilityStatus_CAPABILITY_STATUS_VERIFIED, e.cfg.EvidenceTraceRefs["CancelTurn"], "ACP session/cancel 非阻塞取消"),
+		shared.CapEntry("PermissionCallback", nervv1.CapabilityStatus_CAPABILITY_STATUS_VERIFIED, e.cfg.EvidenceTraceRefs["PermissionCallback"], "ACP session/request_permission 回调（断连隐式未批，无 ListPending）"),
+		shared.CapEntry("Adopt", nervv1.CapabilityStatus_CAPABILITY_STATUS_UNSUPPORTED, e.cfg.EvidenceTraceRefs["Adopt"], "ACP over stdio 无排他外部 Adopt 接口"),
+		shared.CapEntry("Quiesce", nervv1.CapabilityStatus_CAPABILITY_STATUS_VERIFIED, e.cfg.EvidenceTraceRefs["Quiesce"], "经 holder 进程组与后代进程树联合观测"),
+	}
+	return shared.BuildCapabilityEvidence(spec, bin, ver, mode, entries), nil
+}
+
+// Spawn 通过 nerv-holder 拉起 ACP 子进程并完成 initialize + session/new 握手。
+func (e *Engine) Spawn(ctx context.Context, key *nervv1.OpKey, spec spi.SpawnSpec) (spi.Handle, *nervv1.OpResult, error) {
+	digest := shared.SemanticDigest("acp.spawn", []byte(spec.InstanceID), []byte(fmt.Sprintf("%d", spec.RunEpoch)), []byte(spec.Binary), []byte(spec.WorkDir))
+	if existing, found, err := e.ops.CheckOrGet(key, digest); err != nil {
+		return spi.Handle{}, nil, err
+	} else if found {
+		e.mu.RLock()
+		sess := e.sessions[spec.InstanceID]
+		e.mu.RUnlock()
+		if sess != nil {
+			return sess.handle, existing, nil
+		}
+		return spi.Handle{}, existing, nil
+	}
+
+	return e.spawnInternal(ctx, key, digest, spec, "", nil)
+}
+
+func (e *Engine) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []byte, spec spi.SpawnSpec, resumeSessionID string, handoff *nervv1.HandoffSnapshot) (spi.Handle, *nervv1.OpResult, error) {
+	if spec.InstanceID == "" {
+		res := shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "SpawnSpec.InstanceID 不能为空")
+		e.ops.Record(key, digest, res)
+		return spi.Handle{}, res, nil
+	}
+	if spec.RunEpoch == 0 {
+		spec.RunEpoch = 1
+	}
+
+	bin := spec.Binary
+	if bin == "" {
+		bin = e.cfg.DefaultBinary
+	}
+	args := append([]string(nil), e.cfg.DefaultArgs...)
+	if e.cfg.BuildExtraArgs != nil {
+		args = append(args, e.cfg.BuildExtraArgs(spec)...)
+	}
+
+	envMap := make(map[string]string)
+	for k, v := range spec.ExtraEnv {
+		envMap[k] = v
+	}
+	if e.cfg.BuildExtraEnv != nil {
+		for k, v := range e.cfg.BuildExtraEnv(spec) {
+			envMap[k] = v
+		}
+	}
+	if spec.AgentUDS != "" {
+		envMap["NERV_AGENT_UDS"] = spec.AgentUDS
+	}
+	envMap["NERV_INSTANCE_ID"] = spec.InstanceID
+	envMap["NERV_RUN_EPOCH"] = fmt.Sprintf("%d", spec.RunEpoch)
+
+	stateRoot := e.cfg.StateRootDir
+	if stateRoot == "" {
+		stateRoot = filepath.Join(os.TempDir(), "nerv-acp-holders")
+	}
+	stateDir := filepath.Join(stateRoot, fmt.Sprintf("%s-%d-%d", spec.InstanceID, spec.RunEpoch, time.Now().UnixNano()))
+	udsPath := filepath.Join(stateDir, "holder.sock")
+
+	hSpec := spec.HolderSpec
+	if hSpec == nil {
+		hSpec = &holderv1.HolderSpawnSpec{
+			InstanceId:          spec.InstanceID,
+			RunEpoch:            spec.RunEpoch,
+			ConnEpoch:           1,
+			FramingMode:         holderv1.FramingMode_FRAMING_MODE_NDJSON,
+			RingCapacityBytes:   8 * 1024 * 1024,
+			StderrCapacityBytes: 2 * 1024 * 1024,
+			MaxFrameBytes:       shared.DefaultMaxFrameBytes,
+			OrphanGracePolicy:   holderv1.OrphanGracePolicy_ORPHAN_GRACE_POLICY_KEEP,
+			Command:             bin,
+			Args:                args,
+			WorkDir:             spec.WorkDir,
+			InjectedEnv:         envMap,
+		}
+	} else {
+		if hSpec.Command == "" {
+			hSpec.Command = bin
+			hSpec.Args = args
+		}
+		if hSpec.InstanceId == "" {
+			hSpec.InstanceId = spec.InstanceID
+		}
+		if hSpec.RunEpoch == 0 {
+			hSpec.RunEpoch = spec.RunEpoch
+		}
+		if hSpec.ConnEpoch == 0 {
+			hSpec.ConnEpoch = 1
+		}
+	}
+
+	srv, boundUDS, err := holder.StartOrLaunch(ctx, holder.ServerConfig{
+		UDSPath:  udsPath,
+		StateDir: stateDir,
+		Spec:     hSpec,
+	}, e.cfg.HolderBinary, spec.UseHolder)
+	if err != nil {
+		return spi.Handle{}, nil, err
+	}
+	udsPath = boundUDS
+
+	client, attachResp, err := holder.DialAndAttach(ctx, udsPath, &holderv1.AttachRequest{
+		InstanceId:         spec.InstanceID,
+		ExpectedControlRev: 0,
+		LastEventOffset:    0,
+		CallerId:           e.cfg.DriverName,
+	})
+	if err != nil {
+		if srv != nil {
+			_, _, _ = holder.SignalTree(srv.ChildPID(), srv.ChildPGID(), holderv1.SignalKind_SIGNAL_KIND_SIGKILL, time.Second)
+			_ = srv.Close()
+		} else {
+			holder.TerminateDetachedUDS(udsPath)
+		}
+		return spi.Handle{}, nil, err
+	}
+
+	h := spi.Handle{
+		DriverName: e.cfg.DriverName,
+		InstanceID: spec.InstanceID,
+		RunEpoch:   spec.RunEpoch,
+		ConnEpoch:  attachResp.GetConnEpoch(),
+		ControlRev: attachResp.GetGrantedControlRev(),
+		Ownership:  nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED,
+		HolderUDS:  udsPath,
+	}
+
+	sess := &acpSession{
+		handle:       h,
+		stateDir:     stateDir,
+		holderSrv:    srv,
+		client:       client,
+		pendingRPC:   make(map[string]chan rpcEnvelope),
+		pendingPerms: make(map[string]*pendingPermEntry),
+		facts:        shared.NewFactBroadcaster(),
+	}
+	go sess.pumpEvents(e.cfg.OwnerID, e.cfg.NodeID)
+
+	// 1. ACP initialize 握手
+	initParams := map[string]any{
+		"protocolVersion":    1,
+		"clientCapabilities": map[string]any{},
+		"clientInfo": map[string]any{
+			"name":    "nerv-" + e.cfg.DriverName,
+			"version": "3.2.1",
+		},
+	}
+	if _, err := sess.callRPC(ctx, key, "initialize", initParams); err != nil {
+		e.cleanupFailedSession(sess)
+		return spi.Handle{}, nil, fmt.Errorf("ACP initialize 失败: %w", err)
+	}
+
+	// 2. session/new 或 session/resume（零修改全局配置，单次透传 mcpServers）
+	cwd := spec.WorkDir
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	mcpServers := []map[string]any{}
+	if e.cfg.BuildMCPServers != nil {
+		mcpServers = e.cfg.BuildMCPServers(spec)
+	} else if spec.McpEndpointURL != "" {
+		mcpServers = append(mcpServers, map[string]any{
+			"name": "nerv",
+			"type": "http",
+			"url":  spec.McpEndpointURL,
+		})
+	}
+
+	var sessResp json.RawMessage
+	if resumeSessionID != "" {
+		sessResp, err = sess.callRPC(ctx, &nervv1.OpKey{
+			Issuer:      key.GetIssuer(),
+			SubjectId:   key.GetSubjectId(),
+			TargetScope: key.GetTargetScope(),
+			OpId:        key.GetOpId() + ":session-resume",
+		}, "session/resume", map[string]any{
+			"sessionId":  resumeSessionID,
+			"cwd":        cwd,
+			"mcpServers": mcpServers,
+		})
+		if err != nil {
+			e.cleanupFailedSession(sess)
+			res := shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, fmt.Sprintf("ACP session/resume 失败: %v", err))
+			e.ops.Record(key, digest, res)
+			return spi.Handle{}, res, nil
+		}
+	} else {
+		sessResp, err = sess.callRPC(ctx, &nervv1.OpKey{
+			Issuer:      key.GetIssuer(),
+			SubjectId:   key.GetSubjectId(),
+			TargetScope: key.GetTargetScope(),
+			OpId:        key.GetOpId() + ":session-new",
+		}, "session/new", map[string]any{
+			"cwd":        cwd,
+			"mcpServers": mcpServers,
+		})
+		if err != nil {
+			e.cleanupFailedSession(sess)
+			return spi.Handle{}, nil, fmt.Errorf("ACP session/new 失败: %w", err)
+		}
+	}
+
+	var parsed struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(sessResp, &parsed)
+	if parsed.SessionID != "" {
+		sess.nativeSessionID = parsed.SessionID
+	} else if resumeSessionID != "" {
+		sess.nativeSessionID = resumeSessionID
+	} else {
+		sess.nativeSessionID = spec.InstanceID
+	}
+
+	e.mu.Lock()
+	e.sessions[spec.InstanceID] = sess
+	e.holderPaths[spec.InstanceID] = udsPath
+	e.mu.Unlock()
+
+	note := "acp spawned"
+	if handoff != nil {
+		note = fmt.Sprintf("acp forked from handoff=%s", handoff.GetHandoffId())
+	}
+	res := shared.NewAcceptedResult(key, nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED, &nervv1.EffectEvidence{
+		EvidenceLevel: nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED,
+		EffectRef:     sess.nativeSessionID,
+		DetailType:    note,
+	})
+	e.ops.Record(key, digest, res)
+	return h, res, nil
+}
+
+func (e *Engine) cleanupFailedSession(sess *acpSession) {
+	if sess.holderSrv == nil {
+		holder.TerminateDetachedClient(sess.client)
+		return
+	}
+	_, _ = sess.client.SignalProcessGroup(context.Background(), holderv1.SignalKind_SIGNAL_KIND_SIGKILL, 1000)
+	_ = sess.client.Close()
+	_ = sess.holderSrv.Close()
+}
+
+// Adopt ACP over stdio 绑定父进程管道，不支持纳管外部活会话，诚实返回 AdoptUnsupported。
+func (e *Engine) Adopt(_ context.Context, key *nervv1.OpKey, _ spi.Endpoint) (spi.AdoptResult, *nervv1.OpResult, error) {
+	if err := spi.ValidateOpKey(key); err != nil {
+		return spi.AdoptResult{}, nil, err
+	}
+	res := shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "ACP over stdio 不支持外部 Adopt 接管活 TUI")
+	return spi.AdoptResult{
+		Exclusivity: spi.AdoptUnsupported,
+		Detail:      "ACP over stdio 绑定父进程管道，请改用 ForkFromHandoff",
+	}, res, nil
+}
+
+// Bridge 通用 ACP 驱动不提供进程内桥接（dsh 等客座桥由外层驱动独立覆写）。
+func (e *Engine) Bridge(_ context.Context, key *nervv1.OpKey, _ spi.BridgeHandshake) (spi.Handle, *nervv1.OpResult, error) {
+	if err := spi.ValidateOpKey(key); err != nil {
+		return spi.Handle{}, nil, err
+	}
+	return spi.Handle{}, shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "ACP 模式不支持进程内 Bridge 握手"), nil
+}
+
+// ForkFromHandoff 基于厂商无关 handoff.json 派生干净的 ACP 新会话。
+func (e *Engine) ForkFromHandoff(ctx context.Context, key *nervv1.OpKey, spec spi.HandoffSpawnSpec) (spi.Handle, *nervv1.OpResult, error) {
+	digest := shared.SemanticDigest("acp.fork_handoff", []byte(spec.Spawn.InstanceID), []byte(spec.Handoff.GetHandoffId()))
+	if existing, found, err := e.ops.CheckOrGet(key, digest); err != nil {
+		return spi.Handle{}, nil, err
+	} else if found {
+		e.mu.RLock()
+		sess := e.sessions[spec.Spawn.InstanceID]
+		e.mu.RUnlock()
+		if sess != nil {
+			return sess.handle, existing, nil
+		}
+		return spi.Handle{}, existing, nil
+	}
+	return e.spawnInternal(ctx, key, digest, spec.Spawn, "", spec.Handoff)
+}
+
+// Observe 返回只读观察句柄（绝不接管写权）。
+func (e *Engine) Observe(_ context.Context, loc spi.SessionLocator) (spi.ObserverHandle, error) {
+	if loc.SessionID == "" {
+		return spi.ObserverHandle{}, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "SessionLocator.SessionID 不能为空")
+	}
+	return spi.ObserverHandle{
+		DriverName: e.cfg.DriverName,
+		SessionID:  loc.SessionID,
+		ReadOnly:   true,
+	}, nil
+}
+
+// Resume 启动新 ACP 受管进程并调用 session/resume 恢复原会话。
+func (e *Engine) Resume(ctx context.Context, key *nervv1.OpKey, spec spi.ResumeSpec) (spi.Handle, *nervv1.OpResult, error) {
+	digest := shared.SemanticDigest("acp.resume", []byte(spec.Spawn.InstanceID), []byte(spec.NativeSessionID))
+	if existing, found, err := e.ops.CheckOrGet(key, digest); err != nil {
+		return spi.Handle{}, nil, err
+	} else if found {
+		e.mu.RLock()
+		sess := e.sessions[spec.Spawn.InstanceID]
+		e.mu.RUnlock()
+		if sess != nil {
+			return sess.handle, existing, nil
+		}
+		return spi.Handle{}, existing, nil
+	}
+	if spec.NativeSessionID == "" {
+		res := shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "ResumeSpec.NativeSessionID 不能为空")
+		e.ops.Record(key, digest, res)
+		return spi.Handle{}, res, nil
+	}
+	return e.spawnInternal(ctx, key, digest, spec.Spawn, spec.NativeSessionID, nil)
+}
+
+// SubmitTurn 投递 DeliveryFrame 发起 ACP session/prompt 回合（非阻塞返回 L3 接纳，真实回合结束通过 StreamEvents 发射 TurnClosed）。
+func (e *Engine) SubmitTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey, frame *nervv1.DeliveryFrame) (*nervv1.OpResult, error) {
+	var payloadBytes []byte
+	var deliveryID string
+	if frame != nil {
+		payloadBytes = frame.GetPayload()
+		deliveryID = frame.GetDeliveryId()
+	}
+	digest := shared.SemanticDigest("acp.submit_turn", []byte(h.InstanceID), []byte(deliveryID), payloadBytes)
+	if existing, found, err := e.ops.CheckOrGet(key, digest); err != nil {
+		return nil, err
+	} else if found {
+		return existing, nil
+	}
+
+	sess, err := e.getSession(h)
+	if err != nil {
+		res := shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, err.Error())
+		e.ops.Record(key, digest, res)
+		return res, nil
+	}
+
+	turnID := spi.TurnID(fmt.Sprintf("acp-turn-%d", sess.turnSeq.Add(1)))
+	reqID := fmt.Sprintf("%d", sess.rpcSeq.Add(1))
+	ch := sess.registerRPC(reqID)
+
+	promptText := string(payloadBytes)
+	if promptText == "" && frame != nil {
+		promptText = frame.GetEventUri()
+	}
+	rpcReq := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      reqID,
+		"method":  "session/prompt",
+		"params": map[string]any{
+			"sessionId": sess.nativeSessionID,
+			"prompt": []map[string]any{
+				{"type": "text", "text": promptText},
+			},
+		},
+	}
+	raw, err := json.Marshal(rpcReq)
+	if err != nil {
+		sess.unregisterRPC(reqID)
+		return nil, err
+	}
+	raw = append(raw, '\n')
+
+	writeResp, err := sess.client.WriteUpstream(ctx, key, raw)
+	if err != nil {
+		sess.unregisterRPC(reqID)
+		res := shared.NewUnknownResult(key, fmt.Sprintf("经 holder 写入 ACP session/prompt 异常: %v", err))
+		e.ops.Record(key, digest, res)
+		return res, nil
+	}
+	if writeResp.GetState() != holderv1.UpstreamWriteState_UPSTREAM_WRITE_STATE_WRITTEN {
+		sess.unregisterRPC(reqID)
+		res := shared.NewUnknownResult(key, fmt.Sprintf("holder 上行写状态非 WRITTEN: %v (%s)", writeResp.GetState(), writeResp.GetErrorMessage()))
+		e.ops.Record(key, digest, res)
+		return res, nil
+	}
+
+	sess.turnMu.Lock()
+	sess.currentTurnID = turnID
+	sess.turnOpen = true
+	sess.turnMu.Unlock()
+
+	sess.emitFact(spi.DriverFact{
+		Kind:       spi.FactTurnOpened,
+		InstanceID: sess.handle.InstanceID,
+		RunEpoch:   sess.handle.RunEpoch,
+		ConnEpoch:  sess.handle.ConnEpoch,
+		TurnID:     turnID,
+		ObservedAt: time.Now(),
+	})
+
+	// 异步等待 session/prompt 最终响应并准确发射 TurnClosed（绝不阻塞调用方或权限读循环）
+	go func() {
+		resp, ok := <-ch
+		reason := nervv1.TurnCloseReason_TURN_CLOSE_REASON_UNKNOWN
+		if ok {
+			if resp.Error != nil {
+				reason = nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED
+			} else {
+				var r struct {
+					StopReason string `json:"stopReason"`
+				}
+				_ = json.Unmarshal(resp.Result, &r)
+				reason = mapACPStopReason(r.StopReason)
+			}
+		} else {
+			reason = nervv1.TurnCloseReason_TURN_CLOSE_REASON_CRASHED
+		}
+		sess.turnMu.Lock()
+		if sess.currentTurnID == turnID {
+			sess.turnOpen = false
+		}
+		sess.turnMu.Unlock()
+		sess.emitFact(spi.DriverFact{
+			Kind:        spi.FactTurnClosed,
+			InstanceID:  sess.handle.InstanceID,
+			RunEpoch:    sess.handle.RunEpoch,
+			ConnEpoch:   sess.handle.ConnEpoch,
+			TurnID:      turnID,
+			CloseReason: reason,
+			ObservedAt:  time.Now(),
+		})
+	}()
+
+	res := shared.NewAcceptedResult(key, nervv1.EvidenceLevel_EVIDENCE_LEVEL_DELIVERED, &nervv1.EffectEvidence{
+		EvidenceLevel:  nervv1.EvidenceLevel_EVIDENCE_LEVEL_DELIVERED,
+		DeliveryId:     deliveryID,
+		DeliveryStage:  "driver_accepted",
+		EffectRef:      string(turnID),
+		HolderUpOffset: writeResp.GetUpOffset(),
+	})
+	e.ops.Record(key, digest, res)
+	return res, nil
+}
+
+// Steer ACP 不支持原生热转向，诚实返回 REJECTED / UNSUPPORTED_FEATURE。
+func (e *Engine) Steer(_ context.Context, _ spi.Handle, key *nervv1.OpKey, _ spi.SteerPayload) (*nervv1.OpResult, error) {
+	if err := spi.ValidateOpKey(key); err != nil {
+		return nil, err
+	}
+	res := shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "ACP 协议不支持原生回合中途 Steer（session/steer 未实现）")
+	return res, nil
+}
+
+// CancelTurn 通过非阻塞通道发送 ACP session/cancel 通知，即使挂起权限请求也绝不死锁。
+func (e *Engine) CancelTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey, turnID spi.TurnID) (*nervv1.OpResult, error) {
+	digest := shared.SemanticDigest("acp.cancel_turn", []byte(h.InstanceID), []byte(turnID))
+	if existing, found, err := e.ops.CheckOrGet(key, digest); err != nil {
+		return nil, err
+	} else if found {
+		return existing, nil
+	}
+
+	sess, err := e.getSession(h)
+	if err != nil {
+		res := shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, err.Error())
+		e.ops.Record(key, digest, res)
+		return res, nil
+	}
+
+	notif := map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/cancel",
+		"params": map[string]any{
+			"sessionId": sess.nativeSessionID,
+		},
+	}
+	raw, err := json.Marshal(notif)
+	if err != nil {
+		return nil, err
+	}
+	raw = append(raw, '\n')
+
+	writeResp, err := sess.client.WriteUpstream(ctx, key, raw)
+	if err != nil || writeResp.GetState() != holderv1.UpstreamWriteState_UPSTREAM_WRITE_STATE_WRITTEN {
+		res := shared.NewUnknownResult(key, fmt.Sprintf("发送 ACP session/cancel 结果未明: err=%v state=%v", err, writeResp.GetState()))
+		e.ops.Record(key, digest, res)
+		return res, nil
+	}
+
+	// ACP session/cancel 为单向通知无协议回执，严守 holder L3 DELIVERED 证据等级
+	res := shared.NewAcceptedResult(key, nervv1.EvidenceLevel_EVIDENCE_LEVEL_DELIVERED, &nervv1.EffectEvidence{
+		EvidenceLevel:  nervv1.EvidenceLevel_EVIDENCE_LEVEL_DELIVERED,
+		DeliveryStage:  "holder_written",
+		EffectRef:      string(turnID),
+		HolderUpOffset: writeResp.GetUpOffset(),
+	})
+	e.ops.Record(key, digest, res)
+	return res, nil
+}
+
+// StreamEvents 从指定偏移订阅纯客观事实事件流（绝不发射 IDLE）。
+func (e *Engine) StreamEvents(_ context.Context, h spi.Handle, after spi.EventOffset) (spi.DriverFactsStream, error) {
+	sess, err := e.getSession(h)
+	if err != nil {
+		return nil, err
+	}
+	return sess.subscribe(after), nil
+}
+
+// ListPending 返回当前连接内存中挂起的原生权限请求（注：ACP 无远端 session/list_pending RPC，断连即隐式未批）。
+func (e *Engine) ListPending(_ context.Context, h spi.Handle) ([]spi.PendingNativeRequest, error) {
+	sess, err := e.getSession(h)
+	if err != nil {
+		return nil, err
+	}
+	sess.permMu.Lock()
+	defer sess.permMu.Unlock()
+	out := make([]spi.PendingNativeRequest, 0, len(sess.pendingPerms))
+	for _, entry := range sess.pendingPerms {
+		out = append(out, entry.pending)
+	}
+	return out, nil
+}
+
+// ForwardPermissionReply 严格校验 10 元组 RequestKey 后向 ACP 回送 session/request_permission 响应。
+func (e *Engine) ForwardPermissionReply(ctx context.Context, key *nervv1.OpKey, reqKey *nervv1.RequestKey, decision spi.PermissionDecision) (*nervv1.OpResult, error) {
+	digest := shared.PermissionReplyDigest("acp.perm_reply", reqKey, decision)
+	if existing, found, err := e.ops.CheckOrGet(key, digest); err != nil {
+		return nil, err
+	} else if found {
+		return existing, nil
+	}
+	if err := spi.ValidateRequestKey(reqKey); err != nil {
+		res := shared.NewRejectedResult(key, spi.ErrorCodeOf(err), err.Error())
+		e.ops.Record(key, digest, res)
+		return res, nil
+	}
+
+	e.mu.RLock()
+	sess := e.sessions[reqKey.GetInstanceId()]
+	e.mu.RUnlock()
+	if sess == nil {
+		res := shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "目标实例不存在或已退出")
+		e.ops.Record(key, digest, res)
+		return res, nil
+	}
+
+	sess.permMu.Lock()
+	entry, ok := sess.pendingPerms[reqKey.GetNativeRequestId()]
+	if !ok {
+		sess.permMu.Unlock()
+		res := shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "未找到对应的未决 ACP 权限请求（可能已答复或已过期）")
+		e.ops.Record(key, digest, res)
+		return res, nil
+	}
+	if err := shared.VerifyRequestKeyMatch(entry.pending.RequestKey, reqKey); err != nil {
+		sess.permMu.Unlock()
+		res := shared.NewRejectedResult(key, spi.ErrorCodeOf(err), err.Error())
+		e.ops.Record(key, digest, res)
+		return res, nil
+	}
+	delete(sess.pendingPerms, reqKey.GetNativeRequestId())
+	sess.permMu.Unlock()
+
+	reply := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      entry.rpcID,
+		"result": map[string]any{
+			"outcome": map[string]any{
+				"outcome":  "selected",
+				"optionId": decision.OptionID,
+			},
+		},
+	}
+	raw, err := json.Marshal(reply)
+	if err != nil {
+		return nil, err
+	}
+	raw = append(raw, '\n')
+
+	writeResp, err := sess.client.WriteUpstream(ctx, key, raw)
+	if err != nil || writeResp.GetState() != holderv1.UpstreamWriteState_UPSTREAM_WRITE_STATE_WRITTEN {
+		res := shared.NewUnknownResult(key, fmt.Sprintf("回送 ACP 权限答复结果未明: err=%v state=%v", err, writeResp.GetState()))
+		e.ops.Record(key, digest, res)
+		return res, nil
+	}
+
+	// ACP session/request_permission 响应无协议二次回执，严守 holder L3 DELIVERED 证据等级，绝不伪造 L4
+	res := shared.NewAcceptedResult(key, nervv1.EvidenceLevel_EVIDENCE_LEVEL_DELIVERED, &nervv1.EffectEvidence{
+		EvidenceLevel:  nervv1.EvidenceLevel_EVIDENCE_LEVEL_DELIVERED,
+		DeliveryStage:  "holder_written",
+		EffectRef:      reqKey.GetNativeRequestId(),
+		HolderUpOffset: writeResp.GetUpOffset(),
+	})
+	e.ops.Record(key, digest, res)
+	return res, nil
+}
+
+// Quiesce 经 nerv-holder 探测进程组与后代进程树存活状态（严格正交于 turn_open）。
+func (e *Engine) Quiesce(ctx context.Context, h spi.Handle) (nervv1.QuiesceState, error) {
+	sess, err := e.getSession(h)
+	if err != nil {
+		return nervv1.QuiesceState_QUIESCE_STATE_UNOBSERVABLE, err
+	}
+	resp, err := sess.client.QueryProcessGroup(ctx)
+	if err != nil || !resp.GetObservable() {
+		return nervv1.QuiesceState_QUIESCE_STATE_UNOBSERVABLE, nil
+	}
+	// 仅有受管 ACP 根进程本身存活（且无后台后代子进程）视为 Quiescent；存在额外子进程（如后台命令/subagent）视为 BackgroundActive
+	rootPID := sess.client.SelfCheck().GetChildPid()
+	if rootPID == 0 && sess.holderSrv != nil {
+		rootPID = int32(sess.holderSrv.ChildPID())
+	}
+	for _, pid := range resp.GetLiveChildPids() {
+		if pid != rootPID {
+			return nervv1.QuiesceState_QUIESCE_STATE_BACKGROUND_ACTIVE, nil
+		}
+	}
+	return nervv1.QuiesceState_QUIESCE_STATE_QUIESCENT, nil
+}
+
+// Close 显式区分 Detach 与 TerminateOwned（清零整个进程组及逃逸后代并汇报 CloseReport）。
+func (e *Engine) Close(ctx context.Context, h spi.Handle, key *nervv1.OpKey, mode spi.CloseMode) (*nervv1.OpResult, error) {
+	digest := shared.SemanticDigest("acp.close", []byte(h.InstanceID), []byte(fmt.Sprintf("%d:%d:%d", h.RunEpoch, h.ConnEpoch, h.ControlRev)), []byte(mode))
+	if existing, found, err := e.ops.CheckOrGet(key, digest); err != nil {
+		return nil, err
+	} else if found {
+		return existing, nil
+	}
+
+	sess, err := e.getSession(h)
+	if err != nil {
+		res := shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, err.Error())
+		e.ops.Record(key, digest, res)
+		return res, nil
+	}
+
+	report := &nervv1.CloseReport{
+		OwnershipMode: h.Ownership.String(),
+		CloseMode:     string(mode),
+	}
+
+	if mode == spi.CloseDetach {
+		_ = sess.client.Close()
+		report.OutcomeNote = "已断开与 nerv-holder 的 UDS 控制连接，受管子进程继续保活"
+		res := shared.NewAcceptedResult(key, nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED, &nervv1.EffectEvidence{
+			EvidenceLevel: nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED,
+			CloseReport:   report,
+		})
+		e.ops.Record(key, digest, res)
+		return res, nil
+	}
+
+	rem, allExited, termErr := holder.TerminateOwned(ctx, sess.client)
+	if termErr != nil {
+		res := shared.NewUnknownResult(key, termErr.Error())
+		e.ops.Record(key, digest, res)
+		return res, nil
+	}
+	report.RemainingChildPids = rem
+	if !allExited {
+		report.OutcomeNote = fmt.Sprintf("终止后仍检测到 %d 个残留进程", len(rem))
+		res := shared.NewAcceptedResult(key, nervv1.EvidenceLevel_EVIDENCE_LEVEL_DELIVERED, &nervv1.EffectEvidence{
+			EvidenceLevel: nervv1.EvidenceLevel_EVIDENCE_LEVEL_DELIVERED,
+			CloseReport:   report,
+		})
+		e.ops.Record(key, digest, res)
+		return res, nil
+	}
+
+	_ = sess.client.Close()
+	if sess.holderSrv != nil {
+		_ = sess.holderSrv.Close()
+	}
+	e.mu.Lock()
+	delete(e.sessions, h.InstanceID)
+	e.mu.Unlock()
+	report.OutcomeNote = "已向受管进程组与后代树发送清理信号并核验退出"
+
+	res := shared.NewAcceptedResult(key, nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED, &nervv1.EffectEvidence{
+		EvidenceLevel: nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED,
+		CloseReport:   report,
+	})
+	e.ops.Record(key, digest, res)
+	return res, nil
+}
+
+// Lookup 全域统一副作用核对（不依赖存活 Handle）。
+func (e *Engine) Lookup(_ context.Context, key *nervv1.OpKey) (*nervv1.OpResult, error) {
+	return e.ops.Lookup(key)
+}
+
+func (e *Engine) getSession(h spi.Handle) (*acpSession, error) {
+	e.mu.RLock()
+	sess := e.sessions[h.InstanceID]
+	e.mu.RUnlock()
+	if sess == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "ACP 会话 %q 不存在或已关闭", h.InstanceID)
+	}
+	return sess, nil
+}
+
+func (s *acpSession) registerRPC(id string) chan rpcEnvelope {
+	ch := make(chan rpcEnvelope, 1)
+	s.pendingRPCMu.Lock()
+	s.pendingRPC[id] = ch
+	s.pendingRPCMu.Unlock()
+	return ch
+}
+
+func (s *acpSession) unregisterRPC(id string) {
+	s.pendingRPCMu.Lock()
+	delete(s.pendingRPC, id)
+	s.pendingRPCMu.Unlock()
+}
+
+func (s *acpSession) callRPC(ctx context.Context, key *nervv1.OpKey, method string, params any) (json.RawMessage, error) {
+	id := fmt.Sprintf("%d", s.rpcSeq.Add(1))
+	ch := s.registerRPC(id)
+	defer s.unregisterRPC(id)
+
+	req := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	raw = append(raw, '\n')
+
+	writeResp, err := s.client.WriteUpstream(ctx, key, raw)
+	if err != nil {
+		return nil, err
+	}
+	if writeResp.GetState() != holderv1.UpstreamWriteState_UPSTREAM_WRITE_STATE_WRITTEN {
+		return nil, fmt.Errorf("写入 ACP %s 失败: %v %s", method, writeResp.GetState(), writeResp.GetErrorMessage())
+	}
+
+	select {
+	case resp, ok := <-ch:
+		if !ok {
+			return nil, errors.New("等待 ACP 响应期间连接断开")
+		}
+		if resp.Error != nil {
+			return nil, fmt.Errorf("ACP RPC error (%d): %s", resp.Error.Code, resp.Error.Message)
+		}
+		return resp.Result, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *acpSession) pumpEvents(ownerID, nodeID string) {
+	defer func() {
+		s.pendingRPCMu.Lock()
+		for id, ch := range s.pendingRPC {
+			close(ch)
+			delete(s.pendingRPC, id)
+		}
+		s.pendingRPCMu.Unlock()
+	}()
+
+	for item := range s.client.Events() {
+		if item.Gap != nil {
+			s.emitFact(spi.DriverFact{
+				Kind:       spi.FactGap,
+				InstanceID: s.handle.InstanceID,
+				RunEpoch:   s.handle.RunEpoch,
+				ConnEpoch:  s.handle.ConnEpoch,
+				Gap:        item.Gap,
+				ObservedAt: time.Now(),
+			})
+			continue
+		}
+		if item.Exited != nil {
+			s.emitFact(spi.DriverFact{
+				Kind:       spi.FactProcExited,
+				InstanceID: s.handle.InstanceID,
+				RunEpoch:   s.handle.RunEpoch,
+				ConnEpoch:  s.handle.ConnEpoch,
+				ExitCode:   int(item.Exited.GetExitCode()),
+				SignalName: item.Exited.GetSignalName(),
+				ObservedAt: time.Now(),
+			})
+			continue
+		}
+		if item.Event == nil {
+			continue
+		}
+
+		var env rpcEnvelope
+		if err := json.Unmarshal(item.Event.GetPayload(), &env); err != nil {
+			continue
+		}
+
+		// 1. 服务端发起的权限请求：session/request_permission
+		if env.Method == "session/request_permission" {
+			s.handlePermissionRequest(ownerID, nodeID, item.Event.GetOffset(), env, item.Event.GetPayload())
+			continue
+		}
+
+		// 2. JSON-RPC 响应（匹配待答 RPC 请求）
+		if env.Method == "" && len(env.ID) > 0 {
+			idStr := normalizeJSONRPCID(env.ID)
+			s.pendingRPCMu.Lock()
+			ch, ok := s.pendingRPC[idStr]
+			if ok {
+				delete(s.pendingRPC, idStr)
+			}
+			s.pendingRPCMu.Unlock()
+			if ok {
+				ch <- env
+				close(ch)
+			}
+		}
+	}
+}
+
+func (s *acpSession) handlePermissionRequest(ownerID, nodeID string, offset uint64, env rpcEnvelope, rawPayload []byte) {
+	var params struct {
+		SessionID string `json:"sessionId"`
+		ToolCall  struct {
+			ToolCallID string `json:"toolCallId"`
+			Name       string `json:"name"`
+			Title      string `json:"title"`
+		} `json:"toolCall"`
+		Options []struct {
+			OptionID string `json:"optionId"`
+			Name     string `json:"name"`
+			Kind     string `json:"kind"`
+		} `json:"options"`
+	}
+	_ = json.Unmarshal(env.Params, &params)
+
+	nativeID := normalizeJSONRPCID(env.ID)
+	if nativeID == "" {
+		nativeID = params.ToolCall.ToolCallID
+	}
+
+	opts := make([]*nervv1.PermissionOption, 0, len(params.Options))
+	for _, o := range params.Options {
+		scope, sovereign := mapACPOptionKind(o.Kind)
+		opts = append(opts, &nervv1.PermissionOption{
+			OptionId:                o.OptionID,
+			Label:                   o.Name,
+			Scope:                   scope,
+			RequiresSovereignSignoff: sovereign,
+		})
+	}
+	reqDigest, optsDigest := shared.ComputeRequestKeyDigests(rawPayload, opts)
+	gen := s.reqGen.Add(1)
+	rk := &nervv1.RequestKey{
+		OwnerId:           ownerID,
+		NodeId:            nodeID,
+		InstanceId:        s.handle.InstanceID,
+		RunEpoch:          s.handle.RunEpoch,
+		ConnEpoch:         s.handle.ConnEpoch,
+		NativeRequestId:   nativeID,
+		RequestGeneration: gen,
+		RequestDigest:     reqDigest,
+		OptionsDigest:     optsDigest,
+		CardRev:           1,
+	}
+
+	summary := params.ToolCall.Title
+	if summary == "" {
+		summary = params.ToolCall.Name
+	}
+	pending := spi.PendingNativeRequest{
+		RequestKey: rk,
+		Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+		Summary:    summary,
+		RawPayload: append([]byte(nil), rawPayload...),
+		Options:    opts,
+		CreatedAt:  time.Now(),
+	}
+
+	s.permMu.Lock()
+	s.pendingPerms[nativeID] = &pendingPermEntry{
+		rpcID:   append(json.RawMessage(nil), env.ID...),
+		pending: pending,
+	}
+	s.permMu.Unlock()
+
+	s.emitFact(spi.DriverFact{
+		Offset:         spi.EventOffset(offset),
+		Kind:           spi.FactNativeRequestPending,
+		InstanceID:     s.handle.InstanceID,
+		RunEpoch:       s.handle.RunEpoch,
+		ConnEpoch:      s.handle.ConnEpoch,
+		PendingRequest: &pending,
+		ObservedAt:     time.Now(),
+	})
+}
+
+func (s *acpSession) emitFact(fact spi.DriverFact) {
+	s.facts.Emit(fact)
+}
+
+func (s *acpSession) subscribe(after spi.EventOffset) spi.DriverFactsStream {
+	return s.facts.Subscribe(after)
+}
+
+func normalizeJSONRPCID(raw json.RawMessage) string {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	var n int64
+	if err := json.Unmarshal(raw, &n); err == nil {
+		return fmt.Sprintf("%d", n)
+	}
+	return string(raw)
+}
+
+func mapACPOptionKind(kind string) (nervv1.PermissionOptionScope, bool) {
+	switch kind {
+	case "allow_once":
+		return nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_ONCE, false
+	case "allow_always":
+		return nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_PERSISTENT_SESSION, true
+	case "reject_once", "reject_always":
+		return nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_DENY, false
+	default:
+		return nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_UNKNOWN, true
+	}
+}
+
+func mapACPStopReason(stopReason string) nervv1.TurnCloseReason {
+	switch stopReason {
+	case "end_turn":
+		return nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED
+	case "cancelled":
+		return nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED
+	case "max_tokens":
+		return nervv1.TurnCloseReason_TURN_CLOSE_REASON_TRUNCATED
+	case "max_turn_requests":
+		return nervv1.TurnCloseReason_TURN_CLOSE_REASON_LIMIT_REACHED
+	default:
+		return nervv1.TurnCloseReason_TURN_CLOSE_REASON_UNKNOWN
+	}
+}

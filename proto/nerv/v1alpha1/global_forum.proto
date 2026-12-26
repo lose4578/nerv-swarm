@@ -35,6 +35,7 @@ message PostGlobalForumRequest {
   string body = 3;
   repeated nerv.v1.EventRef parents = 4;
   repeated string ref_uris = 5;
+  repeated string required_features = 6;
 }
 
 message PostGlobalForumResponse {

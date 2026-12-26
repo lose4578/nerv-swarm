@@ -161,6 +161,7 @@ message GetNodeResponse {
 message ReportNodeBeaconRequest {
   OpKey op_key = 1;
   NodeBeacon beacon = 2;
+  repeated string required_features = 3;
 }
 
 message ReportNodeBeaconResponse {
@@ -186,6 +187,7 @@ message UpdateNodeStateRequest {
   repeated string allowed_swarms = 5;
   string resource_owner = 6;
   string billing_payer = 7;
+  repeated string required_features = 8;
 }
 
 message UpdateNodeStateResponse {

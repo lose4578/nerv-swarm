@@ -1145,11 +1145,12 @@ func (x *GetNodeResponse) GetAppliedThrough() []*EventRef {
 }
 
 type ReportNodeBeaconRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	OpKey         *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	Beacon        *NodeBeacon            `protobuf:"bytes,2,opt,name=beacon,proto3" json:"beacon,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	Beacon           *NodeBeacon            `protobuf:"bytes,2,opt,name=beacon,proto3" json:"beacon,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,3,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ReportNodeBeaconRequest) Reset() {
@@ -1192,6 +1193,13 @@ func (x *ReportNodeBeaconRequest) GetOpKey() *OpKey {
 func (x *ReportNodeBeaconRequest) GetBeacon() *NodeBeacon {
 	if x != nil {
 		return x.Beacon
+	}
+	return nil
+}
+
+func (x *ReportNodeBeaconRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
 	}
 	return nil
 }
@@ -1361,6 +1369,7 @@ type UpdateNodeStateRequest struct {
 	AllowedSwarms          []string               `protobuf:"bytes,5,rep,name=allowed_swarms,json=allowedSwarms,proto3" json:"allowed_swarms,omitempty"`
 	ResourceOwner          string                 `protobuf:"bytes,6,opt,name=resource_owner,json=resourceOwner,proto3" json:"resource_owner,omitempty"`
 	BillingPayer           string                 `protobuf:"bytes,7,opt,name=billing_payer,json=billingPayer,proto3" json:"billing_payer,omitempty"`
+	RequiredFeatures       []string               `protobuf:"bytes,8,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
@@ -1442,6 +1451,13 @@ func (x *UpdateNodeStateRequest) GetBillingPayer() string {
 		return x.BillingPayer
 	}
 	return ""
+}
+
+func (x *UpdateNodeStateRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
 }
 
 type UpdateNodeStateResponse struct {
@@ -1775,10 +1791,11 @@ const file_nerv_v1_mesh_proto_rawDesc = "" +
 	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"p\n" +
 	"\x0fGetNodeResponse\x12!\n" +
 	"\x04node\x18\x01 \x01(\v2\r.nerv.v1.NodeR\x04node\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"m\n" +
+	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x9a\x01\n" +
 	"\x17ReportNodeBeaconRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12+\n" +
-	"\x06beacon\x18\x02 \x01(\v2\x13.nerv.v1.NodeBeaconR\x06beacon\"h\n" +
+	"\x06beacon\x18\x02 \x01(\v2\x13.nerv.v1.NodeBeaconR\x06beacon\x12+\n" +
+	"\x11required_features\x18\x03 \x03(\tR\x10requiredFeatures\"h\n" +
 	"\x18ReportNodeBeaconResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12!\n" +
 	"\x04node\x18\x02 \x01(\v2\r.nerv.v1.NodeR\x04node\"f\n" +
@@ -1788,7 +1805,7 @@ const file_nerv_v1_mesh_proto_rawDesc = "" +
 	"after_refs\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\tafterRefs\"m\n" +
 	"\x18WatchNodeBeaconsResponse\x12!\n" +
 	"\x04node\x18\x01 \x01(\v2\r.nerv.v1.NodeR\x04node\x12.\n" +
-	"\tevent_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\beventRef\"\xc6\x02\n" +
+	"\tevent_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\beventRef\"\xf3\x02\n" +
 	"\x16UpdateNodeStateRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12>\n" +
@@ -1796,7 +1813,8 @@ const file_nerv_v1_mesh_proto_rawDesc = "" +
 	"\x19expected_node_state_epoch\x18\x04 \x01(\x04R\x16expectedNodeStateEpoch\x12%\n" +
 	"\x0eallowed_swarms\x18\x05 \x03(\tR\rallowedSwarms\x12%\n" +
 	"\x0eresource_owner\x18\x06 \x01(\tR\rresourceOwner\x12#\n" +
-	"\rbilling_payer\x18\a \x01(\tR\fbillingPayer\"\x8f\x01\n" +
+	"\rbilling_payer\x18\a \x01(\tR\fbillingPayer\x12+\n" +
+	"\x11required_features\x18\b \x03(\tR\x10requiredFeatures\"\x8f\x01\n" +
 	"\x17UpdateNodeStateResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12!\n" +
 	"\x04node\x18\x02 \x01(\v2\r.nerv.v1.NodeR\x04node\x12&\n" +

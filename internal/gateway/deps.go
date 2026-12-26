@@ -1,0 +1,229 @@
+// Package gateway 实现 nerv M6（api-gateway）零存储 Headless ConnectRPC 网关的依赖契约、上下文鉴权与错误映射。
+// 严格遵守架构红线：零本地存储（禁导 localstore/SQLite/NATS），零横向导入 M1–M5。
+package gateway
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+
+	"connectrpc.com/connect"
+	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	"github.com/nerv-project/nerv/pkg/spi"
+)
+
+const (
+	// DefaultProtocolVersion 是 Wave 1 网关协商的默认协议版本。
+	DefaultProtocolVersion = "nerv/1"
+
+	// HeaderRequiredFeatures 携带客户端声明的必选前向特性列表（逗号分隔）。
+	HeaderRequiredFeatures = "X-Nerv-Required-Features"
+	// HeaderPrincipalIssuer 携带调用主体签发权威域（开发/测试或可信代理透传）。
+	HeaderPrincipalIssuer = "X-Nerv-Issuer"
+	// HeaderPrincipalSubject 携带调用主体不可变 subject_id。
+	HeaderPrincipalSubject = "X-Nerv-Subject"
+	// HeaderPrincipalOwner 携带调用主体归属 owner_id。
+	HeaderPrincipalOwner = "X-Nerv-Owner"
+	// HeaderPrincipalKind 携带调用主体类型（human|agent|node|service）。
+	HeaderPrincipalKind = "X-Nerv-Principal-Kind"
+	// HeaderPrincipalNode 携带调用主体来源节点 ID。
+	HeaderPrincipalNode = "X-Nerv-Node-Id"
+	// HeaderRoute 标识前端调用来源路由（用于纵深防御阻断 TCB 页访问偏好服务）。
+	HeaderRoute = "X-Nerv-Route"
+)
+
+// AuthContext 保存经网关认证中间件解析后的不可变调用上下文。
+type AuthContext struct {
+	Principal        *nervv1.Principal
+	ViaUDS           bool
+	Localhost        bool
+	LocalTrustOnly   bool
+	ClientRoute      string
+	RequiredFeatures []string // P1-14：自网关透传至后端 CanonicalEnvelope / ComputeIntentDigest 的必选特性集合
+}
+
+type authContextKey struct{}
+
+// WithAuthContext 将认证上下文写入 context。
+func WithAuthContext(ctx context.Context, ac AuthContext) context.Context {
+	return context.WithValue(ctx, authContextKey{}, ac)
+}
+
+// AuthFromContext 读取当前请求的认证上下文。
+func AuthFromContext(ctx context.Context) (AuthContext, bool) {
+	ac, ok := ctx.Value(authContextKey{}).(AuthContext)
+	return ac, ok
+}
+
+// Config 定义 M6 网关运行配置。
+type Config struct {
+	AuthorityID          string
+	AuthorityName        string
+	ProtocolVersion      string
+	SupportedFeatures    []string
+	LocalTrustOnly       bool
+	TrustIdentityHeaders bool // 仅受控反向代理/本地测试可设为 true；生产非 LocalTrustOnly 网络入口默认 false 拒信伪造头
+	AuthResolver         func(r *http.Request) (*nervv1.Principal, error)
+	AllowUDSNativeReply  bool // FA-6：默认 false，仅显式 SESSION_ONLY 时放开本机 UDS 应答原生弹窗
+	WebDistDir           string
+	TCBDistDir           string
+}
+
+// MeshBackend 定义 MeshService 注入的后端端口。
+type MeshBackend interface {
+	ListNodes(ctx context.Context, req *nervv1.ListNodesRequest) (*nervv1.ListNodesResponse, error)
+	GetNode(ctx context.Context, req *nervv1.GetNodeRequest) (*nervv1.GetNodeResponse, error)
+	ReportNodeBeacon(ctx context.Context, req *nervv1.ReportNodeBeaconRequest) (*nervv1.ReportNodeBeaconResponse, error)
+	WatchNodeBeacons(ctx context.Context, req *nervv1.WatchNodeBeaconsRequest) (<-chan *nervv1.WatchNodeBeaconsResponse, error)
+	UpdateNodeState(ctx context.Context, req *nervv1.UpdateNodeStateRequest) (*nervv1.UpdateNodeStateResponse, error)
+	GetTopology(ctx context.Context, req *nervv1.GetTopologyRequest) (*nervv1.GetTopologyResponse, error)
+}
+
+// SwarmBackend 定义 SwarmService 注入的后端端口。
+type SwarmBackend interface {
+	CreateProject(ctx context.Context, req *nervv1.CreateProjectRequest) (*nervv1.CreateProjectResponse, error)
+	ListProjects(ctx context.Context, req *nervv1.ListProjectsRequest) (*nervv1.ListProjectsResponse, error)
+	StartSwarm(ctx context.Context, req *nervv1.StartSwarmRequest) (*nervv1.StartSwarmResponse, error)
+	PromoteSession(ctx context.Context, req *nervv1.PromoteSessionRequest) (*nervv1.PromoteSessionResponse, error)
+	ControlAgent(ctx context.Context, req *nervv1.ControlAgentRequest) (*nervv1.ControlAgentResponse, error)
+	CancelTurn(ctx context.Context, req *nervv1.CancelTurnRequest) (*nervv1.CancelTurnResponse, error)
+	EmergencyStop(ctx context.Context, req *nervv1.EmergencyStopRequest) (*nervv1.EmergencyStopResponse, error)
+	GetMeshOverview(ctx context.Context, req *nervv1.GetMeshOverviewRequest) (*nervv1.GetMeshOverviewResponse, error)
+	GetSwarmSnapshot(ctx context.Context, req *nervv1.GetSwarmSnapshotRequest) (*nervv1.GetSwarmSnapshotResponse, error)
+	NotifySelf(ctx context.Context, req *nervv1.NotifySelfRequest) (*nervv1.NotifySelfResponse, error)
+}
+
+// CollabBackend 定义 CollabService 注入的后端端口。
+type CollabBackend interface {
+	PostMessage(ctx context.Context, req *nervv1.PostMessageRequest) (*nervv1.PostMessageResponse, error)
+	ReadMessages(ctx context.Context, req *nervv1.ReadMessagesRequest) (*nervv1.ReadMessagesResponse, error)
+	SendDirectMessage(ctx context.Context, req *nervv1.SendDirectMessageRequest) (*nervv1.SendDirectMessageResponse, error)
+	ManageChannel(ctx context.Context, req *nervv1.ManageChannelRequest) (*nervv1.ManageChannelResponse, error)
+	CreateRoom(ctx context.Context, req *nervv1.CreateRoomRequest) (*nervv1.CreateRoomResponse, error)
+	ControlRoom(ctx context.Context, req *nervv1.ControlRoomRequest) (*nervv1.ControlRoomResponse, error)
+	BrowseForum(ctx context.Context, req *nervv1.BrowseForumRequest) (*nervv1.BrowseForumResponse, error)
+	SearchForum(ctx context.Context, req *nervv1.SearchForumRequest) (*nervv1.SearchForumResponse, error)
+	ResolveRef(ctx context.Context, viewer *nervv1.Principal, req *nervv1.ResolveRefRequest) (*nervv1.ResolveRefResponse, error)
+	PutArtifact(ctx context.Context, req *nervv1.PutArtifactRequest) (*nervv1.PutArtifactResponse, error)
+	GetArtifact(ctx context.Context, viewer *nervv1.Principal, req *nervv1.GetArtifactRequest) (*nervv1.GetArtifactResponse, error)
+	OperateLease(ctx context.Context, req *nervv1.OperateLeaseRequest) (*nervv1.OperateLeaseResponse, error)
+	PublishRef(ctx context.Context, req *nervv1.PublishRefRequest) (*nervv1.PublishRefResponse, error)
+	QueryTrace(ctx context.Context, viewer *nervv1.Principal, req *nervv1.QueryTraceRequest) (*nervv1.QueryTraceResponse, error)
+	UpsertTrigger(ctx context.Context, req *nervv1.UpsertTriggerRequest) (*nervv1.UpsertTriggerResponse, error)
+}
+
+// InboxBackend 定义 InboxService 注入的后端端口（领域权威归属 M2，经 Home 流落地）。
+type InboxBackend interface {
+	ListInbox(ctx context.Context, req *nervv1.ListInboxRequest) (*nervv1.ListInboxResponse, error)
+	GetCard(ctx context.Context, req *nervv1.GetCardRequest) (*nervv1.GetCardResponse, error)
+	PrepareSignRequest(ctx context.Context, req *nervv1.PrepareSignRequestRequest) (*nervv1.PrepareSignRequestResponse, error)
+	DecideCard(ctx context.Context, req *nervv1.DecideCardRequest) (*nervv1.DecideCardResponse, error)
+	GetNativePayload(ctx context.Context, req *nervv1.GetNativePayloadRequest) (*nervv1.GetNativePayloadResponse, error)
+}
+
+// DiagnosticBackend 定义 DiagnosticService 注入的后端端口。
+type DiagnosticBackend interface {
+	LookupOperation(ctx context.Context, key *nervv1.OpKey) (*nervv1.OpResult, error)
+	ExplainAgent(ctx context.Context, agentID string) (*nervv1.AgentExplanation, error)
+	GetCacheMetrics(ctx context.Context, req *nervv1.GetCacheMetricsRequest) (*nervv1.GetCacheMetricsResponse, error)
+}
+
+// FederationBackend 定义 FederationService 注入的后端端口。
+type FederationBackend interface {
+	Propose(ctx context.Context, req *nervv1.ProposeRequest) (*nervv1.ProposeResponse, error)
+	SignProposal(ctx context.Context, req *nervv1.SignProposalRequest) (*nervv1.SignProposalResponse, error)
+	GetProposal(ctx context.Context, req *nervv1.GetProposalRequest) (*nervv1.GetProposalResponse, error)
+	GrantDelegation(ctx context.Context, req *nervv1.GrantDelegationRequest) (*nervv1.GrantDelegationResponse, error)
+	RevokeDelegation(ctx context.Context, req *nervv1.RevokeDelegationRequest) (*nervv1.RevokeDelegationResponse, error)
+	ListDelegations(ctx context.Context, req *nervv1.ListDelegationsRequest) (*nervv1.ListDelegationsResponse, error)
+	RevokePeer(ctx context.Context, req *nervv1.RevokePeerRequest) (*nervv1.RevokePeerResponse, error)
+	GetRevocationStatus(ctx context.Context, req *nervv1.GetRevocationStatusRequest) (*nervv1.GetRevocationStatusResponse, error)
+}
+
+// DraftBackend 定义 60s draft_wait 避让状态端口（可选注入 M4 AgentRunner，未注入时由网关内置追踪器处理）。
+type DraftBackend interface {
+	UpdateDraft(ctx context.Context, ownerID string, req *nervv1.UpdateDraftRequest) (*nervv1.DraftState, error)
+}
+
+// ToConnectError 将规范 spi.SPIError 或普通错误映射为标准 ConnectRPC 错误码，
+// 并在错误消息前缀保留规范 ErrorCode 名称供客户端做确定性退出码映射。
+func ToConnectError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ce *connect.Error
+	if errors.As(err, &ce) {
+		return ce
+	}
+	code := spi.ErrorCodeOf(err)
+	if code == nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED {
+		return connect.NewError(connect.CodeInternal, err)
+	}
+	return connect.NewError(mapSPIErrorCode(code), err)
+}
+
+func mapSPIErrorCode(code nervv1.ErrorCode) connect.Code {
+	switch code {
+	case nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF,
+		nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF,
+		nervv1.ErrorCode_ERROR_CODE_ROUND_MISMATCH,
+		nervv1.ErrorCode_ERROR_CODE_FRAME_TOO_LARGE:
+		return connect.CodeInvalidArgument
+	case nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE,
+		nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_REQUIRED_FEATURE:
+		return connect.CodeUnimplemented
+	case nervv1.ErrorCode_ERROR_CODE_NOT_FOUND:
+		return connect.CodeNotFound
+	case nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED,
+		nervv1.ErrorCode_ERROR_CODE_AUTH_EPOCH_STALE,
+		nervv1.ErrorCode_ERROR_CODE_PROFILE_POLICY_VIOLATION,
+		nervv1.ErrorCode_ERROR_CODE_DLP_BLOCKED,
+		nervv1.ErrorCode_ERROR_CODE_EARLY_REVEAL_DENIED,
+		nervv1.ErrorCode_ERROR_CODE_SOVEREIGN_SIGNOFF_REQUIRED:
+		return connect.CodePermissionDenied
+	case nervv1.ErrorCode_ERROR_CODE_QUOTA_EXCEEDED,
+		nervv1.ErrorCode_ERROR_CODE_STORAGE_FULL_DISCARD_NEW:
+		return connect.CodeResourceExhausted
+	case nervv1.ErrorCode_ERROR_CODE_IDEMPOTENCY_CONFLICT,
+		nervv1.ErrorCode_ERROR_CODE_ALREADY_COMMITTED:
+		return connect.CodeAlreadyExists
+	case nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH,
+		nervv1.ErrorCode_ERROR_CODE_EXPECTED_SEQ_MISMATCH,
+		nervv1.ErrorCode_ERROR_CODE_PROJECTION_LAGGING,
+		nervv1.ErrorCode_ERROR_CODE_ROUND_CLOSED,
+		nervv1.ErrorCode_ERROR_CODE_QUORUM_SHORTFALL,
+		nervv1.ErrorCode_ERROR_CODE_FLOOR_NOT_HELD,
+		nervv1.ErrorCode_ERROR_CODE_GRANT_EPOCH_STALE,
+		nervv1.ErrorCode_ERROR_CODE_STOP_EPOCH_ACTIVE,
+		nervv1.ErrorCode_ERROR_CODE_LOCAL_STATE_LOST,
+		nervv1.ErrorCode_ERROR_CODE_RECOVERY_REQUIRED,
+		nervv1.ErrorCode_ERROR_CODE_LOCAL_ADMISSION_CLOSED,
+		nervv1.ErrorCode_ERROR_CODE_ARTIFACT_UNREACHABLE,
+		nervv1.ErrorCode_ERROR_CODE_HOME_MOVED:
+		return connect.CodeFailedPrecondition
+	case nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE,
+		nervv1.ErrorCode_ERROR_CODE_LOCAL_QUEUED:
+		return connect.CodeUnavailable
+	case nervv1.ErrorCode_ERROR_CODE_OUTCOME_UNKNOWN:
+		return connect.CodeUnknown
+	default:
+		return connect.CodeInternal
+	}
+}
+
+// ParsePrincipalKind 将请求头中的主体类别文本解析为规范枚举。
+func ParsePrincipalKind(raw string) nervv1.PrincipalKind {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "human":
+		return nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN
+	case "agent":
+		return nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT
+	case "node":
+		return nervv1.PrincipalKind_PRINCIPAL_KIND_NODE
+	case "service":
+		return nervv1.PrincipalKind_PRINCIPAL_KIND_SERVICE
+	default:
+		return nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN
+	}
+}

@@ -1,0 +1,124 @@
+# nerv v3.2.1 静态架构边界与代码质量门禁（对齐 Doc 04 §4.2 Rule G1–G6）
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - depguard
+    - govet
+    - staticcheck
+  settings:
+    depguard:
+      rules:
+        # Rule G1: pkg/nervpb 绝对纯净（零 connectrpc、零仓内 internal/sdk/testkit、零 NATS/SQLite）
+        g1-nervpb-pure:
+          files:
+            - "**/pkg/nervpb/**/*.go"
+          deny:
+            - pkg: "connectrpc.com/connect"
+              desc: "Rule G1: pkg/nervpb 严禁依赖 ConnectRPC"
+            - pkg: "github.com/nerv-project/nerv/internal"
+              desc: "Rule G1: pkg/nervpb 严禁反向依赖 internal/**"
+            - pkg: "github.com/nerv-project/nerv/sdk"
+              desc: "Rule G1: pkg/nervpb 严禁依赖 sdk/**"
+            - pkg: "github.com/nerv-project/nerv/testkit"
+              desc: "Rule G1: pkg/nervpb 严禁依赖 testkit/**"
+
+        # Rule G1: pkg/spi 仅允许标准库、protobuf 与 pkg/nervpb
+        g1-spi-pure:
+          files:
+            - "**/pkg/spi/**/*.go"
+          deny:
+            - pkg: "connectrpc.com/connect"
+              desc: "Rule G1: pkg/spi 严禁依赖 ConnectRPC"
+            - pkg: "github.com/nerv-project/nerv/internal"
+              desc: "Rule G1: pkg/spi 严禁依赖 internal/**"
+            - pkg: "github.com/nerv-project/nerv/sdk"
+              desc: "Rule G1: pkg/spi 严禁依赖 sdk/**"
+            - pkg: "github.com/nerv-project/nerv/testkit"
+              desc: "Rule G1: pkg/spi 严禁依赖 testkit/**"
+            - pkg: "github.com/nats-io/nats-server"
+              desc: "Rule G1: pkg/spi 严禁依赖 NATS"
+            - pkg: "modernc.org/sqlite"
+              desc: "Rule G1: pkg/spi 严禁依赖 SQLite"
+
+        # Rule G4: clients/cli-tui 与 cmd/nervctl 严禁导入 internal/** 与 pkg/spi（仅经 pkg/nervpb + sdk/go）
+        g4-headless-client:
+          files:
+            - "**/clients/cli-tui/**/*.go"
+            - "**/cmd/nervctl/**/*.go"
+          deny:
+            - pkg: "github.com/nerv-project/nerv/internal"
+              desc: "Rule G4: Headless 客户端严禁导入任何 internal/**"
+            - pkg: "github.com/nerv-project/nerv/pkg/spi"
+              desc: "Rule G4 (P1-16): Headless 客户端仅经 pkg/nervpb + sdk/go 走北向契约，严禁导入 pkg/spi"
+            - pkg: "github.com/nerv-project/nerv/testkit"
+              desc: "Rule G2/G4: 生产客户端严禁导入 testkit"
+
+        # Rule G4: 极薄入口 cmd/nervd 与 cmd/nervhub 仅允许导入 internal/app
+        g4-thin-cmd:
+          files:
+            - "**/cmd/nervd/**/*.go"
+            - "**/cmd/nervhub/**/*.go"
+          deny:
+            - pkg: "github.com/nerv-project/nerv/internal/mesh"
+              desc: "Rule G4: cmd/nervd 仅允许经 internal/app 装配"
+            - pkg: "github.com/nerv-project/nerv/internal/policy"
+              desc: "Rule G4: cmd/nervd 仅允许经 internal/app 装配"
+            - pkg: "github.com/nerv-project/nerv/internal/collab"
+              desc: "Rule G4: cmd/nervd 仅允许经 internal/app 装配"
+            - pkg: "github.com/nerv-project/nerv/internal/runtime"
+              desc: "Rule G4: cmd/nervd 仅允许经 internal/app 装配"
+            - pkg: "github.com/nerv-project/nerv/internal/drivers"
+              desc: "Rule G4: cmd/nervd 仅允许经 internal/app 装配"
+            - pkg: "github.com/nerv-project/nerv/internal/gateway"
+              desc: "Rule G4: cmd/nervd 仅允许经 internal/app 装配"
+            - pkg: "github.com/nerv-project/nerv/testkit"
+              desc: "Rule G2: 发行二进制严禁导入 testkit"
+            - pkg: "github.com/nerv-project/nerv/cmd/probe"
+              desc: "Rule G4: 发行二进制严禁导入 cmd/probe"
+
+        # Rule G6: M2 (policy) 与 M6 (gateway) 编译期零存储锁死
+        g6-zero-storage:
+          files:
+            - "**/internal/policy/**/*.go"
+            - "**/internal/gateway/**/*.go"
+          deny:
+            - pkg: "github.com/nerv-project/nerv/internal/platform/localstore"
+              desc: "Rule G6: M2 与 M6 严禁直接导入 localstore"
+            - pkg: "modernc.org/sqlite"
+              desc: "Rule G6: M2 与 M6 严禁导入 SQLite"
+            - pkg: "database/sql"
+              desc: "Rule G6: M2 与 M6 严禁直接使用 database/sql"
+
+        # Rule G6: internal/platform/localstore 反向零业务隔离
+        g6-localstore-pure:
+          files:
+            - "**/internal/platform/localstore/**/*.go"
+          deny:
+            - pkg: "github.com/nerv-project/nerv/internal/mesh"
+              desc: "Rule G6: localstore 严禁导入业务模块"
+            - pkg: "github.com/nerv-project/nerv/internal/policy"
+              desc: "Rule G6: localstore 严禁导入业务模块"
+            - pkg: "github.com/nerv-project/nerv/internal/collab"
+              desc: "Rule G6: localstore 严禁导入业务模块"
+            - pkg: "github.com/nerv-project/nerv/internal/runtime"
+              desc: "Rule G6: localstore 严禁导入业务模块"
+            - pkg: "github.com/nerv-project/nerv/internal/drivers"
+              desc: "Rule G6: localstore 严禁导入业务模块"
+            - pkg: "github.com/nerv-project/nerv/internal/gateway"
+              desc: "Rule G6: localstore 严禁导入业务模块"
+            - pkg: "github.com/nerv-project/nerv/internal/app"
+              desc: "Rule G6: localstore 严禁导入组合根"
+
+        # Rule G3/G5: M5 驱动禁用 localstore、NATS 与 SQLite
+        g3-drivers-no-storage:
+          files:
+            - "**/internal/drivers/**/*.go"
+          deny:
+            - pkg: "github.com/nerv-project/nerv/internal/platform/localstore"
+              desc: "Rule G3: M5 驱动严禁导入 localstore"
+            - pkg: "github.com/nats-io/nats-server"
+              desc: "Rule G2/G3: M5 驱动严禁依赖 NATS"
+            - pkg: "modernc.org/sqlite"
+              desc: "Rule G3/G5: M5 驱动严禁依赖 SQLite"

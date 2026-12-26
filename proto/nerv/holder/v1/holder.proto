@@ -156,12 +156,19 @@ message UpstreamWriteRequest {
   bytes payload = 4;
 }
 
+// 上行写日志响应：
+// - UPSTREAM_WRITE_STATE_WRITTEN 仅证明完整帧已写入本地 stdin 并落盘 WRITTEN@up_offset（非远端 L4 EFFECT_CONFIRMED）；
+// - 同 OpKey 但 frame_digest 冲突时必须返回 ERROR_CODE_IDEMPOTENCY_CONFLICT 与 op_result(REJECTED)，绝不与 UNKNOWN 混淆。
 message UpstreamWriteResponse {
   UpstreamWriteState state = 1;
   // WRITTEN@up_offset 持久化写日志偏移。
   uint64 up_offset = 2;
   bool stream_isolated = 3;
   string error_message = 4;
+  // 结构化规范错误码（如 IDEMPOTENCY_CONFLICT / OUTCOME_UNKNOWN / FRAME_TOO_LARGE）。
+  nerv.v1.ErrorCode error_code = 5;
+  // 与全系统对齐的统一三态操作结果（Receipt.effect_evidence.holder_up_offset 记录 up_offset）。
+  nerv.v1.OpResult op_result = 6;
 }
 
 // 职责 5：不依赖存活连接的上行写日志核对（支撑 HarnessDriver.Lookup(ctx, OpKey)）。
@@ -176,6 +183,8 @@ message LookupUpstreamResponse {
   bool old_control_rev_invalidated = 4;
   int64 recorded_at_unix_ns = 5;
   string detail = 6;
+  nerv.v1.ErrorCode error_code = 7;
+  nerv.v1.OpResult op_result = 8;
 }
 
 // 职责 3：受管进程组级清理指令（向 Setpgid 独立子进程组发信号并核对存活数为 0）。

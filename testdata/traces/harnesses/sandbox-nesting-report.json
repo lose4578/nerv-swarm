@@ -1,0 +1,113 @@
+{
+  "schema_version": "1.0",
+  "run_id": "20261225T201518Z-cs8000d",
+  "scrubbed": true,
+  "recorded_at": "2026-12-25T20:19:40Z",
+  "host": {
+    "hostname": "cs8000d",
+    "os_arch": "linux/amd64",
+    "kernel": "6.14.0-35-generic",
+    "unprivileged_userns_clone": "1",
+    "apparmor_restrict_unprivileged_userns": "0",
+    "binaries": {
+      "srt": {
+        "installed": false,
+        "path": null
+      },
+      "bwrap": {
+        "installed": true,
+        "path": "/usr/bin/bwrap",
+        "version": "bubblewrap 0.9.0"
+      },
+      "codex": {
+        "installed": true,
+        "path": "/home/ccwang/.local/bin/codex"
+      },
+      "claude": {
+        "installed": true,
+        "path": "/home/ccwang/.local/bin/claude"
+      }
+    }
+  },
+  "remote_l20x_2": {
+    "checked": true,
+    "output": "5.10.134-19.103.al8.x86_64\nsrt=NOT_FOUND\nbwrap=NOT_FOUND\n1",
+    "srt_installed": false
+  },
+  "srt_nesting_matrix": {
+    "linux_srt_codex": {
+      "status": "UNVERIFIED",
+      "reason": "srt (anthropics/sandbox-runtime) 二进制在本机与 l20x-2 均未安装，按铁律严禁伪造或静默放行"
+    },
+    "linux_srt_claude": {
+      "status": "UNVERIFIED",
+      "reason": "srt (anthropics/sandbox-runtime) 二进制在本机与 l20x-2 均未安装，按铁律严禁伪造或静默放行"
+    },
+    "macos_srt_codex": {
+      "status": "UNVERIFIED",
+      "reason": "当前测试节点为 linux/amd64，无 macOS 节点"
+    },
+    "macos_srt_claude": {
+      "status": "UNVERIFIED",
+      "reason": "当前测试节点为 linux/amd64，无 macOS 节点"
+    }
+  },
+  "linux_bwrap_empirical_nesting": {
+    "notes": "因 srt 底层在 Linux 使用 bubblewrap (bwrap)，实测本机 bwrap 0.9.0 与 codex sandbox / claude 的真实嵌套行为作为前置参考，但不替代 srt 实机认证。",
+    "bwrap_single_workdir_rw": {
+      "passed": true,
+      "returncode": 0,
+      "stdout": "ok",
+      "stderr": ""
+    },
+    "bwrap_outside_write_blocked": {
+      "passed": true,
+      "returncode": 2,
+      "stderr": "sh: 1: cannot create /tmp/nerv-probe-20261225T201518Z-cs8000d/work/sandbox-and-inventory/sb_outside/escape.txt: Read-only file system"
+    },
+    "bwrap_unshare_net_blocked": {
+      "passed": true,
+      "returncode": 1,
+      "stderr": "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n  File \"/home/ccwang/miniforge3/lib/python3.12/socket.py\", line 865, in create_connection\n    raise exceptions[0]\n  File \"/home/ccwang/miniforge3/lib/python3.12/socket.py\", line 850, in create_connection\n    sock.connect(sa)\nOSError: [Errno 101] Network is unreachable"
+    },
+    "bwrap_nested_userns": {
+      "passed": true,
+      "returncode": 0,
+      "stdout": "nested_bwrap_ok",
+      "stderr": ""
+    },
+    "codex_sandbox_standalone": {
+      "test1_workdir_rw_passed": true,
+      "test1_rc": 0,
+      "test1_stderr": "",
+      "test2_outside_read_blocked": true,
+      "test2_outside_read_rc": 1,
+      "test2_outside_read_stderr": "cat: /tmp/nerv-probe-20261225T201518Z-cs8000d/work/sandbox-and-inventory/sb_outside/protected_sentinel.txt: Permission denied",
+      "test2_outside_write_blocked": true,
+      "test2_outside_write_rc": 2,
+      "test2_outside_write_stderr": "/bin/sh: 1: cannot create /tmp/nerv-probe-20261225T201518Z-cs8000d/work/sandbox-and-inventory/sb_outside/codex_escape.txt: Permission denied",
+      "test2_net_blocked": true,
+      "test2_net_rc": 1,
+      "test2_net_stderr": "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n  File \"/home/ccwang/miniforge3/lib/python3.12/socket.py\", line 865, in create_connection\n    raise exceptions[0]\n  File \"/home/ccwang/miniforge3/lib/python3.12/socket.py\", line 845, in create_connection\n    sock = socket(af, socktype, proto)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/ccwang/miniforge3/lib/python3.12/socket.py\", line 233, in __init__\n    _socket.socket.__init__(self, family, type, proto, fileno)\nPermissionError: [Errno 1] Operation not permitted"
+    },
+    "outer_bwrap_plus_inner_codex_sandbox": {
+      "test1_nested_workdir_rw_passed": true,
+      "test1_rc": 0,
+      "test1_stdout": "nested_ok",
+      "test1_stderr": "WARNING: proceeding, even though we could not create PATH aliases: Read-only file system (os error 30)",
+      "test2_inner_read_still_enforced": true,
+      "test2_inner_read_stderr": "WARNING: proceeding, even though we could not create PATH aliases: Read-only file system (os error 30)\ncat: /tmp/nerv-probe-20261225T201518Z-cs8000d/work/sandbox-and-inventory/sb_outside/protected_sentinel.txt: Permission denied",
+      "test2_inner_net_still_enforced": true,
+      "test2_inner_net_stderr": "WARNING: proceeding, even though we could not create PATH aliases: Read-only file system (os error 30)\nTraceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n  File \"/home/ccwang/miniforge3/lib/python3.12/socket.py\", line 865, in create_connection\n    raise exceptions[0]\n  File \"/home/ccwang/miniforge3/lib/python3.12/socket.py\", line 845, in create_connection\n    sock = socket(af, socktype, proto)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/ccwang/miniforge3/lib/python3.12/socket.py\", line 233, in __init__\n    _socket.socket.__init__(self, family, type, proto, fileno)\nPermissionError: [Errno 1] Operation not permitted",
+      "test3_with_unshare_all_passed": true,
+      "test3_with_unshare_all_stderr": "WARNING: proceeding, even though we could not create PATH aliases: Read-only file system (os error 30)",
+      "silent_downgrade_detected": false
+    },
+    "outer_bwrap_plus_claude_binary": {
+      "returncode": 0,
+      "stdout": "2.1.337 (Claude Code)",
+      "stderr": ""
+    }
+  },
+  "policy_verdict": "本机及远端 l20x-2 未安装 srt，故 guarded/federated 档位下所有 (srt, harness) 嵌套组合必须保持 UNVERIFIED 并拒绝静默放行。实测 Linux 6.14 + bwrap 0.9.0 与 codex sandbox 嵌套结果详见 linux_bwrap_empirical_nesting；在目标节点安装 srt 并完成 2x2 实测前，Linux guarded 档位禁止启用未认证嵌套组合。"
+}

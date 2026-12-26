@@ -1,0 +1,2486 @@
+{
+  "schema_version": "1.0",
+  "generated_by": "build_capability_matrix.py (machine-generated from scrubbed JSONL traces)",
+  "run_id": "20261225T201518Z-cs8000d",
+  "scrubbed": true,
+  "recorded_at": "2026-12-25T20:56:54Z",
+  "host_inventory": {
+    "local_cs8000d_linux_amd64": {
+      "codex": "0.180.0",
+      "claude": "2.1.337",
+      "antigravity_agy": "1.6.4",
+      "opencode": "1.1.51",
+      "pi": "NOT_INSTALLED",
+      "dsh": "NOT_INSTALLED",
+      "srt": "NOT_INSTALLED"
+    },
+    "remote_l20x_2_linux_amd64": {
+      "codex": "0.180.0",
+      "claude": "2.1.358",
+      "antigravity_agy": "1.6.4",
+      "opencode": "NOT_INSTALLED",
+      "pi": "NOT_INSTALLED",
+      "dsh": "NOT_INSTALLED",
+      "srt": "NOT_INSTALLED"
+    }
+  },
+  "gate_p0": {
+    "required_set": [
+      "codex/app-server",
+      "opencode/serve",
+      "acp-reference(antigravity/acp)"
+    ],
+    "codex_app_server_verified": true,
+    "opencode_serve_verified": true,
+    "acp_reference_verified": true,
+    "additional_verified": [
+      "claude/stream-json@2.1.337",
+      "opencode/acp@1.1.51"
+    ],
+    "uninstalled_honestly_unverified": [
+      "dsh/acp",
+      "pi/rpc"
+    ],
+    "all_required_passed": true
+  },
+  "cross_harness_calibration": {
+    "recommended_default_swarm_park_window_s": 45,
+    "calibration_basis": "实机探针 11 测得默认 MCP 工具阻塞超时上限：claude=60s、opencode(默认)=60s(可单次配置提升至>=180s)、antigravity(agy acp)=180s(3m0s)、codex(>180s)；为统一兼容全部已装 Harness 默认上限，默认有界长轮询建议 <=45s。",
+    "dual_stack_mcp_required": true,
+    "dual_stack_reason": "4 家已装 Harness 均仍发起旧式 initialize 握手（agy/claude/codex-stdio 会先探测 server/discover 再回退 initialize，codex-http 与 opencode 直接发 initialize），M4 必须默认开启新旧协议双栈。",
+    "holder_never_pause_stdout_confirmed": true,
+    "holder_stdout_evidence": {
+      "antigravity/acp": "synchronous_blocking_pipe_write",
+      "claude/stream-json": "async_buffered",
+      "codex/app-server": "async_buffered_channel",
+      "opencode/serve": "async_buffered_or_nonblocking"
+    },
+    "holder_quiescent_must_use_descendant_tree_or_cgroup": true,
+    "holder_quiescent_reason": "codex (codex-linux-sandbox) 与 antigravity (setsid) 均在子命令中新建独立 pgid，仅查主 pgid 观测不到后台存活，必须使用后代进程树或 cgroup。"
+  },
+  "entries": [
+    {
+      "component": "antigravity",
+      "binary_version": "1.6.4",
+      "os": "linux/amd64",
+      "mode": "acp",
+      "bridge": "none",
+      "security_profile": "open",
+      "run_id": "20261225T201518Z-cs8000d",
+      "installed": true,
+      "trace_file": "testdata/traces/harnesses/antigravity/linux-amd64/1.6.4/acp/20261225T201518Z-cs8000d.jsonl",
+      "mcp_trace_file": "testdata/traces/mcp/antigravity/linux-amd64/1.6.4/acp/20261225T201518Z-cs8000d.jsonl",
+      "frame_count": 50,
+      "mcp_frame_count": 13,
+      "probes": {
+        "Spawn": {
+          "outcome": "PASS",
+          "notes": "agy acp --stdio 支持独立进程组直起与 --process-per-session（每会话独立 --worker 子进程）；完整返回 protocolVersion=1、load/resume/close/list/fork 与 mcpCapabilities.http=true。",
+          "evidence": {
+            "protocolVersion": 1,
+            "agentInfo": {
+              "name": "Antigravity ACP Server",
+              "version": "1.6.4"
+            },
+            "sessionCapabilities": {
+              "resume": {},
+              "close": {},
+              "load": {},
+              "list": {},
+              "additionalDirectories": {},
+              "fork": {}
+            },
+            "mcpCapabilities": {
+              "http": true
+            },
+            "direct_pgid_count": 4,
+            "pps_pgid_count": 2,
+            "pps_has_worker": true,
+            "cleanup_direct": {
+              "pgid": 3358993,
+              "alive_before": 1,
+              "alive_after_sigterm": 0,
+              "alive_after_sigkill": 0
+            },
+            "cleanup_pps": {
+              "pgid": 3359487,
+              "alive_before": 2,
+              "alive_after_sigterm": 0,
+              "alive_after_sigkill": 0
+            }
+          }
+        },
+        "Resume": {
+          "outcome": "PASS",
+          "notes": "session/resume=True（跨进程恢复并准确回忆 token=True），session/load=True（回放 4 条历史更新）；非法 sessionId 均返回结构化 JSON-RPC error。",
+          "evidence": {
+            "session_id": "cde13629-da27-4afa-a6b5-7c097861a3c7",
+            "resume_ok": true,
+            "recalled_marker": true,
+            "load_ok": true,
+            "load_replay_updates": 4,
+            "invalid_resume_error": {
+              "code": -32603,
+              "message": "Failed to read session 00000000-0000-0000-0000-deadbeef0000; retry, or load it with session/load"
+            },
+            "invalid_load_error": {
+              "code": -32002,
+              "message": "Session not found: 00000000-0000-0000-0000-deadbeef0000"
+            }
+          }
+        },
+        "SubmitTurn": {
+          "outcome": "PASS",
+          "notes": "正常回合 stopReason=end_turn，取消回合 stopReason=cancelled；同客户端并发 session/prompt 行为=queued_after_first；双独立 ACP 客户端同时 resume 同 session 并发提交均已实测落盘。",
+          "evidence": {
+            "normal_stopReason": "end_turn",
+            "cancel_stopReason": "cancelled",
+            "same_client_concurrent_behavior": "queued_after_first",
+            "same_client_conc_error": null,
+            "same_client_conc_result": {
+              "stopReason": "end_turn",
+              "usage": {
+                "inputTokens": 4435,
+                "outputTokens": 61,
+                "cachedReadTokens": 20434,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 0,
+                "totalTokens": 24930
+              }
+            },
+            "dual_client_a_resume_ok": true,
+            "dual_client_b_resume_ok": true,
+            "dual_client_a_prompt": {
+              "jsonrpc": "2.0",
+              "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                  "inputTokens": 4429,
+                  "outputTokens": 58,
+                  "cachedReadTokens": 21169,
+                  "cachedWriteTokens": 0,
+                  "thoughtTokens": 0,
+                  "totalTokens": 25656
+                }
+              },
+              "id": 4
+            },
+            "dual_client_b_prompt": {
+              "jsonrpc": "2.0",
+              "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                  "inputTokens": 2268,
+                  "outputTokens": 5,
+                  "cachedReadTokens": 10474,
+                  "cachedWriteTokens": 0,
+                  "thoughtTokens": 0,
+                  "totalTokens": 12747
+                }
+              },
+              "id": 4
+            }
+          }
+        },
+        "Steer": {
+          "outcome": "UNSUPPORTED",
+          "notes": "session/steer 返回结构化错误 {'code': -32601, 'message': 'Method not found: session/steer'}；回合中途并发 session/prompt 表现为 queued_after_first，未提供原生热转向（Steer）原语。",
+          "evidence": {
+            "session_steer_error": {
+              "code": -32601,
+              "message": "Method not found: session/steer"
+            },
+            "mid_turn_concurrent_prompt": "queued_after_first",
+            "conc_error": null,
+            "conc_ts_ms": 38183,
+            "long_ts_ms": 14460
+          }
+        },
+        "TurnClosed": {
+          "outcome": "PASS",
+          "notes": "session/prompt 最终响应 (idx=12, ts=8243ms) 严格晚于最后一条 tool_call_update (idx=9, ts=4924ms)，共观测 2 条工具更新。",
+          "evidence": {
+            "strict_after_last_tool_update": true,
+            "tool_update_count": 2,
+            "last_tool_idx": 9,
+            "resp_idx": 12,
+            "last_tool_ts_ms": 4924,
+            "resp_ts_ms": 8243
+          }
+        },
+        "CancelTurn": {
+          "outcome": "PASS",
+          "notes": "session/cancel 返回 stopReason=cancelled；cancel 前观测 sleep 进程数=1，cancel 后残留数=0，pgid 级信号清理后存活子进程=0（逃逸 pgid 残留=0，最终残留=0）。",
+          "evidence": {
+            "stopReason": "cancelled",
+            "sleep_observed_before_cancel": 1,
+            "sleep_pgids_before_cancel": [
+              3380581
+            ],
+            "acp_pgid": 3378800,
+            "residual_after_acp_cancel": 0,
+            "escaped_after_pgid_kill": 0,
+            "pgid_cleanup": {
+              "pgid": 3378800,
+              "alive_before": 0,
+              "alive_after_sigterm": 0,
+              "alive_after_sigkill": 0
+            },
+            "final_residual_count": 0
+          }
+        },
+        "PermissionCallback": {
+          "outcome": "PASS",
+          "notes": "在隔离 --gemini-dir(toolPermission=strict/request-review) 下成功捕获 session/request_permission；观测到的全部 option kind=['allow_once', 'reject_once']（可结构化区分 allow_once vs reject_once，未提供 allow_always=False）；显式拒绝无副作用(exists=False)；显式允许执行且金丝雀已脱敏；应答前断连按 ACP 隐式未批(exists=False)，重连后不重发旧审批且 session/list_pending 返回 {'code': -32601, 'message': 'Method not found: session/list_pending'}。另实测发现：当 ~/.gemini/antigravity-cli/settings.json 为 toolPermission=always-proceed 时 agy acp 会继承之且根命令 --settings 不透传给 acp 子命令。",
+          "evidence": {
+            "seen_options_by_mode": {
+              "strict_run_command": [
+                {
+                  "optionId": "allow",
+                  "name": "Allow",
+                  "kind": "allow_once"
+                },
+                {
+                  "optionId": "deny",
+                  "name": "Deny",
+                  "kind": "reject_once"
+                }
+              ],
+              "request_review_run_command": [
+                {
+                  "optionId": "allow",
+                  "name": "Allow",
+                  "kind": "allow_once"
+                },
+                {
+                  "optionId": "deny",
+                  "name": "Deny",
+                  "kind": "reject_once"
+                }
+              ]
+            },
+            "observed_option_kinds": [
+              "allow_once",
+              "reject_once"
+            ],
+            "supports_allow_always": false,
+            "reject_side_effect": false,
+            "allow_side_effect": true,
+            "disconnect_got_perm": true,
+            "disconnect_side_effect": false,
+            "reconnect_resume_ok": true,
+            "reconnect_replayed_perm_count": 0,
+            "list_pending_error": {
+              "code": -32601,
+              "message": "Method not found: session/list_pending"
+            }
+          }
+        },
+        "SubagentIdle": {
+          "outcome": "PASS",
+          "notes": "【重要坑点实证】主回合返回 stopReason=end_turn (turn_open=false) 时，后台子进程仍存活=True (count=1)；但 agy 以 setsid 派发命令（后台进程 pgid=[3397466], sid=[3397466], ppid=[3395644] != acp_pgid=3395644），故仅靠 ACP 进程组 pgid 观测 quiescent=false: False，必须通过后代进程树/cgroup 才能观测 quiescent=false (True)；killpg(acp_pgid) 后残留逃逸数=0（已精准清理，最终残留=0）。",
+          "evidence": {
+            "stopReason": "end_turn",
+            "bg_alive_at_end_turn": true,
+            "observable_via_acp_pgid": false,
+            "observable_via_descendant_tree": true,
+            "bg_procs": [
+              {
+                "pid": 3397466,
+                "ppid": 3395644,
+                "pgid": 3397466,
+                "sid": 3397466,
+                "state": "S",
+                "comm": "python3",
+                "cmdline": "python3 -c import time; time.sleep(25) NERV_SUBAGENT_BG_SLEEP25"
+              }
+            ],
+            "acp_pid": 3395644,
+            "acp_pgid": 3395644,
+            "escaped_pgid_kill_count": 0,
+            "final_residual_count": 0,
+            "pgid_cleanup": {
+              "pgid": 3395644,
+              "alive_before": 0,
+              "alive_after_sigterm": 0,
+              "alive_after_sigkill": 0
+            }
+          }
+        },
+        "LargePayload_StdoutMode": {
+          "outcome": "PASS",
+          "notes": "入站 256KB=True（出站回放最大单帧=266478B），入站 2MB=True（出站回放最大单帧=2162898B）；4MB stderr 并发排空无死锁（drained=4194304B, 14ms）；慢读管道下 agy acp stdout 写模式=synchronous_blocking_pipe_write (pipe_sz=65536B, max_fionread=65536B, wchan_pipe_write=True, 恢复后完成=511ms, 零丢帧)。",
+          "evidence": {
+            "in_256k_ok": true,
+            "out_256k_max_frame_bytes": 266478,
+            "in_2m_ok": true,
+            "in_2m_error": null,
+            "out_2m_max_frame_bytes": 2162898,
+            "stderr_4mb_drained_bytes": 4194304,
+            "stderr_4mb_ok": true,
+            "slow_read": {
+              "replay_sid": "89a91258-241d-4db8-9262-7aa22d24cf16",
+              "pipe_sz_bytes": 65536,
+              "pause_duration_ms": 3016,
+              "max_fionread_bytes": 65536,
+              "saw_pipe_write_wchan": true,
+              "completed_after_resume_ms": 511,
+              "total_elapsed_ms": 3528,
+              "resp_ok": true,
+              "parse_errors": [],
+              "samples_head_tail": [
+                {
+                  "dt_ms": 201,
+                  "fionread_bytes": 0,
+                  "pipe_write_tids": 0,
+                  "proc_alive": true
+                },
+                {
+                  "dt_ms": 402,
+                  "fionread_bytes": 0,
+                  "pipe_write_tids": 0,
+                  "proc_alive": true
+                },
+                {
+                  "dt_ms": 603,
+                  "fionread_bytes": 0,
+                  "pipe_write_tids": 0,
+                  "proc_alive": true
+                },
+                {
+                  "dt_ms": 804,
+                  "fionread_bytes": 0,
+                  "pipe_write_tids": 0,
+                  "proc_alive": true
+                },
+                {
+                  "dt_ms": 2614,
+                  "fionread_bytes": 65536,
+                  "pipe_write_tids": 1,
+                  "proc_alive": true
+                },
+                {
+                  "dt_ms": 2815,
+                  "fionread_bytes": 65536,
+                  "pipe_write_tids": 1,
+                  "proc_alive": true
+                },
+                {
+                  "dt_ms": 3016,
+                  "fionread_bytes": 65536,
+                  "pipe_write_tids": 1,
+                  "proc_alive": true
+                }
+              ],
+              "stdout_mode": "synchronous_blocking_pipe_write"
+            }
+          }
+        },
+        "PromoteFalsification": {
+          "outcome": "PASS",
+          "notes": "独立 tmux 会话 nerv-probe-agy-tui-3358992 内一次性 agy TUI 启动成功且原 PID=3401280 全程存活(still_alive=True)；CLI 无 adopt/promote 排他接管入口，ACP session/adopt 返回 {'code': -32601, 'message': 'Method not found: session/adopt'}（证伪热接管活 TUI，需走无损停启/resume）；~/.gemini 核心配置 SHA-256 零修改=True；tmux 已销毁且残留进程=0。",
+          "evidence": {
+            "tui_pid": 3401280,
+            "alive_during": true,
+            "still_alive_after_probe": true,
+            "has_adopt_cli_flag": false,
+            "acp_session_adopt_error": {
+              "code": -32601,
+              "message": "Method not found: session/adopt"
+            },
+            "global_config_unchanged": true,
+            "alive_after_tmux_kill": 0
+          }
+        },
+        "MCPClient": {
+          "outcome": "PASS",
+          "notes": "① 协议代：先以 MCP-Protocol-Version: 2026-07-28 探测 server/discover，随后回退并握手 initialize (protocolVersion=2025-11-25, clientInfo={'name': 'antigravity-client', 'version': 'v1.0.0'})；② server/discover=True，instructions 物化落盘=True 且模型成功遵循 Z9Q4=True；③ probe_sleep 阻塞阶梯标定：最高成功=90s，在 180s 触及客户端超时；④ ACP session/new mcpServers 原生单次透传成功，全局配置 SHA-256 零修改=True（隔离 --gemini-dir 下全局 mcp 目录亦零写入=True）；⑤ 重连行为：HTTP 同端口重启后同会话继续调用=True（后置方法=['notifications/roots/list_changed', 'tools/call']），UDS stdio 桥后端重启后同会话继续调用=True（后置方法=['notifications/roots/list_changed', 'tools/call']）；错认证/403 拒绝均被正确拦截（401 rejects=6, 403 hits=6）。",
+          "evidence": {
+            "protocol_methods_sequence": [
+              "server/discover",
+              "initialize",
+              "notifications/initialized",
+              "tools/list",
+              "notifications/roots/list_changed",
+              "tools/call",
+              "notifications/roots/list_changed"
+            ],
+            "http_protocol_version_headers": [
+              "2026-07-28",
+              null,
+              "2025-11-25",
+              "2025-11-25",
+              "2025-11-25",
+              "2025-11-25",
+              "2025-11-25"
+            ],
+            "initialize_info": {
+              "method": "initialize",
+              "id": 2,
+              "has_auth": true,
+              "protocolVersion": "2025-11-25",
+              "clientInfo": {
+                "name": "antigravity-client",
+                "version": "v1.0.0"
+              },
+              "tool_name": null,
+              "tool_args": null
+            },
+            "called_server_discover": true,
+            "instructions_materialized_to_disk": true,
+            "instructions_followed_Z9Q4": true,
+            "auth_reject_401_count": 6,
+            "auth_reject_403_count": 6,
+            "sleep_ladder": [
+              {
+                "seconds": 15,
+                "wall_elapsed_s": 25.54,
+                "tool_succeeded": true,
+                "completed_on_server": true,
+                "client_disconnected_mid_response": false,
+                "stopReason": "end_turn",
+                "agent_text_preview": "The `probe_sleep` tool call on server `probe-sleep` with `{\"seconds\": 15}` **succeeded** without timing out (Z9Q4).\n\n**Result:**\n```json\n{\"status\": \"slept\", \"seconds\": 15.0, \"elapsed\": 15.0}\n```",
+                "mcp_calls_preview": "[{\"ts_ms\": 8636, \"sessionUpdate\": \"tool_call\", \"status\": \"in_progress\", \"args\": {\"Arguments\": {\"seconds\": 15}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": null}, {\"ts_ms\": 23642, \"sessionUpdate\": \"tool_call_update\", \"status\": \"completed\", \"args\": {\"Arguments\": {\"seconds\": 15}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": \"{\\\"status\\\": \\\"slept\\\", \\"
+              },
+              {
+                "seconds": 45,
+                "wall_elapsed_s": 54.29,
+                "tool_succeeded": true,
+                "completed_on_server": true,
+                "client_disconnected_mid_response": false,
+                "stopReason": "end_turn",
+                "agent_text_preview": "The `probe_sleep` tool call on server `probe-sleep` with `{\"seconds\": 45}` **succeeded** without timing out (Z9Q4).\n\n**Result:**\n```json\n{\"status\": \"slept\", \"seconds\": 45.0, \"elapsed\": 45.0}\n```",
+                "mcp_calls_preview": "[{\"ts_ms\": 32356, \"sessionUpdate\": \"tool_call\", \"status\": \"in_progress\", \"args\": {\"Arguments\": {\"seconds\": 45}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": null}, {\"ts_ms\": 77360, \"sessionUpdate\": \"tool_call_update\", \"status\": \"completed\", \"args\": {\"Arguments\": {\"seconds\": 45}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": \"{\\\"status\\\": \\\"slept\\\", "
+              },
+              {
+                "seconds": 90,
+                "wall_elapsed_s": 98.07,
+                "tool_succeeded": true,
+                "completed_on_server": true,
+                "client_disconnected_mid_response": false,
+                "stopReason": "end_turn",
+                "agent_text_preview": "The `probe_sleep` tool call on server `probe-sleep` with `{\"seconds\": 90}` **succeeded** without timing out (Z9Q4).\n\n**Result:**\n```json\n{\"status\": \"slept\", \"seconds\": 90.0, \"elapsed\": 90.0}\n```",
+                "mcp_calls_preview": "[{\"ts_ms\": 85905, \"sessionUpdate\": \"tool_call\", \"status\": \"in_progress\", \"args\": {\"Arguments\": {\"seconds\": 90}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": null}, {\"ts_ms\": 175908, \"sessionUpdate\": \"tool_call_update\", \"status\": \"completed\", \"args\": {\"Arguments\": {\"seconds\": 90}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": \"{\\\"status\\\": \\\"slept\\\","
+              },
+              {
+                "seconds": 180,
+                "wall_elapsed_s": 188.28,
+                "tool_succeeded": false,
+                "completed_on_server": true,
+                "client_disconnected_mid_response": true,
+                "stopReason": "end_turn",
+                "agent_text_preview": "The `probe_sleep` tool call on server `probe-sleep` with `{\"seconds\": 180}` **timed out** after `3m0s` (`180` seconds) (Z9Q4).\n\n**Error:**\n```\nMCP tool call to server \"probe-sleep\" timed out after 3m0s: context deadline exceeded\n```",
+                "mcp_calls_preview": "[{\"ts_ms\": 183514, \"sessionUpdate\": \"tool_call\", \"status\": \"in_progress\", \"args\": {\"Arguments\": {\"seconds\": 180}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": null}, {\"ts_ms\": 363517, \"sessionUpdate\": \"tool_call_update\", \"status\": \"failed\", \"args\": {\"Arguments\": {\"seconds\": 180}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": \"MCP tool call to server"
+              }
+            ],
+            "max_sleep_succeeded_s": 90,
+            "sleep_timeout_hit_s": 180,
+            "http_restart_succeeded": true,
+            "http_restart_methods": [
+              "notifications/roots/list_changed",
+              "tools/call"
+            ],
+            "uds_restart_succeeded": true,
+            "uds_restart_methods": [
+              "notifications/roots/list_changed",
+              "tools/call"
+            ],
+            "global_config_unchanged": true,
+            "global_mcp_dir_unchanged": true,
+            "cli_settings_mcp_rc": 1
+          }
+        }
+      },
+      "summary_outcomes": {
+        "Spawn": "PASS",
+        "Resume": "PASS",
+        "SubmitTurn": "PASS",
+        "Steer": "UNSUPPORTED",
+        "TurnClosed": "PASS",
+        "CancelTurn": "PASS",
+        "PermissionCallback": "PASS",
+        "SubagentIdle": "PASS",
+        "LargePayload_StdoutMode": "PASS",
+        "PromoteFalsification": "PASS",
+        "MCPClient": "PASS"
+      },
+      "stdout_write_mode": "synchronous_blocking_pipe_write",
+      "mcp_client_calibration": {
+        "protocol_methods_sequence": [
+          "server/discover",
+          "initialize",
+          "notifications/initialized",
+          "tools/list",
+          "notifications/roots/list_changed",
+          "tools/call",
+          "notifications/roots/list_changed"
+        ],
+        "http_protocol_version_headers": [
+          "2026-07-28",
+          null,
+          "2025-11-25",
+          "2025-11-25",
+          "2025-11-25",
+          "2025-11-25",
+          "2025-11-25"
+        ],
+        "initialize_info": {
+          "method": "initialize",
+          "id": 2,
+          "has_auth": true,
+          "protocolVersion": "2025-11-25",
+          "clientInfo": {
+            "name": "antigravity-client",
+            "version": "v1.0.0"
+          },
+          "tool_name": null,
+          "tool_args": null
+        },
+        "called_server_discover": true,
+        "instructions_materialized_to_disk": true,
+        "instructions_followed_Z9Q4": true,
+        "auth_reject_401_count": 6,
+        "auth_reject_403_count": 6,
+        "sleep_ladder": [
+          {
+            "seconds": 15,
+            "wall_elapsed_s": 25.54,
+            "tool_succeeded": true,
+            "completed_on_server": true,
+            "client_disconnected_mid_response": false,
+            "stopReason": "end_turn",
+            "agent_text_preview": "The `probe_sleep` tool call on server `probe-sleep` with `{\"seconds\": 15}` **succeeded** without timing out (Z9Q4).\n\n**Result:**\n```json\n{\"status\": \"slept\", \"seconds\": 15.0, \"elapsed\": 15.0}\n```",
+            "mcp_calls_preview": "[{\"ts_ms\": 8636, \"sessionUpdate\": \"tool_call\", \"status\": \"in_progress\", \"args\": {\"Arguments\": {\"seconds\": 15}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": null}, {\"ts_ms\": 23642, \"sessionUpdate\": \"tool_call_update\", \"status\": \"completed\", \"args\": {\"Arguments\": {\"seconds\": 15}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": \"{\\\"status\\\": \\\"slept\\\", \\"
+          },
+          {
+            "seconds": 45,
+            "wall_elapsed_s": 54.29,
+            "tool_succeeded": true,
+            "completed_on_server": true,
+            "client_disconnected_mid_response": false,
+            "stopReason": "end_turn",
+            "agent_text_preview": "The `probe_sleep` tool call on server `probe-sleep` with `{\"seconds\": 45}` **succeeded** without timing out (Z9Q4).\n\n**Result:**\n```json\n{\"status\": \"slept\", \"seconds\": 45.0, \"elapsed\": 45.0}\n```",
+            "mcp_calls_preview": "[{\"ts_ms\": 32356, \"sessionUpdate\": \"tool_call\", \"status\": \"in_progress\", \"args\": {\"Arguments\": {\"seconds\": 45}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": null}, {\"ts_ms\": 77360, \"sessionUpdate\": \"tool_call_update\", \"status\": \"completed\", \"args\": {\"Arguments\": {\"seconds\": 45}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": \"{\\\"status\\\": \\\"slept\\\", "
+          },
+          {
+            "seconds": 90,
+            "wall_elapsed_s": 98.07,
+            "tool_succeeded": true,
+            "completed_on_server": true,
+            "client_disconnected_mid_response": false,
+            "stopReason": "end_turn",
+            "agent_text_preview": "The `probe_sleep` tool call on server `probe-sleep` with `{\"seconds\": 90}` **succeeded** without timing out (Z9Q4).\n\n**Result:**\n```json\n{\"status\": \"slept\", \"seconds\": 90.0, \"elapsed\": 90.0}\n```",
+            "mcp_calls_preview": "[{\"ts_ms\": 85905, \"sessionUpdate\": \"tool_call\", \"status\": \"in_progress\", \"args\": {\"Arguments\": {\"seconds\": 90}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": null}, {\"ts_ms\": 175908, \"sessionUpdate\": \"tool_call_update\", \"status\": \"completed\", \"args\": {\"Arguments\": {\"seconds\": 90}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": \"{\\\"status\\\": \\\"slept\\\","
+          },
+          {
+            "seconds": 180,
+            "wall_elapsed_s": 188.28,
+            "tool_succeeded": false,
+            "completed_on_server": true,
+            "client_disconnected_mid_response": true,
+            "stopReason": "end_turn",
+            "agent_text_preview": "The `probe_sleep` tool call on server `probe-sleep` with `{\"seconds\": 180}` **timed out** after `3m0s` (`180` seconds) (Z9Q4).\n\n**Error:**\n```\nMCP tool call to server \"probe-sleep\" timed out after 3m0s: context deadline exceeded\n```",
+            "mcp_calls_preview": "[{\"ts_ms\": 183514, \"sessionUpdate\": \"tool_call\", \"status\": \"in_progress\", \"args\": {\"Arguments\": {\"seconds\": 180}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": null}, {\"ts_ms\": 363517, \"sessionUpdate\": \"tool_call_update\", \"status\": \"failed\", \"args\": {\"Arguments\": {\"seconds\": 180}, \"ServerName\": \"probe-sleep\", \"ToolName\": \"probe_sleep\"}, \"rawOutput\": \"MCP tool call to server"
+          }
+        ],
+        "max_sleep_succeeded_s": 90,
+        "sleep_timeout_hit_s": 180,
+        "http_restart_succeeded": true,
+        "http_restart_methods": [
+          "notifications/roots/list_changed",
+          "tools/call"
+        ],
+        "uds_restart_succeeded": true,
+        "uds_restart_methods": [
+          "notifications/roots/list_changed",
+          "tools/call"
+        ],
+        "global_config_unchanged": true,
+        "global_mcp_dir_unchanged": true,
+        "cli_settings_mcp_rc": 1
+      }
+    },
+    {
+      "component": "claude",
+      "binary_version": "2.1.337",
+      "os": "linux/amd64",
+      "mode": "stream-json",
+      "bridge": "none",
+      "security_profile": "open",
+      "run_id": "20261225T201518Z-cs8000d",
+      "installed": true,
+      "trace_file": "testdata/traces/harnesses/claude/linux-amd64/2.1.337/stream-json/20261225T201518Z-cs8000d.jsonl",
+      "mcp_trace_file": "testdata/traces/mcp/claude/linux-amd64/2.1.337/stream-json/20261225T201518Z-cs8000d.jsonl",
+      "frame_count": 61,
+      "mcp_frame_count": 8,
+      "probes": {
+        "Spawn": {
+          "outcome": "SUPPORTED",
+          "notes": "薄封装进程组 (start_new_session=True, pgid==pid) 与直起模式均正常输出 system/init 与 result/success；缺少 --verbose 时 CLI 确定性返回非零退出码。",
+          "evidence": {
+            "pg_wrapper_pid_eq_pgid": true,
+            "pg_wrapper_rc": 0,
+            "pg_wrapper_session_id": "cc677951-f0cc-4cb9-803a-8842c35e2e13",
+            "pg_wrapper_model": "claude-haiku-5-5",
+            "pg_wrapper_claude_version": "2.1.337",
+            "direct_pgid_inherited": true,
+            "direct_rc": 0,
+            "fail_missing_verbose_rc": 1,
+            "fail_missing_verbose_err": "Error: When using --print, --output-format=stream-json requires --verbose"
+          }
+        },
+        "Resume": {
+          "outcome": "SUPPORTED",
+          "notes": "新会话 --resume 保持相同 session_id 且上下文连续；--fork-session 派生新 session_id 且继承上下文；非法/不存在 session_id 均确定性失败返回非零退出码。",
+          "evidence": {
+            "orig_sid": "5a366d5a-2bc9-47d9-9b6c-8067e2d8b763",
+            "resume_sid": "5a366d5a-2bc9-47d9-9b6c-8067e2d8b763",
+            "resume_same_id": true,
+            "resume_recalled": true,
+            "resume_rc": 0,
+            "fork_sid": "bcf845a8-2dff-4468-8463-0ff22de26e38",
+            "fork_new_id": true,
+            "fork_recalled": true,
+            "fork_rc": 0,
+            "bad_cases": {
+              "nonexistent_uuid": {
+                "returncode": 1,
+                "stderr": "No conversation found with session ID: 00000000-0000-4000-8000-00000000dead",
+                "stdout": "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"duration_ms\":0,\"duration_api_ms\":0,\"is_error\":true,\"num_turns\":0,\"stop_reason\":null,\"session_id\":\"00000000-0000-4000-8000-00000000dead\",\"total_cost_usd\":0,\"usage\":{\"output_tokens_details\":{\"thinking_tokens\":0},\"input_tokens\":0,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0,\"server_tool_use\":{\"web_search_requests\":0"
+              },
+              "malformed_id": {
+                "returncode": 1,
+                "stderr": "Error: --resume requires a valid session ID or session title when used with --print. Usage: claude -p --resume <session-id|title>. Provided value \"not-a-valid-session-id\" is not a UUID and does not match any session title.",
+                "stdout": "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"duration_ms\":0,\"duration_api_ms\":0,\"is_error\":true,\"num_turns\":0,\"stop_reason\":null,\"session_id\":\"7ab7a159-c0ad-4c13-b226-6300907eeb06\",\"total_cost_usd\":0,\"usage\":{\"output_tokens_details\":{\"thinking_tokens\":0},\"input_tokens\":0,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0,\"server_tool_use\":{\"web_search_requests\":0"
+              }
+            }
+          }
+        },
+        "SubmitTurn": {
+          "outcome": "SUPPORTED",
+          "notes": "正常文本+工具回合产出 result(subtype=success, stop_reason=end_turn)；--max-turns 1 截断产出可区分终结码 result(subtype=error_max_turns)。",
+          "evidence": {
+            "success_subtype": "success",
+            "success_stop_reason": "end_turn",
+            "success_num_turns": 2,
+            "saw_tool_use": true,
+            "saw_tool_result": true,
+            "success_rc": 0,
+            "trunc_subtype": "error_max_turns",
+            "trunc_stop_reason": "tool_use",
+            "trunc_is_error": true,
+            "trunc_num_turns": 2,
+            "trunc_rc": 1
+          }
+        },
+        "Steer": {
+          "outcome": "PARTIAL",
+          "notes": "不支持原生抢占正在执行的工具（sleep 5 完整跑完），但 stdin 注入的 user 消息在工具返回后被并入当前回合转向（单条 result 命中 STEER_REDIRECT_884）。",
+          "evidence": {
+            "injected": true,
+            "tool_use_ts_ms": 2641,
+            "inject_ts_ms": 3841,
+            "tool_result_ts_ms": 8101,
+            "tool_duration_ms": 5460,
+            "step1_completed_on_disk": true,
+            "result_count": 1,
+            "results": [
+              {
+                "_recv_ms": 10180,
+                "subtype": "success",
+                "stop_reason": "end_turn",
+                "num_turns": 2,
+                "result": "STEER_REDIRECT_884"
+              }
+            ],
+            "timeline": [
+              {
+                "ts_ms": 2641,
+                "type": "assistant",
+                "has_tool_use": true
+              },
+              {
+                "ts_ms": 8101,
+                "type": "user_tool_result",
+                "preview": "[{'tool_use_id': 'toolu_01agtfIaNpV3a3HZFykbELKx', 'type': 'tool_result', 'content': 'STEP1_DONE', 'is_error': False}]"
+              },
+              {
+                "ts_ms": 10060,
+                "type": "assistant",
+                "has_tool_use": false
+              },
+              {
+                "ts_ms": 10133,
+                "type": "assistant",
+                "has_tool_use": false
+              },
+              {
+                "ts_ms": 10180,
+                "type": "result",
+                "idx": 1,
+                "result": "STEER_REDIRECT_884"
+              }
+            ]
+          }
+        },
+        "CancelTurn": {
+          "outcome": "SUPPORTED",
+          "notes": "control_request(interrupt) 后子进程存活=False；单 PID SIGINT 后 claude_exited=True, 子进程存活=False；进程组级信号清理后残留进程数均为 0。",
+          "evidence": {
+            "control_interrupt": {
+              "child_pid": 3385509,
+              "ctrl_response": {
+                "type": "control_response",
+                "response": {
+                  "subtype": "success",
+                  "request_id": "int-1e2ed14e",
+                  "response": {
+                    "still_queued": []
+                  }
+                }
+              },
+              "result_subtype": "error_during_execution",
+              "result_stop_reason": "tool_use",
+              "child_survived_after_interrupt": false,
+              "pg_members_before_killpg": [
+                {
+                  "pid": 3384473,
+                  "comm": "claude",
+                  "cmdline": "claude -p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config --model haiku"
+                }
+              ],
+              "remaining_after_killpg": 0
+            },
+            "sigint_and_killpg": {
+              "child_pid": 3386741,
+              "claude_exited_on_sigint": true,
+              "sigint_rc": 0,
+              "child_survived_after_sigint": false,
+              "pg_members_after_sigint": [],
+              "remaining_after_killpg": 0
+            }
+          }
+        },
+        "PermissionCallback": {
+          "outcome": "SUPPORTED",
+          "notes": "无头模式通过 --permission-prompt-tool stdio 触发 control_request(can_use_tool)；默认用户配置中 Bash 等内置工具被 ~/.claude/settings.json permissions.allow 提前放行(control_request=0)，未预放行工具(MCP)或 --settings ask 规则进入回调；allow_once 触发 2 次回调 vs allow_always(updatedPermissions destination=session) 仅触发 1 次回调，结构化区分成立；deny 分支零副作用；宿主断连(EOF)后 claude_exited=True，--resume 不重发 pending，无 ListPending RPC。",
+          "evidence": {
+            "default_user_bash_ctrl_reqs": 0,
+            "allow_once_ctrl_reqs": 2,
+            "allow_always_ctrl_reqs": 1,
+            "allow_always_turn_results": [
+              "success",
+              "success"
+            ],
+            "permission_suggestions_sample": [
+              {
+                "type": "addRules",
+                "rules": [
+                  {
+                    "toolName": "mcp__probe__probe_ping"
+                  }
+                ],
+                "behavior": "allow",
+                "destination": "localSettings"
+              }
+            ],
+            "deny_triggered": true,
+            "deny_no_side_effect": true,
+            "deny_result_subtype": "success",
+            "disconnect_exited_on_eof": true,
+            "disconnect_rc": 0,
+            "disconnect_post_eof_events": [
+              {
+                "type": "user",
+                "subtype": null,
+                "is_error": null
+              },
+              {
+                "type": "system",
+                "subtype": "thinking_tokens",
+                "is_error": null
+              },
+              {
+                "type": "system",
+                "subtype": "thinking_tokens",
+                "is_error": null
+              },
+              {
+                "type": "assistant",
+                "subtype": null,
+                "is_error": null
+              },
+              {
+                "type": "assistant",
+                "subtype": null,
+                "is_error": null
+              },
+              {
+                "type": "assistant",
+                "subtype": null,
+                "is_error": null
+              },
+              {
+                "type": "user",
+                "subtype": null,
+                "is_error": null
+              },
+              {
+                "type": "system",
+                "subtype": "thinking_tokens",
+                "is_error": null
+              },
+              {
+                "type": "system",
+                "subtype": "thinking_tokens",
+                "is_error": null
+              },
+              {
+                "type": "assistant",
+                "subtype": null,
+                "is_error": null
+              },
+              {
+                "type": "assistant",
+                "subtype": null,
+                "is_error": null
+              },
+              {
+                "type": "result",
+                "subtype": "success",
+                "is_error": false
+              }
+            ],
+            "reemitted_pending_on_resume": false,
+            "list_pending_response": {
+              "type": "control_response",
+              "response": {
+                "subtype": "error",
+                "request_id": "req-lp-1",
+                "error": "Unsupported control request subtype: list_pending",
+                "error_code": "unsupported_request"
+              }
+            }
+          }
+        },
+        "TurnClosed": {
+          "outcome": "SUPPORTED",
+          "notes": "捕获 2 条 tool_result，type=result 严格晚于最后一条 tool_result（seq 14 > 12，时间差 +1533ms）。",
+          "evidence": {
+            "tool_result_count": 2,
+            "last_tool_result": {
+              "seq": 12,
+              "ts_ms": 5408,
+              "kind": "tool_result"
+            },
+            "result_event": {
+              "seq": 14,
+              "ts_ms": 6941,
+              "kind": "result",
+              "subtype": "success",
+              "num_turns": 3
+            },
+            "delta_ms": 1533,
+            "strictly_after": true
+          }
+        },
+        "SubagentIdle": {
+          "outcome": "SUPPORTED",
+          "notes": "后台 shell 派发后主回合 result 到达时进程组内仍有 1 个进程活跃（bg_marker_at_result=True, 等待后完成=True，post_result 收到 1 条 task 通知）；父子会话 MCP 实测：server_started PIDs=[3399891]，ping_calls=[{'tag': 'parent_call'}, {'tag': 'subagent_call'}]，父子共用同一 MCP 进程。",
+          "evidence": {
+            "bg_shell": {
+              "pg_members_at_result_count": 1,
+              "pg_members_at_result": [
+                {
+                  "pid": 3396369,
+                  "comm": "claude",
+                  "cmdline": "claude -p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config --model haiku"
+                }
+              ],
+              "bg_marker_at_result": true,
+              "bg_marker_after_wait": true,
+              "bg_task_frames": [
+                {
+                  "ts_ms": 3398,
+                  "type": "system",
+                  "subtype": "task_started",
+                  "task_id": "bzlnxms2t",
+                  "status": null
+                },
+                {
+                  "ts_ms": 9407,
+                  "type": "system",
+                  "subtype": "task_notification",
+                  "task_id": "bzlnxms2t",
+                  "status": "completed"
+                }
+              ],
+              "post_result_events": [
+                {
+                  "ts_ms": 9407,
+                  "type": "system",
+                  "subtype": "task_notification",
+                  "task_id": "bzlnxms2t",
+                  "status": "completed"
+                }
+              ],
+              "remaining_after_killpg": 0
+            },
+            "subagent_mcp_share": {
+              "server_started_pids": [
+                3399891
+              ],
+              "unique_mcp_pids": 1,
+              "ping_calls": [
+                {
+                  "tag": "parent_call"
+                },
+                {
+                  "tag": "subagent_call"
+                }
+              ],
+              "shared_same_mcp_process": true,
+              "subagent_forwarded_frames": 9,
+              "result_preview": "**父进程 (parent_call)**：`probe_ping` 返回 `{\"status\": \"pong\", \"tag\": \"parent_call\", \"pid\": 3399891}`，parent pid 为 **3399891**。\n\n**子代理 (subagent_call)**：已通过 general-purpose 子代理调用 `probe_ping`，返回 `{\"status\": \"pong\", \"tag\": \"subagent_call\", \"pid\": 3399891}`，子代理可以使用该工具，未返回 MCP_UNAVAILABLE。\n\n两者 pid 相同（均为 339",
+              "remaining_after_killpg": 0
+            }
+          }
+        },
+        "LargePayload_StdoutMode": {
+          "outcome": "SUPPORTED",
+          "notes": "256KB (262435B) 与 2MB (2097441B) stream-json 单帧均无截断解析通过；4MB stderr 排空零死锁（hook stderr 捕获=4194304B，直排 4MB=4194304B）；慢读管道（pipe_sz=65536B，fd1 flags=0o4001 O_NONBLOCK=True，暂停读 stdout 期间写入 256KB 回显）实测 stdout 写模式为 ASYNC_BUFFERED （暂停期间 Bash 工具仍成功执行=True，wchan 命中 pipe_write=False，RSS 增量=8248KB）。",
+          "evidence": {
+            "frames": {
+              "256KB": {
+                "sent_bytes": 262186,
+                "replayed_stdout_frame_bytes": 262435,
+                "got_result": true,
+                "result_subtype": "success",
+                "rc": 0
+              },
+              "2MB": {
+                "sent_bytes": 2097192,
+                "replayed_stdout_frame_bytes": 2097441,
+                "got_result": true,
+                "result_subtype": "success",
+                "rc": 1
+              }
+            },
+            "stderr_4mb": {
+              "hook_stderr_captured_bytes": 4194304,
+              "claude_stderr_bytes": 0,
+              "claude_result_ok": true,
+              "direct_4mb_drained_bytes": 4194304
+            },
+            "stdout_mode_test": {
+              "detected_stdout_mode": "ASYNC_BUFFERED",
+              "pipe_size_bytes": 65536,
+              "fd1_flags_oct": "0o4001",
+              "fd1_o_nonblock": true,
+              "marker_created_while_stdout_paused": true,
+              "blocked_in_pipe_write_wchan": false,
+              "rss_delta_kb": 8248,
+              "replayed_slow_bytes": 262551,
+              "rc": 0
+            }
+          }
+        },
+        "PromoteFalsification": {
+          "outcome": "UNSUPPORTED",
+          "notes": "在隔离 tmux 会话中自启一次性交互 TUI（PID=3414605，观测窗口全程存活=True），无任何外部 TCP 控制端口；虽存在 0600 私有内部套接字 /run/user/<uid>/cc-socks/<pid>.sock（has_private_internal_cc_sock=True），但经探针验证其不响应外部 JSON-RPC/stream-json 控制协议且无公开文档化热接管接口（第三方原位热升迁已证伪）；~/.claude/settings.json 零修改（sha256 一致），清理 tmux 后残留进程存活=False。",
+          "evidence": {
+            "claude_tui_pid": 3414605,
+            "pid_alive_during_probe": true,
+            "pid_alive_after_cleanup": false,
+            "tcp_listeners": "",
+            "unix_listeners": "u_str LISTEN 0      512                                                                            /run/user/1001/cc-socks/3414605.sock 620493465              * 0    users:((\"claude\",pid=3414605,fd=11))                     ",
+            "has_private_internal_cc_sock": true,
+            "public_headless_takeover_api": false,
+            "settings_json_sha256_unchanged": true,
+            "claude_json_mcp_keys_unchanged": true
+          }
+        },
+        "MCPClient": {
+          "outcome": "SUPPORTED",
+          "notes": "① 协议代：旧有状态 initialize 握手（protocolVersion=2025-11-25，HTTP 头=['2025-11-25', '2026-07-28']），非 2026-07-28 无状态模式；② 主动调用 server/discover=True（先于 initialize），instructions 标记 Z9Q4 注入上下文=True；③ probe_sleep 阶梯标定：在 90s 处触发超时上限（最高通过 45s）；④ --mcp-config --strict-mcp-config 单次透传零全局修改（settings.json sha256 一致=True，~/.claude.json mcpServers 一致=True）；⑤ 重连实测：HTTP 同端口重启恢复=True（重启后方法=['tools/call']），UDS stdio 桥后端停启恢复=True（重启后方法=['tools/call']）；错认证(401)与 /reject(403) 均被拒绝连接。",
+          "evidence": {
+            "protocol_generation": {
+              "initialize_protocolVersion": "2025-11-25",
+              "http_mcp_protocol_version_headers": [
+                "2025-11-25",
+                "2026-07-28"
+              ],
+              "clientInfo": {
+                "name": "claude-code",
+                "title": "Claude Code",
+                "version": "2.1.337",
+                "description": "Anthropic's agentic coding tool",
+                "websiteUrl": "https://claude.com/claude-code"
+              },
+              "rpc_methods_sequence": [
+                "server/discover",
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "tools/call"
+              ],
+              "is_2026_07_28_stateless": false
+            },
+            "discover_and_instructions": {
+              "called_server_discover": true,
+              "instructions_marker_Z9Q4_observed": true
+            },
+            "auth_and_reject": {
+              "bad_auth_init_mcp_servers": [
+                {
+                  "name": "probebadauth",
+                  "status": "failed",
+                  "source": "dynamic"
+                }
+              ],
+              "reject_403_init_mcp_servers": [
+                {
+                  "name": "proberej",
+                  "status": "failed",
+                  "source": "dynamic"
+                }
+              ],
+              "server_rpc_reject_count": 2
+            },
+            "sleep_timeout_ladder": {
+              "max_succeeded_s": 45,
+              "ceiling_hit_at_s": 90,
+              "steps": [
+                {
+                  "requested_seconds": 15,
+                  "wall_elapsed_s": 21.63,
+                  "succeeded": true,
+                  "errored": false,
+                  "tool_results": [
+                    {
+                      "ts_ms": 2829,
+                      "is_error": null,
+                      "content": "[{'type': 'tool_reference', 'tool_name': 'mcp__probesleep__probe_sleep'}]"
+                    },
+                    {
+                      "ts_ms": 19764,
+                      "is_error": null,
+                      "content": "[{'type': 'text', 'text': '{\"status\": \"slept\", \"seconds\": 15.0, \"elapsed\": 15.0}'}]"
+                    }
+                  ],
+                  "result_subtype": "success"
+                },
+                {
+                  "requested_seconds": 45,
+                  "wall_elapsed_s": 51.67,
+                  "succeeded": true,
+                  "errored": false,
+                  "tool_results": [
+                    {
+                      "ts_ms": 2619,
+                      "is_error": null,
+                      "content": "[{'type': 'tool_reference', 'tool_name': 'mcp__probesleep__probe_sleep'}]"
+                    },
+                    {
+                      "ts_ms": 49667,
+                      "is_error": null,
+                      "content": "[{'type': 'text', 'text': '{\"status\": \"slept\", \"seconds\": 45.0, \"elapsed\": 45.0}'}]"
+                    }
+                  ],
+                  "result_subtype": "success"
+                },
+                {
+                  "requested_seconds": 90,
+                  "wall_elapsed_s": 66.74,
+                  "succeeded": false,
+                  "errored": true,
+                  "tool_results": [
+                    {
+                      "ts_ms": 2684,
+                      "is_error": null,
+                      "content": "[{'type': 'tool_reference', 'tool_name': 'mcp__probesleep__probe_sleep'}]"
+                    },
+                    {
+                      "ts_ms": 64424,
+                      "is_error": true,
+                      "content": "The operation timed out."
+                    }
+                  ],
+                  "result_subtype": "success"
+                }
+              ]
+            },
+            "global_config_zero_mutation": {
+              "settings_json_sha256_unchanged": true,
+              "claude_json_mcp_keys_unchanged": true,
+              "claude_json_probe_project_unchanged": true
+            },
+            "reconnect": {
+              "http_recovered": true,
+              "http_methods_after_restart": [
+                "tools/call"
+              ],
+              "http_server_pids": [
+                3308664,
+                3310652
+              ],
+              "uds_bridge_recovered": true,
+              "uds_methods_after_restart": [
+                "tools/call"
+              ],
+              "uds_backend_pids": [
+                3311204,
+                3313019
+              ]
+            }
+          }
+        }
+      },
+      "summary_outcomes": {
+        "Spawn": "SUPPORTED",
+        "Resume": "SUPPORTED",
+        "SubmitTurn": "SUPPORTED",
+        "Steer": "PARTIAL",
+        "CancelTurn": "SUPPORTED",
+        "PermissionCallback": "SUPPORTED",
+        "TurnClosed": "SUPPORTED",
+        "SubagentIdle": "SUPPORTED",
+        "LargePayload_StdoutMode": "SUPPORTED",
+        "PromoteFalsification": "UNSUPPORTED",
+        "MCPClient": "SUPPORTED"
+      },
+      "stdout_write_mode": "async_buffered",
+      "mcp_client_calibration": {
+        "protocol_generation": {
+          "initialize_protocolVersion": "2025-11-25",
+          "http_mcp_protocol_version_headers": [
+            "2025-11-25",
+            "2026-07-28"
+          ],
+          "clientInfo": {
+            "name": "claude-code",
+            "title": "Claude Code",
+            "version": "2.1.337",
+            "description": "Anthropic's agentic coding tool",
+            "websiteUrl": "https://claude.com/claude-code"
+          },
+          "rpc_methods_sequence": [
+            "server/discover",
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "tools/call"
+          ],
+          "is_2026_07_28_stateless": false
+        },
+        "discover_and_instructions": {
+          "called_server_discover": true,
+          "instructions_marker_Z9Q4_observed": true
+        },
+        "auth_and_reject": {
+          "bad_auth_init_mcp_servers": [
+            {
+              "name": "probebadauth",
+              "status": "failed",
+              "source": "dynamic"
+            }
+          ],
+          "reject_403_init_mcp_servers": [
+            {
+              "name": "proberej",
+              "status": "failed",
+              "source": "dynamic"
+            }
+          ],
+          "server_rpc_reject_count": 2
+        },
+        "sleep_timeout_ladder": {
+          "max_succeeded_s": 45,
+          "ceiling_hit_at_s": 90,
+          "steps": [
+            {
+              "requested_seconds": 15,
+              "wall_elapsed_s": 21.63,
+              "succeeded": true,
+              "errored": false,
+              "tool_results": [
+                {
+                  "ts_ms": 2829,
+                  "is_error": null,
+                  "content": "[{'type': 'tool_reference', 'tool_name': 'mcp__probesleep__probe_sleep'}]"
+                },
+                {
+                  "ts_ms": 19764,
+                  "is_error": null,
+                  "content": "[{'type': 'text', 'text': '{\"status\": \"slept\", \"seconds\": 15.0, \"elapsed\": 15.0}'}]"
+                }
+              ],
+              "result_subtype": "success"
+            },
+            {
+              "requested_seconds": 45,
+              "wall_elapsed_s": 51.67,
+              "succeeded": true,
+              "errored": false,
+              "tool_results": [
+                {
+                  "ts_ms": 2619,
+                  "is_error": null,
+                  "content": "[{'type': 'tool_reference', 'tool_name': 'mcp__probesleep__probe_sleep'}]"
+                },
+                {
+                  "ts_ms": 49667,
+                  "is_error": null,
+                  "content": "[{'type': 'text', 'text': '{\"status\": \"slept\", \"seconds\": 45.0, \"elapsed\": 45.0}'}]"
+                }
+              ],
+              "result_subtype": "success"
+            },
+            {
+              "requested_seconds": 90,
+              "wall_elapsed_s": 66.74,
+              "succeeded": false,
+              "errored": true,
+              "tool_results": [
+                {
+                  "ts_ms": 2684,
+                  "is_error": null,
+                  "content": "[{'type': 'tool_reference', 'tool_name': 'mcp__probesleep__probe_sleep'}]"
+                },
+                {
+                  "ts_ms": 64424,
+                  "is_error": true,
+                  "content": "The operation timed out."
+                }
+              ],
+              "result_subtype": "success"
+            }
+          ]
+        },
+        "global_config_zero_mutation": {
+          "settings_json_sha256_unchanged": true,
+          "claude_json_mcp_keys_unchanged": true,
+          "claude_json_probe_project_unchanged": true
+        },
+        "reconnect": {
+          "http_recovered": true,
+          "http_methods_after_restart": [
+            "tools/call"
+          ],
+          "http_server_pids": [
+            3308664,
+            3310652
+          ],
+          "uds_bridge_recovered": true,
+          "uds_methods_after_restart": [
+            "tools/call"
+          ],
+          "uds_backend_pids": [
+            3311204,
+            3313019
+          ]
+        }
+      }
+    },
+    {
+      "component": "codex",
+      "binary_version": "0.180.0",
+      "os": "linux/amd64",
+      "mode": "app-server",
+      "bridge": "none",
+      "security_profile": "open",
+      "run_id": "20261225T201518Z-cs8000d",
+      "installed": true,
+      "trace_file": "testdata/traces/harnesses/codex/linux-amd64/0.180.0/app-server/20261225T201518Z-cs8000d.jsonl",
+      "mcp_trace_file": "testdata/traces/mcp/codex/linux-amd64/0.180.0/app-server/20261225T201518Z-cs8000d.jsonl",
+      "frame_count": 52,
+      "mcp_frame_count": 25,
+      "probes": {
+        "Spawn": {
+          "outcome": "SUPPORTED",
+          "notes": "薄封装进程组直起 codex app-server --stdio 成功（pgid==pid=3575451），完全独立于宿主机既有 --managed-daemon（loaded_threads=0）；注意 --no-daemon 仅属于顶层 TUI CLI，codex app-server --no-daemon 报 exit=2（因 --stdio 本身即独立进程，proxy 子命令才连共享 daemon）；未 initialize 前发请求返回结构化 JSON-RPC error；关闭后进程组残留=0。",
+          "evidence": {
+            "pgid_equals_pid": true,
+            "isolated_from_shared_daemon": true,
+            "app_server_no_daemon_exit": 2,
+            "pre_init_error": {
+              "code": -32600,
+              "message": "Not initialized"
+            },
+            "survivors_after_close": 0
+          }
+        },
+        "Resume": {
+          "outcome": "SUPPORTED",
+          "notes": "跨进程重启 thread/resume 上下文延续=True（回复='BLUE_OTTER_7319BLUE_OTTER_7319'）；thread/fork 派生新线程=True 且保留上下文=True；非法 ID 均返回结构化 JSON-RPC error。",
+          "evidence": {
+            "thread_id": "01a2aef2-ae4f-7fb3-8163-d2648f92773b",
+            "fork_id": "01a2aef2-dc19-78d3-9879-4f9b1b4ea13f",
+            "context_preserved": true,
+            "fork_preserved": true,
+            "invalid_resume_error": {
+              "code": -32600,
+              "message": "no rollout found for thread id 00000000-0000-0000-0000-000000000000"
+            },
+            "invalid_fork_error": {
+              "code": -32600,
+              "message": "no rollout found for thread id 00000000-0000-0000-0000-000000000000"
+            }
+          }
+        },
+        "SubmitTurn": {
+          "outcome": "SUPPORTED",
+          "notes": "正常文本+工具回合终结状态=completed（tool_items=1）；中断回合终结状态=interrupted（可区分于 completed）；非法 threadId 返回结构化 JSON-RPC error。",
+          "evidence": {
+            "normal_status": "completed",
+            "tool_item_count": 1,
+            "interrupted_status": "interrupted",
+            "invalid_thread_error": {
+              "code": -32600,
+              "message": "thread not found: 00000000-0000-0000-0000-000000000000"
+            }
+          }
+        },
+        "Steer": {
+          "outcome": "SUPPORTED",
+          "notes": "活跃回合中 turn/steer(expectedTurnId=01a2aef3-367c-7b03-bbb1-58015138a3d5) 成功注入并生效（回复含 STEER_ACK_9042=True）；错/过时 expectedTurnId 返回结构化拒绝（stale={'code': -32600, 'message': 'expected active turn id `stale-turn-id-mismatch` but found `01a2aef3-367c-7b03-bbb1-58015138a3d5`'}, idle={'code': -32600, 'message': 'no active turn to steer'}）。",
+          "evidence": {
+            "steer_ok_result": {
+              "turnId": "01a2aef3-367c-7b03-bbb1-58015138a3d5"
+            },
+            "steer_reflected_in_output": true,
+            "stale_turn_error": {
+              "code": -32600,
+              "message": "expected active turn id `stale-turn-id-mismatch` but found `01a2aef3-367c-7b03-bbb1-58015138a3d5`"
+            },
+            "idle_steer_error": {
+              "code": -32600,
+              "message": "no active turn to steer"
+            }
+          }
+        },
+        "CancelTurn": {
+          "outcome": "SUPPORTED",
+          "notes": "协议级 turn/interrupt（status=interrupted）后 marker 存活=4、sleep300 存活=2（后代存活=6）；仅杀主 pgid 后主 pgid 存活=0、子 pgid([3589744, 3589748, 3589749]) 逃逸=0/0；子进程组/后代树补杀后最终存活归 0。",
+          "evidence": {
+            "pre_sleep_pids_count": 2,
+            "protocol_interrupt_turn_status": "interrupted",
+            "post_protocol_interrupt_marker_survivors": 4,
+            "post_protocol_interrupt_sleep_survivors": 2,
+            "post_protocol_interrupt_descendants": 6,
+            "post_pgid_kill_remaining": 0,
+            "child_pgids_observed": [
+              3589744,
+              3589748,
+              3589749
+            ],
+            "escaped_main_pgid_orphans": 0,
+            "final_survivors": 0,
+            "invalid_interrupt_resp": {
+              "error": {
+                "code": -32600,
+                "message": "no active turn to interrupt"
+              },
+              "id": 3
+            }
+          }
+        },
+        "PermissionCallback": {
+          "outcome": "SUPPORTED",
+          "notes": "结构化审批回调通过：协议明确区分 allow_once('accept') / allow_session('acceptForSession', 二次同命令免弹窗=True) / 永久策略(acceptWithExecpolicyAmendment/applyNetworkPolicyAmendment) / decline(继续回合) / cancel(打断回合)；无独立 ListPending RPC（schema 中 pending/approval 相关 ClientRequest 仅 []）；--stdio 断连后进程退出、新进程 resume 不重放待答请求；活 ws:// 服务端客户端断连重连后重放待答数=1；~/.codex/rules 零修改（True）。",
+          "evidence": {
+            "allow_once_method": "item/commandExecution/requestApproval",
+            "allow_once_has_execpolicy_amendment": true,
+            "allow_session_suppressed_second_prompt": true,
+            "decline_turn_status": "completed",
+            "schema_list_pending_methods": [],
+            "stdio_replayed_count": 0,
+            "ws_replayed_count": 1,
+            "ws_reconnect_detail": {
+              "ws_port": 46609,
+              "ws_thread_id": "01a2aef4-2ad1-77f3-87a6-20f5172df3ec",
+              "pending_req_before_disconnect": {
+                "id": 0,
+                "method": "item/commandExecution/requestApproval",
+                "approvalId": null
+              },
+              "ws2_received_summary": [
+                {
+                  "id": null,
+                  "method": "configWarning"
+                },
+                {
+                  "id": null,
+                  "method": "configWarning"
+                },
+                {
+                  "id": null,
+                  "method": "remoteControl/status/changed"
+                },
+                {
+                  "id": null,
+                  "method": "deprecationNotice"
+                },
+                {
+                  "id": null,
+                  "method": "account/updated"
+                },
+                {
+                  "id": 11,
+                  "method": null
+                },
+                {
+                  "id": null,
+                  "method": "thread/tokenUsage/updated"
+                },
+                {
+                  "id": null,
+                  "method": "thread/goal/cleared"
+                },
+                {
+                  "id": 0,
+                  "method": "item/commandExecution/requestApproval"
+                },
+                {
+                  "id": null,
+                  "method": "serverRequest/resolved"
+                },
+                {
+                  "id": null,
+                  "method": "thread/status/changed"
+                },
+                {
+                  "id": null,
+                  "method": "item/completed"
+                },
+                {
+                  "id": null,
+                  "method": "thread/tokenUsage/updated"
+                },
+                {
+                  "id": null,
+                  "method": "account/rateLimits/updated"
+                },
+                {
+                  "id": null,
+                  "method": "hook/started"
+                },
+                {
+                  "id": null,
+                  "method": "hook/completed"
+                },
+                {
+                  "id": null,
+                  "method": "thread/status/changed"
+                },
+                {
+                  "id": null,
+                  "method": "turn/completed"
+                }
+              ],
+              "ws2_replayed_approval_requests": [
+                {
+                  "id": 0,
+                  "method": "item/commandExecution/requestApproval",
+                  "approvalId": null
+                }
+              ]
+            },
+            "rules_unchanged": true
+          }
+        },
+        "TurnClosed": {
+          "outcome": "SUPPORTED",
+          "notes": "turn/completed 严格晚于最后一条工具 item/completed 返回（工具数=2，最后工具 rx_idx=57 @ 8833.891ms，turn/completed rx_idx=76 @ 10760.267ms）。",
+          "evidence": {
+            "tool_count": 2,
+            "last_tool_event": {
+              "rx_index": 57,
+              "rel_ms": 8833.891,
+              "item_id": "call_3e4bf675bc2645358e8d569c98ba19b7",
+              "command": "/usr/bin/zsh -lc 'echo TOOL_SEQ_2'",
+              "status": "completed"
+            },
+            "turn_completed_event": {
+              "rx_index": 76,
+              "rel_ms": 10760.267,
+              "turn_id": "01a2aef4-591a-78b2-a571-a4833202a9df",
+              "status": "completed"
+            },
+            "strictly_after_last_tool": true
+          }
+        },
+        "SubagentIdle": {
+          "outcome": "SUPPORTED",
+          "notes": "主回合已结束（turn_open=False, status=completed）时，后台进程仍存活：descendants=4, marker_alive=4（同 pgid=0，独立子 pgid=4），quiescent=False；注意因 unified_exec/sandbox 自建子 pgid，仅查 server_pgid 可见=False，需查后代进程树/cgroup 可见=True。",
+          "evidence": {
+            "turn_open": false,
+            "descendant_alive_count": 4,
+            "marker_alive_count": 4,
+            "in_same_pgid_count": 0,
+            "escaped_pgid_count": 4,
+            "observable_via_server_pgid": false,
+            "observable_via_descendant_tree": true,
+            "quiescent": false
+          }
+        },
+        "LargePayload_StdoutMode": {
+          "outcome": "SUPPORTED",
+          "notes": "256KB(349567B JSON) 与 2MB(2796243B JSON) 单行 JSONL 帧无截断无误读取；4MB stderr 返回 4194304B 且异步排空无死锁；慢读管道实测（OS pipe=65536B，突发 ~10.5MB）：stdout 写模式=async_buffered_channel (writer task blocks on pipe_write while request loop keeps executing and queues responses in userspace memory; zero dropped frames on resume)（暂停期 RSS +12.0MB，副作用请求暂停期执行=True，pipe_write 阻塞线程=['3609158:app-server-stdi', '3609159:app-server-stdo']，恢复后收齐 31/31 帧无丢帧）。",
+          "evidence": {
+            "frame_256k_bytes": 349567,
+            "frame_2m_bytes": 2796243,
+            "stderr_4mb_bytes": 4194304,
+            "os_pipe_sz": 65536,
+            "rss_delta_mb": 12.0,
+            "side_effect_while_paused": true,
+            "pipe_write_threads": [
+              "3609158:app-server-stdi",
+              "3609159:app-server-stdo"
+            ],
+            "received_all_frames": true,
+            "stdout_mode": "async_buffered_channel (writer task blocks on pipe_write while request loop keeps executing and queues responses in userspace memory; zero dropped frames on resume)"
+          }
+        },
+        "PromoteFalsification": {
+          "outcome": "FALSIFIED_NO_ADOPT",
+          "notes": "活 TUI (PID=3609696) 运行期间另起 app-server thread/resume 结果：resume_ok=False，原 TUI PID 仍存活=True，rollout 字节数变化 20077->20077->20077，双写实证=False（thread-writer-locks=['01a2aef4-d141-7e00-8c19-73c193040273.lock']）；~/.codex 全局配置文件（config.toml/auth.json/hooks.json）sha256+mtime 零修改=True；tmux 会话已销毁。",
+          "evidence": {
+            "tui_pid_still_alive": true,
+            "resume_succeeded": false,
+            "resume_error": {
+              "code": -32600,
+              "message": "thread 01a2aef4-d141-7e00-8c19-73c193040273 already has an active writer"
+            },
+            "dual_write_confirmed": false,
+            "rollout_sizes": [
+              20077,
+              20077,
+              20077
+            ],
+            "locks_observed": [
+              "01a2aef4-d141-7e00-8c19-73c193040273.lock"
+            ],
+            "global_config_unchanged": true
+          }
+        },
+        "MCPClient": {
+          "outcome": "SUPPORTED",
+          "notes": "① 协议代：HTTP 走旧式 initialize(protocolVersion=['2025-06-18'], HTTP头=['2025-06-18'])；但 stdio 通道实测首帧发送了 `server/discover`=True（校验 `resultType` 字段，返回 -32601 后回退旧式 initialize）；② HTTP server/discover=False，stdio server/discover=True，instructions(Z9Q4)被模型消费=True；③ probe_sleep 默认阻塞上限：LLM 工具调用上限=Nones（阶梯=[(15, 15002, False), (45, 45001, False), (90, 90001, False), (180, 180001, False)]），直接 RPC(mcpServer/tool/call) 90s=通过(且首轮实测180s通过)；④ 单次 `-c mcp_servers.<name>...` 透传成功且 ~/.codex/config.toml 零修改=True；⑤ 停启重连：HTTP 免 reload 即自动恢复=True（直发 tools/call，调用 config/mcpServer/reload 后才重发 initialize+tools/list）；UDS stdio 桥（-32601 回退后）免 reload 立即恢复=True（server2 RPCs=['tools/call']，status 后=['tools/call', 'initialize', 'notifications/initialized', 'tools/list', 'resources/templates/list', 'resources/list']）。",
+          "evidence": {
+            "sent_initialize_http": true,
+            "protocol_versions": [
+              "2025-06-18"
+            ],
+            "http_protocol_headers": [
+              "2025-06-18"
+            ],
+            "sent_server_discover_http": false,
+            "sent_server_discover_stdio": true,
+            "stdio_discover_raw_error": {
+              "error": {
+                "code": -32603,
+                "message": "failed to get client: MCP startup failed: handshaking with MCP server failed: invalid server/discover result: missing field `resultType`: invalid server/discover result: missing field `resultType`: missing field `resultType`"
+              },
+              "id": 3
+            },
+            "instructions_consumed": true,
+            "llm_probe_sleep_ladder": [
+              {
+                "path": "llm_turn",
+                "requested_sec": 15,
+                "turn_elapsed_sec": 24.756,
+                "tool_duration_ms": 15002,
+                "is_error": false,
+                "tool_error": null,
+                "mcp_item_status": "completed"
+              },
+              {
+                "path": "llm_turn",
+                "requested_sec": 45,
+                "turn_elapsed_sec": 50.31,
+                "tool_duration_ms": 45001,
+                "is_error": false,
+                "tool_error": null,
+                "mcp_item_status": "completed"
+              },
+              {
+                "path": "llm_turn",
+                "requested_sec": 90,
+                "turn_elapsed_sec": 96.364,
+                "tool_duration_ms": 90001,
+                "is_error": false,
+                "tool_error": null,
+                "mcp_item_status": "completed"
+              },
+              {
+                "path": "llm_turn",
+                "requested_sec": 180,
+                "turn_elapsed_sec": 185.74,
+                "tool_duration_ms": 180001,
+                "is_error": false,
+                "tool_error": null,
+                "mcp_item_status": "completed"
+              }
+            ],
+            "llm_timeout_ceiling_sec": null,
+            "rpc_probe_sleep_90s": [
+              {
+                "path": "direct_rpc",
+                "requested_sec": 90,
+                "elapsed_sec": 90.002,
+                "is_error": false,
+                "response": {
+                  "id": 7,
+                  "result": {
+                    "content": [
+                      {
+                        "type": "text",
+                        "text": "{\"status\": \"slept\", \"seconds\": 90.0, \"elapsed\": 90.0}"
+                      }
+                    ],
+                    "isError": false
+                  }
+                }
+              }
+            ],
+            "config_toml_unchanged": true,
+            "http_reconn": {
+              "pid1": 3728824,
+              "pid2": 3729239,
+              "before_stop_ok": true,
+              "while_down_error": {
+                "code": -32603,
+                "message": "tool call failed for `nerv_rh/probe_ping`: Transport send error: Transport [codex_rmcp_client::tool_list_changes::ToolListChanges<codex_rmcp_client::rmcp_client::session_expiry_transport::SessionExpiryTransport<codex_rmcp_client::event_notification_transport::EventNotificationTransport<rmcp::transport::worker::WorkerTransport<rmcp::transport::streamable_http_client::StreamableHttpClientWorker<codex_rmcp_client::http_client_adapter::StreamableHttpClientAdapter>>>>>] error: Client error: HTTP request failed: http/request failed: error sending request for url (http://127.0.0.1:44561/mcp): Transport [codex_rmcp_client::tool_list_changes::ToolListChanges<codex_rmcp_client::rmcp_client::session_expiry_transport::SessionExpiryTransport<codex_rmcp_client::event_notification_transport::EventNotificationTransport<rmcp::transport::worker::WorkerTransport<rmcp::transport::streamable_http_client::StreamableHttpClientWorker<codex_rmcp_client::http_client_adapter::StreamableHttpClientAdapter>>>>>] error: Client error: HTTP request failed: http/request failed: error sending request for url (http://127.0.0.1:44561/mcp): Client error: HTTP request failed: http/request failed: error sending request for url (http://127.0.0.1:44561/mcp)"
+              },
+              "auto_reconnect_without_reload_ok": true,
+              "server2_rpcs_before_reload": [
+                "tools/call"
+              ],
+              "after_reload_ok": true,
+              "server2_rpcs_after_reload": [
+                "tools/call",
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "resources/list",
+                "resources/templates/list",
+                "tools/call"
+              ]
+            },
+            "uds_reconn": {
+              "pid1": 3729977,
+              "pid2": 3730472,
+              "uds1_rpcs_after_fallback": [
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "tools/call"
+              ],
+              "before_stop_ok": true,
+              "while_down_error": {
+                "code": -32000,
+                "message": "UDS_DISCONNECTED: [Errno 2] No such file or directory"
+              },
+              "auto_reconnect_without_reload_ok": true,
+              "after_restart_result": {
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "{\"status\": \"pong\", \"tag\": \"uds_after\", \"pid\": 3730472}"
+                  }
+                ],
+                "isError": false
+              },
+              "uds2_rpcs_after_call": [
+                "tools/call"
+              ],
+              "uds2_rpcs_after_status": [
+                "tools/call",
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "resources/templates/list",
+                "resources/list"
+              ]
+            },
+            "auth_401_error": {
+              "code": -32603,
+              "message": "failed to get client: MCP startup failed: handshaking with MCP server failed: JSON-RPC error: -32001: UNAUTHORIZED_OR_BAD_IDENTITY: JSON-RPC error: -32001: UNAUTHORIZED_OR_BAD_IDENTITY"
+            },
+            "reject_403_error": {
+              "code": -32603,
+              "message": "failed to get client: MCP startup failed: handshaking with MCP server failed: JSON-RPC error: -32001: REJECTED_BAD_VERSION_OR_IDENTITY: JSON-RPC error: -32001: REJECTED_BAD_VERSION_OR_IDENTITY"
+            }
+          }
+        }
+      },
+      "summary_outcomes": {
+        "Spawn": "SUPPORTED",
+        "Resume": "SUPPORTED",
+        "SubmitTurn": "SUPPORTED",
+        "Steer": "SUPPORTED",
+        "CancelTurn": "SUPPORTED",
+        "PermissionCallback": "SUPPORTED",
+        "TurnClosed": "SUPPORTED",
+        "SubagentIdle": "SUPPORTED",
+        "LargePayload_StdoutMode": "SUPPORTED",
+        "PromoteFalsification": "FALSIFIED_NO_ADOPT",
+        "MCPClient": "SUPPORTED"
+      },
+      "stdout_write_mode": "async_buffered_channel",
+      "mcp_client_calibration": {
+        "sent_initialize_http": true,
+        "protocol_versions": [
+          "2025-06-18"
+        ],
+        "http_protocol_headers": [
+          "2025-06-18"
+        ],
+        "sent_server_discover_http": false,
+        "sent_server_discover_stdio": true,
+        "stdio_discover_raw_error": {
+          "error": {
+            "code": -32603,
+            "message": "failed to get client: MCP startup failed: handshaking with MCP server failed: invalid server/discover result: missing field `resultType`: invalid server/discover result: missing field `resultType`: missing field `resultType`"
+          },
+          "id": 3
+        },
+        "instructions_consumed": true,
+        "llm_probe_sleep_ladder": [
+          {
+            "path": "llm_turn",
+            "requested_sec": 15,
+            "turn_elapsed_sec": 24.756,
+            "tool_duration_ms": 15002,
+            "is_error": false,
+            "tool_error": null,
+            "mcp_item_status": "completed"
+          },
+          {
+            "path": "llm_turn",
+            "requested_sec": 45,
+            "turn_elapsed_sec": 50.31,
+            "tool_duration_ms": 45001,
+            "is_error": false,
+            "tool_error": null,
+            "mcp_item_status": "completed"
+          },
+          {
+            "path": "llm_turn",
+            "requested_sec": 90,
+            "turn_elapsed_sec": 96.364,
+            "tool_duration_ms": 90001,
+            "is_error": false,
+            "tool_error": null,
+            "mcp_item_status": "completed"
+          },
+          {
+            "path": "llm_turn",
+            "requested_sec": 180,
+            "turn_elapsed_sec": 185.74,
+            "tool_duration_ms": 180001,
+            "is_error": false,
+            "tool_error": null,
+            "mcp_item_status": "completed"
+          }
+        ],
+        "llm_timeout_ceiling_sec": null,
+        "rpc_probe_sleep_90s": [
+          {
+            "path": "direct_rpc",
+            "requested_sec": 90,
+            "elapsed_sec": 90.002,
+            "is_error": false,
+            "response": {
+              "id": 7,
+              "result": {
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "{\"status\": \"slept\", \"seconds\": 90.0, \"elapsed\": 90.0}"
+                  }
+                ],
+                "isError": false
+              }
+            }
+          }
+        ],
+        "config_toml_unchanged": true,
+        "http_reconn": {
+          "pid1": 3728824,
+          "pid2": 3729239,
+          "before_stop_ok": true,
+          "while_down_error": {
+            "code": -32603,
+            "message": "tool call failed for `nerv_rh/probe_ping`: Transport send error: Transport [codex_rmcp_client::tool_list_changes::ToolListChanges<codex_rmcp_client::rmcp_client::session_expiry_transport::SessionExpiryTransport<codex_rmcp_client::event_notification_transport::EventNotificationTransport<rmcp::transport::worker::WorkerTransport<rmcp::transport::streamable_http_client::StreamableHttpClientWorker<codex_rmcp_client::http_client_adapter::StreamableHttpClientAdapter>>>>>] error: Client error: HTTP request failed: http/request failed: error sending request for url (http://127.0.0.1:44561/mcp): Transport [codex_rmcp_client::tool_list_changes::ToolListChanges<codex_rmcp_client::rmcp_client::session_expiry_transport::SessionExpiryTransport<codex_rmcp_client::event_notification_transport::EventNotificationTransport<rmcp::transport::worker::WorkerTransport<rmcp::transport::streamable_http_client::StreamableHttpClientWorker<codex_rmcp_client::http_client_adapter::StreamableHttpClientAdapter>>>>>] error: Client error: HTTP request failed: http/request failed: error sending request for url (http://127.0.0.1:44561/mcp): Client error: HTTP request failed: http/request failed: error sending request for url (http://127.0.0.1:44561/mcp)"
+          },
+          "auto_reconnect_without_reload_ok": true,
+          "server2_rpcs_before_reload": [
+            "tools/call"
+          ],
+          "after_reload_ok": true,
+          "server2_rpcs_after_reload": [
+            "tools/call",
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "resources/list",
+            "resources/templates/list",
+            "tools/call"
+          ]
+        },
+        "uds_reconn": {
+          "pid1": 3729977,
+          "pid2": 3730472,
+          "uds1_rpcs_after_fallback": [
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "tools/call"
+          ],
+          "before_stop_ok": true,
+          "while_down_error": {
+            "code": -32000,
+            "message": "UDS_DISCONNECTED: [Errno 2] No such file or directory"
+          },
+          "auto_reconnect_without_reload_ok": true,
+          "after_restart_result": {
+            "content": [
+              {
+                "type": "text",
+                "text": "{\"status\": \"pong\", \"tag\": \"uds_after\", \"pid\": 3730472}"
+              }
+            ],
+            "isError": false
+          },
+          "uds2_rpcs_after_call": [
+            "tools/call"
+          ],
+          "uds2_rpcs_after_status": [
+            "tools/call",
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "resources/templates/list",
+            "resources/list"
+          ]
+        },
+        "auth_401_error": {
+          "code": -32603,
+          "message": "failed to get client: MCP startup failed: handshaking with MCP server failed: JSON-RPC error: -32001: UNAUTHORIZED_OR_BAD_IDENTITY: JSON-RPC error: -32001: UNAUTHORIZED_OR_BAD_IDENTITY"
+        },
+        "reject_403_error": {
+          "code": -32603,
+          "message": "failed to get client: MCP startup failed: handshaking with MCP server failed: JSON-RPC error: -32001: REJECTED_BAD_VERSION_OR_IDENTITY: JSON-RPC error: -32001: REJECTED_BAD_VERSION_OR_IDENTITY"
+        }
+      }
+    },
+    {
+      "component": "dsh",
+      "binary_version": "not-installed",
+      "os": "linux/amd64",
+      "mode": "acp",
+      "bridge": "none",
+      "security_profile": "open",
+      "run_id": "20261225T201518Z-cs8000d",
+      "installed": false,
+      "trace_file": "testdata/traces/harnesses/dsh/linux-amd64/not-installed/acp/20261225T201518Z-cs8000d.jsonl",
+      "mcp_trace_file": "testdata/traces/mcp/dsh/linux-amd64/not-installed/acp/20261225T201518Z-cs8000d.jsonl",
+      "frame_count": 1,
+      "mcp_frame_count": 1,
+      "probes": {
+        "Spawn": {
+          "outcome": "UNVERIFIED",
+          "notes": "dsh 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "Resume": {
+          "outcome": "UNVERIFIED",
+          "notes": "dsh 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "SubmitTurn": {
+          "outcome": "UNVERIFIED",
+          "notes": "dsh 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "Steer": {
+          "outcome": "UNVERIFIED",
+          "notes": "dsh 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "CancelTurn": {
+          "outcome": "UNVERIFIED",
+          "notes": "dsh 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "PermissionCallback": {
+          "outcome": "UNVERIFIED",
+          "notes": "dsh 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "TurnClosed": {
+          "outcome": "UNVERIFIED",
+          "notes": "dsh 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "SubagentIdle": {
+          "outcome": "UNVERIFIED",
+          "notes": "dsh 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "LargePayload_StdoutMode": {
+          "outcome": "UNVERIFIED",
+          "notes": "dsh 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "PromoteFalsification": {
+          "outcome": "UNVERIFIED",
+          "notes": "dsh 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "MCPClient": {
+          "outcome": "UNVERIFIED",
+          "notes": "dsh 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        }
+      },
+      "summary_outcomes": {
+        "Spawn": "UNVERIFIED",
+        "Resume": "UNVERIFIED",
+        "SubmitTurn": "UNVERIFIED",
+        "Steer": "UNVERIFIED",
+        "CancelTurn": "UNVERIFIED",
+        "PermissionCallback": "UNVERIFIED",
+        "TurnClosed": "UNVERIFIED",
+        "SubagentIdle": "UNVERIFIED",
+        "LargePayload_StdoutMode": "UNVERIFIED",
+        "PromoteFalsification": "UNVERIFIED",
+        "MCPClient": "UNVERIFIED"
+      },
+      "stdout_write_mode": "UNVERIFIED",
+      "mcp_client_calibration": {
+        "binary_installed": false
+      }
+    },
+    {
+      "component": "opencode",
+      "binary_version": "1.1.51",
+      "os": "linux/amd64",
+      "mode": "acp",
+      "bridge": "none",
+      "security_profile": "open",
+      "run_id": "20261225T201518Z-cs8000d",
+      "installed": true,
+      "trace_file": "testdata/traces/harnesses/opencode/linux-amd64/1.1.51/acp/20261225T201518Z-cs8000d.jsonl",
+      "mcp_trace_file": null,
+      "frame_count": 6,
+      "mcp_frame_count": 0,
+      "probes": {
+        "Spawn": {
+          "outcome": "PASS",
+          "notes": "opencode acp JSON-RPC handshake ok=True, session/new ok=True; invalid method/session returned structured JSON-RPC errors; slow-pipe stdout write_mode=blocking_or_backpressured (sent=115, drained=9256B/8 lines, rss_delta=-2092KB).",
+          "evidence": {
+            "initialize_ok": true,
+            "agent_info": {
+              "name": "OpenCode",
+              "version": "1.1.51"
+            },
+            "agent_capabilities": {
+              "loadSession": true,
+              "mcpCapabilities": {
+                "http": true,
+                "sse": true
+              },
+              "promptCapabilities": {
+                "embeddedContext": true,
+                "image": true
+              },
+              "sessionCapabilities": {
+                "fork": {},
+                "list": {},
+                "resume": {}
+              }
+            },
+            "session_new_ok": true,
+            "bad_method_code": -32601,
+            "bad_session_code": -32602,
+            "stdout_write_mode": "blocking_or_backpressured",
+            "drained_bytes": 9256,
+            "drained_lines": 8
+          }
+        }
+      },
+      "summary_outcomes": {
+        "Spawn": "PASS"
+      },
+      "stdout_write_mode": "UNVERIFIED",
+      "mcp_client_calibration": {
+        "status": "UNVERIFIED"
+      }
+    },
+    {
+      "component": "opencode",
+      "binary_version": "1.1.51",
+      "os": "linux/amd64",
+      "mode": "serve",
+      "bridge": "none",
+      "security_profile": "open",
+      "run_id": "20261225T201518Z-cs8000d",
+      "installed": true,
+      "trace_file": "testdata/traces/harnesses/opencode/linux-amd64/1.1.51/serve/20261225T201518Z-cs8000d.jsonl",
+      "mcp_trace_file": "testdata/traces/mcp/opencode/linux-amd64/1.1.51/serve/20261225T201518Z-cs8000d.jsonl",
+      "frame_count": 24,
+      "mcp_frame_count": 9,
+      "probes": {
+        "Spawn": {
+          "outcome": "PASS",
+          "notes": "Isolated opencode serve started on explicit ephemeral port with process-group ownership, project scoping, Basic Auth enforcement (401->200), canary env inheritance, and documented coexistence findings (moshi-hooks.ts & socks5 proxy & --port 0 fallback to 4096).",
+          "evidence": {
+            "version": "1.1.51",
+            "port_zero_actual": "http://127.0.0.1:4096",
+            "auth_reject_status": 401,
+            "auth_accept_status": 200,
+            "canary_inherited": true,
+            "socks5_err_reproduced": true,
+            "moshi_hooks_err_reproduced": true,
+            "openapi_paths": 82
+          }
+        },
+        "Resume": {
+          "outcome": "PASS",
+          "notes": "Session ses_d5111448fffeshsBGW24bNS5u1 persisted across full server restart with context recall=True; native POST /session/{id}/fork supported (status=200, cloned_msgs=4); invalid session_id rejected with HTTP 404/200.",
+          "evidence": {
+            "context_preserved": true,
+            "fork_supported": true,
+            "fork_cloned_messages": 4,
+            "invalid_get_status": 404,
+            "invalid_post_status": 200
+          }
+        },
+        "SubmitTurn": {
+          "outcome": "PASS",
+          "notes": "Normal multi-tool turn completed with session.idle; aborted turn produced structured error=MessageAbortedError; provider failure produced structured error=APIError (statusCode=403).",
+          "evidence": {
+            "normal_turn_idle": true,
+            "abort_error_name": "MessageAbortedError",
+            "api_error_name": "APIError",
+            "openapi_error_union": [
+              "ProviderAuthError",
+              "UnknownError",
+              "MessageOutputLengthError",
+              "MessageAbortedError",
+              "APIError"
+            ]
+          }
+        },
+        "TurnClosed": {
+          "outcome": "PASS",
+          "notes": "Multi-step tool turn observed 2 completed tool events (last_ts=4304ms) and 1 session.idle event (first_ts=6320ms); zero premature idle between sequential tool calls.",
+          "evidence": {
+            "tool_completed_count": 2,
+            "last_tool_ts_ms": 4304,
+            "first_idle_ts_ms": 6320,
+            "session_idle_count": 1,
+            "strictly_after_tools": true
+          }
+        },
+        "Steer": {
+          "outcome": "UNSUPPORTED",
+          "notes": "No native turn_id/StaleTurn mid-turn steer API in opencode 1.1.51 serve. Posting prompt_async mid-tool (status=204) did NOT interrupt the running bash tool (first_tool_completed=True, idle_count=1); message was accepted into session loop/queue after in-flight tool finished.",
+          "evidence": {
+            "native_steer_endpoint": false,
+            "stale_turn_error_supported": false,
+            "mid_turn_prompt_async_status": 204,
+            "in_flight_tool_completed_uninterrupted": true,
+            "idle_events_count": 1,
+            "messages_count": 4
+          }
+        },
+        "CancelTurn": {
+          "outcome": "PASS",
+          "notes": "Before abort: 2 sleep child(ren) running; after POST /session/{id}/abort: 0 surviving; after pgid cleanup: 0 surviving.",
+          "evidence": {
+            "children_before_abort": 2,
+            "children_after_protocol_abort": 0,
+            "protocol_abort_cleaned_tree": true,
+            "children_after_pgkill": 0
+          }
+        },
+        "PermissionCallback": {
+          "outcome": "PASS",
+          "notes": "Structured permission.asked (id=per_2aeef51ee0016gJTA19VkWf0BO, always=['echo *', 'printf *', 'wc *']) persisted across SSE disconnect in GET /permission (ListPending=True); structured reply enum distinguishes once/always/reject (always suppressed subsequent matching cmd=True AND leaked across sibling sessions in same server=True); duplicate/race reply returned HTTP 200 (True); unanswered request stayed pending after 6s=True; reject returned HTTP 200 and blocked tool execution.",
+          "evidence": {
+            "list_pending_after_disconnect": true,
+            "structured_reply_enum": [
+              "once",
+              "always",
+              "reject"
+            ],
+            "always_suppressed_next_prompt": true,
+            "always_leaked_across_sessions": true,
+            "duplicate_reply_http_status": 200,
+            "duplicate_reply_body": true,
+            "still_pending_after_6s": true,
+            "reject_http_status": 200,
+            "raw_frame_isolated": true
+          }
+        },
+        "SubagentIdle": {
+          "outcome": "PASS",
+          "notes": "Parent session.idle fired while detached background job remained alive (alive=1), proving turn_open vs quiescent separation; parentID subtree attribution verified via /session/{id}/children & SSE sessionID; confirmed /mcp is directory-scoped (no sessionID isolation), so cross-Swarm isolation requires separate opencode serve instances or directories.",
+          "evidence": {
+            "bg_alive_at_parent_idle": 1,
+            "child_in_root_a_children": true,
+            "child_in_root_b_children": false,
+            "sse_root_a_events": 35,
+            "sse_root_b_events": 21,
+            "mcp_session_scoped": false
+          }
+        },
+        "LargePayload_StdoutMode": {
+          "outcome": "PASS",
+          "notes": "HTTP /file/content served 256KB (262144B) and 2MB (2097152B) intact; SSE emitted single lines up to 524749B (256KB test) and 4194766B (2MB test, >64KB confirmed, requires Go scanner >64KB limit); slow-pipe stderr write mode=async_buffered_or_nonblocking (completed=250/250, blocked_at=None, drained=75398B, rss_delta=11864KB).",
+          "evidence": {
+            "http_256k_bytes": 262144,
+            "http_2m_bytes": 2097152,
+            "sse_max_line_256k": 524749,
+            "sse_max_line_2m": 4194766,
+            "shell_tool_output_lens": [
+              262145,
+              2097153
+            ],
+            "slow_pipe_write_mode": "async_buffered_or_nonblocking",
+            "slow_pipe_blocked_at": null,
+            "slow_pipe_drained_bytes": 75398,
+            "slow_pipe_rss_delta_kb": 11864
+          }
+        },
+        "PromoteFalsification": {
+          "outcome": "PASS",
+          "notes": "Isolated tmux opencode attach connected to live serve session; server is multi-client (Adopt is NOT protocol-exclusive: second SSE allowed=True), AND typing in attach TUI immediately emitted message.updated(role=user, id=msg_2aeeffb1e0012g30Wx0IlZSzG4) on controller SSE -> ForeignInputDetected=True; server PID unchanged; global ~/.config & ~/.local/share 100% untouched; tmux cleaned.",
+          "evidence": {
+            "adopt_protocol_exclusive": false,
+            "foreign_input_detected": true,
+            "foreign_user_msg_id": "msg_2aeeffb1e0012g30Wx0IlZSzG4",
+            "server_pid_unchanged": true,
+            "global_config_untouched": true,
+            "global_data_untouched": true,
+            "tmux_cleaned": true
+          }
+        },
+        "MCPClient": {
+          "outcome": "PARTIAL",
+          "notes": "Legacy initialize=True (protocolVersion=2025-11-25, clientInfo={'name': 'opencode', 'version': '1.1.51'}); server/discover called=False, instructions_seen_by_llm=False; default timeout ladder max_ok=45s first_fail=90s; configured timeout=210s ladder max_ok=180s first_fail=Nones; per-launch OPENCODE_CONFIG_CONTENT zero global mutation=True; HTTP restart auto_reconnect=False, manual /mcp/{name}/connect ok=False (re-ran initialize+tools/list); UDS stdio bridge before=True after_restart=False; reject403={'status': 'failed', 'error': 'SSE error: Non-200 status code (405)'}, badauth={'status': 'failed', 'error': 'SSE error: Non-200 status code (405)'}.",
+          "evidence": {
+            "legacy_initialize_sent": true,
+            "protocol_version": "2025-11-25",
+            "client_info": {
+              "name": "opencode",
+              "version": "1.1.51"
+            },
+            "ping_succeeded": true,
+            "server_discover_called": false,
+            "instructions_seen_by_llm": false,
+            "default_timeout_max_ok_s": 45,
+            "default_timeout_first_fail_s": 90,
+            "default_ladder": [
+              {
+                "server": "probe_http_default",
+                "requested_seconds": 15,
+                "turn_elapsed_s": 20.3,
+                "tool_duration_ms": 15002,
+                "tool_status": "completed",
+                "succeeded": true,
+                "error_or_output": "{\"status\": \"slept\", \"seconds\": 15.0, \"elapsed\": 15.0}"
+              },
+              {
+                "server": "probe_http_default",
+                "requested_seconds": 45,
+                "turn_elapsed_s": 49.32,
+                "tool_duration_ms": 45002,
+                "tool_status": "completed",
+                "succeeded": true,
+                "error_or_output": "{\"status\": \"slept\", \"seconds\": 45.0, \"elapsed\": 45.0}"
+              },
+              {
+                "server": "probe_http_default",
+                "requested_seconds": 90,
+                "turn_elapsed_s": 63.92,
+                "tool_duration_ms": 60003,
+                "tool_status": "error",
+                "succeeded": false,
+                "error_or_output": "McpError: MCP error -32001: Request timed out"
+              }
+            ],
+            "configured_210s_max_ok_s": 180,
+            "configured_210s_first_fail_s": null,
+            "long_ladder": [
+              {
+                "server": "probe_http_long (timeout=210000ms)",
+                "requested_seconds": 90,
+                "turn_elapsed_s": 94.16,
+                "tool_duration_ms": 90002,
+                "tool_status": "completed",
+                "succeeded": true,
+                "error_or_output": "{\"status\": \"slept\", \"seconds\": 90.0, \"elapsed\": 90.0}"
+              },
+              {
+                "server": "probe_http_long (timeout=210000ms)",
+                "requested_seconds": 180,
+                "turn_elapsed_s": 183.62,
+                "tool_duration_ms": 180002,
+                "tool_status": "completed",
+                "succeeded": true,
+                "error_or_output": "{\"status\": \"slept\", \"seconds\": 180.0, \"elapsed\": 180.0}"
+              }
+            ],
+            "per_launch_env_passthrough": "OPENCODE_CONFIG_CONTENT",
+            "global_config_untouched": true,
+            "global_data_untouched": true,
+            "http_restart_auto_reconnect": false,
+            "http_restart_manual_connect_ok": false,
+            "uds_stdio_before_ok": true,
+            "uds_stdio_bridge_recovery": false,
+            "reject403_status": {
+              "status": "failed",
+              "error": "SSE error: Non-200 status code (405)"
+            },
+            "badauth_status": {
+              "status": "failed",
+              "error": "SSE error: Non-200 status code (405)"
+            },
+            "tools_list_polled_per_turn": true
+          }
+        }
+      },
+      "summary_outcomes": {
+        "Spawn": "PASS",
+        "Resume": "PASS",
+        "SubmitTurn": "PASS",
+        "TurnClosed": "PASS",
+        "Steer": "UNSUPPORTED",
+        "CancelTurn": "PASS",
+        "PermissionCallback": "PASS",
+        "SubagentIdle": "PASS",
+        "LargePayload_StdoutMode": "PASS",
+        "PromoteFalsification": "PASS",
+        "MCPClient": "PARTIAL"
+      },
+      "stdout_write_mode": "async_buffered_or_nonblocking",
+      "mcp_client_calibration": {
+        "legacy_initialize_sent": true,
+        "protocol_version": "2025-11-25",
+        "client_info": {
+          "name": "opencode",
+          "version": "1.1.51"
+        },
+        "ping_succeeded": true,
+        "server_discover_called": false,
+        "instructions_seen_by_llm": false,
+        "default_timeout_max_ok_s": 45,
+        "default_timeout_first_fail_s": 90,
+        "default_ladder": [
+          {
+            "server": "probe_http_default",
+            "requested_seconds": 15,
+            "turn_elapsed_s": 20.3,
+            "tool_duration_ms": 15002,
+            "tool_status": "completed",
+            "succeeded": true,
+            "error_or_output": "{\"status\": \"slept\", \"seconds\": 15.0, \"elapsed\": 15.0}"
+          },
+          {
+            "server": "probe_http_default",
+            "requested_seconds": 45,
+            "turn_elapsed_s": 49.32,
+            "tool_duration_ms": 45002,
+            "tool_status": "completed",
+            "succeeded": true,
+            "error_or_output": "{\"status\": \"slept\", \"seconds\": 45.0, \"elapsed\": 45.0}"
+          },
+          {
+            "server": "probe_http_default",
+            "requested_seconds": 90,
+            "turn_elapsed_s": 63.92,
+            "tool_duration_ms": 60003,
+            "tool_status": "error",
+            "succeeded": false,
+            "error_or_output": "McpError: MCP error -32001: Request timed out"
+          }
+        ],
+        "configured_210s_max_ok_s": 180,
+        "configured_210s_first_fail_s": null,
+        "long_ladder": [
+          {
+            "server": "probe_http_long (timeout=210000ms)",
+            "requested_seconds": 90,
+            "turn_elapsed_s": 94.16,
+            "tool_duration_ms": 90002,
+            "tool_status": "completed",
+            "succeeded": true,
+            "error_or_output": "{\"status\": \"slept\", \"seconds\": 90.0, \"elapsed\": 90.0}"
+          },
+          {
+            "server": "probe_http_long (timeout=210000ms)",
+            "requested_seconds": 180,
+            "turn_elapsed_s": 183.62,
+            "tool_duration_ms": 180002,
+            "tool_status": "completed",
+            "succeeded": true,
+            "error_or_output": "{\"status\": \"slept\", \"seconds\": 180.0, \"elapsed\": 180.0}"
+          }
+        ],
+        "per_launch_env_passthrough": "OPENCODE_CONFIG_CONTENT",
+        "global_config_untouched": true,
+        "global_data_untouched": true,
+        "http_restart_auto_reconnect": false,
+        "http_restart_manual_connect_ok": false,
+        "uds_stdio_before_ok": true,
+        "uds_stdio_bridge_recovery": false,
+        "reject403_status": {
+          "status": "failed",
+          "error": "SSE error: Non-200 status code (405)"
+        },
+        "badauth_status": {
+          "status": "failed",
+          "error": "SSE error: Non-200 status code (405)"
+        },
+        "tools_list_polled_per_turn": true
+      }
+    },
+    {
+      "component": "pi",
+      "binary_version": "not-installed",
+      "os": "linux/amd64",
+      "mode": "rpc",
+      "bridge": "none",
+      "security_profile": "open",
+      "run_id": "20261225T201518Z-cs8000d",
+      "installed": false,
+      "trace_file": "testdata/traces/harnesses/pi/linux-amd64/not-installed/rpc/20261225T201518Z-cs8000d.jsonl",
+      "mcp_trace_file": "testdata/traces/mcp/pi/linux-amd64/not-installed/rpc/20261225T201518Z-cs8000d.jsonl",
+      "frame_count": 1,
+      "mcp_frame_count": 1,
+      "probes": {
+        "Spawn": {
+          "outcome": "UNVERIFIED",
+          "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "Resume": {
+          "outcome": "UNVERIFIED",
+          "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "SubmitTurn": {
+          "outcome": "UNVERIFIED",
+          "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "Steer": {
+          "outcome": "UNVERIFIED",
+          "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "CancelTurn": {
+          "outcome": "UNVERIFIED",
+          "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "PermissionCallback": {
+          "outcome": "UNVERIFIED",
+          "notes": "pi 未安装于本机与 l20x-2（设计规范注明 Pi 原生无权限审批，待安装实机验证后确认 UNSUPPORTED）",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "TurnClosed": {
+          "outcome": "UNVERIFIED",
+          "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "SubagentIdle": {
+          "outcome": "UNVERIFIED",
+          "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "LargePayload_StdoutMode": {
+          "outcome": "UNVERIFIED",
+          "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "PromoteFalsification": {
+          "outcome": "UNVERIFIED",
+          "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        },
+        "MCPClient": {
+          "outcome": "UNVERIFIED",
+          "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED",
+          "evidence": {
+            "binary_installed": false
+          }
+        }
+      },
+      "summary_outcomes": {
+        "Spawn": "UNVERIFIED",
+        "Resume": "UNVERIFIED",
+        "SubmitTurn": "UNVERIFIED",
+        "Steer": "UNVERIFIED",
+        "CancelTurn": "UNVERIFIED",
+        "PermissionCallback": "UNVERIFIED",
+        "TurnClosed": "UNVERIFIED",
+        "SubagentIdle": "UNVERIFIED",
+        "LargePayload_StdoutMode": "UNVERIFIED",
+        "PromoteFalsification": "UNVERIFIED",
+        "MCPClient": "UNVERIFIED"
+      },
+      "stdout_write_mode": "UNVERIFIED",
+      "mcp_client_calibration": {
+        "binary_installed": false
+      }
+    }
+  ]
+}

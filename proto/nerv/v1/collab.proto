@@ -234,6 +234,8 @@ message PostMessageRequest {
   optional uint64 expected_resource_rev = 11;
   // intent=ROUND_ENTRY 时必填当前开放轮次。
   uint32 round = 12;
+  // 必选安全/语义特性清单（透传至 CanonicalEnvelope.required_features 并参与 intent_digest）。
+  repeated string required_features = 13;
 }
 
 message PostMessageResponse {
@@ -263,6 +265,7 @@ message SendDirectMessageRequest {
   string to = 3;
   string body = 4;
   repeated string ref_uris = 5;
+  repeated string required_features = 6;
 }
 
 message SendDirectMessageResponse {
@@ -276,6 +279,7 @@ message ManageChannelRequest {
   string channel = 3;
   ChannelAction action = 4;
   string member_id = 5;
+  repeated string required_features = 6;
 }
 
 message ManageChannelResponse {
@@ -287,6 +291,7 @@ message CreateRoomRequest {
   ScopeConfig config = 2;
   // 可选：无现成 Swarm 时自动归属到指定 Project。
   string project_id = 3;
+  repeated string required_features = 4;
 }
 
 message CreateRoomResponse {
@@ -308,6 +313,7 @@ message ControlRoomRequest {
   string summary_title = 8;
   string summary_body = 9;
   repeated EventRef included_refs = 10;
+  repeated string required_features = 11;
 }
 
 message ControlRoomResponse {
@@ -364,6 +370,7 @@ message PutArtifactRequest {
   string media_type = 3;
   WorkspaceBinding workspace_binding = 4;
   bool local_only = 5;
+  repeated string required_features = 6;
 }
 
 message PutArtifactResponse {
@@ -391,6 +398,7 @@ message OperateLeaseRequest {
   uint64 grant_epoch = 8;
   EventRef verification_ref = 9;
   uint64 ttl_seconds = 10;
+  repeated string required_features = 11;
 }
 
 message OperateLeaseResponse {
@@ -408,6 +416,7 @@ message PublishRefRequest {
   string tree_digest = 6;
   uint64 grant_epoch = 7;
   EventRef verification_ref = 8;
+  repeated string required_features = 9;
 }
 
 message PublishRefResponse {
@@ -428,6 +437,7 @@ message QueryTraceResponse {
 message UpsertTriggerRequest {
   OpKey op_key = 1;
   TriggerRule rule = 2;
+  repeated string required_features = 3;
 }
 
 message UpsertTriggerResponse {

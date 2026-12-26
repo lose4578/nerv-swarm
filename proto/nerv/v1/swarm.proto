@@ -194,6 +194,7 @@ message CreateProjectRequest {
   OpKey op_key = 1;
   string name = 2;
   repeated string repo_ids = 3;
+  repeated string required_features = 4;
 }
 
 message CreateProjectResponse {
@@ -221,6 +222,7 @@ message StartSwarmRequest {
   string repo_config_path = 7;
   // 是否为无仓库短期执行群（如 nervctl room start 自动创建）。
   bool repo_less = 8;
+  repeated string required_features = 9;
 }
 
 message StartSwarmResponse {
@@ -239,6 +241,7 @@ message PromoteSessionRequest {
   bool adopt = 5;
   string adopt_endpoint = 6;
   bool no_default_prompt = 7;
+  repeated string required_features = 8;
 }
 
 message PromoteSessionResponse {
@@ -259,6 +262,7 @@ message ControlAgentRequest {
   string steer_body = 5;
   HandoffSnapshot handoff = 6;
   string reason = 7;
+  repeated string required_features = 8;
 }
 
 message ControlAgentResponse {
@@ -272,6 +276,7 @@ message CancelTurnRequest {
   string agent_id = 2;
   string turn_id = 3;
   string reason = 4;
+  repeated string required_features = 5;
 }
 
 message CancelTurnResponse {
@@ -292,6 +297,7 @@ message EmergencyStopRequest {
   string swarm_id = 3;
   string agent_id = 4;
   string reason = 5;
+  repeated string required_features = 6;
 }
 
 message EmergencyStopResponse {
@@ -333,6 +339,7 @@ message NotifySelfRequest {
   string instance_id = 2;
   uint64 run_epoch = 3;
   string note = 4;
+  repeated string required_features = 5;
 }
 
 message NotifySelfResponse {

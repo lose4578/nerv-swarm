@@ -47,6 +47,14 @@ message CardDecidedEvent {
   string signer_subject_id = 9;
   google.protobuf.Timestamp decided_at = 10;
   google.protobuf.Timestamp expires_at = 11;
+  // 开卡并绑定至原始 RequestKey 时的卡片版本（显式区别于 Home 决定推进后的 card_rev）。
+  uint64 open_card_rev = 12;
+  // 决定生效时锚定的权威资源版本、策略版本与配对代（节点派发前必须核验，任何漂移转 STALE）。
+  uint64 resource_rev = 13;
+  uint64 policy_rev = 14;
+  uint64 pairing_epoch = 15;
+  // 可选：指向 Home 权威流中该决定事件的完整锚点引用。
+  EventRef authority_ref = 16;
 }
 
 // 节点执行回送终态上报事件（Node->Hub：APPLIED | STALE | EXPIRED | UNKNOWN）。

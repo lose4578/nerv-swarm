@@ -36,7 +36,9 @@ type PolicyDecision struct {
 }
 
 // DecideOutcome 是 M2 纯状态机 Decide(snapshot, intent) 的确定性输出。
-// 产生的已决事件由宿主 M3 Home 定序器在单写循环内原子追加至权威流。
+// 原子性约束：同一业务裁决中必须原子同生效的状态变化（如消息+扇出预算、提案 READY->COMMITTED）
+// 应优先编码为单条权威事件（len(Events)==1）；若返回多条事件，宿主定序器仅可通过 AtomicBatchAuthorityLog 原子提交，
+// 严禁在无批量原子保证时拆分为多次独立 Append 造成半提交撕裂。
 type DecideOutcome struct {
 	Events    []*nervv1.CanonicalEnvelope
 	Rejected  bool

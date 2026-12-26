@@ -3,10 +3,12 @@
 package spi
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -87,13 +89,177 @@ type EffectAuthority interface {
 	Lookup(ctx context.Context, key *nervv1.OpKey) (*nervv1.OpResult, error)
 }
 
-// ValidateOpKey 校验全系统唯一 4 元组操作键是否完整合法。
+// ValidateStableTargetScope 校验 OpKey.target_scope 必须为不含易变 home_epoch 的稳定作用域/资源根。
+// 严禁直接传入带 home_epoch 的 scope_ref URI（如 board://hub/sw/1）或包含 # / ? / .. / 空白的非法键。
+func ValidateStableTargetScope(targetScope string) error {
+	if targetScope == "" {
+		return NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "target_scope 不能为空")
+	}
+	if strings.Contains(targetScope, "://") {
+		return NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "target_scope 严禁传入含易变 home_epoch 的 URI：%q（请使用 spi.StableStreamTargetScope 或 spi.StableScopeFromURI）", targetScope)
+	}
+	if strings.ContainsAny(targetScope, "#? \t\r\n") {
+		return NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "target_scope 包含非法字符：%q", targetScope)
+	}
+	for _, seg := range strings.Split(targetScope, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "target_scope 包含空段或路径穿越段：%q", targetScope)
+		}
+	}
+	return nil
+}
+
+// StableStreamTargetScope 从 StreamKey 构造跨 home_epoch 稳定的流操作作用域键：<authority_id>/<scope_kind>/<scope_id>。
+func StableStreamTargetScope(sk *nervv1.StreamKey) (string, error) {
+	if err := ValidateStreamKey(sk); err != nil {
+		return "", err
+	}
+	var kindSlug string
+	switch sk.GetScopeKind() {
+	case nervv1.ScopeKind_SCOPE_KIND_SWARM:
+		kindSlug = "swarm"
+	case nervv1.ScopeKind_SCOPE_KIND_ROOM:
+		kindSlug = "room"
+	case nervv1.ScopeKind_SCOPE_KIND_FORUM_PROJECT:
+		kindSlug = "forum_project"
+	case nervv1.ScopeKind_SCOPE_KIND_FORUM_GLOBAL:
+		kindSlug = "forum_global"
+	default:
+		return "", NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "未知 scope_kind：%v", sk.GetScopeKind())
+	}
+	return fmt.Sprintf("%s/%s/%s", sk.GetAuthorityId(), kindSlug, sk.GetScopeId()), nil
+}
+
+// StableScopeFromURI 将带权威段和 home_epoch 的 scope_ref/event_ref URI 转换为不含 home_epoch 的稳定 OpKey.target_scope。
+func StableScopeFromURI(rawURI string) (string, error) {
+	parsed, err := ParseRefURI(rawURI)
+	if err != nil {
+		return "", err
+	}
+	if parsed.StreamKey == nil {
+		return "", NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "URI %q 不属于流作用域，无法构造流级 target_scope", rawURI)
+	}
+	return StableStreamTargetScope(parsed.StreamKey)
+}
+
+// ValidateOpKey 校验全系统唯一 4 元组操作键是否完整合法，并强制 target_scope 不含易变 home_epoch。
 func ValidateOpKey(key *nervv1.OpKey) error {
 	if key == nil {
 		return NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "op_key 不能为空")
 	}
-	if key.GetIssuer() == "" || key.GetSubjectId() == "" || key.GetTargetScope() == "" || key.GetOpId() == "" {
+	if key.GetIssuer() == "" || key.GetSubjectId() == "" || key.GetOpId() == "" {
 		return NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "op_key 四元组 (issuer, subject_id, target_scope, op_id) 均不能为空")
+	}
+	return ValidateStableTargetScope(key.GetTargetScope())
+}
+
+// ValidateCardDecidedBinding 校验跨进程 CardDecidedEvent 与本地挂起 RequestKey 及当前资源/策略/配对代的完整绑定。
+// 显式区分开卡绑定版本 open_card_rev 与决定推进后的 card_rev；任何版本或摘要漂移均返回 EXPECTED_REV_MISMATCH（触发 STALE）。
+func ValidateCardDecidedBinding(ev *nervv1.CardDecidedEvent, pending *nervv1.RequestKey, currentResourceRev, currentPolicyRev, currentPairingEpoch uint64) error {
+	if ev == nil || ev.GetRequestKey() == nil || pending == nil {
+		return NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "CardDecidedEvent 或本地挂起 RequestKey 不能为空")
+	}
+	rk := ev.GetRequestKey()
+	if err := ValidateRequestKey(rk); err != nil {
+		return err
+	}
+	if err := ValidateRequestKey(pending); err != nil {
+		return err
+	}
+	if rk.GetOwnerId() != pending.GetOwnerId() ||
+		rk.GetNodeId() != pending.GetNodeId() ||
+		rk.GetInstanceId() != pending.GetInstanceId() ||
+		rk.GetRunEpoch() != pending.GetRunEpoch() ||
+		rk.GetConnEpoch() != pending.GetConnEpoch() ||
+		rk.GetNativeRequestId() != pending.GetNativeRequestId() ||
+		rk.GetRequestGeneration() != pending.GetRequestGeneration() ||
+		!bytes.Equal(rk.GetRequestDigest(), pending.GetRequestDigest()) ||
+		!bytes.Equal(rk.GetOptionsDigest(), pending.GetOptionsDigest()) {
+		return NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "10 元组 RequestKey 身份、代次或摘要漂移")
+	}
+	// 明确区分开卡绑定版本（open_card_rev）与决定推进版本（ev.card_rev）：
+	// 若携带 open_card_rev，则必须与本地 pending.card_rev 精确相等且 ev.card_rev >= open_card_rev；
+	// 否则兼容旧事件时要求 rk.card_rev == pending.card_rev 且 ev.card_rev >= pending.card_rev。
+	if ev.GetOpenCardRev() > 0 {
+		if pending.GetCardRev() != ev.GetOpenCardRev() || ev.GetCardRev() < ev.GetOpenCardRev() {
+			return NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "卡片开卡版本 open_card_rev(%d) 与本地 pending(%d) 或决定版本(%d) 漂移", ev.GetOpenCardRev(), pending.GetCardRev(), ev.GetCardRev())
+		}
+	} else if rk.GetCardRev() != pending.GetCardRev() || ev.GetCardRev() < pending.GetCardRev() {
+		return NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "卡片版本 card_rev 漂移: decided=%d rk=%d pending=%d", ev.GetCardRev(), rk.GetCardRev(), pending.GetCardRev())
+	}
+	if ev.GetResourceRev() > 0 && currentResourceRev > 0 && ev.GetResourceRev() != currentResourceRev {
+		return NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "resource_rev 漂移: decided=%d current=%d", ev.GetResourceRev(), currentResourceRev)
+	}
+	if ev.GetPolicyRev() > 0 && currentPolicyRev > 0 && ev.GetPolicyRev() != currentPolicyRev {
+		return NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "policy_rev 漂移: decided=%d current=%d", ev.GetPolicyRev(), currentPolicyRev)
+	}
+	if ev.GetPairingEpoch() > 0 && currentPairingEpoch > 0 && ev.GetPairingEpoch() != currentPairingEpoch {
+		return NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "pairing_epoch 漂移: decided=%d current=%d", ev.GetPairingEpoch(), currentPairingEpoch)
+	}
+	return nil
+}
+
+// ValidateEventRef 严格校验跨边界权威事件引用（完整 StreamKey + seq>=1 + 32 字节链式 event_digest）。
+func ValidateEventRef(ref *nervv1.EventRef) error {
+	if ref == nil || ref.GetSeq() == 0 {
+		return NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF, "event_ref 不能为空且 seq 必须 >= 1")
+	}
+	if err := ValidateStreamKey(ref.GetStreamKey()); err != nil {
+		return NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF, "%s", err.Error())
+	}
+	if len(ref.GetEventDigest()) != 32 {
+		return NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF, "跨边界 event_ref 必须携带 32 字节链式 event_digest，实际为 %d 字节", len(ref.GetEventDigest()))
+	}
+	return nil
+}
+
+type requiredFeaturesCtxKey struct{}
+
+// WithRequiredFeatures 将经北向入口校验通过的必选特性集合不可丢失地注入 context，透传至后端构造规范意图。
+func WithRequiredFeatures(ctx context.Context, features []string) context.Context {
+	merged := MergeRequiredFeatures(RequiredFeaturesFromContext(ctx), features)
+	return context.WithValue(ctx, requiredFeaturesCtxKey{}, merged)
+}
+
+// RequiredFeaturesFromContext 从 context 提取已传播的规范化（排序去重）必选特性清单。
+func RequiredFeaturesFromContext(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	v, _ := ctx.Value(requiredFeaturesCtxKey{}).([]string)
+	return slices.Clone(v)
+}
+
+// MergeRequiredFeatures 合并多来源（传输头 + 请求字段）的 required_features，输出 UTF-8 字典序去重切片。
+func MergeRequiredFeatures(a, b []string) []string {
+	combined := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if t := strings.TrimSpace(s); t != "" {
+			combined = append(combined, t)
+		}
+	}
+	for _, s := range b {
+		if t := strings.TrimSpace(s); t != "" {
+			combined = append(combined, t)
+		}
+	}
+	if len(combined) == 0 {
+		return nil
+	}
+	slices.Sort(combined)
+	return slices.Compact(combined)
+}
+
+// CheckRequiredFeatures 校验必选特性集合是否全部受当前节点支持；遇任意未知项硬拒绝 UNSUPPORTED_REQUIRED_FEATURE。
+func CheckRequiredFeatures(required []string, supported map[string]struct{}) error {
+	for _, feat := range required {
+		t := strings.TrimSpace(feat)
+		if t == "" {
+			continue
+		}
+		if _, ok := supported[t]; !ok {
+			return NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_REQUIRED_FEATURE, "不支持必选特性：%q", t)
+		}
 	}
 	return nil
 }
@@ -249,6 +415,19 @@ func ParseArtifactURI(raw string) (ParsedURI, error) {
 	}
 	if !u.IsArtifact() {
 		return ParsedURI{}, NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF, "期望 artifact://<sha256>，实际收到：%q", raw)
+	}
+	return u, nil
+}
+
+// ParseRefGetURI 严格解析 ref_get(uri) 入参：仅接受带权威段的单条 event_ref（含 /<seq>）或位置无关 artifact://<sha256>，
+// 显式拒绝缺权威段短写、裸 scope_ref、dm://、local-private 与 #seq。
+func ParseRefGetURI(raw string) (ParsedURI, error) {
+	u, err := ParseRefURI(raw)
+	if err != nil {
+		return ParsedURI{}, NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF, "%s", err.Error())
+	}
+	if !u.IsEventRef() && !u.IsArtifact() {
+		return ParsedURI{}, NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_EVENT_REF, "ref_get 仅接受带权威段与 /<seq> 的 event_ref 或 artifact://<sha256>，拒绝裸作用域或歧义短写：%q", raw)
 	}
 	return u, nil
 }

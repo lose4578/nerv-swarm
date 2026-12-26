@@ -1,0 +1,13 @@
+{"kind": "trace_header", "domain": "harness", "component": "pi", "binary_version": "not-installed", "os": "linux/amd64", "mode": "rpc", "bridge": "none", "security_profile": "open", "run_id": "20261225T201518Z-cs8000d", "scrubbed": true, "recorded_at": "2026-12-25T20:19:25Z"}
+{"kind": "frame", "seq": 1, "ts_ms": 0, "dir": "obs", "op": "BinaryInventory", "payload": {"binary": "pi", "local_host": "cs8000d", "local_found": false, "local_path": null, "remote_host": "l20x-2", "remote_found": false, "remote_stdout": "NOT_FOUND"}, "raw_ref": "redacted://outside-repo/pi/harness-rpc.raw.jsonl#binary_inventory"}
+{"kind": "verdict", "ts_ms": 0, "op": "Spawn", "outcome": "UNVERIFIED", "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED", "evidence": {"binary_installed": false}}
+{"kind": "verdict", "ts_ms": 0, "op": "Resume", "outcome": "UNVERIFIED", "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED", "evidence": {"binary_installed": false}}
+{"kind": "verdict", "ts_ms": 0, "op": "SubmitTurn", "outcome": "UNVERIFIED", "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED", "evidence": {"binary_installed": false}}
+{"kind": "verdict", "ts_ms": 0, "op": "Steer", "outcome": "UNVERIFIED", "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED", "evidence": {"binary_installed": false}}
+{"kind": "verdict", "ts_ms": 0, "op": "CancelTurn", "outcome": "UNVERIFIED", "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED", "evidence": {"binary_installed": false}}
+{"kind": "verdict", "ts_ms": 0, "op": "PermissionCallback", "outcome": "UNVERIFIED", "notes": "pi 未安装于本机与 l20x-2（设计规范注明 Pi 原生无权限审批，待安装实机验证后确认 UNSUPPORTED）", "evidence": {"binary_installed": false}}
+{"kind": "verdict", "ts_ms": 0, "op": "TurnClosed", "outcome": "UNVERIFIED", "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED", "evidence": {"binary_installed": false}}
+{"kind": "verdict", "ts_ms": 0, "op": "SubagentIdle", "outcome": "UNVERIFIED", "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED", "evidence": {"binary_installed": false}}
+{"kind": "verdict", "ts_ms": 0, "op": "LargePayload_StdoutMode", "outcome": "UNVERIFIED", "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED", "evidence": {"binary_installed": false}}
+{"kind": "verdict", "ts_ms": 0, "op": "PromoteFalsification", "outcome": "UNVERIFIED", "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED", "evidence": {"binary_installed": false}}
+{"kind": "verdict", "ts_ms": 0, "op": "MCPClient", "outcome": "UNVERIFIED", "notes": "pi 未安装于本机 (cs8000d) 及远端测试机 (l20x-2)，按铁律诚实标为 UNVERIFIED", "evidence": {"binary_installed": false}}

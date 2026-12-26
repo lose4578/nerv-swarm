@@ -1579,9 +1579,11 @@ type PostMessageRequest struct {
 	RefUris             []string               `protobuf:"bytes,10,rep,name=ref_uris,json=refUris,proto3" json:"ref_uris,omitempty"`
 	ExpectedResourceRev *uint64                `protobuf:"varint,11,opt,name=expected_resource_rev,json=expectedResourceRev,proto3,oneof" json:"expected_resource_rev,omitempty"`
 	// intent=ROUND_ENTRY 时必填当前开放轮次。
-	Round         uint32 `protobuf:"varint,12,opt,name=round,proto3" json:"round,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Round uint32 `protobuf:"varint,12,opt,name=round,proto3" json:"round,omitempty"`
+	// 必选安全/语义特性清单（透传至 CanonicalEnvelope.required_features 并参与 intent_digest）。
+	RequiredFeatures []string `protobuf:"bytes,13,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *PostMessageRequest) Reset() {
@@ -1696,6 +1698,13 @@ func (x *PostMessageRequest) GetRound() uint32 {
 		return x.Round
 	}
 	return 0
+}
+
+func (x *PostMessageRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
 }
 
 type PostMessageResponse struct {
@@ -1896,14 +1905,15 @@ func (x *ReadMessagesResponse) GetRoomState() *RoomStateHeader {
 }
 
 type SendDirectMessageRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	OpKey         *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	SwarmId       string                 `protobuf:"bytes,2,opt,name=swarm_id,json=swarmId,proto3" json:"swarm_id,omitempty"`
-	To            string                 `protobuf:"bytes,3,opt,name=to,proto3" json:"to,omitempty"`
-	Body          string                 `protobuf:"bytes,4,opt,name=body,proto3" json:"body,omitempty"`
-	RefUris       []string               `protobuf:"bytes,5,rep,name=ref_uris,json=refUris,proto3" json:"ref_uris,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	SwarmId          string                 `protobuf:"bytes,2,opt,name=swarm_id,json=swarmId,proto3" json:"swarm_id,omitempty"`
+	To               string                 `protobuf:"bytes,3,opt,name=to,proto3" json:"to,omitempty"`
+	Body             string                 `protobuf:"bytes,4,opt,name=body,proto3" json:"body,omitempty"`
+	RefUris          []string               `protobuf:"bytes,5,rep,name=ref_uris,json=refUris,proto3" json:"ref_uris,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,6,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *SendDirectMessageRequest) Reset() {
@@ -1971,6 +1981,13 @@ func (x *SendDirectMessageRequest) GetRefUris() []string {
 	return nil
 }
 
+func (x *SendDirectMessageRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
+}
+
 type SendDirectMessageResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Result        *OpResult              `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"`
@@ -2024,14 +2041,15 @@ func (x *SendDirectMessageResponse) GetMessage() *BoardMessage {
 }
 
 type ManageChannelRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	OpKey         *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	SwarmId       string                 `protobuf:"bytes,2,opt,name=swarm_id,json=swarmId,proto3" json:"swarm_id,omitempty"`
-	Channel       string                 `protobuf:"bytes,3,opt,name=channel,proto3" json:"channel,omitempty"`
-	Action        ChannelAction          `protobuf:"varint,4,opt,name=action,proto3,enum=nerv.v1.ChannelAction" json:"action,omitempty"`
-	MemberId      string                 `protobuf:"bytes,5,opt,name=member_id,json=memberId,proto3" json:"member_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	SwarmId          string                 `protobuf:"bytes,2,opt,name=swarm_id,json=swarmId,proto3" json:"swarm_id,omitempty"`
+	Channel          string                 `protobuf:"bytes,3,opt,name=channel,proto3" json:"channel,omitempty"`
+	Action           ChannelAction          `protobuf:"varint,4,opt,name=action,proto3,enum=nerv.v1.ChannelAction" json:"action,omitempty"`
+	MemberId         string                 `protobuf:"bytes,5,opt,name=member_id,json=memberId,proto3" json:"member_id,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,6,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ManageChannelRequest) Reset() {
@@ -2099,6 +2117,13 @@ func (x *ManageChannelRequest) GetMemberId() string {
 	return ""
 }
 
+func (x *ManageChannelRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
+}
+
 type ManageChannelResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Result        *OpResult              `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"`
@@ -2148,9 +2173,10 @@ type CreateRoomRequest struct {
 	OpKey  *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
 	Config *ScopeConfig           `protobuf:"bytes,2,opt,name=config,proto3" json:"config,omitempty"`
 	// 可选：无现成 Swarm 时自动归属到指定 Project。
-	ProjectId     string `protobuf:"bytes,3,opt,name=project_id,json=projectId,proto3" json:"project_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ProjectId        string   `protobuf:"bytes,3,opt,name=project_id,json=projectId,proto3" json:"project_id,omitempty"`
+	RequiredFeatures []string `protobuf:"bytes,4,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *CreateRoomRequest) Reset() {
@@ -2202,6 +2228,13 @@ func (x *CreateRoomRequest) GetProjectId() string {
 		return x.ProjectId
 	}
 	return ""
+}
+
+func (x *CreateRoomRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
 }
 
 type CreateRoomResponse struct {
@@ -2274,19 +2307,20 @@ func (x *CreateRoomResponse) GetPendingCardId() string {
 }
 
 type ControlRoomRequest struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	OpKey          *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	RoomScopeRef   string                 `protobuf:"bytes,2,opt,name=room_scope_ref,json=roomScopeRef,proto3" json:"room_scope_ref,omitempty"`
-	Action         RoomControlAction      `protobuf:"varint,3,opt,name=action,proto3,enum=nerv.v1.RoomControlAction" json:"action,omitempty"`
-	Participants   []*RoomParticipant     `protobuf:"bytes,4,rep,name=participants,proto3" json:"participants,omitempty"`
-	RoundSpec      *BlindRoundOpenSpec    `protobuf:"bytes,5,opt,name=round_spec,json=roundSpec,proto3" json:"round_spec,omitempty"`
-	Round          uint32                 `protobuf:"varint,6,opt,name=round,proto3" json:"round,omitempty"`
-	TargetScopeRef string                 `protobuf:"bytes,7,opt,name=target_scope_ref,json=targetScopeRef,proto3" json:"target_scope_ref,omitempty"`
-	SummaryTitle   string                 `protobuf:"bytes,8,opt,name=summary_title,json=summaryTitle,proto3" json:"summary_title,omitempty"`
-	SummaryBody    string                 `protobuf:"bytes,9,opt,name=summary_body,json=summaryBody,proto3" json:"summary_body,omitempty"`
-	IncludedRefs   []*EventRef            `protobuf:"bytes,10,rep,name=included_refs,json=includedRefs,proto3" json:"included_refs,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	RoomScopeRef     string                 `protobuf:"bytes,2,opt,name=room_scope_ref,json=roomScopeRef,proto3" json:"room_scope_ref,omitempty"`
+	Action           RoomControlAction      `protobuf:"varint,3,opt,name=action,proto3,enum=nerv.v1.RoomControlAction" json:"action,omitempty"`
+	Participants     []*RoomParticipant     `protobuf:"bytes,4,rep,name=participants,proto3" json:"participants,omitempty"`
+	RoundSpec        *BlindRoundOpenSpec    `protobuf:"bytes,5,opt,name=round_spec,json=roundSpec,proto3" json:"round_spec,omitempty"`
+	Round            uint32                 `protobuf:"varint,6,opt,name=round,proto3" json:"round,omitempty"`
+	TargetScopeRef   string                 `protobuf:"bytes,7,opt,name=target_scope_ref,json=targetScopeRef,proto3" json:"target_scope_ref,omitempty"`
+	SummaryTitle     string                 `protobuf:"bytes,8,opt,name=summary_title,json=summaryTitle,proto3" json:"summary_title,omitempty"`
+	SummaryBody      string                 `protobuf:"bytes,9,opt,name=summary_body,json=summaryBody,proto3" json:"summary_body,omitempty"`
+	IncludedRefs     []*EventRef            `protobuf:"bytes,10,rep,name=included_refs,json=includedRefs,proto3" json:"included_refs,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,11,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ControlRoomRequest) Reset() {
@@ -2385,6 +2419,13 @@ func (x *ControlRoomRequest) GetSummaryBody() string {
 func (x *ControlRoomRequest) GetIncludedRefs() []*EventRef {
 	if x != nil {
 		return x.IncludedRefs
+	}
+	return nil
+}
+
+func (x *ControlRoomRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
 	}
 	return nil
 }
@@ -2850,6 +2891,7 @@ type PutArtifactRequest struct {
 	MediaType        string                 `protobuf:"bytes,3,opt,name=media_type,json=mediaType,proto3" json:"media_type,omitempty"`
 	WorkspaceBinding *WorkspaceBinding      `protobuf:"bytes,4,opt,name=workspace_binding,json=workspaceBinding,proto3" json:"workspace_binding,omitempty"`
 	LocalOnly        bool                   `protobuf:"varint,5,opt,name=local_only,json=localOnly,proto3" json:"local_only,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,6,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -2917,6 +2959,13 @@ func (x *PutArtifactRequest) GetLocalOnly() bool {
 		return x.LocalOnly
 	}
 	return false
+}
+
+func (x *PutArtifactRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
 }
 
 type PutArtifactResponse struct {
@@ -3068,19 +3117,20 @@ func (x *GetArtifactResponse) GetData() []byte {
 }
 
 type OperateLeaseRequest struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	OpKey           *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	Action          LeaseAction            `protobuf:"varint,2,opt,name=action,proto3,enum=nerv.v1.LeaseAction" json:"action,omitempty"`
-	RepoId          string                 `protobuf:"bytes,3,opt,name=repo_id,json=repoId,proto3" json:"repo_id,omitempty"`
-	TargetRef       string                 `protobuf:"bytes,4,opt,name=target_ref,json=targetRef,proto3" json:"target_ref,omitempty"`
-	ExpectedHead    string                 `protobuf:"bytes,5,opt,name=expected_head,json=expectedHead,proto3" json:"expected_head,omitempty"`
-	NewCommit       string                 `protobuf:"bytes,6,opt,name=new_commit,json=newCommit,proto3" json:"new_commit,omitempty"`
-	TreeDigest      string                 `protobuf:"bytes,7,opt,name=tree_digest,json=treeDigest,proto3" json:"tree_digest,omitempty"`
-	GrantEpoch      uint64                 `protobuf:"varint,8,opt,name=grant_epoch,json=grantEpoch,proto3" json:"grant_epoch,omitempty"`
-	VerificationRef *EventRef              `protobuf:"bytes,9,opt,name=verification_ref,json=verificationRef,proto3" json:"verification_ref,omitempty"`
-	TtlSeconds      uint64                 `protobuf:"varint,10,opt,name=ttl_seconds,json=ttlSeconds,proto3" json:"ttl_seconds,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	Action           LeaseAction            `protobuf:"varint,2,opt,name=action,proto3,enum=nerv.v1.LeaseAction" json:"action,omitempty"`
+	RepoId           string                 `protobuf:"bytes,3,opt,name=repo_id,json=repoId,proto3" json:"repo_id,omitempty"`
+	TargetRef        string                 `protobuf:"bytes,4,opt,name=target_ref,json=targetRef,proto3" json:"target_ref,omitempty"`
+	ExpectedHead     string                 `protobuf:"bytes,5,opt,name=expected_head,json=expectedHead,proto3" json:"expected_head,omitempty"`
+	NewCommit        string                 `protobuf:"bytes,6,opt,name=new_commit,json=newCommit,proto3" json:"new_commit,omitempty"`
+	TreeDigest       string                 `protobuf:"bytes,7,opt,name=tree_digest,json=treeDigest,proto3" json:"tree_digest,omitempty"`
+	GrantEpoch       uint64                 `protobuf:"varint,8,opt,name=grant_epoch,json=grantEpoch,proto3" json:"grant_epoch,omitempty"`
+	VerificationRef  *EventRef              `protobuf:"bytes,9,opt,name=verification_ref,json=verificationRef,proto3" json:"verification_ref,omitempty"`
+	TtlSeconds       uint64                 `protobuf:"varint,10,opt,name=ttl_seconds,json=ttlSeconds,proto3" json:"ttl_seconds,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,11,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *OperateLeaseRequest) Reset() {
@@ -3183,6 +3233,13 @@ func (x *OperateLeaseRequest) GetTtlSeconds() uint64 {
 	return 0
 }
 
+func (x *OperateLeaseRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
+}
+
 type OperateLeaseResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Result        *OpResult              `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"`
@@ -3237,17 +3294,18 @@ func (x *OperateLeaseResponse) GetLease() *LeaseRecord {
 
 // 受管仓库集成点原子发布（git update-ref <target_ref> <new_commit> <expected_head>）。
 type PublishRefRequest struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	Key             *OpKey                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
-	RepoId          string                 `protobuf:"bytes,2,opt,name=repo_id,json=repoId,proto3" json:"repo_id,omitempty"`
-	TargetRef       string                 `protobuf:"bytes,3,opt,name=target_ref,json=targetRef,proto3" json:"target_ref,omitempty"`
-	ExpectedHead    string                 `protobuf:"bytes,4,opt,name=expected_head,json=expectedHead,proto3" json:"expected_head,omitempty"`
-	NewCommit       string                 `protobuf:"bytes,5,opt,name=new_commit,json=newCommit,proto3" json:"new_commit,omitempty"`
-	TreeDigest      string                 `protobuf:"bytes,6,opt,name=tree_digest,json=treeDigest,proto3" json:"tree_digest,omitempty"`
-	GrantEpoch      uint64                 `protobuf:"varint,7,opt,name=grant_epoch,json=grantEpoch,proto3" json:"grant_epoch,omitempty"`
-	VerificationRef *EventRef              `protobuf:"bytes,8,opt,name=verification_ref,json=verificationRef,proto3" json:"verification_ref,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Key              *OpKey                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	RepoId           string                 `protobuf:"bytes,2,opt,name=repo_id,json=repoId,proto3" json:"repo_id,omitempty"`
+	TargetRef        string                 `protobuf:"bytes,3,opt,name=target_ref,json=targetRef,proto3" json:"target_ref,omitempty"`
+	ExpectedHead     string                 `protobuf:"bytes,4,opt,name=expected_head,json=expectedHead,proto3" json:"expected_head,omitempty"`
+	NewCommit        string                 `protobuf:"bytes,5,opt,name=new_commit,json=newCommit,proto3" json:"new_commit,omitempty"`
+	TreeDigest       string                 `protobuf:"bytes,6,opt,name=tree_digest,json=treeDigest,proto3" json:"tree_digest,omitempty"`
+	GrantEpoch       uint64                 `protobuf:"varint,7,opt,name=grant_epoch,json=grantEpoch,proto3" json:"grant_epoch,omitempty"`
+	VerificationRef  *EventRef              `protobuf:"bytes,8,opt,name=verification_ref,json=verificationRef,proto3" json:"verification_ref,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,9,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *PublishRefRequest) Reset() {
@@ -3332,6 +3390,13 @@ func (x *PublishRefRequest) GetGrantEpoch() uint64 {
 func (x *PublishRefRequest) GetVerificationRef() *EventRef {
 	if x != nil {
 		return x.VerificationRef
+	}
+	return nil
+}
+
+func (x *PublishRefRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
 	}
 	return nil
 }
@@ -3493,11 +3558,12 @@ func (x *QueryTraceResponse) GetAppliedThrough() []*EventRef {
 }
 
 type UpsertTriggerRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	OpKey         *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	Rule          *TriggerRule           `protobuf:"bytes,2,opt,name=rule,proto3" json:"rule,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	Rule             *TriggerRule           `protobuf:"bytes,2,opt,name=rule,proto3" json:"rule,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,3,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *UpsertTriggerRequest) Reset() {
@@ -3540,6 +3606,13 @@ func (x *UpsertTriggerRequest) GetOpKey() *OpKey {
 func (x *UpsertTriggerRequest) GetRule() *TriggerRule {
 	if x != nil {
 		return x.Rule
+	}
+	return nil
+}
+
+func (x *UpsertTriggerRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
 	}
 	return nil
 }
@@ -3697,7 +3770,7 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"\vtarget_role\x18\n" +
 	" \x01(\tR\n" +
 	"targetRole\x12\x18\n" +
-	"\aenabled\x18\v \x01(\bR\aenabled\"\xd0\x03\n" +
+	"\aenabled\x18\v \x01(\bR\aenabled\"\xfd\x03\n" +
 	"\x12PostMessageRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1b\n" +
 	"\tscope_ref\x18\x02 \x01(\tR\bscopeRef\x12\x18\n" +
@@ -3711,7 +3784,8 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"\bref_uris\x18\n" +
 	" \x03(\tR\arefUris\x127\n" +
 	"\x15expected_resource_rev\x18\v \x01(\x04H\x00R\x13expectedResourceRev\x88\x01\x01\x12\x14\n" +
-	"\x05round\x18\f \x01(\rR\x05roundB\x18\n" +
+	"\x05round\x18\f \x01(\rR\x05round\x12+\n" +
+	"\x11required_features\x18\r \x03(\tR\x10requiredFeaturesB\x18\n" +
 	"\x16_expected_resource_rev\"q\n" +
 	"\x13PostMessageResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12/\n" +
@@ -3727,34 +3801,37 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"\bmessages\x18\x01 \x03(\v2\x15.nerv.v1.BoardMessageR\bmessages\x12:\n" +
 	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\x127\n" +
 	"\n" +
-	"room_state\x18\x03 \x01(\v2\x18.nerv.v1.RoomStateHeaderR\troomState\"\x9b\x01\n" +
+	"room_state\x18\x03 \x01(\v2\x18.nerv.v1.RoomStateHeaderR\troomState\"\xc8\x01\n" +
 	"\x18SendDirectMessageRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n" +
 	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12\x0e\n" +
 	"\x02to\x18\x03 \x01(\tR\x02to\x12\x12\n" +
 	"\x04body\x18\x04 \x01(\tR\x04body\x12\x19\n" +
-	"\bref_uris\x18\x05 \x03(\tR\arefUris\"w\n" +
+	"\bref_uris\x18\x05 \x03(\tR\arefUris\x12+\n" +
+	"\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\"w\n" +
 	"\x19SendDirectMessageResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12/\n" +
-	"\amessage\x18\x02 \x01(\v2\x15.nerv.v1.BoardMessageR\amessage\"\xbf\x01\n" +
+	"\amessage\x18\x02 \x01(\v2\x15.nerv.v1.BoardMessageR\amessage\"\xec\x01\n" +
 	"\x14ManageChannelRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n" +
 	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12\x18\n" +
 	"\achannel\x18\x03 \x01(\tR\achannel\x12.\n" +
 	"\x06action\x18\x04 \x01(\x0e2\x16.nerv.v1.ChannelActionR\x06action\x12\x1b\n" +
-	"\tmember_id\x18\x05 \x01(\tR\bmemberId\"B\n" +
+	"\tmember_id\x18\x05 \x01(\tR\bmemberId\x12+\n" +
+	"\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\"B\n" +
 	"\x15ManageChannelResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"\x87\x01\n" +
+	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"\xb4\x01\n" +
 	"\x11CreateRoomRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12,\n" +
 	"\x06config\x18\x02 \x01(\v2\x14.nerv.v1.ScopeConfigR\x06config\x12\x1d\n" +
 	"\n" +
-	"project_id\x18\x03 \x01(\tR\tprojectId\"\xbb\x01\n" +
+	"project_id\x18\x03 \x01(\tR\tprojectId\x12+\n" +
+	"\x11required_features\x18\x04 \x03(\tR\x10requiredFeatures\"\xbb\x01\n" +
 	"\x12CreateRoomResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12$\n" +
 	"\x0eroom_scope_ref\x18\x02 \x01(\tR\froomScopeRef\x12,\n" +
 	"\x06config\x18\x03 \x01(\v2\x14.nerv.v1.ScopeConfigR\x06config\x12&\n" +
-	"\x0fpending_card_id\x18\x04 \x01(\tR\rpendingCardId\"\xcf\x03\n" +
+	"\x0fpending_card_id\x18\x04 \x01(\tR\rpendingCardId\"\xfc\x03\n" +
 	"\x12ControlRoomRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12$\n" +
 	"\x0eroom_scope_ref\x18\x02 \x01(\tR\froomScopeRef\x122\n" +
@@ -3767,7 +3844,8 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"\rsummary_title\x18\b \x01(\tR\fsummaryTitle\x12!\n" +
 	"\fsummary_body\x18\t \x01(\tR\vsummaryBody\x126\n" +
 	"\rincluded_refs\x18\n" +
-	" \x03(\v2\x11.nerv.v1.EventRefR\fincludedRefs\"\xd1\x01\n" +
+	" \x03(\v2\x11.nerv.v1.EventRefR\fincludedRefs\x12+\n" +
+	"\x11required_features\x18\v \x03(\tR\x10requiredFeatures\"\xd1\x01\n" +
 	"\x13ControlRoomResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x127\n" +
 	"\n" +
@@ -3801,7 +3879,7 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"\amessage\x18\x03 \x01(\v2\x15.nerv.v1.BoardMessageR\amessage\x127\n" +
 	"\bartifact\x18\x04 \x01(\v2\x1b.nerv.v1.ArtifactDescriptorR\bartifact\x12%\n" +
 	"\x0eartifact_bytes\x18\x05 \x01(\fR\rartifactBytes\x12:\n" +
-	"\x0fapplied_through\x18\x06 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xd5\x01\n" +
+	"\x0fapplied_through\x18\x06 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x82\x02\n" +
 	"\x12PutArtifactRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x12\n" +
 	"\x04data\x18\x02 \x01(\fR\x04data\x12\x1d\n" +
@@ -3809,7 +3887,8 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"media_type\x18\x03 \x01(\tR\tmediaType\x12F\n" +
 	"\x11workspace_binding\x18\x04 \x01(\v2\x19.nerv.v1.WorkspaceBindingR\x10workspaceBinding\x12\x1d\n" +
 	"\n" +
-	"local_only\x18\x05 \x01(\bR\tlocalOnly\"}\n" +
+	"local_only\x18\x05 \x01(\bR\tlocalOnly\x12+\n" +
+	"\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\"}\n" +
 	"\x13PutArtifactResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12;\n" +
 	"\n" +
@@ -3821,7 +3900,7 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"\n" +
 	"descriptor\x18\x01 \x01(\v2\x1b.nerv.v1.ArtifactDescriptorR\n" +
 	"descriptor\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\"\x87\x03\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\"\xb4\x03\n" +
 	"\x13OperateLeaseRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12,\n" +
 	"\x06action\x18\x02 \x01(\x0e2\x14.nerv.v1.LeaseActionR\x06action\x12\x17\n" +
@@ -3838,10 +3917,11 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"\x10verification_ref\x18\t \x01(\v2\x11.nerv.v1.EventRefR\x0fverificationRef\x12\x1f\n" +
 	"\vttl_seconds\x18\n" +
 	" \x01(\x04R\n" +
-	"ttlSeconds\"m\n" +
+	"ttlSeconds\x12+\n" +
+	"\x11required_features\x18\v \x03(\tR\x10requiredFeatures\"m\n" +
 	"\x14OperateLeaseResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12*\n" +
-	"\x05lease\x18\x02 \x01(\v2\x14.nerv.v1.LeaseRecordR\x05lease\"\xb1\x02\n" +
+	"\x05lease\x18\x02 \x01(\v2\x14.nerv.v1.LeaseRecordR\x05lease\"\xde\x02\n" +
 	"\x11PublishRefRequest\x12 \n" +
 	"\x03key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x03key\x12\x17\n" +
 	"\arepo_id\x18\x02 \x01(\tR\x06repoId\x12\x1d\n" +
@@ -3854,7 +3934,8 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"treeDigest\x12\x1f\n" +
 	"\vgrant_epoch\x18\a \x01(\x04R\n" +
 	"grantEpoch\x12<\n" +
-	"\x10verification_ref\x18\b \x01(\v2\x11.nerv.v1.EventRefR\x0fverificationRef\"?\n" +
+	"\x10verification_ref\x18\b \x01(\v2\x11.nerv.v1.EventRefR\x0fverificationRef\x12+\n" +
+	"\x11required_features\x18\t \x03(\tR\x10requiredFeatures\"?\n" +
 	"\x12PublishRefResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"e\n" +
 	"\x11QueryTraceRequest\x12\x19\n" +
@@ -3863,10 +3944,11 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"\x12QueryTraceResponse\x12\x19\n" +
 	"\btrace_id\x18\x01 \x01(\tR\atraceId\x12-\n" +
 	"\x06events\x18\x02 \x03(\v2\x15.nerv.v1.BoardMessageR\x06events\x12:\n" +
-	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"g\n" +
+	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x94\x01\n" +
 	"\x14UpsertTriggerRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12(\n" +
-	"\x04rule\x18\x02 \x01(\v2\x14.nerv.v1.TriggerRuleR\x04rule\"l\n" +
+	"\x04rule\x18\x02 \x01(\v2\x14.nerv.v1.TriggerRuleR\x04rule\x12+\n" +
+	"\x11required_features\x18\x03 \x03(\tR\x10requiredFeatures\"l\n" +
 	"\x15UpsertTriggerResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12(\n" +
 	"\x04rule\x18\x02 \x01(\v2\x14.nerv.v1.TriggerRuleR\x04rule*\xc2\x01\n" +

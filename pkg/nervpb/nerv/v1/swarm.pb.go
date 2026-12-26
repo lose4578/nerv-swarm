@@ -1345,12 +1345,13 @@ func (x *SwarmSummary) GetEstimatedUsdMicros() int64 {
 }
 
 type CreateProjectRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	OpKey         *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	RepoIds       []string               `protobuf:"bytes,3,rep,name=repo_ids,json=repoIds,proto3" json:"repo_ids,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	Name             string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	RepoIds          []string               `protobuf:"bytes,3,rep,name=repo_ids,json=repoIds,proto3" json:"repo_ids,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,4,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *CreateProjectRequest) Reset() {
@@ -1400,6 +1401,13 @@ func (x *CreateProjectRequest) GetName() string {
 func (x *CreateProjectRequest) GetRepoIds() []string {
 	if x != nil {
 		return x.RepoIds
+	}
+	return nil
+}
+
+func (x *CreateProjectRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
 	}
 	return nil
 }
@@ -1563,9 +1571,10 @@ type StartSwarmRequest struct {
 	InitialBriefBody  string `protobuf:"bytes,6,opt,name=initial_brief_body,json=initialBriefBody,proto3" json:"initial_brief_body,omitempty"`
 	RepoConfigPath    string `protobuf:"bytes,7,opt,name=repo_config_path,json=repoConfigPath,proto3" json:"repo_config_path,omitempty"`
 	// 是否为无仓库短期执行群（如 nervctl room start 自动创建）。
-	RepoLess      bool `protobuf:"varint,8,opt,name=repo_less,json=repoLess,proto3" json:"repo_less,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RepoLess         bool     `protobuf:"varint,8,opt,name=repo_less,json=repoLess,proto3" json:"repo_less,omitempty"`
+	RequiredFeatures []string `protobuf:"bytes,9,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *StartSwarmRequest) Reset() {
@@ -1654,6 +1663,13 @@ func (x *StartSwarmRequest) GetRepoLess() bool {
 	return false
 }
 
+func (x *StartSwarmRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
+}
+
 type StartSwarmResponse struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Result *OpResult              `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"`
@@ -1722,11 +1738,12 @@ type PromoteSessionRequest struct {
 	ProfileName string                 `protobuf:"bytes,3,opt,name=profile_name,json=profileName,proto3" json:"profile_name,omitempty"`
 	Handoff     *HandoffSnapshot       `protobuf:"bytes,4,opt,name=handoff,proto3" json:"handoff,omitempty"`
 	// 默认 false：执行 ForkFromHandoff + 可选 Link；显式 true 仅允许经 Probe 实证 Adopt(Exclusive)。
-	Adopt           bool   `protobuf:"varint,5,opt,name=adopt,proto3" json:"adopt,omitempty"`
-	AdoptEndpoint   string `protobuf:"bytes,6,opt,name=adopt_endpoint,json=adoptEndpoint,proto3" json:"adopt_endpoint,omitempty"`
-	NoDefaultPrompt bool   `protobuf:"varint,7,opt,name=no_default_prompt,json=noDefaultPrompt,proto3" json:"no_default_prompt,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	Adopt            bool     `protobuf:"varint,5,opt,name=adopt,proto3" json:"adopt,omitempty"`
+	AdoptEndpoint    string   `protobuf:"bytes,6,opt,name=adopt_endpoint,json=adoptEndpoint,proto3" json:"adopt_endpoint,omitempty"`
+	NoDefaultPrompt  bool     `protobuf:"varint,7,opt,name=no_default_prompt,json=noDefaultPrompt,proto3" json:"no_default_prompt,omitempty"`
+	RequiredFeatures []string `protobuf:"bytes,8,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *PromoteSessionRequest) Reset() {
@@ -1806,6 +1823,13 @@ func (x *PromoteSessionRequest) GetNoDefaultPrompt() bool {
 		return x.NoDefaultPrompt
 	}
 	return false
+}
+
+func (x *PromoteSessionRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
 }
 
 type PromoteSessionResponse struct {
@@ -1894,16 +1918,17 @@ func (x *PromoteSessionResponse) GetPendingCardId() string {
 }
 
 type ControlAgentRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	OpKey         *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	AgentId       string                 `protobuf:"bytes,2,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
-	Action        AgentControlAction     `protobuf:"varint,3,opt,name=action,proto3,enum=nerv.v1.AgentControlAction" json:"action,omitempty"`
-	TurnId        string                 `protobuf:"bytes,4,opt,name=turn_id,json=turnId,proto3" json:"turn_id,omitempty"`
-	SteerBody     string                 `protobuf:"bytes,5,opt,name=steer_body,json=steerBody,proto3" json:"steer_body,omitempty"`
-	Handoff       *HandoffSnapshot       `protobuf:"bytes,6,opt,name=handoff,proto3" json:"handoff,omitempty"`
-	Reason        string                 `protobuf:"bytes,7,opt,name=reason,proto3" json:"reason,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	AgentId          string                 `protobuf:"bytes,2,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
+	Action           AgentControlAction     `protobuf:"varint,3,opt,name=action,proto3,enum=nerv.v1.AgentControlAction" json:"action,omitempty"`
+	TurnId           string                 `protobuf:"bytes,4,opt,name=turn_id,json=turnId,proto3" json:"turn_id,omitempty"`
+	SteerBody        string                 `protobuf:"bytes,5,opt,name=steer_body,json=steerBody,proto3" json:"steer_body,omitempty"`
+	Handoff          *HandoffSnapshot       `protobuf:"bytes,6,opt,name=handoff,proto3" json:"handoff,omitempty"`
+	Reason           string                 `protobuf:"bytes,7,opt,name=reason,proto3" json:"reason,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,8,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ControlAgentRequest) Reset() {
@@ -1985,6 +2010,13 @@ func (x *ControlAgentRequest) GetReason() string {
 	return ""
 }
 
+func (x *ControlAgentRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
+}
+
 type ControlAgentResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Result        *OpResult              `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"`
@@ -2046,13 +2078,14 @@ func (x *ControlAgentResponse) GetPendingCardId() string {
 }
 
 type CancelTurnRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	OpKey         *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	AgentId       string                 `protobuf:"bytes,2,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
-	TurnId        string                 `protobuf:"bytes,3,opt,name=turn_id,json=turnId,proto3" json:"turn_id,omitempty"`
-	Reason        string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	AgentId          string                 `protobuf:"bytes,2,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
+	TurnId           string                 `protobuf:"bytes,3,opt,name=turn_id,json=turnId,proto3" json:"turn_id,omitempty"`
+	Reason           string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,5,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *CancelTurnRequest) Reset() {
@@ -2111,6 +2144,13 @@ func (x *CancelTurnRequest) GetReason() string {
 		return x.Reason
 	}
 	return ""
+}
+
+func (x *CancelTurnRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
 }
 
 type CancelTurnResponse struct {
@@ -2229,12 +2269,13 @@ type EmergencyStopRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	OpKey *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
 	// 支持按节点、Swarm 或单个 Agent 紧急刹车（至少填一项）。
-	NodeId        string `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	SwarmId       string `protobuf:"bytes,3,opt,name=swarm_id,json=swarmId,proto3" json:"swarm_id,omitempty"`
-	AgentId       string `protobuf:"bytes,4,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
-	Reason        string `protobuf:"bytes,5,opt,name=reason,proto3" json:"reason,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	NodeId           string   `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	SwarmId          string   `protobuf:"bytes,3,opt,name=swarm_id,json=swarmId,proto3" json:"swarm_id,omitempty"`
+	AgentId          string   `protobuf:"bytes,4,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
+	Reason           string   `protobuf:"bytes,5,opt,name=reason,proto3" json:"reason,omitempty"`
+	RequiredFeatures []string `protobuf:"bytes,6,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *EmergencyStopRequest) Reset() {
@@ -2300,6 +2341,13 @@ func (x *EmergencyStopRequest) GetReason() string {
 		return x.Reason
 	}
 	return ""
+}
+
+func (x *EmergencyStopRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
 }
 
 type EmergencyStopResponse struct {
@@ -2628,13 +2676,14 @@ func (x *GetSwarmSnapshotResponse) GetAppliedThrough() []*EventRef {
 }
 
 type NotifySelfRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	OpKey         *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	InstanceId    string                 `protobuf:"bytes,2,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
-	RunEpoch      uint64                 `protobuf:"varint,3,opt,name=run_epoch,json=runEpoch,proto3" json:"run_epoch,omitempty"`
-	Note          string                 `protobuf:"bytes,4,opt,name=note,proto3" json:"note,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	InstanceId       string                 `protobuf:"bytes,2,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
+	RunEpoch         uint64                 `protobuf:"varint,3,opt,name=run_epoch,json=runEpoch,proto3" json:"run_epoch,omitempty"`
+	Note             string                 `protobuf:"bytes,4,opt,name=note,proto3" json:"note,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,5,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *NotifySelfRequest) Reset() {
@@ -2693,6 +2742,13 @@ func (x *NotifySelfRequest) GetNote() string {
 		return x.Note
 	}
 	return ""
+}
+
+func (x *NotifySelfRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
 }
 
 type NotifySelfResponse struct {
@@ -2861,11 +2917,12 @@ const file_nerv_v1_swarm_proto_rawDesc = "" +
 	"\x12unread_inbox_count\x18\a \x01(\rR\x10unreadInboxCount\x126\n" +
 	"\x17pending_sovereign_cards\x18\b \x01(\rR\x15pendingSovereignCards\x125\n" +
 	"\x14estimated_usd_micros\x18\t \x01(\x03H\x00R\x12estimatedUsdMicros\x88\x01\x01B\x17\n" +
-	"\x15_estimated_usd_micros\"l\n" +
+	"\x15_estimated_usd_micros\"\x99\x01\n" +
 	"\x14CreateProjectRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x19\n" +
-	"\brepo_ids\x18\x03 \x03(\tR\arepoIds\"n\n" +
+	"\brepo_ids\x18\x03 \x03(\tR\arepoIds\x12+\n" +
+	"\x11required_features\x18\x04 \x03(\tR\x10requiredFeatures\"n\n" +
 	"\x15CreateProjectResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12*\n" +
 	"\aproject\x18\x02 \x01(\v2\x10.nerv.v1.ProjectR\aproject\"L\n" +
@@ -2873,7 +2930,7 @@ const file_nerv_v1_swarm_proto_rawDesc = "" +
 	"\rmin_event_ref\x18\x01 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\x80\x01\n" +
 	"\x14ListProjectsResponse\x12,\n" +
 	"\bprojects\x18\x01 \x03(\v2\x10.nerv.v1.ProjectR\bprojects\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xcd\x02\n" +
+	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xfa\x02\n" +
 	"\x11StartSwarmRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1d\n" +
 	"\n" +
@@ -2883,11 +2940,12 @@ const file_nerv_v1_swarm_proto_rawDesc = "" +
 	"\x13initial_brief_title\x18\x05 \x01(\tR\x11initialBriefTitle\x12,\n" +
 	"\x12initial_brief_body\x18\x06 \x01(\tR\x10initialBriefBody\x12(\n" +
 	"\x10repo_config_path\x18\a \x01(\tR\x0erepoConfigPath\x12\x1b\n" +
-	"\trepo_less\x18\b \x01(\bR\brepoLess\"\x8d\x01\n" +
+	"\trepo_less\x18\b \x01(\bR\brepoLess\x12+\n" +
+	"\x11required_features\x18\t \x03(\tR\x10requiredFeatures\"\x8d\x01\n" +
 	"\x12StartSwarmResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12$\n" +
 	"\x05swarm\x18\x02 \x01(\v2\x0e.nerv.v1.SwarmR\x05swarm\x12&\n" +
-	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\"\x9d\x02\n" +
+	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\"\xca\x02\n" +
 	"\x15PromoteSessionRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1d\n" +
 	"\n" +
@@ -2896,14 +2954,15 @@ const file_nerv_v1_swarm_proto_rawDesc = "" +
 	"\ahandoff\x18\x04 \x01(\v2\x18.nerv.v1.HandoffSnapshotR\ahandoff\x12\x14\n" +
 	"\x05adopt\x18\x05 \x01(\bR\x05adopt\x12%\n" +
 	"\x0eadopt_endpoint\x18\x06 \x01(\tR\radoptEndpoint\x12*\n" +
-	"\x11no_default_prompt\x18\a \x01(\bR\x0fnoDefaultPrompt\"\x98\x02\n" +
+	"\x11no_default_prompt\x18\a \x01(\bR\x0fnoDefaultPrompt\x12+\n" +
+	"\x11required_features\x18\b \x03(\tR\x10requiredFeatures\"\x98\x02\n" +
 	"\x16PromoteSessionResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12$\n" +
 	"\x05swarm\x18\x02 \x01(\v2\x0e.nerv.v1.SwarmR\x05swarm\x120\n" +
 	"\vcoordinator\x18\x03 \x01(\v2\x0e.nerv.v1.AgentR\vcoordinator\x126\n" +
 	"\x17original_session_linked\x18\x04 \x01(\bR\x15originalSessionLinked\x12\x1b\n" +
 	"\tlink_note\x18\x05 \x01(\tR\blinkNote\x12&\n" +
-	"\x0fpending_card_id\x18\x06 \x01(\tR\rpendingCardId\"\x90\x02\n" +
+	"\x0fpending_card_id\x18\x06 \x01(\tR\rpendingCardId\"\xbd\x02\n" +
 	"\x13ControlAgentRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n" +
 	"\bagent_id\x18\x02 \x01(\tR\aagentId\x123\n" +
@@ -2912,29 +2971,32 @@ const file_nerv_v1_swarm_proto_rawDesc = "" +
 	"\n" +
 	"steer_body\x18\x05 \x01(\tR\tsteerBody\x122\n" +
 	"\ahandoff\x18\x06 \x01(\v2\x18.nerv.v1.HandoffSnapshotR\ahandoff\x12\x16\n" +
-	"\x06reason\x18\a \x01(\tR\x06reason\"\x8f\x01\n" +
+	"\x06reason\x18\a \x01(\tR\x06reason\x12+\n" +
+	"\x11required_features\x18\b \x03(\tR\x10requiredFeatures\"\x8f\x01\n" +
 	"\x14ControlAgentResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12$\n" +
 	"\x05agent\x18\x02 \x01(\v2\x0e.nerv.v1.AgentR\x05agent\x12&\n" +
-	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\"\x86\x01\n" +
+	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\"\xb3\x01\n" +
 	"\x11CancelTurnRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n" +
 	"\bagent_id\x18\x02 \x01(\tR\aagentId\x12\x17\n" +
 	"\aturn_id\x18\x03 \x01(\tR\x06turnId\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason\"?\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reason\x12+\n" +
+	"\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"?\n" +
 	"\x12CancelTurnResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"\xa4\x01\n" +
 	"\x11StopTargetOutcome\x12\x1b\n" +
 	"\ttarget_id\x18\x01 \x01(\tR\btargetId\x12(\n" +
 	"\x05phase\x18\x02 \x01(\x0e2\x12.nerv.v1.StopPhaseR\x05phase\x120\n" +
 	"\x14remaining_child_pids\x18\x03 \x03(\x05R\x12remainingChildPids\x12\x16\n" +
-	"\x06detail\x18\x04 \x01(\tR\x06detail\"\xa4\x01\n" +
+	"\x06detail\x18\x04 \x01(\tR\x06detail\"\xd1\x01\n" +
 	"\x14EmergencyStopRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x19\n" +
 	"\bswarm_id\x18\x03 \x01(\tR\aswarmId\x12\x19\n" +
 	"\bagent_id\x18\x04 \x01(\tR\aagentId\x12\x16\n" +
-	"\x06reason\x18\x05 \x01(\tR\x06reason\"\xd0\x01\n" +
+	"\x06reason\x18\x05 \x01(\tR\x06reason\x12+\n" +
+	"\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\"\xd0\x01\n" +
 	"\x15EmergencyStopResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x127\n" +
 	"\roverall_phase\x18\x02 \x01(\x0e2\x12.nerv.v1.StopPhaseR\foverallPhase\x12\x1d\n" +
@@ -2959,13 +3021,14 @@ const file_nerv_v1_swarm_proto_rawDesc = "" +
 	"\x18GetSwarmSnapshotResponse\x12$\n" +
 	"\x05swarm\x18\x01 \x01(\v2\x0e.nerv.v1.SwarmR\x05swarm\x12&\n" +
 	"\x06agents\x18\x02 \x03(\v2\x0e.nerv.v1.AgentR\x06agents\x12:\n" +
-	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x8c\x01\n" +
+	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xb9\x01\n" +
 	"\x11NotifySelfRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1f\n" +
 	"\vinstance_id\x18\x02 \x01(\tR\n" +
 	"instanceId\x12\x1b\n" +
 	"\trun_epoch\x18\x03 \x01(\x04R\brunEpoch\x12\x12\n" +
-	"\x04note\x18\x04 \x01(\tR\x04note\"?\n" +
+	"\x04note\x18\x04 \x01(\tR\x04note\x12+\n" +
+	"\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"?\n" +
 	"\x12NotifySelfResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result*\x83\x01\n" +
 	"\rOwnershipMode\x12\x1e\n" +

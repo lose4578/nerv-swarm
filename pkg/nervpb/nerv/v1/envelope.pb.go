@@ -2027,7 +2027,9 @@ type CanonicalEnvelope struct {
 	PayloadType string `protobuf:"bytes,25,opt,name=payload_type,json=payloadType,proto3" json:"payload_type,omitempty"`
 	Payload     []byte `protobuf:"bytes,26,opt,name=payload,proto3" json:"payload,omitempty"`
 	// 仅限非安全展示/遥测扩展（排除于 intent_digest，不得影响语义与权限判定）。
-	Meta          map[string]string `protobuf:"bytes,27,rep,name=meta,proto3" json:"meta,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Meta map[string]string `protobuf:"bytes,27,rep,name=meta,proto3" json:"meta,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// 完整 4 元组操作幂等键（持久化为已决业务事实，启动重放严禁依赖展示 meta 恢复 target_scope）。
+	OpKey         *OpKey `protobuf:"bytes,28,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2247,6 +2249,13 @@ func (x *CanonicalEnvelope) GetPayload() []byte {
 func (x *CanonicalEnvelope) GetMeta() map[string]string {
 	if x != nil {
 		return x.Meta
+	}
+	return nil
+}
+
+func (x *CanonicalEnvelope) GetOpKey() *OpKey {
+	if x != nil {
+		return x.OpKey
 	}
 	return nil
 }
@@ -2524,7 +2533,7 @@ const file_nerv_v1_envelope_proto_rawDesc = "" +
 	"\vproof_bytes\x18\n" +
 	" \x01(\fR\n" +
 	"proofBytes\x127\n" +
-	"\tsigned_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\bsignedAt\"\xdb\b\n" +
+	"\tsigned_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\bsignedAt\"\x82\t\n" +
 	"\x11CanonicalEnvelope\x12)\n" +
 	"\x10protocol_version\x18\x01 \x01(\tR\x0fprotocolVersion\x12+\n" +
 	"\x11required_features\x18\x02 \x03(\tR\x10requiredFeatures\x127\n" +
@@ -2556,7 +2565,8 @@ const file_nerv_v1_envelope_proto_rawDesc = "" +
 	"\bref_uris\x18\x18 \x03(\tR\arefUris\x12!\n" +
 	"\fpayload_type\x18\x19 \x01(\tR\vpayloadType\x12\x18\n" +
 	"\apayload\x18\x1a \x01(\fR\apayload\x128\n" +
-	"\x04meta\x18\x1b \x03(\v2$.nerv.v1.CanonicalEnvelope.MetaEntryR\x04meta\x1a7\n" +
+	"\x04meta\x18\x1b \x03(\v2$.nerv.v1.CanonicalEnvelope.MetaEntryR\x04meta\x12%\n" +
+	"\x06op_key\x18\x1c \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x1a7\n" +
 	"\tMetaEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x18\n" +
@@ -2785,13 +2795,14 @@ var file_nerv_v1_envelope_proto_depIdxs = []int32{
 	16, // 25: nerv.v1.CanonicalEnvelope.principal:type_name -> nerv.v1.Principal
 	7,  // 26: nerv.v1.CanonicalEnvelope.proof_kind:type_name -> nerv.v1.ProofKind
 	27, // 27: nerv.v1.CanonicalEnvelope.meta:type_name -> nerv.v1.CanonicalEnvelope.MetaEntry
-	6,  // 28: nerv.v1.DeliveryFrame.authority_class:type_name -> nerv.v1.AuthorityClass
-	15, // 29: nerv.v1.DeliveryFrame.event_ref:type_name -> nerv.v1.EventRef
-	30, // [30:30] is the sub-list for method output_type
-	30, // [30:30] is the sub-list for method input_type
-	30, // [30:30] is the sub-list for extension type_name
-	30, // [30:30] is the sub-list for extension extendee
-	0,  // [0:30] is the sub-list for field type_name
+	17, // 28: nerv.v1.CanonicalEnvelope.op_key:type_name -> nerv.v1.OpKey
+	6,  // 29: nerv.v1.DeliveryFrame.authority_class:type_name -> nerv.v1.AuthorityClass
+	15, // 30: nerv.v1.DeliveryFrame.event_ref:type_name -> nerv.v1.EventRef
+	31, // [31:31] is the sub-list for method output_type
+	31, // [31:31] is the sub-list for method input_type
+	31, // [31:31] is the sub-list for extension type_name
+	31, // [31:31] is the sub-list for extension extendee
+	0,  // [0:31] is the sub-list for field type_name
 }
 
 func init() { file_nerv_v1_envelope_proto_init() }

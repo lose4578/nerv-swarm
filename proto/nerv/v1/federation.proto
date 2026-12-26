@@ -80,6 +80,7 @@ message ProposeRequest {
   uint64 base_rev = 4;
   bytes typed_delta = 5;
   google.protobuf.Timestamp expires_at = 6;
+  repeated string required_features = 7;
 }
 
 message ProposeResponse {
@@ -95,6 +96,7 @@ message SignProposalRequest {
   uint64 expected_card_rev = 4;
   bytes change_digest = 5;
   PresenceProof presence_proof = 6;
+  repeated string required_features = 7;
 }
 
 message SignProposalResponse {
@@ -115,6 +117,7 @@ message GetProposalResponse {
 message GrantDelegationRequest {
   OpKey op_key = 1;
   Delegation delegation = 2;
+  repeated string required_features = 3;
 }
 
 message GrantDelegationResponse {
@@ -128,6 +131,7 @@ message RevokeDelegationRequest {
   OpKey op_key = 1;
   string delegation_id = 2;
   string reason = 3;
+  repeated string required_features = 4;
 }
 
 message RevokeDelegationResponse {
@@ -149,6 +153,7 @@ message RevokePeerRequest {
   string peer_owner_id = 2;
   uint64 expected_auth_epoch = 3;
   string reason = 4;
+  repeated string required_features = 5;
 }
 
 message RevokePeerResponse {

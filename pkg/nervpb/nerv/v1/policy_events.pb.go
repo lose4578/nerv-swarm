@@ -226,8 +226,16 @@ type CardDecidedEvent struct {
 	SignerSubjectId  string                 `protobuf:"bytes,9,opt,name=signer_subject_id,json=signerSubjectId,proto3" json:"signer_subject_id,omitempty"`
 	DecidedAt        *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=decided_at,json=decidedAt,proto3" json:"decided_at,omitempty"`
 	ExpiresAt        *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// 开卡并绑定至原始 RequestKey 时的卡片版本（显式区别于 Home 决定推进后的 card_rev）。
+	OpenCardRev uint64 `protobuf:"varint,12,opt,name=open_card_rev,json=openCardRev,proto3" json:"open_card_rev,omitempty"`
+	// 决定生效时锚定的权威资源版本、策略版本与配对代（节点派发前必须核验，任何漂移转 STALE）。
+	ResourceRev  uint64 `protobuf:"varint,13,opt,name=resource_rev,json=resourceRev,proto3" json:"resource_rev,omitempty"`
+	PolicyRev    uint64 `protobuf:"varint,14,opt,name=policy_rev,json=policyRev,proto3" json:"policy_rev,omitempty"`
+	PairingEpoch uint64 `protobuf:"varint,15,opt,name=pairing_epoch,json=pairingEpoch,proto3" json:"pairing_epoch,omitempty"`
+	// 可选：指向 Home 权威流中该决定事件的完整锚点引用。
+	AuthorityRef  *EventRef `protobuf:"bytes,16,opt,name=authority_ref,json=authorityRef,proto3" json:"authority_ref,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CardDecidedEvent) Reset() {
@@ -333,6 +341,41 @@ func (x *CardDecidedEvent) GetDecidedAt() *timestamppb.Timestamp {
 func (x *CardDecidedEvent) GetExpiresAt() *timestamppb.Timestamp {
 	if x != nil {
 		return x.ExpiresAt
+	}
+	return nil
+}
+
+func (x *CardDecidedEvent) GetOpenCardRev() uint64 {
+	if x != nil {
+		return x.OpenCardRev
+	}
+	return 0
+}
+
+func (x *CardDecidedEvent) GetResourceRev() uint64 {
+	if x != nil {
+		return x.ResourceRev
+	}
+	return 0
+}
+
+func (x *CardDecidedEvent) GetPolicyRev() uint64 {
+	if x != nil {
+		return x.PolicyRev
+	}
+	return 0
+}
+
+func (x *CardDecidedEvent) GetPairingEpoch() uint64 {
+	if x != nil {
+		return x.PairingEpoch
+	}
+	return 0
+}
+
+func (x *CardDecidedEvent) GetAuthorityRef() *EventRef {
+	if x != nil {
+		return x.AuthorityRef
 	}
 	return nil
 }
@@ -1379,7 +1422,7 @@ const file_nerv_v1_policy_events_proto_rawDesc = "" +
 	"\x10required_signers\x18\x11 \x03(\tR\x0frequiredSigners\x129\n" +
 	"\n" +
 	"expires_at\x18\x12 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12$\n" +
-	"\x0etarget_node_id\x18\x13 \x01(\tR\ftargetNodeId\"\xf6\x03\n" +
+	"\x0etarget_node_id\x18\x13 \x01(\tR\ftargetNodeId\"\xb9\x05\n" +
 	"\x10CardDecidedEvent\x12\x17\n" +
 	"\acard_id\x18\x01 \x01(\tR\x06cardId\x12\x19\n" +
 	"\bcard_rev\x18\x02 \x01(\x04R\acardRev\x12\x19\n" +
@@ -1395,7 +1438,13 @@ const file_nerv_v1_policy_events_proto_rawDesc = "" +
 	"decided_at\x18\n" +
 	" \x01(\v2\x1a.google.protobuf.TimestampR\tdecidedAt\x129\n" +
 	"\n" +
-	"expires_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"\xdb\x02\n" +
+	"expires_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12\"\n" +
+	"\ropen_card_rev\x18\f \x01(\x04R\vopenCardRev\x12!\n" +
+	"\fresource_rev\x18\r \x01(\x04R\vresourceRev\x12\x1d\n" +
+	"\n" +
+	"policy_rev\x18\x0e \x01(\x04R\tpolicyRev\x12#\n" +
+	"\rpairing_epoch\x18\x0f \x01(\x04R\fpairingEpoch\x126\n" +
+	"\rauthority_ref\x18\x10 \x01(\v2\x11.nerv.v1.EventRefR\fauthorityRef\"\xdb\x02\n" +
 	"\x17CardResultReportedEvent\x12\x17\n" +
 	"\acard_id\x18\x01 \x01(\tR\x06cardId\x12\x19\n" +
 	"\bcard_rev\x18\x02 \x01(\x04R\acardRev\x12\x17\n" +
@@ -1526,12 +1575,13 @@ var file_nerv_v1_policy_events_proto_goTypes = []any{
 	(*RequestKey)(nil),                    // 15: nerv.v1.RequestKey
 	(PresenceTier)(0),                     // 16: nerv.v1.PresenceTier
 	(*timestamppb.Timestamp)(nil),         // 17: google.protobuf.Timestamp
-	(*OpKey)(nil),                         // 18: nerv.v1.OpKey
-	(CardState)(0),                        // 19: nerv.v1.CardState
-	(ErrorCode)(0),                        // 20: nerv.v1.ErrorCode
-	(ProposalState)(0),                    // 21: nerv.v1.ProposalState
-	(*Delegation)(nil),                    // 22: nerv.v1.Delegation
-	(NodeLifecycleState)(0),               // 23: nerv.v1.NodeLifecycleState
+	(*EventRef)(nil),                      // 18: nerv.v1.EventRef
+	(*OpKey)(nil),                         // 19: nerv.v1.OpKey
+	(CardState)(0),                        // 20: nerv.v1.CardState
+	(ErrorCode)(0),                        // 21: nerv.v1.ErrorCode
+	(ProposalState)(0),                    // 22: nerv.v1.ProposalState
+	(*Delegation)(nil),                    // 23: nerv.v1.Delegation
+	(NodeLifecycleState)(0),               // 24: nerv.v1.NodeLifecycleState
 }
 var file_nerv_v1_policy_events_proto_depIdxs = []int32{
 	14, // 0: nerv.v1.CardOpenedEvent.kind:type_name -> nerv.v1.BlockedKind
@@ -1542,26 +1592,27 @@ var file_nerv_v1_policy_events_proto_depIdxs = []int32{
 	16, // 5: nerv.v1.CardDecidedEvent.verified_presence:type_name -> nerv.v1.PresenceTier
 	17, // 6: nerv.v1.CardDecidedEvent.decided_at:type_name -> google.protobuf.Timestamp
 	17, // 7: nerv.v1.CardDecidedEvent.expires_at:type_name -> google.protobuf.Timestamp
-	18, // 8: nerv.v1.CardResultReportedEvent.dispatch_op_key:type_name -> nerv.v1.OpKey
-	19, // 9: nerv.v1.CardResultReportedEvent.final_state:type_name -> nerv.v1.CardState
-	20, // 10: nerv.v1.CardResultReportedEvent.error_code:type_name -> nerv.v1.ErrorCode
-	17, // 11: nerv.v1.CardResultReportedEvent.reported_at:type_name -> google.protobuf.Timestamp
-	19, // 12: nerv.v1.CardClosedEvent.final_state:type_name -> nerv.v1.CardState
-	17, // 13: nerv.v1.ProposalCreatedEvent.expires_at:type_name -> google.protobuf.Timestamp
-	16, // 14: nerv.v1.ProposalSignedEvent.verified_presence:type_name -> nerv.v1.PresenceTier
-	17, // 15: nerv.v1.ProposalSignedEvent.signed_at:type_name -> google.protobuf.Timestamp
-	21, // 16: nerv.v1.ProposalClosedEvent.final_state:type_name -> nerv.v1.ProposalState
-	22, // 17: nerv.v1.DelegationGrantedEvent.delegation:type_name -> nerv.v1.Delegation
-	17, // 18: nerv.v1.PeerRevocationCommittedEvent.committed_at:type_name -> google.protobuf.Timestamp
-	17, // 19: nerv.v1.PeerCleanupPointReportedEvent.reported_at:type_name -> google.protobuf.Timestamp
-	23, // 20: nerv.v1.NodeStateChangedEvent.previous_state:type_name -> nerv.v1.NodeLifecycleState
-	23, // 21: nerv.v1.NodeStateChangedEvent.new_state:type_name -> nerv.v1.NodeLifecycleState
-	17, // 22: nerv.v1.EmergencyStopIssuedEvent.issued_at:type_name -> google.protobuf.Timestamp
-	23, // [23:23] is the sub-list for method output_type
-	23, // [23:23] is the sub-list for method input_type
-	23, // [23:23] is the sub-list for extension type_name
-	23, // [23:23] is the sub-list for extension extendee
-	0,  // [0:23] is the sub-list for field type_name
+	18, // 8: nerv.v1.CardDecidedEvent.authority_ref:type_name -> nerv.v1.EventRef
+	19, // 9: nerv.v1.CardResultReportedEvent.dispatch_op_key:type_name -> nerv.v1.OpKey
+	20, // 10: nerv.v1.CardResultReportedEvent.final_state:type_name -> nerv.v1.CardState
+	21, // 11: nerv.v1.CardResultReportedEvent.error_code:type_name -> nerv.v1.ErrorCode
+	17, // 12: nerv.v1.CardResultReportedEvent.reported_at:type_name -> google.protobuf.Timestamp
+	20, // 13: nerv.v1.CardClosedEvent.final_state:type_name -> nerv.v1.CardState
+	17, // 14: nerv.v1.ProposalCreatedEvent.expires_at:type_name -> google.protobuf.Timestamp
+	16, // 15: nerv.v1.ProposalSignedEvent.verified_presence:type_name -> nerv.v1.PresenceTier
+	17, // 16: nerv.v1.ProposalSignedEvent.signed_at:type_name -> google.protobuf.Timestamp
+	22, // 17: nerv.v1.ProposalClosedEvent.final_state:type_name -> nerv.v1.ProposalState
+	23, // 18: nerv.v1.DelegationGrantedEvent.delegation:type_name -> nerv.v1.Delegation
+	17, // 19: nerv.v1.PeerRevocationCommittedEvent.committed_at:type_name -> google.protobuf.Timestamp
+	17, // 20: nerv.v1.PeerCleanupPointReportedEvent.reported_at:type_name -> google.protobuf.Timestamp
+	24, // 21: nerv.v1.NodeStateChangedEvent.previous_state:type_name -> nerv.v1.NodeLifecycleState
+	24, // 22: nerv.v1.NodeStateChangedEvent.new_state:type_name -> nerv.v1.NodeLifecycleState
+	17, // 23: nerv.v1.EmergencyStopIssuedEvent.issued_at:type_name -> google.protobuf.Timestamp
+	24, // [24:24] is the sub-list for method output_type
+	24, // [24:24] is the sub-list for method input_type
+	24, // [24:24] is the sub-list for extension type_name
+	24, // [24:24] is the sub-list for extension extendee
+	0,  // [0:24] is the sub-list for field type_name
 }
 
 func init() { file_nerv_v1_policy_events_proto_init() }

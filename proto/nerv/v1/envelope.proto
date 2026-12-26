@@ -397,6 +397,8 @@ message CanonicalEnvelope {
   bytes payload = 26;
   // 仅限非安全展示/遥测扩展（排除于 intent_digest，不得影响语义与权限判定）。
   map<string, string> meta = 27;
+  // 完整 4 元组操作幂等键（持久化为已决业务事实，启动重放严禁依赖展示 meta 恢复 target_scope）。
+  OpKey op_key = 28;
 }
 
 // M4 封装并送交 M5 驱动的结构化入模投递帧（携带 authority_class 防提示注入与上下文混淆）。
