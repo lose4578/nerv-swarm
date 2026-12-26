@@ -14,6 +14,7 @@ import (
 	"github.com/nerv-project/nerv/internal/platform/localstore"
 	"github.com/nerv-project/nerv/internal/runtime/interlock"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -36,6 +37,7 @@ type Config struct {
 	Drivers                spi.DriverRegistry
 	Interlock              *interlock.Limiter
 	DraftWaitHardCap       time.Duration
+	DraftClientLease       time.Duration
 	DefaultBridgedParkWait time.Duration
 	MaxBridgedParkWait     time.Duration
 	MaxAutoRedeliveries    int
@@ -45,8 +47,11 @@ type Config struct {
 	Now                    func() time.Time
 	OnPendingNativeRequest func(ctx context.Context, agentID string, req spi.PendingNativeRequest)
 	OnStateChanged         func(agentID string, state nervv1.RuntimeState)
-	EndpointMetaFunc       func(role nervv1.McpEndpointRole) (path string, sha256Hex string)
-	RoleHeaderFunc         func(role string, mode nervv1.PromptMode, custom string) (string, error)
+	// OnSurfaceDetailChunk 在收到驱动发射的 L2 实时详细流事实（FactSurfaceChunk / FactGap）时回调组合根，
+	// 供 internal/app 推入 EmitSurfaceDetailChunk（B-06，仅做同 Owner 遥测展示，绝不驱动状态机）。
+	OnSurfaceDetailChunk func(ownerID string, chunk *nervv1alpha1.SurfaceDetailChunk)
+	EndpointMetaFunc     func(role nervv1.McpEndpointRole) (path string, sha256Hex string)
+	RoleHeaderFunc       func(role string, mode nervv1.PromptMode, custom string) (string, error)
 }
 
 // Runner 是 M4（runtime-mcp）独占双谓词投递状态机与 spi.AgentRunner 的完整实现。
@@ -94,6 +99,16 @@ type Runner struct {
 	// 缓存每个驱动最近一次 Probe 能力证据（供 ExplainAgent 输出）。
 	probeMu    sync.RWMutex
 	probeCache map[string]*nervv1.CapabilityEvidence
+
+	// B-06：L2 SurfaceDetail 实时遥测回调与轻量 Agent 元数据缓存（零 SQLite 写事务开销）。
+	surfaceMu            sync.RWMutex
+	onSurfaceDetailChunk func(ownerID string, chunk *nervv1alpha1.SurfaceDetailChunk)
+	agentSurfaceMeta     map[string]agentSurfaceMeta
+}
+
+type agentSurfaceMeta struct {
+	ownerID string
+	swarmID string
 }
 
 // OutboundLaunch 表示一次已过串行授权栅栏的在途驱动起发，支持 STOP/关闸/权威版本失效立即取消上下文、收敛等待与补偿清理（P0-04 + P0-05 + P1-12）。
@@ -172,6 +187,9 @@ func NewRunner(cfg Config) (*Runner, error) {
 	if cfg.DraftWaitHardCap <= 0 {
 		cfg.DraftWaitHardCap = DefaultDraftWaitHardCap
 	}
+	if cfg.DraftClientLease <= 0 {
+		cfg.DraftClientLease = DefaultDraftClientLease
+	}
 	if cfg.DefaultBridgedParkWait <= 0 {
 		cfg.DefaultBridgedParkWait = DefaultBridgedParkWait
 	}
@@ -210,15 +228,84 @@ func NewRunner(cfg Config) (*Runner, error) {
 		factPumps:              make(map[string]*factPumpEntry),
 		waiters:                make(map[string]map[uint64]chan struct{}),
 		probeCache:             make(map[string]*nervv1.CapabilityEvidence),
+		onSurfaceDetailChunk:   cfg.OnSurfaceDetailChunk,
+		agentSurfaceMeta:       make(map[string]agentSurfaceMeta),
 	}
 	// P0-04：向 LocalStateDB 注册同步关闸回调，确保直接调用 CloseAdmissionErr 与 Runner.CloseAdmission
 	// 共用完全一致的同步撤销与收敛等待路径，彻底消除轮询间隙。
 	r.unregisterCloseHook = cfg.Store.RegisterAdmissionCloseHook(r.cancelAndWaitInflightForClose)
-	r.drafts = NewDraftTracker(cfg.DraftWaitHardCap, cfg.Now, func(agentID string) {
-		// 60s 硬上限到时自动释放一次调度并复核 turn_open 与 stop_epoch。
+	r.drafts = NewDraftTrackerWithLease(cfg.DraftWaitHardCap, cfg.DraftClientLease, cfg.Now, func(agentID string) {
+		// 60s 硬上限或 10s 客户端心跳租约到期时自动释放一次调度并复核 turn_open 与 stop_epoch。
 		_ = r.TryDispatchPending(context.Background(), agentID)
 	})
 	return r, nil
+}
+
+// SetOnSurfaceDetailChunk 线程安全地注册或替换 L2 实时详细流推送回调（供 internal/app 在实例化 backend 后接线，B-06）。
+func (r *Runner) SetOnSurfaceDetailChunk(fn func(ownerID string, chunk *nervv1alpha1.SurfaceDetailChunk)) {
+	r.surfaceMu.Lock()
+	r.onSurfaceDetailChunk = fn
+	r.surfaceMu.Unlock()
+}
+
+func (r *Runner) cacheAgentSurfaceMeta(agentID, ownerID, swarmID string) {
+	if agentID == "" || ownerID == "" {
+		return
+	}
+	r.surfaceMu.Lock()
+	r.agentSurfaceMeta[agentID] = agentSurfaceMeta{ownerID: ownerID, swarmID: swarmID}
+	r.surfaceMu.Unlock()
+}
+
+func (r *Runner) emitSurfaceChunk(ctx context.Context, agentID, chunkKind string, payload []byte, transientGap bool, observedAt time.Time) {
+	r.surfaceMu.RLock()
+	cb := r.onSurfaceDetailChunk
+	meta, ok := r.agentSurfaceMeta[agentID]
+	r.surfaceMu.RUnlock()
+	if cb == nil || agentID == "" {
+		return
+	}
+	if !ok {
+		rec, err := r.GetAgent(ctx, agentID)
+		if err != nil || rec == nil || rec.Agent == nil || rec.Agent.GetOwnerId() == "" {
+			return
+		}
+		meta = agentSurfaceMeta{
+			ownerID: rec.Agent.GetOwnerId(),
+			swarmID: rec.Agent.GetSwarmId(),
+		}
+		r.cacheAgentSurfaceMeta(agentID, meta.ownerID, meta.swarmID)
+	}
+	if meta.ownerID == "" {
+		return
+	}
+	kind := strings.TrimSpace(chunkKind)
+	if kind == "" {
+		if transientGap {
+			kind = "transient_gap"
+		} else {
+			kind = "token_delta"
+		}
+	}
+	if kind == "transient_gap" {
+		transientGap = true
+	}
+	scopeRef := ""
+	if meta.swarmID != "" {
+		scopeRef = fmt.Sprintf("board://%s/%s/1", r.authorityID, meta.swarmID)
+	}
+	ts := observedAt
+	if ts.IsZero() {
+		ts = r.now()
+	}
+	cb(meta.ownerID, &nervv1alpha1.SurfaceDetailChunk{
+		ScopeRef:     scopeRef,
+		AgentId:      agentID,
+		ChunkKind:    kind,
+		Payload:      append([]byte(nil), payload...),
+		TransientGap: transientGap,
+		EmittedAt:    timestamppb.New(ts),
+	})
 }
 
 // Close 停止全部受管驱动事实流泵并释放关闸回调、草稿计时器与等待通道（零协程泄漏）。
@@ -670,7 +757,8 @@ func (r *Runner) StartAgent(ctx context.Context, key *nervv1.OpKey, spec spi.Age
 		return nil, rejectedResult(key, spi.ErrorCodeOf(mapped), mapped.Error()), mapped
 	}
 
-	// 6. AutoStreamFacts=true 时在落库完成后立即建立生产级驱动事实流泵（保证不漏首条开轮/权限事实）。
+	// 6. AutoStreamFacts=true 时在落库完成后立即建立生产级驱动事实流泵（保证不漏首条开轮/权限事实），并缓存 L2 元数据。
+	r.cacheAgentSurfaceMeta(agent.GetAgentId(), agent.GetOwnerId(), agent.GetSwarmId())
 	r.EnsureFactPump(agent.GetAgentId(), handle.DriverName, handle, 0)
 
 	return proto.Clone(agent).(*nervv1.Agent), opRes, nil
@@ -874,9 +962,17 @@ func (r *Runner) bridgedBoundedPark(ctx context.Context, agentID string, req spi
 
 // HandleDriverFact 消费 M5 发射的纯客观事实事件，在同一 local-state.db 事务内推进 offset 与双谓词状态机。
 func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.DriverFact) error {
+	// B-06：FactSurfaceChunk（token_delta / tool_diff / pty_viewport / transient_gap）仅作同 Owner L2 实时遥测，
+	// 严禁写入 SQLite 状态机或推进 LastDriverOffset，走无锁零事务快路径推送。
+	if fact.Kind == spi.FactSurfaceChunk {
+		r.emitSurfaceChunk(ctx, agentID, fact.SurfaceChunkKind, fact.SurfacePayload, fact.SurfaceChunkKind == "transient_gap", fact.ObservedAt)
+		return nil
+	}
+
 	var shouldDispatch bool
 	var pendingToReport *spi.PendingNativeRequest
 	var nextState nervv1.RuntimeState
+	var ownerID, swarmID string
 	var skipped bool
 	now := r.now()
 
@@ -885,6 +981,8 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 		if err != nil {
 			return err
 		}
+		ownerID = rec.Agent.GetOwnerId()
+		swarmID = rec.Agent.GetSwarmId()
 		// 对已处理过的非零驱动事实偏移做幂等跳过（支持重启续泵重放，保留 Offset==0 合成事实兼容）；
 		// R4-P1-01：终态 FactProcExited 与 FactGap 绝不因偏移碰撞被静默跳过！
 		if fact.Kind != spi.FactProcExited && fact.Kind != spi.FactGap && fact.Offset > 0 && uint64(fact.Offset) <= rec.LastDriverOffset {
@@ -1044,7 +1142,11 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 		return err
 	}
 
+	r.cacheAgentSurfaceMeta(agentID, ownerID, swarmID)
 	r.emitState(agentID, nextState)
+	if fact.Kind == spi.FactGap {
+		r.emitSurfaceChunk(ctx, agentID, "transient_gap", nil, true, fact.ObservedAt)
+	}
 	if pendingToReport != nil && r.onPendingNativeRequest != nil {
 		r.onPendingNativeRequest(ctx, agentID, *pendingToReport)
 	}
@@ -1066,6 +1168,7 @@ func (r *Runner) TryDispatchPending(ctx context.Context, agentID string) error {
 	// Step 1: 读取 Agent 与匹配待件，先做无副作用栅栏检查（STOP / draft_wait / interlock）。
 	var rec *AgentRecord
 	var pending []inboxRow
+	var queriedPending bool
 	err := r.scoped.ReadTx(ctx, func(tx *localstore.ScopedTx) error {
 		var err error
 		rec, err = loadAgentTx(ctx, tx, agentID)
@@ -1081,11 +1184,18 @@ func (r *Runner) TryDispatchPending(ctx context.Context, agentID string) error {
 		if rec.Agent.GetOwnership() == nervv1.OwnershipMode_OWNERSHIP_MODE_BRIDGED {
 			return nil
 		}
+		queriedPending = true
 		pending, err = queryPendingInboxTx(ctx, tx, agentID, rec.Watches, rec.MentionsOnly, false)
 		return err
 	})
-	if err != nil || rec == nil || len(pending) == 0 {
+	if err != nil || rec == nil {
 		return err
+	}
+	if len(pending) == 0 {
+		if queriedPending {
+			r.drafts.ClearDeferral(rec.Agent.GetOwnerId(), agentID, "")
+		}
+		return nil
 	}
 
 	// 核验本地持久 STOP 锁（node / swarm / agent 任一命中即封锁出站）。
@@ -1097,7 +1207,8 @@ func (r *Runner) TryDispatchPending(ctx context.Context, agentID string) error {
 		return r.UpdateAgentBlockState(ctx, agentID, nervv1.RuntimeState_RUNTIME_STATE_BLOCKED, nervv1.BlockedKind_BLOCKED_KIND_RUNTIME_BLOCKED, fmt.Sprintf("stop_locked(epoch=%d:%s)", stopEpoch, reason))
 	}
 
-	// 控制帧绕过 draft_wait；非控制帧受同 Owner 60s 硬上限草稿避让约束。
+	// 控制帧绕过 draft_wait；非控制帧将 60s 非续期硬上限绑定到最早受阻待件（pending[0].ID），
+	// 防止多个重叠作用域客户端交错续租或回调重入无限推迟投递（#242-1）。
 	hasControl := false
 	for _, p := range pending {
 		if p.IsControl {
@@ -1106,7 +1217,9 @@ func (r *Runner) TryDispatchPending(ctx context.Context, agentID string) error {
 		}
 	}
 	if !hasControl {
-		if deferNow, _ := r.drafts.ShouldDefer(rec.Agent.GetOwnerId(), pending[0].ScopeRef, agentID); deferNow {
+		earliestID := pending[0].ID
+		earliestKey := fmt.Sprintf("inbox:%d", earliestID)
+		if deferNow, _ := r.drafts.ShouldDeferForPending(rec.Agent.GetOwnerId(), pending[0].ScopeRef, agentID, earliestKey, earliestID); deferNow {
 			return nil
 		}
 	}
@@ -1132,6 +1245,7 @@ func (r *Runner) TryDispatchPending(ctx context.Context, agentID string) error {
 	var handle spi.Handle
 	var driverName string
 	var agentNodeID, agentSwarmID string
+	var emptiedInTx bool
 	now := r.now()
 
 	err = r.scoped.InTxWithControlGen(ctx, capturedCtrlGen, func(tx *localstore.ScopedTx) error {
@@ -1144,8 +1258,12 @@ func (r *Runner) TryDispatchPending(ctx context.Context, agentID string) error {
 			return nil
 		}
 		pendingNow, err := queryPendingInboxTx(ctx, tx, agentID, cur.Watches, cur.MentionsOnly, false)
-		if err != nil || len(pendingNow) == 0 {
+		if err != nil {
 			return err
+		}
+		if len(pendingNow) == 0 {
+			emptiedInTx = true
+			return nil
 		}
 
 		// 若该 wait_generation 已分配过唤醒意图，递增 wait_generation 确保严格单调且永不复用旧唤醒。
@@ -1186,9 +1304,23 @@ func (r *Runner) TryDispatchPending(ctx context.Context, agentID string) error {
 		agentSwarmID = cur.Agent.GetSwarmId()
 		return saveAgentTx(ctx, tx, cur, now)
 	})
-	if err != nil || deliveryID == "" {
+	if err != nil {
 		return err
 	}
+	if emptiedInTx {
+		r.drafts.ClearDeferral(rec.Agent.GetOwnerId(), agentID, "")
+		return nil
+	}
+	if deliveryID == "" {
+		return nil
+	}
+	var maxBatchID int64
+	for _, id := range batchIDs {
+		if id > maxBatchID {
+			maxBatchID = id
+		}
+	}
+	r.drafts.ClearDeferralUpToInboxID(rec.Agent.GetOwnerId(), agentID, maxBatchID)
 
 	r.emitState(agentID, nervv1.RuntimeState_RUNTIME_STATE_SUBMITTING)
 
@@ -1427,10 +1559,12 @@ func (r *Runner) Steer(ctx context.Context, key *nervv1.OpKey, agentID string, f
 
 	// 非控制帧受同 Owner draft_wait 避让与 Layer A 回路联锁约束。
 	if !IsControlFrame(frame) {
-		if deferNow, remMs := r.drafts.ShouldDefer(rec.Agent.GetOwnerId(), FrameScopeRef(frame), agentID); deferNow {
+		steerKey := "steer:" + CanonicalOpKey(key)
+		if deferNow, remMs := r.drafts.ShouldDeferForPending(rec.Agent.GetOwnerId(), FrameScopeRef(frame), agentID, steerKey, 0); deferNow {
 			res := rejectedResult(key, nervv1.ErrorCode_ERROR_CODE_LOCAL_QUEUED, fmt.Sprintf("命中同 Owner draft_wait 避让（剩余 %dms）", remMs))
 			return res, nil
 		}
+		r.drafts.ClearDeferral(rec.Agent.GetOwnerId(), agentID, steerKey)
 		dec := r.interlock.Allow(interlock.Key{
 			OwnerID: rec.Agent.GetOwnerId(),
 			NodeID:  rec.Agent.GetNodeId(),

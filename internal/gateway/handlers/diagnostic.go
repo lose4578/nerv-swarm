@@ -95,15 +95,43 @@ func (h *DiagnosticHandler) GetCacheMetrics(ctx context.Context, req *connect.Re
 
 func (h *DiagnosticHandler) GetCapabilities(ctx context.Context, _ *connect.Request[nervv1.GetCapabilitiesRequest]) (*connect.Response[nervv1.GetCapabilitiesResponse], error) {
 	localTrust := h.cfg.LocalTrustOnly
-	if !localTrust {
-		if ac, ok := gateway.AuthFromContext(ctx); ok && ac.LocalTrustOnly {
+	var principal *nervv1.Principal
+	if ac, ok := gateway.AuthFromContext(ctx); ok {
+		if ac.LocalTrustOnly {
 			localTrust = true
 		}
+		principal = ac.Principal
 	}
 	return connect.NewResponse(&nervv1.GetCapabilitiesResponse{
 		ProtocolVersion:   h.cfg.ProtocolVersion,
 		SupportedFeatures: slices.Clone(h.cfg.SupportedFeatures),
 		Services:          slices.Clone(h.services),
 		LocalTrustOnly:    localTrust,
+		Principal:         principal,
+		AuthorityId:       h.cfg.AuthorityID,
+		AuthorityName:     h.cfg.AuthorityName,
+		TcbOrigin:         h.cfg.TCBOrigin,
 	}), nil
+}
+
+func (h *DiagnosticHandler) ListCapabilityEvidence(ctx context.Context, req *connect.Request[nervv1.ListCapabilityEvidenceRequest]) (*connect.Response[nervv1.ListCapabilityEvidenceResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("DiagnosticBackend 未配置"))
+	}
+	resp, err := h.backend.ListCapabilityEvidence(ctx, req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (h *DiagnosticHandler) ListOperations(ctx context.Context, req *connect.Request[nervv1.ListOperationsRequest]) (*connect.Response[nervv1.ListOperationsResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("DiagnosticBackend 未配置"))
+	}
+	resp, err := h.backend.ListOperations(ctx, viewerFromContext(ctx), req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	return connect.NewResponse(resp), nil
 }

@@ -41,6 +41,8 @@ const (
 	detailTypeStopResponse = "nerv.v1.EmergencyStopResponse"
 	// inflightStopConvergeTimeout 为 STOP 等待全部在途驱动起发完成取消收敛的共享总截止时限，超时诚实返 PARTIAL。
 	inflightStopConvergeTimeout = 400 * time.Millisecond
+	// versionFailClosedSentinel 与权威版本快照读取器 fail-closed 哨兵值（^uint64(0)）严格一致，严禁出现在 card.open 或通过版本校验（#307）。
+	versionFailClosedSentinel = ^uint64(0)
 )
 
 type storedStopTarget struct {
@@ -117,10 +119,12 @@ type Supervisor struct {
 	cardOpenSubject   string
 	now               func() time.Time
 
-	mu     sync.Mutex
-	sub    spi.ControlSubscription
-	cancel context.CancelFunc
-	done   chan struct{}
+	mu             sync.Mutex
+	sub            spi.ControlSubscription
+	cancel         context.CancelFunc
+	done           chan struct{}
+	reportMu       sync.Mutex
+	reportingCards map[string]chan struct{}
 }
 
 var _ spi.Supervisor = (*Supervisor)(nil)
@@ -187,6 +191,7 @@ func New(cfg Config) (*Supervisor, error) {
 		cardResultSubject: cfg.CardResultSubject,
 		cardOpenSubject:   cfg.CardOpenSubject,
 		now:               cfg.Now,
+		reportingCards:    make(map[string]chan struct{}),
 	}, nil
 }
 
@@ -282,7 +287,8 @@ func (s *Supervisor) HandleControlEnvelope(ctx context.Context, env *nervv1.Cano
 		if err := proto.Unmarshal(env.GetPayload(), ev); err != nil {
 			return err
 		}
-		_, err := s.handleEmergencyStopWithOpKey(ctx, env.GetOpKey(), ev)
+		// ControlBus 广播通道对指向其他节点的 STOP 无害忽略，绝不误抬高本机 stop_epoch（R3-P0-01）。
+		_, err := s.handleEmergencyStopWithOpKey(ctx, env.GetOpKey(), ev, true)
 		return err
 	case PayloadTypeTriggerFire:
 		ev := &nervv1.TriggerFiredEvent{}
@@ -571,6 +577,17 @@ func (s *Supervisor) reconcileInflightAgent(ctx context.Context, rec *delivery.A
 	return s.runner.UpdateAgentBlockState(ctx, agentID, nervv1.RuntimeState_RUNTIME_STATE_BLOCKED, nervv1.BlockedKind_BLOCKED_KIND_RUNTIME_BLOCKED, "turn_state_unknown")
 }
 
+// CardDispatchOpKey 构造节点侧回送卡片决定（含权限批准与 G-26 提问文本回答）的确定性派发关联键，
+// 与 Hub 端 card.result 校验契约严格同源（P1-07 / S2-P1-05）。
+func CardDispatchOpKey(authorityID, nodeID, cardID string, decidedCardRev uint64) *nervv1.OpKey {
+	return &nervv1.OpKey{
+		Issuer:      authorityID,
+		SubjectId:   nodeID,
+		TargetScope: "card:" + cardID,
+		OpId:        fmt.Sprintf("card-dispatch-%s-r%d", cardID, decidedCardRev),
+	}
+}
+
 // HandleCardDecided 消费跨进程 card.decided：
 // 校验过期/STOP/10 元组 RequestKey 漂移 → localstore.BeginDispatch 落盘 DISPATCHING
 // → 调 M5 ForwardPermissionReply → CompleteDispatch → 上报 card.result。
@@ -589,12 +606,7 @@ func (s *Supervisor) HandleCardDecided(ctx context.Context, ev *nervv1.CardDecid
 	// P0-04：在任何查库或排队前立即绑定当前控制代次！
 	capturedCtrlGen := s.store.ControlGeneration()
 
-	dispatchOpKey := &nervv1.OpKey{
-		Issuer:      s.authorityID,
-		SubjectId:   s.nodeID,
-		TargetScope: "card:" + ev.GetCardId(),
-		OpId:        fmt.Sprintf("card-dispatch-%s-r%d", ev.GetCardId(), ev.GetCardRev()),
-	}
+	dispatchOpKey := CardDispatchOpKey(s.authorityID, s.nodeID, ev.GetCardId(), ev.GetCardRev())
 
 	// 0. 幂等查重（P1-07）：若该 (card_id, card_rev) 已有终态结果，绝不二次调驱动；
 	// 若之前发布 ControlBus 失败（reported=false），仅安全补发已落盘的 card.result。
@@ -624,7 +636,9 @@ func (s *Supervisor) HandleCardDecided(ctx context.Context, ev *nervv1.CardDecid
 		}, false, localstore.DispatchExpired)
 	}
 
-	// 2. P1-12 完整绑定校验：验证实例、10 元组 RequestKey、open_card_rev/card_rev、原生 TTL 及当前 resource_rev/policy_rev/pairing_epoch。
+	// 2. P1-12 前置绑定校验：验证实例、10 元组 RequestKey、open_card_rev/card_rev、原生 TTL 与首轮权威版本；
+	//    #323：若 VersionProvider 因跨广域网瞬态超时返回 ^uint64(0)（HOME_UNAVAILABLE），直接返回瞬态错误留待重试，
+	//    绝不误判为永久版本漂移写死 STALE，也不提前占用本地 DISPATCHING 锁！
 	rec, err := s.runner.GetAgentByInstance(ctx, rk.GetInstanceId(), rk.GetRunEpoch())
 	if err != nil {
 		return s.finalizeCardResult(ctx, "", nil, dispatchOpKey, &nervv1.CardResultReportedEvent{
@@ -638,7 +652,11 @@ func (s *Supervisor) HandleCardDecided(ctx context.Context, ev *nervv1.CardDecid
 			ReportedAt:    timestamppb.New(s.now()),
 		}, false, localstore.DispatchStale)
 	}
-	if bindErr := s.validateCardBinding(ctx, rec, ev); bindErr != nil {
+	firstSnap, bindErr := s.validateCardBinding(ctx, rec, ev, true, nil)
+	if bindErr != nil {
+		if spi.ErrorCodeOf(bindErr) == nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE {
+			return bindErr
+		}
 		finalSt := nervv1.CardState_CARD_STATE_STALE
 		finalCode := nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH
 		dispOut := localstore.DispatchStale
@@ -659,7 +677,7 @@ func (s *Supervisor) HandleCardDecided(ctx context.Context, ev *nervv1.CardDecid
 		}, false, dispOut)
 	}
 
-	// 3. P0-05：收集 Node / Swarm / Agent 三级停止锁期望代次，并在 BeginDispatch 单事务内同时核验！
+	// 3. P0-05：收集 Node / Swarm / Agent 三级停止锁期望代次，供后续 BeginDispatch 单事务原子核验。
 	agentScope := "agent:" + rec.Agent.GetAgentId()
 	agentStopEpoch, extraChecks, stopped, stopReason, err := s.collectMultiScopeStopChecks(ctx, rec.Agent)
 	if err != nil {
@@ -678,43 +696,9 @@ func (s *Supervisor) HandleCardDecided(ctx context.Context, ev *nervv1.CardDecid
 		}, false, localstore.DispatchStale)
 	}
 
-	// 4. 在本地 local-state.db 单事务内同时核验 Node/Swarm/Agent 三级 STOP 锁并落盘 DISPATCHING。
-	rkJSON, err := json.Marshal(rk)
-	if err != nil {
-		return err
-	}
-	beginErr := s.store.BeginDispatch(ctx, localstore.DispatchRecord{
-		CardID:             ev.GetCardId(),
-		CardRev:            ev.GetCardRev(),
-		OpKey:              formatStoredOpKey(dispatchOpKey),
-		ScopeKey:           agentScope,
-		ExpectedStopEpoch:  agentStopEpoch,
-		ExpectedControlGen: capturedCtrlGen,
-		AdditionalScopes:   extraChecks,
-		RequestKeyJSON:     rkJSON,
-	})
-	if beginErr != nil {
-		if errors.Is(beginErr, localstore.ErrKeyExists) {
-			// 同一 (card_id, card_rev) 重复投递：幂等忽略，严禁二次调用驱动。
-			return nil
-		}
-		if errors.Is(beginErr, localstore.ErrStopped) || errors.Is(beginErr, localstore.ErrRevisionConflict) {
-			return s.finalizeCardResult(ctx, "", nil, dispatchOpKey, &nervv1.CardResultReportedEvent{
-				CardId:        ev.GetCardId(),
-				CardRev:       ev.GetCardRev(),
-				NodeId:        s.nodeID,
-				DispatchOpKey: dispatchOpKey,
-				FinalState:    nervv1.CardState_CARD_STATE_STALE,
-				ErrorCode:     nervv1.ErrorCode_ERROR_CODE_STOP_EPOCH_ACTIVE,
-				Detail:        beginErr.Error(),
-				ReportedAt:    timestamppb.New(s.now()),
-			}, false, localstore.DispatchStale)
-		}
-		return beginErr
-	}
-
-	// 4.5 (P0-04 + P0-05 + P1-12): 先解析驱动，再过与 STOP/关闸/权威版本推进共享串行边界的权限起发栅栏，
-	// 并全程使用可被关闸/STOP/版本推进立即取消的 opCtx 复核绑定与过期时间，在写首字节前一刻原子终检！
+	// 4. (P0-04 + P0-05 + P1-12 + #323): 先解析驱动，再过与 STOP/关闸/权威版本推进共享串行边界的权限起发栅栏，
+	// 并全程使用可被关闸/STOP/版本推进立即取消的 opCtx 执行驱动前终检（未装配 AuthorizeDispatch 时复核 versionProvider，
+	// 已装配 AuthorizeDispatch 时由其执行写前最终权威版本复核，将单卡 WAN 版本读从 5 次压至 2 次！）。
 	var driver spi.HarnessDriver
 	if s.drivers != nil {
 		driver, _ = s.drivers.Get(rec.DriverName)
@@ -739,7 +723,7 @@ func (s *Supervisor) HandleCardDecided(ctx context.Context, ev *nervv1.CardDecid
 			ErrorCode:     finalCode,
 			Detail:        authErr.Error(),
 			ReportedAt:    timestamppb.New(s.now()),
-		}, true, localstore.DispatchStale)
+		}, false, localstore.DispatchStale)
 	}
 	defer s.runner.EndOutboundLaunch(launch)
 
@@ -755,10 +739,17 @@ func (s *Supervisor) HandleCardDecided(ctx context.Context, ev *nervv1.CardDecid
 			ErrorCode:     nervv1.ErrorCode_ERROR_CODE_AUTH_EPOCH_STALE,
 			Detail:        "卡片在驱动起发前已超过 expires_at，拒绝执行",
 			ReportedAt:    timestamppb.New(s.now()),
-		}, true, localstore.DispatchExpired)
+		}, false, localstore.DispatchExpired)
 	}
-	if rebindErr := s.validateCardBinding(opCtx, rec, ev); rebindErr != nil {
+	recheckVersion := s.authorizeDispatch == nil
+	if _, rebindErr := s.validateCardBinding(opCtx, rec, ev, recheckVersion, &firstSnap); rebindErr != nil {
 		s.runner.EndOutboundLaunch(launch)
+		// #323：若非因关闸/STOP/真实版本升版被中断，而是纯跨广域网瞬态超时返回 HOME_UNAVAILABLE，
+		// 直接返回瞬态错误留待重试，绝不写死 STALE！
+		if !launch.AdmissionClosed() && !launch.Stopped() && !launch.VersionStale() &&
+			spi.ErrorCodeOf(rebindErr) == nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE {
+			return rebindErr
+		}
 		finalSt := nervv1.CardState_CARD_STATE_STALE
 		finalCode := nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH
 		dispOut := localstore.DispatchStale
@@ -780,7 +771,7 @@ func (s *Supervisor) HandleCardDecided(ctx context.Context, ev *nervv1.CardDecid
 			ErrorCode:     finalCode,
 			Detail:        rebindErr.Error(),
 			ReportedAt:    timestamppb.New(s.now()),
-		}, true, dispOut)
+		}, false, dispOut)
 	}
 
 	var releaseDispatch func()
@@ -789,6 +780,10 @@ func (s *Supervisor) HandleCardDecided(ctx context.Context, ev *nervv1.CardDecid
 		releaseDispatch, grantErr = s.authorizeDispatch(opCtx, ev)
 		if grantErr != nil {
 			s.runner.EndOutboundLaunch(launch)
+			if !launch.AdmissionClosed() && !launch.Stopped() && !launch.VersionStale() &&
+				spi.ErrorCodeOf(grantErr) == nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE {
+				return grantErr
+			}
 			finalSt := nervv1.CardState_CARD_STATE_STALE
 			finalCode := spi.ErrorCodeOf(grantErr)
 			dispOut := localstore.DispatchStale
@@ -808,7 +803,7 @@ func (s *Supervisor) HandleCardDecided(ctx context.Context, ev *nervv1.CardDecid
 				ErrorCode:     finalCode,
 				Detail:        grantErr.Error(),
 				ReportedAt:    timestamppb.New(s.now()),
-			}, true, dispOut)
+			}, false, dispOut)
 		}
 	}
 	releaseAuth := func() {
@@ -837,13 +832,84 @@ func (s *Supervisor) HandleCardDecided(ctx context.Context, ev *nervv1.CardDecid
 				ErrorCode:     nervv1.ErrorCode_ERROR_CODE_AUTH_EPOCH_STALE,
 				Detail:        "卡片在驱动起发前已超过 expires_at，拒绝执行",
 				ReportedAt:    timestamppb.New(s.now()),
-			}, true, localstore.DispatchExpired)
+			}, false, localstore.DispatchExpired)
 		}
 		callCtx, callCancel = context.WithTimeout(opCtx, rem)
 		defer callCancel()
 	}
 
-	// P0-04 + P0-05 + P1-12 写首字节前最后一道原子终检：拦截末次读取返回瞬间发生的关闸、STOP 或权威版本漂移，绝不调用驱动写帧！
+	// P0-04 + P0-05 + P1-12 落盘 DISPATCHING 前原子终检：若在版本复核期间发生关闸、STOP 或权威版本漂移，直接转 STALE 零写盘零调用驱动。
+	if vErr := s.runner.VerifyLaunchActive(opCtx, launch, capturedCtrlGen); vErr != nil || callCtx.Err() != nil {
+		releaseAuth()
+		s.runner.EndOutboundLaunch(launch)
+		finalCode := spi.ErrorCodeOf(vErr)
+		detail := ""
+		if vErr != nil {
+			detail = vErr.Error()
+		} else {
+			detail = callCtx.Err().Error()
+		}
+		if finalCode == nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED {
+			if launch.AdmissionClosed() || s.store.AdmissionClosed() {
+				finalCode = nervv1.ErrorCode_ERROR_CODE_LOCAL_ADMISSION_CLOSED
+			} else if launch.Stopped() {
+				finalCode = nervv1.ErrorCode_ERROR_CODE_STOP_EPOCH_ACTIVE
+			} else {
+				finalCode = nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH
+			}
+		}
+		return s.finalizeCardResult(ctx, "", nil, dispatchOpKey, &nervv1.CardResultReportedEvent{
+			CardId:        ev.GetCardId(),
+			CardRev:       ev.GetCardRev(),
+			NodeId:        s.nodeID,
+			DispatchOpKey: dispatchOpKey,
+			FinalState:    nervv1.CardState_CARD_STATE_STALE,
+			ErrorCode:     finalCode,
+			Detail:        detail,
+			ReportedAt:    timestamppb.New(s.now()),
+		}, false, localstore.DispatchStale)
+	}
+
+	// 4.5 在驱动写首字节前于本地 local-state.db 单事务原子核验 Node/Swarm/Agent 三级 STOP 锁并落盘 DISPATCHING（#323：确保瞬态网络读失败绝不遗留僵尸 DISPATCHING）。
+	rkJSON, err := json.Marshal(rk)
+	if err != nil {
+		releaseAuth()
+		s.runner.EndOutboundLaunch(launch)
+		return err
+	}
+	beginErr := s.store.BeginDispatch(ctx, localstore.DispatchRecord{
+		CardID:             ev.GetCardId(),
+		CardRev:            ev.GetCardRev(),
+		OpKey:              formatStoredOpKey(dispatchOpKey),
+		ScopeKey:           agentScope,
+		ExpectedStopEpoch:  agentStopEpoch,
+		ExpectedControlGen: capturedCtrlGen,
+		AdditionalScopes:   extraChecks,
+		RequestKeyJSON:     rkJSON,
+	})
+	if beginErr != nil {
+		releaseAuth()
+		s.runner.EndOutboundLaunch(launch)
+		if errors.Is(beginErr, localstore.ErrKeyExists) {
+			// 同一 (card_id, card_rev) 重复投递：幂等忽略，严禁二次调用驱动。
+			return nil
+		}
+		if errors.Is(beginErr, localstore.ErrStopped) || errors.Is(beginErr, localstore.ErrRevisionConflict) {
+			return s.finalizeCardResult(ctx, "", nil, dispatchOpKey, &nervv1.CardResultReportedEvent{
+				CardId:        ev.GetCardId(),
+				CardRev:       ev.GetCardRev(),
+				NodeId:        s.nodeID,
+				DispatchOpKey: dispatchOpKey,
+				FinalState:    nervv1.CardState_CARD_STATE_STALE,
+				ErrorCode:     nervv1.ErrorCode_ERROR_CODE_STOP_EPOCH_ACTIVE,
+				Detail:        beginErr.Error(),
+				ReportedAt:    timestamppb.New(s.now()),
+			}, false, localstore.DispatchStale)
+		}
+		return beginErr
+	}
+
+	// P0-04 + P0-05 + P1-12 写首字节前最后一道原子终检：拦截 BeginDispatch 返回瞬间发生的关闸、STOP 或权威版本漂移，绝不调用驱动写帧！
 	if vErr := s.runner.VerifyLaunchActive(opCtx, launch, capturedCtrlGen); vErr != nil || callCtx.Err() != nil {
 		releaseAuth()
 		s.runner.EndOutboundLaunch(launch)
@@ -885,7 +951,8 @@ func (s *Supervisor) HandleCardDecided(ctx context.Context, ev *nervv1.CardDecid
 		detail = fmt.Sprintf("未找到驱动 %q", rec.DriverName)
 	} else {
 		res, callErr := driver.ForwardPermissionReply(callCtx, dispatchOpKey, rk, spi.PermissionDecision{
-			OptionID: ev.GetDecisionOptionId(),
+			OptionID:   ev.GetDecisionOptionId(),
+			AnswerText: ev.GetAnswerText(),
 		})
 		if callErr != nil || res == nil {
 			outcome = localstore.DispatchUnknown
@@ -918,25 +985,34 @@ func (s *Supervisor) HandleCardDecided(ctx context.Context, ev *nervv1.CardDecid
 	return s.finalizeCardResult(ctx, rec.Agent.GetAgentId(), rk, dispatchOpKey, resultEv, true, outcome)
 }
 
-// HandleEmergencyStop 经 Runner.WithStopLaunchBarrierTracking + localstore.TriggerStopAtomic 在与出站起发共享的串行边界与
+// HandleEmergencyStop 经 Runner.WithStopLaunchBarrierTracking + localstore.TriggerStopAtEpochAtomic 在与出站起发共享的串行边界与
 // 同一原子 SQLite 事务内落盘 STOP 持久锁、压制 desired_state 与作废未起发 WakeIntent（根治 P0-05），
 // 同时按完整 OpKey 与权威 STOP 事件指纹永久去重，确保定向+广播双投仅推进 stop_epoch 一次（NEW-P0-01）。
 func (s *Supervisor) HandleEmergencyStop(ctx context.Context, ev *nervv1.EmergencyStopIssuedEvent) (*nervv1.EmergencyStopResponse, error) {
-	return s.handleEmergencyStopWithOpKey(ctx, nil, ev)
+	return s.handleEmergencyStopWithOpKey(ctx, nil, ev, false)
 }
 
 // HandleEmergencyStopWithOpKey 供同进程 Node/Standalone 入口透传调用方完整 OpKey，保证同键重试严格幂等（NEW-P0-01）。
+// 直接本机调用指向其他节点时显式报错拒绝，严禁静默返回 STOPPED 制造假成功回执（R3-P0-01）。
 func (s *Supervisor) HandleEmergencyStopWithOpKey(ctx context.Context, callerOpKey *nervv1.OpKey, ev *nervv1.EmergencyStopIssuedEvent) (*nervv1.EmergencyStopResponse, error) {
-	return s.handleEmergencyStopWithOpKey(ctx, callerOpKey, ev)
+	return s.handleEmergencyStopWithOpKey(ctx, callerOpKey, ev, false)
 }
 
-func (s *Supervisor) handleEmergencyStopWithOpKey(ctx context.Context, callerOpKey *nervv1.OpKey, ev *nervv1.EmergencyStopIssuedEvent) (*nervv1.EmergencyStopResponse, error) {
+func (s *Supervisor) handleEmergencyStopWithOpKey(ctx context.Context, callerOpKey *nervv1.OpKey, ev *nervv1.EmergencyStopIssuedEvent, ignoreForeignNode bool) (*nervv1.EmergencyStopResponse, error) {
 	if ev == nil {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "EmergencyStopIssuedEvent 不能为空")
 	}
-	// 定向到其他节点的纯节点级广播 STOP 对本节点无害跳过，避免误抬高本机 stop_epoch。
-	if ev.GetTargetNodeId() != "" && ev.GetTargetNodeId() != s.nodeID && ev.GetTargetSwarmId() == "" && ev.GetTargetAgentId() == "" {
-		return &nervv1.EmergencyStopResponse{OverallPhase: nervv1.StopPhase_STOP_PHASE_STOPPED}, nil
+	if ev.GetTargetNodeId() != "" && ev.GetTargetNodeId() != s.nodeID {
+		if ignoreForeignNode {
+			// ControlBus 广播通道收到指向其他节点的 STOP：本节点无害忽略，避免误抬高本机 stop_epoch。
+			return &nervv1.EmergencyStopResponse{OverallPhase: nervv1.StopPhase_STOP_PHASE_STOPPED}, nil
+		}
+		// R3-P0-01：直接本机调用指向非本节点时必须显式拒返，绝不静默伪造 STOPPED 供上层落盘假回执！
+		return nil, spi.NewError(
+			nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF,
+			"目标节点 %q 非本节点 %q，禁止在本节点直调跨节点 EmergencyStop，请经 Hub 执行",
+			ev.GetTargetNodeId(), s.nodeID,
+		)
 	}
 	scopeKey := stopScopeKeyFromEvent(ev, s.nodeID)
 
@@ -946,11 +1022,12 @@ func (s *Supervisor) handleEmergencyStopWithOpKey(ctx context.Context, callerOpK
 	}
 	eventDedupKey := stopEventDedupOpKey(s.authorityID, s.nodeID, scopeKey, ev)
 
-	// 1 & 2. P0-05 + NEW-P0-01 根治：与出站起发共享串行边界 + 同事务原子去重/落盘 STOP 锁/压制 Agent/作废 WakeIntent！
+	// 1 & 2. P0-05 + NEW-P0-01 + S1-P1-02 根治：与出站起发共享串行边界 + 同事务原子去重/晚到旧代次过滤/落盘 STOP 锁/压制 Agent/作废 WakeIntent！
 	var affected []*delivery.AgentRecord
 	var stopSt localstore.StopState
 	var dupResult *nervv1.OpResult
 	var dupEpoch uint64
+	var staleIgnored bool
 
 	_, cancelledInflight, err := s.runner.WithStopLaunchBarrierTracking(scopeKey, func() (uint64, bool, error) {
 		// 串行边界内检查完整 OpKey 与 STOP 事件指纹幂等账本（强制核验 op_kind == "emergency_stop"，严禁跨类复用），
@@ -981,8 +1058,9 @@ func (s *Supervisor) handleEmergencyStopWithOpKey(ctx context.Context, callerOpK
 			return dupEpoch, false, nil
 		}
 
+		var applied bool
 		var txErr error
-		stopSt, txErr = s.store.TriggerStopAtomic(ctx, scopeKey, ev.GetReason(), "runtime", func(tx *localstore.ScopedTx, st localstore.StopState) error {
+		stopSt, applied, txErr = s.store.TriggerStopAtEpochAtomic(ctx, scopeKey, ev.GetReason(), ev.GetStopEpoch(), "runtime", func(tx *localstore.ScopedTx, st localstore.StopState) error {
 			var sErr error
 			affected, sErr = s.runner.StopScopeInTx(ctx, tx, scopeKey, st.StopEpoch, ev.GetReason())
 			if sErr != nil {
@@ -1014,10 +1092,29 @@ func (s *Supervisor) handleEmergencyStopWithOpKey(ctx context.Context, callerOpK
 			}
 			return nil
 		})
-		return stopSt.StopEpoch, txErr == nil, txErr
+		if txErr != nil {
+			return 0, false, txErr
+		}
+		if !applied {
+			staleIgnored = true
+			return stopSt.StopEpoch, false, nil
+		}
+		return stopSt.StopEpoch, true, nil
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	if staleIgnored {
+		// S1-P1-02：晚到旧 STOP（incomingEpoch <= curEpoch）已幂等忽略，绝不触碰解停后新启实例或改写本地锁！
+		phase := nervv1.StopPhase_STOP_PHASE_RUNNING
+		if stopSt.DesiredState == "stopped" {
+			phase = nervv1.StopPhase_STOP_PHASE_STOPPED
+		}
+		return &nervv1.EmergencyStopResponse{
+			OverallPhase: phase,
+			StopEpoch:    stopSt.StopEpoch,
+		}, nil
 	}
 
 	// NEW-P0-01 + P0-05 根治：同键重投绝不漂白既有 PARTIAL/UNKNOWN 结果，且严格绑定原 (instance_id, run_epoch, control_rev, stop_epoch)：
@@ -1180,8 +1277,10 @@ func (s *Supervisor) stopSingleAgent(ctx context.Context, parentKey *nervv1.OpKe
 	runEpoch := rec.Agent.GetRunEpoch()
 	ctrlRev := rec.Handle.ControlRev
 	targetOutcome := &nervv1.StopTargetOutcome{
-		TargetId: agentID,
-		Phase:    nervv1.StopPhase_STOP_PHASE_STOPPED,
+		TargetId:   agentID,
+		Phase:      nervv1.StopPhase_STOP_PHASE_STOPPED,
+		StopEpoch:  stopEpoch,
+		TargetKind: "agent",
 	}
 
 	// 若存在在途回合，先经非阻塞通道按实例绑定 CancelTurnForInstance；若派生键被非 cancel 操作占用则切唯一内部键执行。
@@ -1282,6 +1381,8 @@ func (r *storedStopRecord) toResponse(res *nervv1.OpResult) *nervv1.EmergencySto
 			Phase:              nervv1.StopPhase(t.Phase),
 			RemainingChildPids: append([]int32(nil), t.RemainingChildPids...),
 			Detail:             t.Detail,
+			StopEpoch:          r.StopEpoch,
+			TargetKind:         "agent",
 		})
 	}
 	return &nervv1.EmergencyStopResponse{
@@ -1575,7 +1676,22 @@ func (s *Supervisor) ReportNativeRequestOpen(ctx context.Context, ev *nervv1.Car
 
 // ReportNativeRequestOpenWithOptions 上报 card.open 并于信封 Meta 透传非明文权限选项清单（供 Hub 校验允许选项与主权升格，NEW-P0-02）。
 func (s *Supervisor) ReportNativeRequestOpenWithOptions(ctx context.Context, ev *nervv1.CardOpenedEvent, options []*nervv1.PermissionOption) error {
-	if s.controlBus == nil || ev == nil {
+	if ev == nil {
+		return nil
+	}
+	// #307：严禁将 fail-closed 哨兵版本(^uint64(0)) 经 ControlBus 发往 Hub 制造无法应用的毒卡。
+	if ev.GetResourceRev() == versionFailClosedSentinel ||
+		ev.GetPolicyRev() == versionFailClosedSentinel ||
+		ev.GetPairingEpoch() == versionFailClosedSentinel {
+		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE,
+			"拒绝上报携带 fail-closed 哨兵版本(%d/%d/%d)的 card.open",
+			ev.GetResourceRev(), ev.GetPolicyRev(), ev.GetPairingEpoch())
+	}
+	// R7-P1-08：严禁将已超过 expires_at 的过期 card.open 发往 Hub 污染人类收件箱。
+	if ev.GetExpiresAt() != nil && !s.now().Before(ev.GetExpiresAt().AsTime()) {
+		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_EPOCH_STALE, "拒绝上报已超过 expires_at 的过期 card.open")
+	}
+	if s.controlBus == nil {
 		return nil
 	}
 	payload, err := proto.Marshal(ev)
@@ -1649,7 +1765,47 @@ func (s *Supervisor) finalizeCardResult(
 	return s.publishAndMarkCardResult(ctx, authoritative)
 }
 
+func (s *Supervisor) acquireCardReportSlot(ctx context.Context, cardID string, cardRev uint64) (func(), error) {
+	key := fmt.Sprintf("%s#%d", cardID, cardRev)
+	for {
+		s.reportMu.Lock()
+		waitCh, busy := s.reportingCards[key]
+		if !busy {
+			ch := make(chan struct{})
+			s.reportingCards[key] = ch
+			s.reportMu.Unlock()
+			return func() {
+				s.reportMu.Lock()
+				delete(s.reportingCards, key)
+				close(ch)
+				s.reportMu.Unlock()
+			}, nil
+		}
+		s.reportMu.Unlock()
+
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
 func (s *Supervisor) publishAndMarkCardResult(ctx context.Context, ev *nervv1.CardResultReportedEvent) error {
+	if ev == nil {
+		return nil
+	}
+	release, err := s.acquireCardReportSlot(ctx, ev.GetCardId(), ev.GetCardRev())
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	// R2-P2-01：在同卡单飞槽位内复核本地回报标记，杜绝实时回送与 ReconcileOnStartup 并发竞争造成重复发布 APPLIED。
+	if _, found, reported, lErr := s.runner.LoadCardResult(ctx, ev.GetCardId(), ev.GetCardRev()); lErr == nil && found && reported {
+		_ = s.store.MarkDispatchResultReported(ctx, ev.GetCardId(), ev.GetCardRev())
+		return nil
+	}
 	if err := s.publishCardResult(ctx, ev); err != nil {
 		return err
 	}
@@ -1673,39 +1829,65 @@ func (s *Supervisor) publishCardResult(ctx context.Context, ev *nervv1.CardResul
 	})
 }
 
-func (s *Supervisor) validateCardBinding(ctx context.Context, rec *delivery.AgentRecord, ev *nervv1.CardDecidedEvent) error {
+type versionSnapshot struct {
+	set          bool
+	resourceRev  uint64
+	policyRev    uint64
+	pairingEpoch uint64
+}
+
+func (s *Supervisor) validateCardBinding(ctx context.Context, rec *delivery.AgentRecord, ev *nervv1.CardDecidedEvent, checkVersion bool, prev *versionSnapshot) (versionSnapshot, error) {
 	rk := ev.GetRequestKey()
 	if rec.Agent.GetOwnerId() != rk.GetOwnerId() ||
 		rec.Agent.GetNodeId() != rk.GetNodeId() ||
 		rec.Handle.ConnEpoch != rk.GetConnEpoch() {
-		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "目标实例 owner/node/conn_epoch 与 RequestKey 失配")
+		return versionSnapshot{}, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "目标实例 owner/node/conn_epoch 与 RequestKey 失配")
 	}
 	entries, err := s.runner.ListPendingRequestEntries(ctx, rec.Agent.GetAgentId())
 	if err != nil || len(entries) == 0 {
-		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "本地不存在匹配的挂起原生请求")
+		return versionSnapshot{}, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "本地不存在匹配的挂起原生请求")
 	}
+	// #307：卡片自身携带 fail-closed 哨兵值属于非法毒卡，永久拒收 STALE。
+	if ev.GetResourceRev() == versionFailClosedSentinel ||
+		ev.GetPolicyRev() == versionFailClosedSentinel ||
+		ev.GetPairingEpoch() == versionFailClosedSentinel {
+		return versionSnapshot{}, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "CardDecidedEvent 携带非法 fail-closed 哨兵版本，拒绝派发")
+	}
+
 	var curResRev, curPolRev, curPairEpoch uint64
-	if s.versionProvider != nil {
-		// P1-12 根治：双读一致性快照栅栏——若多键读取中途发生 policy_rev/resource_rev/pairing_epoch 漂移，
-		// 二次复读立即可检出快照撕裂并拒收 STALE，同时维持双向零值防绕过！
-		curResRev, curPolRev, curPairEpoch = s.versionProvider(ctx, rec.Agent.GetAgentId())
-		if ev.GetResourceRev() != curResRev {
-			return spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "CardDecidedEvent resource_rev(%d) 与当前节点权威版本(%d) 不匹配", ev.GetResourceRev(), curResRev)
+	var snap versionSnapshot
+	if checkVersion {
+		if s.versionProvider != nil {
+			// P1-12 + #323：单次读取权威版本快照（上层在前置检查与驱动前终检各执行一次构成跨栅栏双读，
+			// 避免单卡叠加 30 次跨广域网 kv.Get）；若遇跨广域网瞬态超时返回 ^uint64(0) 哨兵值，
+			// 严格返回 HOME_UNAVAILABLE 留待重试，绝不误判为永久版本漂移写死 CARD_STATE_STALE！
+			curResRev, curPolRev, curPairEpoch = s.versionProvider(ctx, rec.Agent.GetAgentId())
+			if curResRev == versionFailClosedSentinel || curPolRev == versionFailClosedSentinel || curPairEpoch == versionFailClosedSentinel {
+				return versionSnapshot{}, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "权威版本快照瞬态不可用(fail-closed)，保留重试")
+			}
+			if prev != nil && prev.set && (curResRev != prev.resourceRev || curPolRev != prev.policyRev || curPairEpoch != prev.pairingEpoch) {
+				return versionSnapshot{}, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "权威版本快照读取期间发生并发漂移(%d/%d/%d -> %d/%d/%d)，拒绝派发",
+					prev.resourceRev, prev.policyRev, prev.pairingEpoch, curResRev, curPolRev, curPairEpoch)
+			}
+			if ev.GetResourceRev() != curResRev {
+				return versionSnapshot{}, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "CardDecidedEvent resource_rev(%d) 与当前节点权威版本(%d) 不匹配", ev.GetResourceRev(), curResRev)
+			}
+			if ev.GetPolicyRev() != curPolRev {
+				return versionSnapshot{}, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "CardDecidedEvent policy_rev(%d) 与当前节点权威版本(%d) 不匹配", ev.GetPolicyRev(), curPolRev)
+			}
+			if ev.GetPairingEpoch() != curPairEpoch {
+				return versionSnapshot{}, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "CardDecidedEvent pairing_epoch(%d) 与当前节点权威版本(%d) 不匹配", ev.GetPairingEpoch(), curPairEpoch)
+			}
+			snap = versionSnapshot{set: true, resourceRev: curResRev, policyRev: curPolRev, pairingEpoch: curPairEpoch}
+		} else if ev.GetResourceRev() > 0 || ev.GetPolicyRev() > 0 || ev.GetPairingEpoch() > 0 {
+			// 卡片携带非零版本绑定但节点未装配权威 VersionProvider 时失败关闭，绝不跳过核验。
+			return versionSnapshot{}, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "节点未装配 VersionProvider，无法核验非零版本绑定(%d/%d/%d)", ev.GetResourceRev(), ev.GetPolicyRev(), ev.GetPairingEpoch())
 		}
-		if ev.GetPolicyRev() != curPolRev {
-			return spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "CardDecidedEvent policy_rev(%d) 与当前节点权威版本(%d) 不匹配", ev.GetPolicyRev(), curPolRev)
-		}
-		if ev.GetPairingEpoch() != curPairEpoch {
-			return spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "CardDecidedEvent pairing_epoch(%d) 与当前节点权威版本(%d) 不匹配", ev.GetPairingEpoch(), curPairEpoch)
-		}
-		res2, pol2, pair2 := s.versionProvider(ctx, rec.Agent.GetAgentId())
-		if res2 != curResRev || pol2 != curPolRev || pair2 != curPairEpoch {
-			return spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "权威版本快照读取期间发生并发漂移(%d/%d/%d -> %d/%d/%d)，拒绝派发", curResRev, curPolRev, curPairEpoch, res2, pol2, pair2)
-		}
-	} else if ev.GetResourceRev() > 0 || ev.GetPolicyRev() > 0 || ev.GetPairingEpoch() > 0 {
-		// 卡片携带非零版本绑定但节点未装配权威 VersionProvider 时失败关闭，绝不跳过核验。
-		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "节点未装配 VersionProvider，无法核验非零版本绑定(%d/%d/%d)", ev.GetResourceRev(), ev.GetPolicyRev(), ev.GetPairingEpoch())
+	} else if prev != nil && prev.set {
+		curResRev, curPolRev, curPairEpoch = prev.resourceRev, prev.policyRev, prev.pairingEpoch
+		snap = *prev
 	}
+
 	var lastErr error
 	for _, entry := range entries {
 		p := entry.RequestKey
@@ -1713,18 +1895,18 @@ func (s *Supervisor) validateCardBinding(ctx context.Context, rec *delivery.Agen
 			continue
 		}
 		if !entry.ExpiresAt.IsZero() && !s.now().Before(entry.ExpiresAt) {
-			return spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_EPOCH_STALE, "本地原生权限请求已超过原生 expires_at")
+			return versionSnapshot{}, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_EPOCH_STALE, "本地原生权限请求已超过原生 expires_at")
 		}
 		if err := spi.ValidateCardDecidedBinding(ev, p, curResRev, curPolRev, curPairEpoch); err == nil {
-			return nil
+			return snap, nil
 		} else {
 			lastErr = err
 		}
 	}
 	if lastErr != nil {
-		return lastErr
+		return versionSnapshot{}, lastErr
 	}
-	return spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "10 元组 RequestKey 校验失配")
+	return versionSnapshot{}, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "10 元组 RequestKey 校验失配")
 }
 
 func classifyPermissionOpResult(expectedOpKey *nervv1.OpKey, res *nervv1.OpResult) (localstore.DispatchOutcome, nervv1.CardState, nervv1.ErrorCode, string) {

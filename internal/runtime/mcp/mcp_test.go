@@ -626,3 +626,75 @@ func TestP2_02_BoardAndForumPostResolveParentEventDigest(t *testing.T) {
 		t.Fatalf("不存在的父引用 URI 必须被拒绝")
 	}
 }
+
+func TestB09_MCPRoomCtlVoidRoundDoesNotArchiveRoom(t *testing.T) {
+	dir := t.TempDir()
+	db, err := localstore.OpenLocalState(context.Background(), localstore.LocalStateConfig{
+		Path:       filepath.Join(dir, "local-state.db"),
+		Anchor:     localstore.NewFileAnchor(filepath.Join(dir, "anchor.json")),
+		Migrations: delivery.Migrations(),
+	})
+	if err != nil {
+		t.Fatalf("OpenLocalState 失败: %v", err)
+	}
+	defer db.Close()
+
+	runner, err := delivery.NewRunner(delivery.Config{
+		NodeID:      "node-1",
+		AuthorityID: "hub-alice",
+		Store:       db,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner 失败: %v", err)
+	}
+	defer runner.Close()
+
+	collab := &stubCollab{}
+	pool, err := NewPool(PoolConfig{
+		AuthorityID: "hub-alice",
+		NodeID:      "node-1",
+		Store:       db,
+		Runner:      runner,
+		Collab:      collab,
+	})
+	if err != nil {
+		t.Fatalf("NewPool 失败: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, PathGatekeeper, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"room_ctl","arguments":{"action":"void_round","room_id":"room://hub-alice/rm-b09/1","rounds":2,"summary_body":"取消本轮"}}}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Nerv-Agent-Id", "mod-1")
+	req.Header.Set("X-Nerv-Owner-Id", "owner_alice")
+	rec := httptest.NewRecorder()
+	pool.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HTTP %d body=%s", rec.Code, rec.Body.String())
+	}
+	var rpcResp rpcResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &rpcResp); err != nil {
+		t.Fatalf("解析响应失败: %v", err)
+	}
+	if rpcResp.Error != nil {
+		t.Fatalf("room_ctl(void_round) 应成功提交，实际错误: %+v", rpcResp.Error)
+	}
+	if len(collab.submitted) != 1 {
+		t.Fatalf("预期提交 1 条 SignedIntent，实际 %d", len(collab.submitted))
+	}
+	var env nervv1.CanonicalEnvelope
+	if err := proto.Unmarshal(collab.submitted[0].GetRawEnvelopeBytes(), &env); err != nil {
+		t.Fatalf("解码 CanonicalEnvelope 失败: %v", err)
+	}
+	if env.GetPayloadType() != "nerv.v1.ControlRoomRequest" {
+		t.Fatalf("B-09 违背：void_round 严禁提交 RoomArchivedEvent，必须走 ControlRoomRequest，实际 %q", env.GetPayloadType())
+	}
+	var ctl nervv1.ControlRoomRequest
+	if err := proto.Unmarshal(env.GetPayload(), &ctl); err != nil {
+		t.Fatalf("解码 ControlRoomRequest 失败: %v", err)
+	}
+	if ctl.GetAction() != nervv1.RoomControlAction_ROOM_CONTROL_ACTION_VOID_ROUND ||
+		ctl.GetRound() != 2 ||
+		ctl.GetRoomScopeRef() != "room://hub-alice/rm-b09/1" ||
+		ctl.GetSummaryBody() != "取消本轮" {
+		t.Fatalf("ControlRoomRequest 载荷不符: %+v", &ctl)
+	}
+}

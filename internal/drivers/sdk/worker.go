@@ -17,15 +17,16 @@ import (
 	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
 )
 
-// PermissionReply 表示经驱动回送至 Worker 的结构化权限决议。
+// PermissionReply 表示经驱动回送至 Worker 的结构化权限或提问自由文本决议。
 type PermissionReply struct {
 	NativeRequestID string
 	OptionID        string
 	Scope           string
 	Reason          string
+	AnswerText      string
 }
 
-// TurnContext 提供单回合执行期向驱动发起权限回调、接收转向与取消信号的能力。
+// TurnContext 提供单回合执行期向驱动发起权限回调、发射 L2 遥测块、接收转向与取消信号的能力。
 type TurnContext struct {
 	Context       context.Context
 	TurnID        string
@@ -34,12 +35,25 @@ type TurnContext struct {
 	Payload       string
 	McpURL        string
 	SteerCh       <-chan string
-	requestPermFn func(ctx context.Context, reqID, summary, rawPayload string, opts []WirePermissionOption) (PermissionReply, error)
+	requestPermFn func(ctx context.Context, kind, reqID, summary, rawPayload string, opts []WirePermissionOption) (PermissionReply, error)
+	emitSurfaceFn func(kind string, payload []byte)
+}
+
+// EmitSurfaceChunk 向上发射有界 L2 实时遥测块（token_delta | tool_diff | pty_viewport），仅用于展示绝不驱动状态机。
+func (tc *TurnContext) EmitSurfaceChunk(kind string, payload []byte) {
+	if tc.emitSurfaceFn != nil && kind != "" && len(payload) > 0 {
+		tc.emitSurfaceFn(kind, shared.BoundSurfacePayload(payload))
+	}
 }
 
 // RequestPermission 发起一次原生权限回调并阻塞等待决议或回合取消（绝不阻塞 Worker 主读循环）。
 func (tc *TurnContext) RequestPermission(ctx context.Context, reqID, summary, rawPayload string, opts []WirePermissionOption) (PermissionReply, error) {
-	return tc.requestPermFn(ctx, reqID, summary, rawPayload, opts)
+	return tc.requestPermFn(ctx, "permission", reqID, summary, rawPayload, opts)
+}
+
+// RequestQuestion 发起一次原生自由文本提问请求（映射 BLOCKED_KIND_QUESTION）并阻塞等待人类自由文本回答。
+func (tc *TurnContext) RequestQuestion(ctx context.Context, reqID, summary, rawPayload string, opts []WirePermissionOption) (PermissionReply, error) {
+	return tc.requestPermFn(ctx, "question", reqID, summary, rawPayload, opts)
 }
 
 // WorkerHandler 定义自定义 SDK Worker 的业务回调接口。
@@ -145,7 +159,15 @@ func RunWorkerLoop(ctx context.Context, r io.Reader, w io.Writer, handler Worker
 					Payload:    m.Payload,
 					McpURL:     url,
 					SteerCh:    sch,
-					requestPermFn: func(pctx context.Context, reqID, summary, rawPayload string, opts []WirePermissionOption) (PermissionReply, error) {
+					emitSurfaceFn: func(kind string, payload []byte) {
+						_ = send(UpMsg{
+							Type:         "surface_chunk",
+							TurnID:       m.TurnID,
+							ChunkKind:    kind,
+							ChunkPayload: string(payload),
+						})
+					},
+					requestPermFn: func(pctx context.Context, kind, reqID, summary, rawPayload string, opts []WirePermissionOption) (PermissionReply, error) {
 						ch := make(chan PermissionReply, 1)
 						stateMu.Lock()
 						permWaiters[reqID] = ch
@@ -156,10 +178,15 @@ func RunWorkerLoop(ctx context.Context, r io.Reader, w io.Writer, handler Worker
 							stateMu.Unlock()
 						}()
 
+						msgType := "permission_request"
+						if kind == "question" {
+							msgType = "question_request"
+						}
 						_ = send(UpMsg{
-							Type:            "permission_request",
+							Type:            msgType,
 							TurnID:          m.TurnID,
 							NativeRequestID: reqID,
+							RequestKind:     kind,
 							Summary:         summary,
 							RawPayload:      rawPayload,
 							Options:         opts,
@@ -182,6 +209,9 @@ func RunWorkerLoop(ctx context.Context, r io.Reader, w io.Writer, handler Worker
 					} else {
 						reason = "completed"
 					}
+				}
+				if out != "" {
+					tc.EmitSurfaceChunk("token_delta", []byte(out))
 				}
 				_ = send(UpMsg{
 					Type:        "turn_closed",
@@ -228,6 +258,7 @@ func RunWorkerLoop(ctx context.Context, r io.Reader, w io.Writer, handler Worker
 					OptionID:        msg.OptionID,
 					Scope:           msg.Scope,
 					Reason:          msg.Reason,
+					AnswerText:      msg.AnswerText,
 				}
 				_ = send(UpMsg{Type: "permission_ack", NativeRequestID: msg.NativeRequestID, Accepted: true})
 			} else {
@@ -251,27 +282,53 @@ func DefaultReferenceHandler() WorkerHandler {
 	return WorkerHandlerFunc(func(tc *TurnContext) (string, string) {
 		p := strings.TrimSpace(tc.Payload)
 
-		// 1. 权限回调指令："require_permission:<req_id>"
-		if strings.HasPrefix(p, "require_permission") {
+		// 1. 权限回调或自由文本提问指令："require_permission:<req_id>" / "ask_question:<req_id>"
+		if strings.HasPrefix(p, "require_permission") || strings.HasPrefix(p, "ask_question") {
 			reqID := "sdk-perm-" + tc.TurnID
 			if _, suffix, ok := strings.Cut(p, ":"); ok && suffix != "" {
 				reqID = strings.TrimSpace(suffix)
 			}
-			reply, err := tc.RequestPermission(
-				tc.Context,
-				reqID,
-				"SDK worker requests tool execution approval",
-				fmt.Sprintf(`{"tool":"exec","turn_id":%q,"payload":%q}`, tc.TurnID, p),
-				[]WirePermissionOption{
-					{OptionID: "allow_once", Label: "Allow once", Scope: "once"},
-					{OptionID: "allow_always", Label: "Allow always", Scope: "persistent_session"},
-					{OptionID: "deny", Label: "Deny", Scope: "deny"},
-				},
-			)
+			isQuestion := strings.HasPrefix(p, "ask_question")
+			var reply PermissionReply
+			var err error
+			if isQuestion {
+				reply, err = tc.RequestQuestion(
+					tc.Context,
+					reqID,
+					"SDK worker asks a free-text question",
+					fmt.Sprintf(`{"question":true,"turn_id":%q,"payload":%q}`, tc.TurnID, p),
+					nil,
+				)
+			} else {
+				reply, err = tc.RequestPermission(
+					tc.Context,
+					reqID,
+					"SDK worker requests tool execution approval",
+					fmt.Sprintf(`{"tool":"exec","turn_id":%q,"payload":%q}`, tc.TurnID, p),
+					[]WirePermissionOption{
+						{OptionID: "allow_once", Label: "Allow once", Scope: "once"},
+						{OptionID: "allow_always", Label: "Allow always", Scope: "persistent_session"},
+						{OptionID: "deny", Label: "Deny", Scope: "deny"},
+					},
+				)
+			}
 			if err != nil {
 				return "cancelled while awaiting permission", "aborted"
 			}
+			if reply.AnswerText != "" {
+				return "answer:" + reply.AnswerText, "completed"
+			}
 			return "permission:" + reply.OptionID, "completed"
+		}
+
+		// 1b. 显式发射 L2 实时遥测片段指令："emit_surface:<kind>:<payload>"
+		if strings.HasPrefix(p, "emit_surface:") {
+			rest := strings.TrimPrefix(p, "emit_surface:")
+			kind, body, ok := strings.Cut(rest, ":")
+			if ok && kind != "" && body != "" {
+				tc.EmitSurfaceChunk(kind, []byte(body))
+			}
+			return "surface:" + kind, "completed"
 		}
 
 		// 2. 等待转向或取消指令："wait_steer"

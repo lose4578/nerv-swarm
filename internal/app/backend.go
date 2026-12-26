@@ -24,9 +24,11 @@ import (
 	"github.com/nerv-project/nerv/internal/gateway"
 	"github.com/nerv-project/nerv/internal/gateway/streaming"
 	"github.com/nerv-project/nerv/internal/mesh"
+	"github.com/nerv-project/nerv/internal/platform/localstore"
 	"github.com/nerv-project/nerv/internal/policy"
 	"github.com/nerv-project/nerv/internal/policy/profile"
 	"github.com/nerv-project/nerv/internal/runtime"
+	"github.com/nerv-project/nerv/internal/runtime/supervisor"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	"github.com/nerv-project/nerv/pkg/spi"
 	"google.golang.org/protobuf/proto"
@@ -40,8 +42,9 @@ const (
 	kvBucketAgents         = "nerv_agents"
 	kvBucketCards          = "nerv_cards"
 	kvBucketCardDispatches = "nerv_card_dispatches"
-	kvBucketStreams        = "nerv_streams"
-	kvBucketProposals      = "nerv_proposals"
+	kvBucketStreams           = "nerv_streams"
+	kvBucketRooms             = "nerv_rooms"
+	kvBucketProposals         = "nerv_proposals"
 	kvBucketDelegations    = "nerv_delegations"
 	kvBucketRevocations    = "nerv_revocations"
 	kvBucketControlOps        = "nerv_control_ops"
@@ -55,10 +58,16 @@ const (
 	payloadTypeCardResult    = "nerv.v1.CardResultReportedEvent"
 	payloadTypeEmergencyStop = "nerv.v1.EmergencyStopIssuedEvent"
 	payloadTypeCancelTurn    = "nerv.v1.CancelTurnRequest"
+	payloadTypeResumeStop    = "nerv.v1.ResumeAfterStopRequest"
 	payloadTypeScopeDelivery = "nerv.v1.BoardMessage"
 
 	subjectBroadcastScopeDelivery = "nerv.ctl.broadcast.scope_delivery"
 )
+
+type idleScanEntry struct {
+	lastSeq   uint64
+	hasActive bool
+}
 
 // appBackend 在组合根内将 M1/M2/M3（以及 Node/Standalone 侧的 M4）桥接为 M6 网关所需的全部后端接口。
 // 在 hub 角色中 rt 恒为 nil，物理上不挂载任何 M4/M5 运行时。
@@ -71,26 +80,45 @@ type appBackend struct {
 	collabEngine  *collab.Engine
 	rt            *runtime.Runtime // 仅 node / standalone 非空；hub 恒为 nil
 
-	mu             sync.RWMutex
-	streams        *streaming.Hub
-	nodeKeys       map[string]struct{}
-	projectKeys    map[string]struct{}
-	swarmKeys      map[string]struct{}
-	agentKeys      map[string]struct{}
-	cardKeys       map[string]struct{}
-	cardTargets    map[string]string // card_id -> target_node_id
-	cardPayloads   map[string][]byte
-	proposalKeys   map[string]struct{}
-	delegationKeys map[string]struct{}
-	revocationKeys map[string]struct{}
+	mu                sync.RWMutex
+	streams           *streaming.Hub
+	nodeKeys          map[string]struct{}
+	projectKeys       map[string]struct{}
+	swarmKeys         map[string]struct{}
+	agentKeys         map[string]struct{}
+	cardKeys          map[string]struct{}
+	cardTargets       map[string]string // card_id -> target_node_id
+	cardPayloads      map[string][]byte
+	proposalKeys      map[string]struct{}
+	delegationKeys    map[string]struct{}
+	revocationKeys    map[string]struct{}
 	stopEpoch         uint64
-	opsFallback       map[string]*nervv1.OpResult
 	pendingDeliveries map[string]*nervv1.CanonicalEnvelope
 	broadcastedSeqs   map[string]struct{}
 	revealCleanupRefs map[string][]uint64 // "scopeRef#revealSeq" -> included bodyRef seqs 待游标推进越过 revealSeq 后清理
 	streamDelMu       map[string]*sync.Mutex
+	cardEffectMu      map[string]*sync.Mutex
+	revokePeerMu      map[string]*sync.Mutex
+	lastCardDispatch  map[string]time.Time
+	idleScanState     map[string]idleScanEntry // 记录周期巡检桶的 (lastScannedSeq, hasActive)，空闲 Hub 零临时消费者
+	surfaceHub        *surfaceDetailHub
+	peerMTLSStatus    map[string]*peerMTLSObs
+	localDB           *localstore.LocalStateDB
 	ctlCancel         context.CancelFunc
 	ready             atomic.Bool
+}
+
+func (b *appBackend) setLocalStateDB(db *localstore.LocalStateDB) {
+	b.mu.Lock()
+	b.localDB = db
+	b.mu.Unlock()
+}
+
+func (b *appBackend) kvStore() spi.KVStore {
+	if b.transport == nil {
+		return nil
+	}
+	return b.transport.KVStore()
 }
 
 func (b *appBackend) markReady()    { b.ready.Store(true) }
@@ -172,14 +200,19 @@ func newAppBackend(
 		cardKeys:       make(map[string]struct{}),
 		cardTargets:    make(map[string]string),
 		cardPayloads:   make(map[string][]byte),
-		proposalKeys:   make(map[string]struct{}),
-		delegationKeys: make(map[string]struct{}),
+		proposalKeys:      make(map[string]struct{}),
+		delegationKeys:    make(map[string]struct{}),
 		revocationKeys:    make(map[string]struct{}),
-		opsFallback:       make(map[string]*nervv1.OpResult),
 		pendingDeliveries: make(map[string]*nervv1.CanonicalEnvelope),
 		broadcastedSeqs:   make(map[string]struct{}),
 		revealCleanupRefs: make(map[string][]uint64),
 		streamDelMu:       make(map[string]*sync.Mutex),
+		cardEffectMu:      make(map[string]*sync.Mutex),
+		revokePeerMu:      make(map[string]*sync.Mutex),
+		lastCardDispatch:  make(map[string]time.Time),
+		idleScanState:     make(map[string]idleScanEntry),
+		surfaceHub:        newSurfaceDetailHub(),
+		peerMTLSStatus:    make(map[string]*peerMTLSObs),
 	}
 }
 
@@ -187,6 +220,75 @@ func (b *appBackend) setStreamHub(h *streaming.Hub) {
 	b.mu.Lock()
 	b.streams = h
 	b.mu.Unlock()
+	if h != nil {
+		preCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		b.seedActiveStopSummaries(preCtx, h)
+		cancel()
+	}
+}
+
+// seedActiveStopSummaries 在网关开放监听前，将持久化中的活跃 STOP 状态同步注入流中枢，
+// 确保客户端重连时在 stop_state:SYNC_COMPLETE 之前收到最新活跃停机态。
+func (b *appBackend) seedActiveStopSummaries(ctx context.Context, h *streaming.Hub) {
+	kv := b.kvStore()
+	if kv == nil || h == nil {
+		return
+	}
+	activeEpochs := make(map[string]uint64)
+	if keys, err := b.listBucketKeysStrict(ctx, kvBucketPolicyMeta); err == nil {
+		for _, k := range keys {
+			if !strings.HasPrefix(k, "stop_lock_holder.") {
+				continue
+			}
+			rest := strings.TrimPrefix(k, "stop_lock_holder.")
+			dot := strings.IndexByte(rest, '.')
+			if dot <= 0 {
+				continue
+			}
+			rawScope, dErr := base64.RawURLEncoding.DecodeString(rest[:dot])
+			if dErr != nil || len(rawScope) == 0 {
+				continue
+			}
+			ent, gErr := kv.Get(ctx, kvBucketPolicyMeta, k)
+			if gErr != nil || len(ent.Value) != 8 {
+				continue
+			}
+			scopeKey := string(rawScope)
+			if ep := binary.BigEndian.Uint64(ent.Value); ep > activeEpochs[scopeKey] {
+				activeEpochs[scopeKey] = ep
+			}
+		}
+	}
+	b.mu.RLock()
+	ldb := b.localDB
+	b.mu.RUnlock()
+	if ldb != nil && b.cfg.NodeID != "" {
+		nodeScope := "node:" + b.cfg.NodeID
+		if lst, found, lErr := ldb.GetStopState(ctx, nodeScope); lErr == nil && found && lst.DesiredState == "stopped" && lst.StopEpoch > activeEpochs[nodeScope] {
+			activeEpochs[nodeScope] = lst.StopEpoch
+		}
+	}
+	for scopeKey, ep := range activeEpochs {
+		if resumedFloor, rErr := readStopResumedEpoch(ctx, kv, scopeKey); rErr == nil && resumedFloor >= ep {
+			continue
+		}
+		b.publishStopScopeSummary(scopeKey, nervv1.StopPhase_STOP_PHASE_STOPPED, ep)
+	}
+}
+
+func (b *appBackend) notifyPeerRevokedStream(peerID string, authEpoch uint64) {
+	if peerID == "" || authEpoch == 0 {
+		return
+	}
+	b.mu.RLock()
+	sHub := b.streams
+	b.mu.RUnlock()
+	if sHub == nil {
+		return
+	}
+	if sHub.AdvanceControlRev("auth_epoch:"+peerID, authEpoch) {
+		sHub.InvalidateAll("peer_revoked")
+	}
 }
 
 // StartHubControlLoop 启动 Hub 侧跨进程控制事件消费循环与未完成发布后台补发循环：
@@ -205,7 +307,7 @@ func (b *appBackend) StartHubControlLoop(ctx context.Context) error {
 	b.ctlCancel = cancel
 	b.mu.Unlock()
 
-	b.replayPendingCardDispatches(loopCtx)
+	b.replayPendingCardDispatches(loopCtx, true)
 	b.replayPendingControlStops(loopCtx, true)
 	b.reconcilePendingDecideOps(loopCtx, true)
 	b.replayPendingDeliveries(loopCtx)
@@ -257,7 +359,7 @@ func (b *appBackend) StartHubControlLoop(ctx context.Context) error {
 		}
 	}()
 
-	// R5-P1-01 + NEW-P0-01 + NEW-P0-02：后台定时补发未成功写入控制流的权威消息广播（含权威日志游标对账）、待发布/过期占位 STOP 与待派发卡片。
+	// 后台定时补发未成功写入控制流的权威消息广播（含权威日志游标对账）、待发布/过期占位 STOP 与待派发卡片。
 	go func() {
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
@@ -270,7 +372,7 @@ func (b *appBackend) StartHubControlLoop(ctx context.Context) error {
 				b.reconcileAuthorityDeliveries(loopCtx)
 				b.replayPendingControlStops(loopCtx, false)
 				b.reconcilePendingDecideOps(loopCtx, false)
-				b.replayPendingCardDispatches(loopCtx)
+				b.replayPendingCardDispatches(loopCtx, false)
 			}
 		}
 	}()
@@ -287,6 +389,11 @@ func (b *appBackend) handleCardOpenedControl(ctx context.Context, env *nervv1.Ca
 	}
 	var ev nervv1.CardOpenedEvent
 	if err := proto.Unmarshal(env.GetPayload(), &ev); err != nil {
+		return nil
+	}
+	// #307：严禁接纳任何携带 failClosed 哨兵值 (^uint64(0)) 的毒卡污染人类收件箱（防止受管 Agent 永久死锁）！
+	const failClosedRev = ^uint64(0)
+	if ev.GetResourceRev() == failClosedRev || ev.GetPolicyRev() == failClosedRev || ev.GetPairingEpoch() == failClosedRev {
 		return nil
 	}
 	cardID := ev.GetCardId()
@@ -478,13 +585,16 @@ func (b *appBackend) handleCardResultControl(ctx context.Context, env *nervv1.Ca
 		if err != nil {
 			return err
 		}
-		if _, err := b.transport.KVStore().Update(ctx, kvBucketCards, card.GetCardId(), raw, entry.Revision); err != nil {
+		if _, err := b.kvStore().Update(ctx, kvBucketCards, card.GetCardId(), raw, entry.Revision); err != nil {
 			if spi.ErrorCodeOf(err) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
 				continue
 			}
 			return err
 		}
 		updated = card
+		b.mu.Lock()
+		delete(b.lastCardDispatch, updated.GetCardId())
+		b.mu.Unlock()
 		break
 	}
 	if updated == nil {
@@ -516,6 +626,9 @@ type storedCardRecord struct {
 	Card                    *nervv1.PendingConfirmationCard `json:"-"`
 	CardPB                  []byte                          `json:"card_pb"`
 	TargetNode              string                          `json:"target_node,omitempty"`
+	ProposalChangeID        string                          `json:"proposal_change_id,omitempty"`   // B-13：关联的多签提案 ID
+	PendingDelegationPB     []byte                          `json:"pending_delegation_pb,omitempty"` // S2-P0-04：待签字生效的委托对象
+	PendingNodeUpdatePB     []byte                          `json:"pending_node_update_pb,omitempty"` // S2-P0-04：待签字生效的节点审批请求
 	DecideOpKeyPB           []byte                          `json:"decide_op_key_pb,omitempty"`
 	DecideIntentDigest      string                          `json:"decide_intent_digest,omitempty"`
 	DecisionOptionID        string                          `json:"decision_option_id,omitempty"`
@@ -594,7 +707,7 @@ func decodeCardRecord(raw []byte) (*storedCardRecord, error) {
 }
 
 func (b *appBackend) loadCardRecord(ctx context.Context, cardID string) (*storedCardRecord, uint64, error) {
-	entry, err := b.transport.KVStore().Get(ctx, kvBucketCards, cardID)
+	entry, err := b.kvStore().Get(ctx, kvBucketCards, cardID)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -696,11 +809,79 @@ func (b *appBackend) appendKVIndex(ctx context.Context, bucket, key string) {
 
 // listBucketKeys 优先直连 JetStream KeyValue.ListKeys 枚举全桶全部真实键，
 // 彻底摆脱易碎 _index 尺寸限制与写入失败风险（NEW-P0-02）。
+// kvJetStream（R20-P0-01 / R20-P1-01 / P2-01）：统一返回共享 KV 所在的 JetStream 域（联网 LeafNode Worker 下命中 Hub 共享域）。
+func (b *appBackend) kvJetStream() jetstream.JetStream {
+	if b.transport == nil {
+		return nil
+	}
+	if js := b.transport.KVJetStream(); js != nil {
+		return js
+	}
+	return b.transport.SequencerJetStream()
+}
+
+// bucketScanInfo 以纯本地 STREAM.INFO 查询桶状态（零临时消费者、零 LS+/LS- 广播，#269/#270）。
+func (b *appBackend) bucketScanInfo(ctx context.Context, bucket string) (lastSeq uint64, empty bool, ok bool) {
+	js := b.kvJetStream()
+	if js == nil {
+		return 0, true, false
+	}
+	kv, err := js.KeyValue(ctx, bucket)
+	if err != nil {
+		if errors.Is(err, jetstream.ErrBucketNotFound) || spi.ErrorCodeOf(err) == nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+			return 0, true, true
+		}
+		return 0, false, false
+	}
+	st, err := kv.Status(ctx)
+	if err != nil || st == nil {
+		return 0, false, false
+	}
+	if st.Values() == 0 {
+		return 0, true, true
+	}
+	var seq uint64
+	if bSt, isBucket := st.(*jetstream.KeyValueBucketStatus); isBucket && bSt.StreamInfo() != nil {
+		seq = bSt.StreamInfo().State.LastSeq
+	} else {
+		seq = st.Values()
+	}
+	return seq, false, true
+}
+
+func (b *appBackend) shouldSkipIdleScan(ctx context.Context, taskName, bucket string) (uint64, bool) {
+	lastSeq, empty, ok := b.bucketScanInfo(ctx, bucket)
+	if !ok {
+		return 0, false
+	}
+	if empty {
+		b.mu.Lock()
+		b.idleScanState[taskName] = idleScanEntry{lastSeq: 0, hasActive: false}
+		b.mu.Unlock()
+		return 0, true
+	}
+	b.mu.RLock()
+	prev, exists := b.idleScanState[taskName]
+	b.mu.RUnlock()
+	if exists && !prev.hasActive && prev.lastSeq == lastSeq {
+		return lastSeq, true
+	}
+	return lastSeq, false
+}
+
+func (b *appBackend) recordIdleScan(taskName string, lastSeq uint64, hasActive bool) {
+	b.mu.Lock()
+	b.idleScanState[taskName] = idleScanEntry{lastSeq: lastSeq, hasActive: hasActive}
+	b.mu.Unlock()
+}
+
+// listBucketKeysStrict 优先直连 JetStream KeyValue.ListKeys 枚举全桶全部真实键，
+// #269/#270：调用 ListKeys 前先经 kv.Status 判空（0 键时直接返回，绝不创建临时 Push Consumer 引发 LS+/LS- 风暴）。
 func (b *appBackend) listBucketKeysStrict(ctx context.Context, bucket string) ([]string, error) {
 	if b.transport == nil {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "transport 未就绪")
 	}
-	js := b.transport.SequencerJetStream()
+	js := b.kvJetStream()
 	if js == nil {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "JetStream 未就绪，无法严格枚举桶 %s", bucket)
 	}
@@ -710,6 +891,9 @@ func (b *appBackend) listBucketKeysStrict(ctx context.Context, bucket string) ([
 			return nil, nil
 		}
 		return nil, err
+	}
+	if st, sErr := kv.Status(ctx); sErr == nil && st != nil && st.Values() == 0 {
+		return nil, nil
 	}
 	lister, err := kv.ListKeys(ctx)
 	if err != nil {
@@ -734,14 +918,15 @@ func (b *appBackend) listBucketKeysStrict(ctx context.Context, bucket string) ([
 
 func (b *appBackend) listBucketKeys(ctx context.Context, bucket string) []string {
 	seen := make(map[string]struct{})
-	if b.transport != nil {
-		if js := b.transport.SequencerJetStream(); js != nil {
-			if kv, err := js.KeyValue(ctx, bucket); err == nil {
-				if lister, err := kv.ListKeys(ctx); err == nil {
-					for k := range lister.Keys() {
-						if k != "" && k != "_index" {
-							seen[k] = struct{}{}
-						}
+	if js := b.kvJetStream(); js != nil {
+		if kv, err := js.KeyValue(ctx, bucket); err == nil {
+			if st, sErr := kv.Status(ctx); sErr == nil && st != nil && st.Values() == 0 {
+				return nil
+			}
+			if lister, err := kv.ListKeys(ctx); err == nil {
+				for k := range lister.Keys() {
+					if k != "" && k != "_index" {
+						seen[k] = struct{}{}
 					}
 				}
 			}
@@ -848,55 +1033,126 @@ func (b *appBackend) RecoverAllStreams(ctx context.Context) error {
 	return nil
 }
 
-func (b *appBackend) replayPendingCardDispatches(ctx context.Context) {
-	// NEW-P0-02：直接全桶枚举 kvBucketCards，恢复全部已决未完的 PendingDispatch，彻底不依赖易碎 _index！
+const cardDispatchReplayInterval = 3 * time.Second
+
+// dispatchPendingCardControl 将已决卡片派发至目标节点，并在 3s 内避免重复广播。
+func (b *appBackend) dispatchPendingCardControl(ctx context.Context, cardID, subject string, env *nervv1.CanonicalEnvelope, force bool) error {
+	if env == nil || subject == "" || b.transport == nil || b.transport.ControlBus() == nil {
+		return nil
+	}
+	now := time.Now()
+	b.mu.Lock()
+	if !force {
+		if last, ok := b.lastCardDispatch[cardID]; ok && now.Sub(last) < cardDispatchReplayInterval {
+			b.mu.Unlock()
+			return nil
+		}
+	}
+	b.lastCardDispatch[cardID] = now
+	b.mu.Unlock()
+
+	if err := b.transport.ControlBus().PublishControl(ctx, subject, env); err != nil {
+		b.mu.Lock()
+		delete(b.lastCardDispatch, cardID)
+		b.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (b *appBackend) replayPendingCardDispatches(ctx context.Context, force bool) {
+	var lastSeq uint64
+	if !force {
+		var skip bool
+		if lastSeq, skip = b.shouldSkipIdleScan(ctx, "card_dispatches", kvBucketCards); skip {
+			return
+		}
+	} else {
+		lastSeq, _, _ = b.bucketScanInfo(ctx, kvBucketCards)
+	}
+	keys, listErr := b.listBucketKeysStrict(ctx, kvBucketCards)
+	hadError := listErr != nil
 	seen := make(map[string]struct{})
 	b.mu.RLock()
 	for k := range b.cardKeys {
 		seen[k] = struct{}{}
 	}
 	b.mu.RUnlock()
-	for _, k := range b.listBucketKeys(ctx, kvBucketCards) {
+	for _, k := range keys {
 		seen[k] = struct{}{}
 	}
+	hasActive := false
 	for cardID := range seen {
 		rec, _, err := b.loadCardRecord(ctx, cardID)
-		if err != nil || rec.Card == nil || rec.Card.GetState() != nervv1.CardState_CARD_STATE_DECIDED || rec.PendingDispatch == nil {
+		if err != nil {
+			if !isCardDefinitivelyNotFound(err) {
+				hadError = true
+			}
 			continue
 		}
+		if rec.Card == nil || rec.Card.GetState() != nervv1.CardState_CARD_STATE_DECIDED || rec.PendingDispatch == nil {
+			b.mu.Lock()
+			delete(b.lastCardDispatch, cardID)
+			b.mu.Unlock()
+			continue
+		}
+		hasActive = true
 		var env nervv1.CanonicalEnvelope
-		if err := proto.Unmarshal(rec.PendingDispatch.EnvBytes, &env); err != nil {
+		if proto.Unmarshal(rec.PendingDispatch.EnvBytes, &env) != nil {
 			continue
 		}
-		_ = b.transport.ControlBus().PublishControl(ctx, rec.PendingDispatch.Subject, &env)
+		if err := b.dispatchPendingCardControl(ctx, cardID, rec.PendingDispatch.Subject, &env, force); err != nil {
+			hadError = true
+		}
 	}
+	b.recordIdleScan("card_dispatches", lastSeq, hasActive || hadError)
 }
 
 func (b *appBackend) replayPendingControlStops(ctx context.Context, forceTakeover bool) {
 	if b.transport == nil || b.transport.KVStore() == nil || b.transport.ControlBus() == nil {
 		return
 	}
+	var lastSeq uint64
+	if !forceTakeover {
+		var skip bool
+		if lastSeq, skip = b.shouldSkipIdleScan(ctx, "control_stops", kvBucketControlOps); skip {
+			return
+		}
+	} else {
+		lastSeq, _, _ = b.bucketScanInfo(ctx, kvBucketControlOps)
+	}
 	kv := b.transport.KVStore()
 	nowNs := time.Now().UnixNano()
-	for _, k := range b.listBucketKeys(ctx, kvBucketControlOps) {
+	keys, listErr := b.listBucketKeysStrict(ctx, kvBucketControlOps)
+	hadError := listErr != nil
+	hasActive := false
+	for _, k := range keys {
 		entry, err := kv.Get(ctx, kvBucketControlOps, k)
-		if err != nil || len(entry.Value) == 0 || entry.Value[0] != '{' {
+		if err != nil {
+			if !isCardDefinitivelyNotFound(err) {
+				hadError = true
+			}
+			continue
+		}
+		if len(entry.Value) == 0 || entry.Value[0] != '{' {
 			continue
 		}
 		var rec storedControlOp
-		if err := json.Unmarshal(entry.Value, &rec); err != nil {
+		if json.Unmarshal(entry.Value, &rec) != nil {
+			hadError = true
+			continue
+		}
+		if rec.Kind != "" && rec.Kind != "emergency_stop" {
 			continue
 		}
 		switch rec.State {
 		case "PENDING_PUBLISH":
-			if !forceTakeover && rec.ClaimExpiresAtUnixNs > 0 && nowNs < rec.ClaimExpiresAtUnixNs {
-				continue
-			}
 			if rec.PublishSubject == "" || len(rec.PublishEnvPB) == 0 {
 				continue
 			}
+			hasActive = true
 			var env nervv1.CanonicalEnvelope
-			if err := proto.Unmarshal(rec.PublishEnvPB, &env); err != nil {
+			if proto.Unmarshal(rec.PublishEnvPB, &env) != nil {
 				continue
 			}
 			if err := b.transport.ControlBus().PublishControl(ctx, rec.PublishSubject, &env); err != nil {
@@ -908,15 +1164,22 @@ func (b *appBackend) replayPendingControlStops(ctx context.Context, forceTakeove
 				_, _ = kv.Update(ctx, kvBucketControlOps, k, raw, entry.Revision)
 			}
 		case "CLAIMED":
-			// NEW-P0-01：启动时或租约到期后，CAS 接管失主 CLAIMED 占位并续跑 STOP，绝不永久卡死！
-			if !forceTakeover && rec.ClaimExpiresAtUnixNs > 0 && nowNs < rec.ClaimExpiresAtUnixNs {
-				continue
-			}
 			if len(rec.StopRequestPB) == 0 {
 				continue
 			}
+			// 仅恢复本角色签发的过期占位（Worker 不接管 Hub 记录，Hub 不接管 Worker 显式记录）
+			if b.rt != nil && rec.IssuedByHub {
+				continue
+			}
+			if b.rt == nil && !rec.IssuedByHub && rec.Kind != "" {
+				continue
+			}
+			hasActive = true
+			if !forceTakeover && rec.ClaimExpiresAtUnixNs > 0 && nowNs < rec.ClaimExpiresAtUnixNs {
+				continue
+			}
 			var req nervv1.EmergencyStopRequest
-			if err := proto.Unmarshal(rec.StopRequestPB, &req); err != nil {
+			if proto.Unmarshal(rec.StopRequestPB, &req) != nil {
 				continue
 			}
 			var caller *nervv1.Principal
@@ -928,6 +1191,7 @@ func (b *appBackend) replayPendingControlStops(ctx context.Context, forceTakeove
 				caller = b.principalFor(ctx, req.GetOpKey())
 			}
 			rec.OwnerToken = uuid.NewString()
+			rec.OwnerBootID = b.bootID
 			rec.ClaimExpiresAtUnixNs = time.Now().Add(stopClaimLeaseTTL).UnixNano()
 			rawTakeover, err := json.Marshal(&rec)
 			if err != nil {
@@ -940,36 +1204,48 @@ func (b *appBackend) replayPendingControlStops(ctx context.Context, forceTakeove
 			_, _ = b.executeClaimedStop(ctx, k, newRev, &req, caller, rec.RequestDigest, rec.RequiredFeatures, rec.StopEpoch)
 		}
 	}
+	b.recordIdleScan("control_stops", lastSeq, hasActive || hadError)
 }
 
-// reconcilePendingDecideOps（R11-P1-02 + R12-P1-01..03 + R13-P1-01..04）：
-// 1. 扫描 kvBucketControlOps 中停留在 CLAIMED / COMMITTING 的 DecideCard 占位记录：
-//    - 仅当目标卡片明确已决且 DecideOpKeyPB 与 DecideIntentDigest 完全匹配本占位键时，自动推进控制回执至 PUBLISHED；
-//    - 周期巡检（forceClean == false）或同进程占位（OwnerBootID == b.bootID）绝不删除占位；
-//    - 启动清理（forceClean == true，旧进程已退出）仅对异进程占位（OwnerBootID != b.bootID）且确定取得
-//      isCardDefinitivelyNotFound(lErr) 或确定读出卡片仍 OPEN / 已被他键决定时才按修订号清理；
-//      遇超时/存储/解码等任何非确定性缺失错误，一律保留占位待下次周期重试！
-// 2. 启动期（forceClean == true）额外扫描 kvBucketCards，为缺失控制回执的历史已决卡重建 LEGACY_MISSING_RECEIPT 归属哨兵（R13-P1-04）。
 func (b *appBackend) reconcilePendingDecideOps(ctx context.Context, forceClean bool) {
 	if b.transport == nil || b.transport.KVStore() == nil {
 		return
 	}
+	var lastSeq uint64
+	if !forceClean {
+		var skip bool
+		if lastSeq, skip = b.shouldSkipIdleScan(ctx, "pending_decide_ops", kvBucketControlOps); skip {
+			return
+		}
+	} else {
+		lastSeq, _, _ = b.bucketScanInfo(ctx, kvBucketControlOps)
+	}
 	kv := b.transport.KVStore()
-	for _, k := range b.listBucketKeys(ctx, kvBucketControlOps) {
+	keys, listErr := b.listBucketKeysStrict(ctx, kvBucketControlOps)
+	hadError := listErr != nil
+	hasActive := false
+	for _, k := range keys {
 		entry, err := kv.Get(ctx, kvBucketControlOps, k)
-		if err != nil || len(entry.Value) == 0 || entry.Value[0] != '{' {
+		if err != nil {
+			if !isCardDefinitivelyNotFound(err) {
+				hadError = true
+			}
+			continue
+		}
+		if len(entry.Value) == 0 || entry.Value[0] != '{' {
 			continue
 		}
 		var rec storedControlOp
-		if err := json.Unmarshal(entry.Value, &rec); err != nil {
+		if json.Unmarshal(entry.Value, &rec) != nil {
+			hadError = true
 			continue
 		}
 		if rec.Kind != "decide_card" || (rec.State != "CLAIMED" && rec.State != "COMMITTING") || rec.CardID == "" {
 			continue
 		}
+		hasActive = true
 		cardRec, _, lErr := b.loadCardRecord(ctx, rec.CardID)
 		if lErr != nil {
-			// R12-P1-03 + R13-P1-01/02：仅当启动强清理、异进程旧占位且确定为 NOT_FOUND 时才可删除；任何非确定性读错一律保留！
 			if forceClean && rec.OwnerBootID != b.bootID && isCardDefinitivelyNotFound(lErr) {
 				_ = kv.Delete(ctx, kvBucketControlOps, k, entry.Revision)
 			}
@@ -979,6 +1255,9 @@ func (b *appBackend) reconcilePendingDecideOps(ctx context.Context, forceClean b
 			continue
 		}
 		if cardRec.Card.GetState() != nervv1.CardState_CARD_STATE_OPEN {
+			if b.isLocalAuthorityCard(cardRec) && cardRec.Card.GetState() == nervv1.CardState_CARD_STATE_DECIDED {
+				continue
+			}
 			var cardOpKey nervv1.OpKey
 			if len(cardRec.DecideOpKeyPB) > 0 && proto.Unmarshal(cardRec.DecideOpKeyPB, &cardOpKey) == nil &&
 				encodeSafeKVKey(opKeyID(&cardOpKey)) == k &&
@@ -986,20 +1265,17 @@ func (b *appBackend) reconcilePendingDecideOps(ctx context.Context, forceClean b
 				_, _ = b.finalizeDecideCardControlOp(ctx, &cardOpKey, rec.CardID, rec.DecideIntentDigest)
 				continue
 			}
-			// R12-P1-02：卡片已被另一 OpKey 决定 -> 竞争败者严禁升级 PUBLISHED；仅在启动强清理异进程占位时清理
 			if forceClean && rec.OwnerBootID != b.bootID {
 				_ = kv.Delete(ctx, kvBucketControlOps, k, entry.Revision)
 			}
 			continue
 		}
-		// 卡片仍为 OPEN：周期巡检（forceClean == false）与同进程占位绝不删除；仅启动强清理异进程旧占位！
 		if forceClean && rec.OwnerBootID != b.bootID {
 			_ = kv.Delete(ctx, kvBucketControlOps, k, entry.Revision)
 		}
 	}
+	b.recordIdleScan("pending_decide_ops", lastSeq, hasActive || hadError)
 
-	// R13-P1-04：启动期扫描 kvBucketCards，为缺失控制回执的历史已决卡重建 LEGACY_MISSING_RECEIPT 归属哨兵，
-	// 防止历史缺回执升级后同 OpKey 被复用去决定第二张卡！
 	if forceClean {
 		b.reconcileLegacyMissingCardReceipts(ctx)
 	}
@@ -1112,10 +1388,25 @@ func (b *appBackend) replayPendingDeliveries(ctx context.Context) {
 	if b.transport.KVStore() == nil {
 		return
 	}
+	lastSeq, skip := b.shouldSkipIdleScan(ctx, "pending_deliveries", kvBucketPendingDeliveries)
+	if skip {
+		return
+	}
 	kv := b.transport.KVStore()
-	for _, k := range b.listBucketKeys(ctx, kvBucketPendingDeliveries) {
+	// #269/#270 + R3-P0-02：JetStream KV Delete 留 tombstone 使 Values() 长期 >= 1，
+	// 必须以实际严格枚举到的活跃键数（且无读取错误）判断空闲，彻底消除消息投递后每 100ms 10 消费者的删除标记风暴！
+	keys, listErr := b.listBucketKeysStrict(ctx, kvBucketPendingDeliveries)
+	if listErr != nil {
+		b.recordIdleScan("pending_deliveries", lastSeq, true)
+		return
+	}
+	hadRemaining := false
+	for _, k := range keys {
 		entry, err := kv.Get(ctx, kvBucketPendingDeliveries, k)
 		if err != nil {
+			if !isCardDefinitivelyNotFound(err) {
+				hadRemaining = true
+			}
 			continue
 		}
 		var env nervv1.CanonicalEnvelope
@@ -1124,7 +1415,16 @@ func (b *appBackend) replayPendingDeliveries(ctx context.Context) {
 			continue
 		}
 		replayOne(k, &env)
+		// 若本轮未能成功投递清除，则留待下轮继续重试
+		if _, gErr := kv.Get(ctx, kvBucketPendingDeliveries, k); gErr == nil {
+			hadRemaining = true
+		}
 	}
+	b.mu.RLock()
+	hasMemPending := len(b.pendingDeliveries) > 0
+	b.mu.RUnlock()
+	// 仅当本轮严格枚举到 0 个活跃键且无错时，才按扫描前的 lastSeq 缓存空闲跳过（消除并发写入漏扫且杜绝 tombstone 消费者风暴）。
+	b.recordIdleScan("pending_deliveries", lastSeq, hadRemaining || hasMemPending || len(keys) > 0)
 }
 
 func (b *appBackend) clearPendingDelivery(ctx context.Context, delKey string) {
@@ -1744,35 +2044,35 @@ func (b *appBackend) buildAcceptedOp(key *nervv1.OpKey) *nervv1.OpResult {
 	}
 }
 
-func (b *appBackend) cacheOpFallback(key *nervv1.OpKey, res *nervv1.OpResult) {
-	if key == nil || res == nil {
-		return
-	}
-	b.mu.Lock()
-	b.opsFallback[opKeyID(key)] = proto.Clone(res).(*nervv1.OpResult)
-	b.mu.Unlock()
-}
-
 func (b *appBackend) recordAcceptedOp(key *nervv1.OpKey) *nervv1.OpResult {
-	res := b.buildAcceptedOp(key)
-	b.cacheOpFallback(key, res)
-	return res
+	return b.buildAcceptedOp(key)
 }
 
 const (
 	stopClaimLeaseTTL              = 2 * time.Second
+	controlOpClaimLeaseTTL         = 2 * time.Second
 	currentDecideUniquenessVersion = uint32(3)
 )
 
 type storedControlOp struct {
-	Kind                      string   `json:"kind,omitempty"` // "emergency_stop" | "cancel_turn" | "decide_card"
+	Kind                      string   `json:"kind,omitempty"`
 	CardID                    string   `json:"card_id,omitempty"`
+	AgentID                   string   `json:"agent_id,omitempty"`
 	DecideIntentDigest        string   `json:"decide_intent_digest,omitempty"`
-	UniquenessVerifiedVersion uint32   `json:"uniqueness_verified_version,omitempty"` // 当前认证版=3；v10–v14 旧记录(<3)一律全状态重核全桶唯一性
+	UniquenessVerifiedVersion uint32   `json:"uniqueness_verified_version,omitempty"`
 	OwnerBootID               string   `json:"owner_boot_id,omitempty"`
 	OpResultPB                []byte   `json:"op_result_pb,omitempty"`
 	RequestDigest             string   `json:"request_digest,omitempty"`
 	StopResponsePB            []byte   `json:"stop_response_pb,omitempty"`
+	IssuedByHub               bool     `json:"issued_by_hub,omitempty"`
+	StartAgentRespPB          []byte   `json:"start_agent_resp_pb,omitempty"`
+	ResumeRespPB              []byte   `json:"resume_resp_pb,omitempty"`
+	ProposeRespPB             []byte   `json:"propose_resp_pb,omitempty"`
+	SignProposalRespPB        []byte   `json:"sign_proposal_resp_pb,omitempty"`
+	GrantDelegationRespPB     []byte   `json:"grant_delegation_resp_pb,omitempty"`
+	RevokeDelegationRespPB    []byte   `json:"revoke_delegation_resp_pb,omitempty"`
+	RevokePeerRespPB          []byte   `json:"revoke_peer_resp_pb,omitempty"`
+	UpdateNodeStateRespPB     []byte   `json:"update_node_state_resp_pb,omitempty"`
 	StopEpoch                 uint64   `json:"stop_epoch,omitempty"`
 	PublishSubject            string   `json:"publish_subject,omitempty"`
 	PublishEnvPB              []byte   `json:"publish_env_pb,omitempty"`
@@ -1782,6 +2082,119 @@ type storedControlOp struct {
 	StopRequestPB             []byte   `json:"stop_request_pb,omitempty"`
 	CallerPrincipalPB         []byte   `json:"caller_principal_pb,omitempty"`
 	RequiredFeatures          []string `json:"required_features,omitempty"`
+}
+
+// claimControlOp 为控制面写操作提供统一 OpKey 幂等占位与重放查询：
+// 首次调用写入 CLAIMED；同键已 PUBLISHED 且参数一致直接返回缓存记录；跨类型或改参直接返回 IDEMPOTENCY_CONFLICT。
+func (b *appBackend) claimControlOp(ctx context.Context, kind string, key *nervv1.OpKey, reqDigest string) (opKVKey string, claimRev uint64, cached *storedControlOp, err error) {
+	if key == nil || b.kvStore() == nil {
+		return "", 0, nil, nil
+	}
+	if err := spi.ValidateOpKey(key); err != nil {
+		return "", 0, nil, err
+	}
+	kv := b.kvStore()
+	opKVKey = encodeSafeKVKey(opKeyID(key))
+	makeClaim := func() ([]byte, error) {
+		return json.Marshal(storedControlOp{
+			Kind:                 kind,
+			RequestDigest:        reqDigest,
+			State:                "CLAIMED",
+			OwnerToken:           uuid.NewString(),
+			OwnerBootID:          b.bootID,
+			ClaimExpiresAtUnixNs: time.Now().Add(controlOpClaimLeaseTTL).UnixNano(),
+		})
+	}
+	claimRaw, mErr := makeClaim()
+	if mErr != nil {
+		return "", 0, nil, mErr
+	}
+	rev, cErr := kv.Create(ctx, kvBucketControlOps, opKVKey, claimRaw)
+	if cErr == nil {
+		return opKVKey, rev, nil, nil
+	}
+	if spi.ErrorCodeOf(cErr) != nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+		return "", 0, nil, cErr
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		entry, gErr := kv.Get(ctx, kvBucketControlOps, opKVKey)
+		if gErr != nil {
+			if spi.ErrorCodeOf(gErr) == nervv1.ErrorCode_ERROR_CODE_NOT_FOUND && time.Now().Before(deadline) {
+				if rev2, cErr2 := kv.Create(ctx, kvBucketControlOps, opKVKey, claimRaw); cErr2 == nil {
+					return opKVKey, rev2, nil, nil
+				} else if spi.ErrorCodeOf(cErr2) != nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+					return "", 0, nil, cErr2
+				}
+				continue
+			}
+			return "", 0, nil, gErr
+		}
+		var existing storedControlOp
+		if uErr := json.Unmarshal(entry.Value, &existing); uErr != nil {
+			return "", 0, nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_IDEMPOTENCY_CONFLICT, "%s 控制记录损坏", kind)
+		}
+		if existing.Kind != "" && existing.Kind != kind {
+			return "", 0, nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_IDEMPOTENCY_CONFLICT, "%s 复用了其他类型的 OpKey (%s)", kind, existing.Kind)
+		}
+		if existing.RequestDigest != "" && existing.RequestDigest != reqDigest {
+			return "", 0, nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_IDEMPOTENCY_CONFLICT, "%s 同 OpKey 参数冲突", kind)
+		}
+		if existing.State == "PUBLISHED" {
+			return opKVKey, entry.Revision, &existing, nil
+		}
+		if existing.ClaimExpiresAtUnixNs == 0 || time.Now().UnixNano() >= existing.ClaimExpiresAtUnixNs {
+			takeRaw, mErr := makeClaim()
+			if mErr != nil {
+				return "", 0, nil, mErr
+			}
+			if newRev, uErr := kv.Update(ctx, kvBucketControlOps, opKVKey, takeRaw, entry.Revision); uErr == nil {
+				return opKVKey, newRev, nil, nil
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return "", 0, nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_OUTCOME_UNKNOWN, "等待同键 %s 并发执行超时", kind)
+		}
+		select {
+		case <-ctx.Done():
+			return "", 0, nil, ctx.Err()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+}
+
+func (b *appBackend) commitControlOp(ctx context.Context, opKVKey string, claimRev uint64, rec storedControlOp) error {
+	kv := b.kvStore()
+	if opKVKey == "" || kv == nil {
+		return nil
+	}
+	rec.State = "PUBLISHED"
+	rec.ClaimExpiresAtUnixNs = 0
+	raw, err := json.Marshal(&rec)
+	if err != nil {
+		return err
+	}
+	if claimRev > 0 {
+		if _, err := kv.Update(ctx, kvBucketControlOps, opKVKey, raw, claimRev); err != nil {
+			return fmt.Errorf("持久化控制回执(%s)失败: %w", rec.Kind, err)
+		}
+		return nil
+	}
+	if _, err := kv.Put(ctx, kvBucketControlOps, opKVKey, raw); err != nil {
+		return fmt.Errorf("持久化控制回执(%s)失败: %w", rec.Kind, err)
+	}
+	return nil
+}
+
+func (b *appBackend) releaseControlOp(opKVKey string, claimRev uint64) {
+	kv := b.kvStore()
+	if opKVKey == "" || claimRev == 0 || kv == nil {
+		return
+	}
+	cleanCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_ = kv.Delete(cleanCtx, kvBucketControlOps, opKVKey, claimRev)
 }
 
 func (b *appBackend) recordControlOp(ctx context.Context, kind string, key *nervv1.OpKey, res *nervv1.OpResult, reqDigest string, stopResp *nervv1.EmergencyStopResponse) error {
@@ -1814,16 +2227,12 @@ func (b *appBackend) recordControlOp(ctx context.Context, kind string, key *nerv
 	if err != nil {
 		return err
 	}
-	// NEW-P0-01：控制回执持久化失败必须返回错误，严禁吞错对外汇报 ACCEPTED/COMMITTED！
-	if b.transport == nil || b.transport.KVStore() == nil {
+	if b.kvStore() == nil {
 		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "KVStore 未就绪，无法持久化控制操作回执")
 	}
-	if _, err := b.transport.KVStore().Put(ctx, kvBucketControlOps, encodeSafeKVKey(opKeyID(key)), raw); err != nil {
+	if _, err := b.kvStore().Put(ctx, kvBucketControlOps, encodeSafeKVKey(opKeyID(key)), raw); err != nil {
 		return fmt.Errorf("持久化控制操作回执失败: %w", err)
 	}
-	b.mu.Lock()
-	b.opsFallback[opKeyID(key)] = cloned
-	b.mu.Unlock()
 	return nil
 }
 
@@ -1930,21 +2339,57 @@ func (b *appBackend) loadControlOp(ctx context.Context, key *nervv1.OpKey) (*sto
 	return &rec, res, true, nil
 }
 
-// nextStopEpoch 通过 KVStore 乐观 CAS 单调递增持久化 stop_epoch（跨重启绝不回退至 1）。
-func (b *appBackend) nextStopEpoch(ctx context.Context) (uint64, error) {
+// stopScopeKey 生成与 Node 侧 localstore.TriggerStopAtomic 1:1 对齐的规范作用域键（S1-P1-02）。
+func stopScopeKey(nodeID, swarmID, agentID, fallbackNodeID string) string {
+	switch {
+	case strings.TrimSpace(agentID) != "":
+		return "agent:" + strings.TrimSpace(agentID)
+	case strings.TrimSpace(swarmID) != "":
+		return "swarm:" + strings.TrimSpace(swarmID)
+	case strings.TrimSpace(nodeID) != "":
+		return "node:" + strings.TrimSpace(nodeID)
+	case strings.TrimSpace(fallbackNodeID) != "":
+		return "node:" + strings.TrimSpace(fallbackNodeID)
+	default:
+		return "global"
+	}
+}
+
+func stopEpochKVKey(scopeKey string) string {
+	if strings.TrimSpace(scopeKey) == "" || scopeKey == "global" {
+		return "stop_epoch"
+	}
+	return "stop_epoch." + encodeSafeKVKey(scopeKey)
+}
+
+// currentStopEpochForScope 读取指定作用域最新持久化 stop_epoch（与 Node 分作用域锁代次保持 1:1 一致）。
+func (b *appBackend) currentStopEpochForScope(ctx context.Context, scopeKey string) uint64 {
+	if b.transport == nil || b.transport.KVStore() == nil {
+		return 0
+	}
+	entry, err := b.transport.KVStore().Get(ctx, kvBucketPolicyMeta, stopEpochKVKey(scopeKey))
+	if err != nil || len(entry.Value) != 8 {
+		return 0
+	}
+	return binary.BigEndian.Uint64(entry.Value)
+}
+
+// nextStopEpochForScope 通过 KVStore 乐观 CAS 按作用域单调递增持久化 stop_epoch（跨重启绝不回退至 1，且与 Node per-scope 锁代次严格对齐）。
+func (b *appBackend) nextStopEpochForScope(ctx context.Context, scopeKey string) (uint64, error) {
 	if b.transport == nil || b.transport.KVStore() == nil {
 		return 0, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "KVStore 未就绪，无法分配持久化 stop_epoch")
 	}
 	kv := b.transport.KVStore()
+	k := stopEpochKVKey(scopeKey)
 	for attempt := 0; attempt < 16; attempt++ {
-		entry, err := kv.Get(ctx, kvBucketPolicyMeta, "stop_epoch")
+		entry, err := kv.Get(ctx, kvBucketPolicyMeta, k)
 		if err != nil {
 			if spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
-				return 0, fmt.Errorf("读取持久化 stop_epoch 失败: %w", err)
+				return 0, fmt.Errorf("读取持久化 stop_epoch(%s) 失败: %w", scopeKey, err)
 			}
 			var buf [8]byte
 			binary.BigEndian.PutUint64(buf[:], 1)
-			if _, cErr := kv.Create(ctx, kvBucketPolicyMeta, "stop_epoch", buf[:]); cErr == nil {
+			if _, cErr := kv.Create(ctx, kvBucketPolicyMeta, k, buf[:]); cErr == nil {
 				return 1, nil
 			}
 			continue
@@ -1956,30 +2401,261 @@ func (b *appBackend) nextStopEpoch(ctx context.Context) (uint64, error) {
 		next := cur + 1
 		var buf [8]byte
 		binary.BigEndian.PutUint64(buf[:], next)
-		if _, uErr := kv.Update(ctx, kvBucketPolicyMeta, "stop_epoch", buf[:], entry.Revision); uErr == nil {
+		if _, uErr := kv.Update(ctx, kvBucketPolicyMeta, k, buf[:], entry.Revision); uErr == nil {
 			return next, nil
 		}
 	}
-	return 0, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "分配持久化 stop_epoch CAS 冲突超限")
+	return 0, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "分配持久化 stop_epoch(%s) CAS 冲突超限", scopeKey)
+}
+
+func (b *appBackend) nextStopEpoch(ctx context.Context) (uint64, error) {
+	return b.nextStopEpochForScope(ctx, "global")
 }
 
 func stopRequestDigest(req *nervv1.EmergencyStopRequest) string {
-	sum := sha256.Sum256([]byte(req.GetNodeId() + "\x00" + req.GetSwarmId() + "\x00" + req.GetAgentId() + "\x00" + req.GetReason()))
+	allOwned := "0"
+	if req.GetAllOwnedNodes() {
+		allOwned = "1"
+	}
+	sum := sha256.Sum256([]byte(req.GetNodeId() + "\x00" + req.GetSwarmId() + "\x00" + req.GetAgentId() + "\x00" + req.GetReason() + "\x00" + allOwned))
 	return hex.EncodeToString(sum[:])
 }
 
-func (b *appBackend) bumpPolicyRev(ctx context.Context) {
-	if b.transport == nil || b.transport.KVStore() == nil {
+func stopResumedEpochKVKey(scopeKey string) string {
+	return "stop_resumed_epoch." + encodeSafeKVKey(scopeKey)
+}
+
+func stopLockHolderKVPrefix(scopeKey string) string {
+	return "stop_lock_holder." + encodeSafeKVKey(scopeKey) + "."
+}
+
+func stopLockHolderKVKey(scopeKey, nodeID string) string {
+	return stopLockHolderKVPrefix(scopeKey) + encodeSafeKVKey(nodeID)
+}
+
+// recordStopLockHolderEpoch（S2-P0-01 / P1-05）：持锁登记持久存储 8 字节大端 stop_epoch（CAS 单调推进），按代次严格隔离！
+func recordStopLockHolderEpoch(ctx context.Context, kv spi.KVStore, scopeKey, nodeID string, stopEpoch uint64) error {
+	if kv == nil || scopeKey == "" || nodeID == "" || stopEpoch == 0 {
+		return nil
+	}
+	k := stopLockHolderKVKey(scopeKey, nodeID)
+	for attempt := 0; attempt < 8; attempt++ {
+		entry, err := kv.Get(ctx, kvBucketPolicyMeta, k)
+		if err != nil {
+			if spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+				return err
+			}
+			var buf [8]byte
+			binary.BigEndian.PutUint64(buf[:], stopEpoch)
+			if _, cErr := kv.Create(ctx, kvBucketPolicyMeta, k, buf[:]); cErr == nil {
+				return nil
+			} else if spi.ErrorCodeOf(cErr) != nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+				return cErr
+			}
+			continue
+		}
+		var cur uint64
+		if len(entry.Value) == 8 {
+			cur = binary.BigEndian.Uint64(entry.Value)
+		}
+		if cur >= stopEpoch {
+			return nil
+		}
+		var buf [8]byte
+		binary.BigEndian.PutUint64(buf[:], stopEpoch)
+		if _, uErr := kv.Update(ctx, kvBucketPolicyMeta, k, buf[:], entry.Revision); uErr == nil {
+			return nil
+		} else if spi.ErrorCodeOf(uErr) != nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+			return uErr
+		}
+	}
+	return spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "登记持锁节点 %s(%s) CAS 冲突超限", nodeID, scopeKey)
+}
+
+// deleteStopLockHolderIfLeq 仅清理持锁代次 <= maxEpoch（或无代次旧格式）的持锁登记，防止误删更新代次！
+func deleteStopLockHolderIfLeq(ctx context.Context, kv spi.KVStore, scopeKey, nodeID string, maxEpoch uint64) {
+	if kv == nil || scopeKey == "" || nodeID == "" {
+		return
+	}
+	k := stopLockHolderKVKey(scopeKey, nodeID)
+	entry, err := kv.Get(ctx, kvBucketPolicyMeta, k)
+	if err != nil {
+		return
+	}
+	if maxEpoch > 0 && len(entry.Value) == 8 {
+		if holderEpoch := binary.BigEndian.Uint64(entry.Value); holderEpoch > maxEpoch {
+			return
+		}
+	}
+	_ = kv.Delete(ctx, kvBucketPolicyMeta, k, entry.Revision)
+}
+
+func (b *appBackend) cleanupStopLockHoldersLeq(ctx context.Context, scopeKey string, maxEpoch uint64) {
+	if b.transport == nil || b.transport.KVStore() == nil || maxEpoch == 0 {
+		return
+	}
+	keys, err := b.listBucketKeysStrict(ctx, kvBucketPolicyMeta)
+	if err != nil {
 		return
 	}
 	kv := b.transport.KVStore()
-	var next uint64 = 2
-	if entry, err := kv.Get(ctx, kvBucketPolicyMeta, "policy_rev"); err == nil && len(entry.Value) == 8 {
-		next = binary.BigEndian.Uint64(entry.Value) + 1
+	prefix := stopLockHolderKVPrefix(scopeKey)
+	for _, k := range keys {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		entry, gErr := kv.Get(ctx, kvBucketPolicyMeta, k)
+		if gErr != nil {
+			continue
+		}
+		if len(entry.Value) == 8 && binary.BigEndian.Uint64(entry.Value) > maxEpoch {
+			continue
+		}
+		_ = kv.Delete(ctx, kvBucketPolicyMeta, k, entry.Revision)
 	}
-	var buf [8]byte
-	binary.BigEndian.PutUint64(buf[:], next)
-	_, _ = kv.Put(ctx, kvBucketPolicyMeta, "policy_rev", buf[:])
+}
+
+func readStopResumedEpoch(ctx context.Context, kv spi.KVStore, scopeKey string) (uint64, error) {
+	if kv == nil || scopeKey == "" {
+		return 0, nil
+	}
+	entry, err := kv.Get(ctx, kvBucketPolicyMeta, stopResumedEpochKVKey(scopeKey))
+	if err != nil {
+		if spi.ErrorCodeOf(err) == nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if len(entry.Value) != 8 {
+		return 0, nil
+	}
+	return binary.BigEndian.Uint64(entry.Value), nil
+}
+
+func (b *appBackend) recordStopResumedEpoch(ctx context.Context, scopeKey string, epoch uint64) error {
+	kv := b.kvStore()
+	if epoch == 0 || kv == nil {
+		return nil
+	}
+	return recordStopResumedEpochKV(ctx, kv, scopeKey, epoch)
+}
+
+func recordStopResumedEpochKV(ctx context.Context, kv spi.KVStore, scopeKey string, epoch uint64) error {
+	if epoch == 0 || kv == nil || scopeKey == "" {
+		return nil
+	}
+	k := stopResumedEpochKVKey(scopeKey)
+	for attempt := 0; attempt < 16; attempt++ {
+		entry, err := kv.Get(ctx, kvBucketPolicyMeta, k)
+		if err != nil {
+			if spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+				return err
+			}
+			var buf [8]byte
+			binary.BigEndian.PutUint64(buf[:], epoch)
+			if _, cErr := kv.Create(ctx, kvBucketPolicyMeta, k, buf[:]); cErr == nil {
+				return nil
+			} else if spi.ErrorCodeOf(cErr) != nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+				return cErr
+			}
+			continue
+		}
+		var cur uint64
+		if len(entry.Value) == 8 {
+			cur = binary.BigEndian.Uint64(entry.Value)
+		}
+		if cur >= epoch {
+			return nil
+		}
+		var buf [8]byte
+		binary.BigEndian.PutUint64(buf[:], epoch)
+		if _, uErr := kv.Update(ctx, kvBucketPolicyMeta, k, buf[:], entry.Revision); uErr == nil {
+			return nil
+		} else if spi.ErrorCodeOf(uErr) != nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+			return uErr
+		}
+	}
+	return spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "持久化 stop_resumed_epoch(%s) CAS 冲突超限", scopeKey)
+}
+
+func (b *appBackend) stopLockHoldersForScope(ctx context.Context, scopeKey string, minEpoch uint64) ([]string, error) {
+	keys, err := b.listBucketKeysStrict(ctx, kvBucketPolicyMeta)
+	if err != nil {
+		return nil, err
+	}
+	kv := b.transport.KVStore()
+	resumedFloor, _ := readStopResumedEpoch(ctx, kv, scopeKey)
+	prefix := stopLockHolderKVPrefix(scopeKey)
+	var out []string
+	for _, k := range keys {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		rawNode, dErr := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(k, prefix))
+		if dErr != nil || len(rawNode) == 0 {
+			continue
+		}
+		if kv != nil {
+			entry, gErr := kv.Get(ctx, kvBucketPolicyMeta, k)
+			if gErr != nil {
+				if spi.ErrorCodeOf(gErr) == nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+					continue
+				}
+				return nil, gErr
+			}
+			if len(entry.Value) == 8 {
+				holderEpoch := binary.BigEndian.Uint64(entry.Value)
+				// 跳过并自动清理已过期/陈旧代次的持锁登记，彻底杜绝跨代残留污染下一代恢复！
+				if (minEpoch > 0 && holderEpoch < minEpoch) || (resumedFloor > 0 && holderEpoch <= resumedFloor) {
+					_ = kv.Delete(ctx, kvBucketPolicyMeta, k, entry.Revision)
+					continue
+				}
+			}
+		}
+		out = append(out, string(rawNode))
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// bumpPolicyRevStrict 通过单键 KVStore 乐观 CAS 单调递增权威 policy_rev（初值 1，首次递增至 2）。
+func (b *appBackend) bumpPolicyRevStrict(ctx context.Context) (uint64, error) {
+	kv := b.kvStore()
+	if kv == nil {
+		return 0, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "KVStore 未就绪，无法递增 policy_rev")
+	}
+	for attempt := 0; attempt < 16; attempt++ {
+		entry, err := kv.Get(ctx, kvBucketPolicyMeta, "policy_rev")
+		if err != nil {
+			if spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+				return 0, fmt.Errorf("读取 policy_rev 失败: %w", err)
+			}
+			var buf [8]byte
+			binary.BigEndian.PutUint64(buf[:], 2)
+			if _, cErr := kv.Create(ctx, kvBucketPolicyMeta, "policy_rev", buf[:]); cErr == nil {
+				return 2, nil
+			} else if spi.ErrorCodeOf(cErr) != nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+				return 0, fmt.Errorf("初始化 policy_rev 失败: %w", cErr)
+			}
+			continue
+		}
+		if len(entry.Value) != 8 {
+			return 0, fmt.Errorf("policy_rev 记录格式损坏(len=%d)", len(entry.Value))
+		}
+		next := binary.BigEndian.Uint64(entry.Value) + 1
+		var buf [8]byte
+		binary.BigEndian.PutUint64(buf[:], next)
+		if _, uErr := kv.Update(ctx, kvBucketPolicyMeta, "policy_rev", buf[:], entry.Revision); uErr == nil {
+			return next, nil
+		} else if spi.ErrorCodeOf(uErr) != nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+			return 0, fmt.Errorf("递增 policy_rev 失败: %w", uErr)
+		}
+	}
+	return 0, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "递增 policy_rev CAS 冲突超限")
+}
+
+func (b *appBackend) bumpPolicyRev(ctx context.Context) {
+	_, _ = b.bumpPolicyRevStrict(ctx)
 }
 
 func (b *appBackend) publishScopeDelivery(ctx context.Context, bm *nervv1.BoardMessage, sender *nervv1.Principal, isDirect bool, directRecipients []string) {
@@ -2178,28 +2854,71 @@ func (b *appBackend) ReportNodeBeacon(ctx context.Context, req *nervv1.ReportNod
 	if err := b.transport.SendBeacon(ctx, bc); err != nil {
 		return nil, err
 	}
-	var n nervv1.Node
-	if err := b.getProtoKV(ctx, kvBucketNodes, bc.GetNodeId(), &n); err != nil {
-		n = nervv1.Node{
-			NodeId:         bc.GetNodeId(),
-			OwnerId:        b.principalFor(ctx, req.GetOpKey()).GetOwnerId(),
-			Track:          nervv1.NodeTrack_NODE_TRACK_USER_OWNED,
-			State:          nervv1.NodeLifecycleState_NODE_LIFECYCLE_STATE_PENDING,
-			NodeStateEpoch: 1,
-			LocalTrustOnly: b.cfg.LocalTrustOnly,
+	kv := b.transport.KVStore()
+	var saved *nervv1.Node
+	updated := false
+	// R2-P0-03：心跳更新节点记录必须经乐观 CAS 循环且仅合并心跳字段，
+	// 严禁无条件 Put 覆写并发审批刚刚落盘的 ACTIVE@2 / billing_payer / resource_owner！
+	for attempt := 0; attempt < 16; attempt++ {
+		entry, err := kv.Get(ctx, kvBucketNodes, bc.GetNodeId())
+		if err != nil {
+			if spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+				return nil, err
+			}
+			n := &nervv1.Node{
+				NodeId:         bc.GetNodeId(),
+				OwnerId:        b.principalFor(ctx, req.GetOpKey()).GetOwnerId(),
+				Track:          nervv1.NodeTrack_NODE_TRACK_USER_OWNED,
+				State:          nervv1.NodeLifecycleState_NODE_LIFECYCLE_STATE_PENDING,
+				NodeStateEpoch: 1,
+				LocalTrustOnly: b.cfg.LocalTrustOnly,
+				Beacon:         proto.Clone(bc).(*nervv1.NodeBeacon),
+				Online:         true,
+				UpdatedAt:      timestamppb.Now(),
+			}
+			raw, mErr := proto.Marshal(n)
+			if mErr != nil {
+				return nil, mErr
+			}
+			if _, cErr := kv.Create(ctx, kvBucketNodes, bc.GetNodeId(), raw); cErr != nil {
+				if spi.ErrorCodeOf(cErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+					continue
+				}
+				return nil, cErr
+			}
+			saved = n
+			updated = true
+			break
 		}
+		n := &nervv1.Node{}
+		if uErr := proto.Unmarshal(entry.Value, n); uErr != nil {
+			return nil, uErr
+		}
+		n.Beacon = proto.Clone(bc).(*nervv1.NodeBeacon)
+		n.Online = true
+		n.UpdatedAt = timestamppb.Now()
+		raw, mErr := proto.Marshal(n)
+		if mErr != nil {
+			return nil, mErr
+		}
+		if _, uErr := kv.Update(ctx, kvBucketNodes, bc.GetNodeId(), raw, entry.Revision); uErr != nil {
+			if spi.ErrorCodeOf(uErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+				continue
+			}
+			return nil, uErr
+		}
+		saved = n
+		updated = true
+		break
 	}
-	n.Beacon = proto.Clone(bc).(*nervv1.NodeBeacon)
-	n.Online = true
-	n.UpdatedAt = timestamppb.Now()
-	if err := b.putProtoKV(ctx, kvBucketNodes, bc.GetNodeId(), &n); err != nil {
-		return nil, err
+	if !updated {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "心跳更新节点 %s CAS 冲突超限", bc.GetNodeId())
 	}
 	b.appendKVIndex(ctx, kvBucketNodes, bc.GetNodeId())
 	b.mu.Lock()
 	b.nodeKeys[bc.GetNodeId()] = struct{}{}
 	b.mu.Unlock()
-	return &nervv1.ReportNodeBeaconResponse{Result: b.recordAcceptedOp(req.GetOpKey()), Node: &n}, nil
+	return &nervv1.ReportNodeBeaconResponse{Result: b.recordAcceptedOp(req.GetOpKey()), Node: saved}, nil
 }
 
 func (b *appBackend) WatchNodeBeacons(ctx context.Context, _ *nervv1.WatchNodeBeaconsRequest) (<-chan *nervv1.WatchNodeBeaconsResponse, error) {
@@ -2232,30 +2951,212 @@ func (b *appBackend) WatchNodeBeacons(ctx context.Context, _ *nervv1.WatchNodeBe
 	return out, nil
 }
 
+func updateNodeStateRequestDigest(req *nervv1.UpdateNodeStateRequest) string {
+	swarms := slices.Clone(req.GetAllowedSwarms())
+	slices.Sort(swarms)
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%d\x00%s\x00%s\x00%s",
+		req.GetNodeId(), req.GetTargetState(), req.GetExpectedNodeStateEpoch(),
+		strings.Join(swarms, ","), req.GetResourceOwner(), req.GetBillingPayer())))
+	return hex.EncodeToString(sum[:])
+}
+
 func (b *appBackend) UpdateNodeState(ctx context.Context, req *nervv1.UpdateNodeStateRequest) (*nervv1.UpdateNodeStateResponse, error) {
+	kv := b.kvStore()
+	if kv == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "KVStore 未就绪")
+	}
+	reqDigest := updateNodeStateRequestDigest(req)
+	opKVKey, claimRev, existingOp, cErr := b.claimControlOp(ctx, "update_node_state", req.GetOpKey(), reqDigest)
+	if cErr != nil {
+		return nil, cErr
+	}
+	if existingOp != nil && len(existingOp.UpdateNodeStateRespPB) > 0 {
+		var cached nervv1.UpdateNodeStateResponse
+		if proto.Unmarshal(existingOp.UpdateNodeStateRespPB, &cached) == nil {
+			return &cached, nil
+		}
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			b.releaseControlOp(opKVKey, claimRev)
+		}
+	}()
+
 	var n nervv1.Node
 	if err := b.getProtoKV(ctx, kvBucketNodes, req.GetNodeId(), &n); err != nil {
-		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "节点 %s 不存在", req.GetNodeId())
+		if isCardDefinitivelyNotFound(err) {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "节点 %s 不存在", req.GetNodeId())
+		}
+		return nil, err
 	}
 	if req.GetExpectedNodeStateEpoch() > 0 && n.GetNodeStateEpoch() != req.GetExpectedNodeStateEpoch() {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "node_state_epoch 冲突")
 	}
-	n.State = req.GetTargetState()
-	n.NodeStateEpoch++
-	if len(req.GetAllowedSwarms()) > 0 {
-		n.AllowedSwarms = slices.Clone(req.GetAllowedSwarms())
+
+	// 首次批准 PENDING->ACTIVE 或变更节点计费/归属关系必须经人类主权确认卡签字生效。
+	needsSignoffForNode := func(cur *nervv1.Node) bool {
+		return (cur.GetState() == nervv1.NodeLifecycleState_NODE_LIFECYCLE_STATE_PENDING &&
+			req.GetTargetState() == nervv1.NodeLifecycleState_NODE_LIFECYCLE_STATE_ACTIVE) ||
+			(req.GetResourceOwner() != "" && req.GetResourceOwner() != cur.GetResourceOwner()) ||
+			(req.GetBillingPayer() != "" && req.GetBillingPayer() != cur.GetBillingPayer())
 	}
-	if req.GetResourceOwner() != "" {
-		n.ResourceOwner = req.GetResourceOwner()
+	if needsSignoffForNode(&n) {
+		cardID := "card_node_" + uuid.NewString()[:8]
+		caller := b.principalFor(ctx, req.GetOpKey())
+		frozenReq := proto.Clone(req).(*nervv1.UpdateNodeStateRequest)
+		if frozenReq.GetExpectedNodeStateEpoch() == 0 {
+			frozenReq.ExpectedNodeStateEpoch = n.GetNodeStateEpoch()
+		}
+		rawReq, err := proto.Marshal(frozenReq)
+		if err != nil {
+			return nil, err
+		}
+		nonce := make([]byte, 16)
+		_, _ = rand.Read(nonce)
+		expires := time.Now().UTC().Add(15 * time.Minute)
+		digest, err := spi.ComputeActionDigest("approve_node", rawReq, n.GetNodeStateEpoch(), 1, nonce, expires.UnixNano())
+		if err != nil {
+			return nil, err
+		}
+		shortCode := strings.ToUpper(hex.EncodeToString(nonce[:2]) + "-" + hex.EncodeToString(nonce[2:4]))
+		reqPresence := nervv1.PresenceTier_PRESENCE_TIER_DEVICE_BOUND
+		if b.cfg.LocalTrustOnly {
+			reqPresence = nervv1.PresenceTier_PRESENCE_TIER_SESSION_ONLY
+		}
+		rendered := []*nervv1.RenderedParamLine{
+			{Label: "node_id", NewValue: n.GetNodeId(), Critical: true},
+			{Label: "state", OldValue: n.GetState().String(), NewValue: req.GetTargetState().String(), Critical: true},
+			{Label: "node_state_epoch", OldValue: fmt.Sprintf("%d", n.GetNodeStateEpoch()), NewValue: fmt.Sprintf("%d", n.GetNodeStateEpoch()+1)},
+		}
+		if req.GetBillingPayer() != "" {
+			rendered = append(rendered, &nervv1.RenderedParamLine{Label: "billing_payer", OldValue: n.GetBillingPayer(), NewValue: req.GetBillingPayer(), Critical: true})
+		}
+		if req.GetResourceOwner() != "" {
+			rendered = append(rendered, &nervv1.RenderedParamLine{Label: "resource_owner", OldValue: n.GetResourceOwner(), NewValue: req.GetResourceOwner(), Critical: true})
+		}
+		if len(req.GetAllowedSwarms()) > 0 {
+			rendered = append(rendered, &nervv1.RenderedParamLine{Label: "allowed_swarms", OldValue: strings.Join(n.GetAllowedSwarms(), ", "), NewValue: strings.Join(req.GetAllowedSwarms(), ", "), Critical: true})
+		}
+		card := &nervv1.PendingConfirmationCard{
+			CardId:           cardID,
+			CardRev:          1,
+			Kind:             nervv1.BlockedKind_BLOCKED_KIND_SOVEREIGN_SIGNOFF,
+			State:            nervv1.CardState_CARD_STATE_OPEN,
+			OwnerId:          caller.GetOwnerId(),
+			AuthorityId:      b.cfg.AuthorityID,
+			AuthorityName:    b.cfg.AuthorityName,
+			ShortCode:        shortCode,
+			ActionType:       "approve_node",
+			SovereignClass:   nervv1.SovereignActionClass_SOVEREIGN_ACTION_CLASS_APPROVE_NODE,
+			ActionDigest:     digest,
+			ResourceRev:      n.GetNodeStateEpoch(),
+			PolicyRev:        1,
+			Nonce:            nonce,
+			RequiredPresence: reqPresence,
+			LocalTrustOnly:   b.cfg.LocalTrustOnly,
+			RequiredSigners:  []string{caller.GetOwnerId()},
+			RenderedParams:   rendered,
+			Options: []*nervv1.PermissionOption{
+				{OptionId: "approve", Label: "批准节点变更"},
+				{OptionId: "reject", Label: "拒绝节点变更"},
+			},
+			ExpiresAt: timestamppb.New(expires),
+			CreatedAt: timestamppb.Now(),
+		}
+		rawCard, err := encodeCardRecord(&storedCardRecord{Card: card, PendingNodeUpdatePB: rawReq})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := kv.Create(ctx, kvBucketCards, cardID, rawCard); err != nil {
+			return nil, err
+		}
+		b.appendKVIndex(ctx, kvBucketCards, cardID)
+		b.mu.Lock()
+		b.cardKeys[cardID] = struct{}{}
+		hub := b.streams
+		b.mu.Unlock()
+		if hub != nil {
+			hub.PublishInboxUpdate(&nervv1.InboxItem{ItemId: "item_" + cardID, Kind: card.GetKind(), Card: card, UpdatedAt: card.GetCreatedAt()})
+		}
+		opRes := b.buildAcceptedOp(req.GetOpKey())
+		resp := &nervv1.UpdateNodeStateResponse{Result: opRes, Node: &n, PendingCardId: cardID}
+		opPB, _ := proto.Marshal(opRes)
+		respPB, _ := proto.Marshal(resp)
+		if err := b.commitControlOp(ctx, opKVKey, claimRev, storedControlOp{
+			Kind:                  "update_node_state",
+			CardID:                cardID,
+			RequestDigest:         reqDigest,
+			OpResultPB:            opPB,
+			UpdateNodeStateRespPB: respPB,
+		}); err != nil {
+			return nil, err
+		}
+		committed = true
+		return resp, nil
 	}
-	if req.GetBillingPayer() != "" {
-		n.BillingPayer = req.GetBillingPayer()
+
+	var updatedNode *nervv1.Node
+	for attempt := 0; attempt < 16; attempt++ {
+		nEntry, gErr := kv.Get(ctx, kvBucketNodes, req.GetNodeId())
+		if gErr != nil {
+			if spi.ErrorCodeOf(gErr) == nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "节点 %s 不存在", req.GetNodeId())
+			}
+			return nil, gErr
+		}
+		cur := &nervv1.Node{}
+		if uErr := proto.Unmarshal(nEntry.Value, cur); uErr != nil {
+			return nil, uErr
+		}
+		if req.GetExpectedNodeStateEpoch() > 0 && cur.GetNodeStateEpoch() != req.GetExpectedNodeStateEpoch() {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "node_state_epoch 冲突 (expected=%d, current=%d)", req.GetExpectedNodeStateEpoch(), cur.GetNodeStateEpoch())
+		}
+		if needsSignoffForNode(cur) {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "节点 %s 状态已并发变更，当前修改需走主权审批卡流程", req.GetNodeId())
+		}
+		cur.State = req.GetTargetState()
+		cur.NodeStateEpoch++
+		if len(req.GetAllowedSwarms()) > 0 {
+			cur.AllowedSwarms = slices.Clone(req.GetAllowedSwarms())
+		}
+		if req.GetResourceOwner() != "" {
+			cur.ResourceOwner = req.GetResourceOwner()
+		}
+		if req.GetBillingPayer() != "" {
+			cur.BillingPayer = req.GetBillingPayer()
+		}
+		cur.UpdatedAt = timestamppb.Now()
+		rawNode, mErr := proto.Marshal(cur)
+		if mErr != nil {
+			return nil, mErr
+		}
+		if _, uErr := kv.Update(ctx, kvBucketNodes, cur.GetNodeId(), rawNode, nEntry.Revision); uErr != nil {
+			if spi.ErrorCodeOf(uErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+				continue
+			}
+			return nil, uErr
+		}
+		updatedNode = cur
+		break
 	}
-	n.UpdatedAt = timestamppb.Now()
-	if err := b.putProtoKV(ctx, kvBucketNodes, n.GetNodeId(), &n); err != nil {
+	if updatedNode == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "更新节点 %s 状态 CAS 冲突超限", req.GetNodeId())
+	}
+	opRes := b.buildAcceptedOp(req.GetOpKey())
+	resp := &nervv1.UpdateNodeStateResponse{Result: opRes, Node: updatedNode}
+	opPB, _ := proto.Marshal(opRes)
+	respPB, _ := proto.Marshal(resp)
+	if err := b.commitControlOp(ctx, opKVKey, claimRev, storedControlOp{
+		Kind:                  "update_node_state",
+		RequestDigest:         reqDigest,
+		OpResultPB:            opPB,
+		UpdateNodeStateRespPB: respPB,
+	}); err != nil {
 		return nil, err
 	}
-	return &nervv1.UpdateNodeStateResponse{Result: b.recordAcceptedOp(req.GetOpKey()), Node: &n}, nil
+	committed = true
+	return resp, nil
 }
 
 func (b *appBackend) GetTopology(ctx context.Context, _ *nervv1.GetTopologyRequest) (*nervv1.GetTopologyResponse, error) {
@@ -2362,6 +3263,35 @@ func (b *appBackend) StartSwarm(ctx context.Context, req *nervv1.StartSwarmReque
 }
 
 func (b *appBackend) PromoteSession(ctx context.Context, req *nervv1.PromoteSessionRequest) (*nervv1.PromoteSessionResponse, error) {
+	// G-13：当浏览器无法本地构造 HandoffSnapshot 时，按 source_agent_id 从服务端已登记 Agent 派生交接快照。
+	handoff := req.GetHandoff()
+	if handoff == nil && strings.TrimSpace(req.GetSourceAgentId()) != "" {
+		if b.rt != nil && b.rt.Runner != nil {
+			if exported, hErr := b.rt.Runner.ExportHandoff(ctx, req.GetSourceAgentId(), ""); hErr == nil {
+				handoff = exported
+			}
+		}
+		if handoff == nil {
+			var src nervv1.Agent
+			if gErr := b.getProtoKV(ctx, kvBucketAgents, req.GetSourceAgentId(), &src); gErr == nil {
+				handoff = &nervv1.HandoffSnapshot{
+					SchemaVersion:    "nerv.handoff/v1",
+					HandoffId:        "ho_" + uuid.NewString()[:8],
+					CreatedAt:        timestamppb.Now(),
+					SourceAgentId:    src.GetAgentId(),
+					Role:             src.GetRole(),
+					PromptMode:       src.GetPromptMode(),
+					BaselineRev:      src.GetBaselineRev(),
+					Harness:          src.GetHarness(),
+					Model:            src.GetModel(),
+					NodeId:           src.GetNodeId(),
+					TrustTier:        src.GetTrustTier(),
+					WorkspaceBinding: src.GetWorkspaceBinding(),
+				}
+			}
+		}
+	}
+
 	swResp, err := b.StartSwarm(ctx, &nervv1.StartSwarmRequest{
 		OpKey:             req.GetOpKey(),
 		ProjectId:         req.GetProjectId(),
@@ -2389,6 +3319,17 @@ func (b *appBackend) PromoteSession(ctx context.Context, req *nervv1.PromoteSess
 		TrustTier:    nervv1.TrustTier_TRUST_TIER_SAME_OWNER_OPEN,
 		McpRole:      nervv1.McpEndpointRole_MCP_ENDPOINT_ROLE_GATEKEEPER,
 		RuntimeState: nervv1.RuntimeState_RUNTIME_STATE_WAITING,
+	}
+	if handoff != nil {
+		if handoff.GetHarness() != "" {
+			coord.Harness = handoff.GetHarness()
+		}
+		if handoff.GetModel() != "" {
+			coord.Model = handoff.GetModel()
+		}
+		if handoff.GetWorkspaceBinding() != nil {
+			coord.WorkspaceBinding = handoff.GetWorkspaceBinding()
+		}
 	}
 	_ = b.putProtoKV(ctx, kvBucketAgents, agID, coord)
 	b.appendKVIndex(ctx, kvBucketAgents, agID)
@@ -2427,10 +3368,33 @@ func (b *appBackend) ControlAgent(ctx context.Context, req *nervv1.ControlAgentR
 				return nil, err
 			}
 			return &nervv1.ControlAgentResponse{Result: res}, nil
-		case nervv1.AgentControlAction_AGENT_CONTROL_ACTION_KILL:
+		case nervv1.AgentControlAction_AGENT_CONTROL_ACTION_KILL,
+			nervv1.AgentControlAction_AGENT_CONTROL_ACTION_RETIRE:
+			// S2-P1-07：RETIRE 与 KILL 必须先经本地 Runner.KillAgent 真实终止且业务回执为 ACCEPTED 才允许更新投影为 DEAD！
 			res, err := b.rt.Runner.KillAgent(ctx, req.GetOpKey(), req.GetAgentId(), spi.CloseTerminateOwned)
 			if err != nil {
 				return nil, err
+			}
+			if res == nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+				var curAg *nervv1.Agent
+				if rec, gErr := b.rt.Runner.GetAgent(ctx, req.GetAgentId()); gErr == nil && rec != nil && rec.Agent != nil {
+					curAg = proto.Clone(rec.Agent).(*nervv1.Agent)
+				} else {
+					var ag nervv1.Agent
+					if gErr := b.getProtoKV(ctx, kvBucketAgents, req.GetAgentId(), &ag); gErr == nil {
+						curAg = &ag
+					}
+				}
+				return &nervv1.ControlAgentResponse{Result: res, Agent: curAg}, nil
+			}
+			var ag nervv1.Agent
+			if gErr := b.getProtoKV(ctx, kvBucketAgents, req.GetAgentId(), &ag); gErr == nil {
+				ag.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_DEAD
+				_ = b.putProtoKV(ctx, kvBucketAgents, ag.GetAgentId(), &ag)
+				return &nervv1.ControlAgentResponse{Result: res, Agent: &ag}, nil
+			}
+			if rec, gErr := b.rt.Runner.GetAgent(ctx, req.GetAgentId()); gErr == nil && rec != nil && rec.Agent != nil {
+				return &nervv1.ControlAgentResponse{Result: res, Agent: proto.Clone(rec.Agent).(*nervv1.Agent)}, nil
 			}
 			return &nervv1.ControlAgentResponse{Result: res}, nil
 		case nervv1.AgentControlAction_AGENT_CONTROL_ACTION_DETACH:
@@ -2442,15 +3406,13 @@ func (b *appBackend) ControlAgent(ctx context.Context, req *nervv1.ControlAgentR
 		}
 	}
 
+	// B-07 + S2-P1-07：无本地 Runner 时严禁直接改写 KV 投影为 DEAD 或伪造 ACCEPTED！
 	var ag nervv1.Agent
 	if err := b.getProtoKV(ctx, kvBucketAgents, req.GetAgentId(), &ag); err != nil {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "Agent %s 不存在", req.GetAgentId())
 	}
-	if req.GetAction() == nervv1.AgentControlAction_AGENT_CONTROL_ACTION_KILL {
-		ag.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_DEAD
-		_ = b.putProtoKV(ctx, kvBucketAgents, ag.GetAgentId(), &ag)
-	}
-	return &nervv1.ControlAgentResponse{Result: b.recordAcceptedOp(req.GetOpKey()), Agent: &ag}, nil
+	return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE,
+		"当前角色无本地 Runner，动作 %s 尚未接通跨节点真实执行确认，拒绝返回假成功回执", req.GetAction())
 }
 
 func (b *appBackend) CancelTurn(ctx context.Context, req *nervv1.CancelTurnRequest) (*nervv1.CancelTurnResponse, error) {
@@ -2651,14 +3613,170 @@ func (b *appBackend) allNodeKeys(ctx context.Context) []string {
 	return out
 }
 
+// publishStopScopeSummary 按规范化 scopeKey 向本机 L1 streamHub 推送权威控制态。
+func (b *appBackend) publishStopScopeSummary(scopeKey string, phase nervv1.StopPhase, stopEpoch uint64) {
+	if strings.TrimSpace(scopeKey) == "" || stopEpoch == 0 {
+		return
+	}
+	var nid, sid, aid string
+	switch {
+	case strings.HasPrefix(scopeKey, "node:"):
+		nid = strings.TrimPrefix(scopeKey, "node:")
+	case strings.HasPrefix(scopeKey, "swarm:"):
+		sid = strings.TrimPrefix(scopeKey, "swarm:")
+	case strings.HasPrefix(scopeKey, "agent:"):
+		aid = strings.TrimPrefix(scopeKey, "agent:")
+	}
+	b.publishStopControlSummary(nid, sid, aid, phase, stopEpoch)
+}
+
+// publishStopControlSummary 在 STOP / Resume 落盘后经 L1 WatchMeshSummary 实时推送控制状态与代次。
+func (b *appBackend) publishStopControlSummary(nodeID, swarmID, agentID string, phase nervv1.StopPhase, stopEpoch uint64) {
+	b.mu.RLock()
+	hub := b.streams
+	b.mu.RUnlock()
+	if hub == nil {
+		return
+	}
+	fallbackNode := ""
+	if b.rt != nil {
+		fallbackNode = b.cfg.NodeID
+	}
+	scopeKey := stopScopeKey(nodeID, swarmID, agentID, fallbackNode)
+	phaseTag := ""
+	switch phase {
+	case nervv1.StopPhase_STOP_PHASE_STOPPED:
+		phaseTag = "STOPPED"
+	case nervv1.StopPhase_STOP_PHASE_PARTIAL:
+		phaseTag = "PARTIAL"
+	case nervv1.StopPhase_STOP_PHASE_STOP_REQUESTED:
+		phaseTag = "STOP_REQUESTED"
+	case nervv1.StopPhase_STOP_PHASE_RUNNING:
+		phaseTag = "RUNNING"
+	default:
+		return
+	}
+	evNode := nodeID
+	if evNode == "" && b.rt != nil {
+		evNode = b.cfg.NodeID
+	}
+	hub.PublishSummary(&nervv1.MeshSummaryEvent{
+		NodeId:      evNode,
+		SwarmId:     swarmID,
+		StatusBadge: fmt.Sprintf("stop_state:%s:%s:%d", phaseTag, scopeKey, stopEpoch),
+		EmittedAt:   timestamppb.Now(),
+	})
+}
+
+func formatStopControlOpReason(kind, scopeKey string, epoch uint64, detail string) string {
+	prefix := fmt.Sprintf("control_op:%s:%s@%d", kind, scopeKey, epoch)
+	if strings.TrimSpace(detail) == "" {
+		return prefix
+	}
+	if strings.HasPrefix(detail, "control_op:") {
+		return detail
+	}
+	return prefix + "|" + detail
+}
+
+// normalizeLocalStopTargets 保证 Node/Standalone 急停回执 targets 与实际落锁作用域严格一致。
+func normalizeLocalStopTargets(req *nervv1.EmergencyStopRequest, localNodeID string, resp *nervv1.EmergencyStopResponse) {
+	if resp == nil {
+		return
+	}
+	scopeKind := "node"
+	scopeID := localNodeID
+	switch {
+	case req.GetAgentId() != "":
+		scopeKind = "agent"
+		scopeID = req.GetAgentId()
+	case req.GetSwarmId() != "":
+		scopeKind = "swarm"
+		scopeID = req.GetSwarmId()
+	case req.GetNodeId() != "":
+		scopeKind = "node"
+		scopeID = req.GetNodeId()
+	}
+	var details []string
+	for _, t := range resp.GetTargets() {
+		if t.GetTargetId() != "" {
+			details = append(details, fmt.Sprintf("%s=%s", t.GetTargetId(), t.GetPhase()))
+		}
+	}
+	detailStr := "本机已落盘持久化 STOP 锁"
+	if len(details) > 0 {
+		detailStr = "本机已落盘 STOP 锁 (" + strings.Join(details, ", ") + ")"
+	}
+	resp.Targets = []*nervv1.StopTargetOutcome{{
+		TargetId:   scopeID,
+		TargetKind: scopeKind,
+		StopEpoch:  resp.GetStopEpoch(),
+		Phase:      resp.GetOverallPhase(),
+		Detail:     detailStr,
+	}}
+}
+
 func (b *appBackend) EmergencyStop(ctx context.Context, req *nervv1.EmergencyStopRequest) (*nervv1.EmergencyStopResponse, error) {
 	if err := spi.ValidateOpKey(req.GetOpKey()); err != nil {
 		return nil, err
 	}
-	if b.transport == nil || b.transport.KVStore() == nil {
+	if (req.GetNodeId() != "" && strings.TrimSpace(req.GetNodeId()) == "") ||
+		(req.GetSwarmId() != "" && strings.TrimSpace(req.GetSwarmId()) == "") ||
+		(req.GetAgentId() != "" && strings.TrimSpace(req.GetAgentId()) == "") {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "EmergencyStop 的 node_id/swarm_id/agent_id 不可为空白字符串")
+	}
+	req = proto.Clone(req).(*nervv1.EmergencyStopRequest)
+	req.NodeId = strings.TrimSpace(req.GetNodeId())
+	req.SwarmId = strings.TrimSpace(req.GetSwarmId())
+	req.AgentId = strings.TrimSpace(req.GetAgentId())
+	targetCount := 0
+	if req.GetAllOwnedNodes() {
+		targetCount++
+	}
+	if req.GetNodeId() != "" {
+		targetCount++
+	}
+	if req.GetSwarmId() != "" {
+		targetCount++
+	}
+	if req.GetAgentId() != "" {
+		targetCount++
+	}
+	if targetCount != 1 {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF,
+			"EmergencyStop 中 all_owned_nodes、node_id、swarm_id、agent_id 必须且仅能指定其中一项 (got=%d)", targetCount)
+	}
+	// 在线 Worker Node 仅能直办本机目标；跨节点/全局 STOP 必须经由 Hub 发起。
+	if b.rt != nil {
+		if req.GetNodeId() != "" && req.GetNodeId() != b.cfg.NodeID {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE,
+				"当前节点 %q 无法直接对远端节点 %q 执行本地 EmergencyStop，请通过 Hub 发起定向停止", b.cfg.NodeID, req.GetNodeId())
+		}
+		if strings.TrimSpace(b.cfg.HubNATSURL) != "" {
+			if req.GetAllOwnedNodes() {
+				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE,
+					"Worker Node %q 无法直接执行全局 all_owned_nodes EmergencyStop，请通过 Hub 发起", b.cfg.NodeID)
+			}
+			if req.GetSwarmId() != "" {
+				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE,
+					"Worker Node %q 无法直接执行跨节点 Swarm(%s) EmergencyStop，请通过 Hub 发起广播停止", b.cfg.NodeID, req.GetSwarmId())
+			}
+			if req.GetAgentId() != "" {
+				if b.rt.Runner == nil {
+					return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE,
+						"Worker Node %q 未就绪本地 Runner，无法直接停止 Agent %s", b.cfg.NodeID, req.GetAgentId())
+				}
+				if _, gErr := b.rt.Runner.GetAgent(ctx, req.GetAgentId()); gErr != nil {
+					return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE,
+						"Worker Node %q 本地未托管 Agent %s，请通过 Hub 发起", b.cfg.NodeID, req.GetAgentId())
+				}
+			}
+		}
+	}
+	kv := b.kvStore()
+	if kv == nil {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "KVStore 未就绪，无法执行持久化 EmergencyStop")
 	}
-	kv := b.transport.KVStore()
 	opKVKey := encodeSafeKVKey(opKeyID(req.GetOpKey()))
 	reqDigest := stopRequestDigest(req)
 	caller := b.principalFor(ctx, req.GetOpKey())
@@ -2673,18 +3791,21 @@ func (b *appBackend) EmergencyStop(ctx context.Context, req *nervv1.EmergencySto
 		return nil, err
 	}
 
-	// NEW-P0-01：先按完整 OpKey 执行 KVStore.Create 原子占位（携带可续作请求、短租约与所有权代次），
-	// 严格区分冲突与容量/传输错误，绝不递归重试，且失主占位可被同键重试或后台循环通过 CAS 接管续跑！
-	claimRaw, err := json.Marshal(storedControlOp{
-		Kind:                 "emergency_stop",
-		RequestDigest:        reqDigest,
-		State:                "CLAIMED",
-		OwnerToken:           uuid.NewString(),
-		ClaimExpiresAtUnixNs: time.Now().Add(stopClaimLeaseTTL).UnixNano(),
-		StopRequestPB:        reqPB,
-		CallerPrincipalPB:    callerPB,
-		RequiredFeatures:     reqFeatures,
-	})
+	makeClaim := func() ([]byte, error) {
+		return json.Marshal(storedControlOp{
+			Kind:                 "emergency_stop",
+			RequestDigest:        reqDigest,
+			IssuedByHub:          b.rt == nil,
+			State:                "CLAIMED",
+			OwnerToken:           uuid.NewString(),
+			OwnerBootID:          b.bootID,
+			ClaimExpiresAtUnixNs: time.Now().Add(stopClaimLeaseTTL).UnixNano(),
+			StopRequestPB:        reqPB,
+			CallerPrincipalPB:    callerPB,
+			RequiredFeatures:     reqFeatures,
+		})
+	}
+	claimRaw, err := makeClaim()
 	if err != nil {
 		return nil, err
 	}
@@ -2696,23 +3817,12 @@ func (b *appBackend) EmergencyStop(ctx context.Context, req *nervv1.EmergencySto
 		return nil, createErr
 	}
 
-	// 同键已存在：轮询等待或接管过期 CLAIMED 占位；严禁递归重入重置预算！
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		entry, gErr := kv.Get(ctx, kvBucketControlOps, opKVKey)
 		if gErr != nil {
 			if spi.ErrorCodeOf(gErr) == nervv1.ErrorCode_ERROR_CODE_NOT_FOUND && time.Now().Before(deadline) {
-				// 原占位者刚回滚清理完毕，本轮内非递归重新尝试 Create 一次
-				newClaimRaw, mErr := json.Marshal(storedControlOp{
-					Kind:                 "emergency_stop",
-					RequestDigest:        reqDigest,
-					State:                "CLAIMED",
-					OwnerToken:           uuid.NewString(),
-					ClaimExpiresAtUnixNs: time.Now().Add(stopClaimLeaseTTL).UnixNano(),
-					StopRequestPB:        reqPB,
-					CallerPrincipalPB:    callerPB,
-					RequiredFeatures:     reqFeatures,
-				})
+				newClaimRaw, mErr := makeClaim()
 				if mErr != nil {
 					return nil, mErr
 				}
@@ -2741,27 +3851,6 @@ func (b *appBackend) EmergencyStop(ctx context.Context, req *nervv1.EmergencySto
 		case "PUBLISHED":
 			var prevResp nervv1.EmergencyStopResponse
 			if len(rec.StopResponsePB) > 0 && proto.Unmarshal(rec.StopResponsePB, &prevResp) == nil {
-				if b.rt != nil && (prevResp.GetOverallPhase() == nervv1.StopPhase_STOP_PHASE_PARTIAL || prevResp.GetOverallPhase() == nervv1.StopPhase_STOP_PHASE_UNKNOWN) {
-					ev := &nervv1.EmergencyStopIssuedEvent{
-						StopEpoch:     prevResp.GetStopEpoch(),
-						TargetNodeId:  req.GetNodeId(),
-						TargetSwarmId: req.GetSwarmId(),
-						TargetAgentId: req.GetAgentId(),
-						IssuedBy:      caller.GetSubjectId(),
-						Reason:        req.GetReason(),
-						IssuedAt:      timestamppb.Now(),
-					}
-					retryResp, rErr := b.rt.Supervisor.HandleEmergencyStopWithOpKey(ctx, req.GetOpKey(), ev)
-					if rErr != nil {
-						return nil, rErr
-					}
-					if retryResp.GetResult() != nil {
-						retryResp.Result = proto.Clone(retryResp.GetResult()).(*nervv1.OpResult)
-						retryResp.Result.Key = proto.Clone(req.GetOpKey()).(*nervv1.OpKey)
-						_ = b.recordControlOp(ctx, "emergency_stop", req.GetOpKey(), retryResp.GetResult(), reqDigest, retryResp)
-					}
-					return retryResp, nil
-				}
 				return &prevResp, nil
 			}
 			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_OUTCOME_UNKNOWN, "已发布 STOP 响应记录损坏")
@@ -2788,9 +3877,9 @@ func (b *appBackend) EmergencyStop(ctx context.Context, req *nervv1.EmergencySto
 			return &prevResp, nil
 
 		default: // CLAIMED
-			// 若租约已过期（或旧格式无租约时间戳），通过 CAS 接管失主占位并立即续跑！
-			if rec.ClaimExpiresAtUnixNs == 0 || time.Now().UnixNano() >= rec.ClaimExpiresAtUnixNs {
+			if rec.ClaimExpiresAtUnixNs == 0 || time.Now().UnixNano() >= rec.ClaimExpiresAtUnixNs || rec.OwnerBootID != b.bootID {
 				rec.OwnerToken = uuid.NewString()
+				rec.OwnerBootID = b.bootID
 				rec.ClaimExpiresAtUnixNs = time.Now().Add(stopClaimLeaseTTL).UnixNano()
 				if len(rec.StopRequestPB) == 0 {
 					rec.StopRequestPB = reqPB
@@ -2798,8 +3887,7 @@ func (b *appBackend) EmergencyStop(ctx context.Context, req *nervv1.EmergencySto
 				if len(rec.CallerPrincipalPB) == 0 {
 					rec.CallerPrincipalPB = callerPB
 				}
-				takeoverRaw, mErr := json.Marshal(&rec)
-				if mErr == nil {
+				if takeoverRaw, mErr := json.Marshal(&rec); mErr == nil {
 					if newRev, uErr := kv.Update(ctx, kvBucketControlOps, opKVKey, takeoverRaw, entry.Revision); uErr == nil {
 						return b.executeClaimedStop(ctx, opKVKey, newRev, req, caller, reqDigest, reqFeatures, rec.StopEpoch)
 					}
@@ -2818,13 +3906,7 @@ func (b *appBackend) EmergencyStop(ctx context.Context, req *nervv1.EmergencySto
 }
 
 func (b *appBackend) cleanupClaimedStop(opKVKey string, claimRev uint64) {
-	if b.transport == nil || b.transport.KVStore() == nil {
-		return
-	}
-	// 使用独立有界上下文清理占位，避免因调用方 ctx 已取消导致清理失败遗留僵尸 CLAIMED！
-	cleanCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	_ = b.transport.KVStore().Delete(cleanCtx, kvBucketControlOps, opKVKey, claimRev)
+	b.releaseControlOp(opKVKey, claimRev)
 }
 
 func (b *appBackend) executeClaimedStop(
@@ -2837,184 +3919,304 @@ func (b *appBackend) executeClaimedStop(
 	reqFeatures []string,
 	existingEpoch uint64,
 ) (*nervv1.EmergencyStopResponse, error) {
-	kv := b.transport.KVStore()
+	kv := b.kvStore()
+	fallbackNode := ""
+	if b.rt != nil {
+		fallbackNode = b.cfg.NodeID
+	}
+	scopeKey := stopScopeKey(req.GetNodeId(), req.GetSwarmId(), req.GetAgentId(), fallbackNode)
 	epoch := existingEpoch
-	if epoch == 0 {
-		var err error
-		epoch, err = b.nextStopEpoch(ctx)
+
+	buildEnv := func(ep uint64, targetNode string) (*nervv1.EmergencyStopIssuedEvent, *nervv1.CanonicalEnvelope, error) {
+		ev := &nervv1.EmergencyStopIssuedEvent{
+			StopEpoch:     ep,
+			TargetNodeId:  targetNode,
+			TargetSwarmId: req.GetSwarmId(),
+			TargetAgentId: req.GetAgentId(),
+			IssuedBy:      caller.GetSubjectId(),
+			Reason:        req.GetReason(),
+			IssuedAt:      timestamppb.Now(),
+		}
+		rawEv, err := proto.Marshal(ev)
+		if err != nil {
+			return nil, nil, err
+		}
+		env := &nervv1.CanonicalEnvelope{
+			ProtocolVersion:  gateway.DefaultProtocolVersion,
+			RequiredFeatures: reqFeatures,
+			OpId:             req.GetOpKey().GetOpId(),
+			OpKey:            proto.Clone(req.GetOpKey()).(*nervv1.OpKey),
+			AuthorityId:      b.cfg.AuthorityID,
+			Principal:        caller,
+			PayloadType:      payloadTypeEmergencyStop,
+			Payload:          rawEv,
+		}
+		return ev, env, nil
+	}
+
+	// 1. Node / Standalone 本地急停：直接写入本地 SQLite STOP 锁并通知 L1 流。
+	if b.rt != nil {
+		if req.GetNodeId() != "" && req.GetNodeId() != b.cfg.NodeID {
+			b.cleanupClaimedStop(opKVKey, claimRev)
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE,
+				"当前节点 %q 拒绝执行指向远端节点 %q 的本地 STOP", b.cfg.NodeID, req.GetNodeId())
+		}
+		if epoch == 0 {
+			var err error
+			epoch, err = b.nextStopEpochForScope(ctx, scopeKey)
+			if err != nil {
+				b.cleanupClaimedStop(opKVKey, claimRev)
+				return nil, err
+			}
+		}
+		targetNode := req.GetNodeId()
+		if req.GetAllOwnedNodes() {
+			targetNode = b.cfg.NodeID
+		}
+		ev, _, err := buildEnv(epoch, targetNode)
 		if err != nil {
 			b.cleanupClaimedStop(opKVKey, claimRev)
 			return nil, err
 		}
-		// 立即将已分配的 stop_epoch 持久化回 CLAIMED 占位并续租，确保后续接管绝不重复分配新 epoch！
-		reqPB, _ := proto.Marshal(req)
-		callerPB, _ := proto.Marshal(caller)
-		withEpochRaw, mErr := json.Marshal(storedControlOp{
-			Kind:                 "emergency_stop",
-			RequestDigest:        reqDigest,
-			StopEpoch:            epoch,
-			State:                "CLAIMED",
-			OwnerToken:           uuid.NewString(),
-			ClaimExpiresAtUnixNs: time.Now().Add(stopClaimLeaseTTL).UnixNano(),
-			StopRequestPB:        reqPB,
-			CallerPrincipalPB:    callerPB,
-			RequiredFeatures:     reqFeatures,
-		})
-		if mErr == nil {
-			newRev, uErr := kv.Update(ctx, kvBucketControlOps, opKVKey, withEpochRaw, claimRev)
-			if uErr != nil {
-				if spi.ErrorCodeOf(uErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
-					if curEntry, gErr := kv.Get(ctx, kvBucketControlOps, opKVKey); gErr == nil {
-						var curRec storedControlOp
-						if json.Unmarshal(curEntry.Value, &curRec) == nil && curRec.State == "PUBLISHED" {
-							var prevResp nervv1.EmergencyStopResponse
-							if len(curRec.StopResponsePB) > 0 && proto.Unmarshal(curRec.StopResponsePB, &prevResp) == nil {
-								return &prevResp, nil
-							}
-						}
-					}
-				}
-				return nil, uErr
-			}
-			claimRev = newRev
-		}
-	}
-
-	ev := &nervv1.EmergencyStopIssuedEvent{
-		StopEpoch:     epoch,
-		TargetNodeId:  req.GetNodeId(),
-		TargetSwarmId: req.GetSwarmId(),
-		TargetAgentId: req.GetAgentId(),
-		IssuedBy:      caller.GetSubjectId(),
-		Reason:        req.GetReason(),
-		IssuedAt:      timestamppb.Now(),
-	}
-	rawEv, err := proto.Marshal(ev)
-	if err != nil {
-		b.cleanupClaimedStop(opKVKey, claimRev)
-		return nil, err
-	}
-	env := &nervv1.CanonicalEnvelope{
-		ProtocolVersion:  gateway.DefaultProtocolVersion,
-		RequiredFeatures: reqFeatures,
-		OpId:             req.GetOpKey().GetOpId(),
-		OpKey:            proto.Clone(req.GetOpKey()).(*nervv1.OpKey),
-		AuthorityId:      b.cfg.AuthorityID,
-		Principal:        caller,
-		PayloadType:      payloadTypeEmergencyStop,
-		Payload:          rawEv,
-	}
-
-	// Node / Standalone：直调 Supervisor.HandleEmergencyStopWithOpKey 透传完整原始 OpKey。
-	if b.rt != nil {
 		resp, err := b.rt.Supervisor.HandleEmergencyStopWithOpKey(ctx, req.GetOpKey(), ev)
 		if err != nil {
 			b.cleanupClaimedStop(opKVKey, claimRev)
 			return nil, err
 		}
 		if resp.GetResult() == nil {
-			resp.Result = &nervv1.OpResult{
-				Key:    proto.Clone(req.GetOpKey()).(*nervv1.OpKey),
-				Status: nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED,
-				Receipt: &nervv1.Receipt{
-					OpKey:         proto.Clone(req.GetOpKey()).(*nervv1.OpKey),
-					EvidenceLevel: nervv1.EvidenceLevel_EVIDENCE_LEVEL_COMMITTED,
-					AuthorityId:   b.cfg.AuthorityID,
-					IssuedAt:      timestamppb.Now(),
-				},
-			}
+			resp.Result = b.buildAcceptedOp(req.GetOpKey())
 		} else {
 			resp.Result = proto.Clone(resp.GetResult()).(*nervv1.OpResult)
 			resp.Result.Key = proto.Clone(req.GetOpKey()).(*nervv1.OpKey)
 		}
+		normalizeLocalStopTargets(req, b.cfg.NodeID, resp)
+		resp.Result.Reason = formatStopControlOpReason("emergency_stop", scopeKey, resp.GetStopEpoch(), resp.Result.GetReason())
+		b.publishStopControlSummary(req.GetNodeId(), req.GetSwarmId(), req.GetAgentId(), resp.GetOverallPhase(), resp.GetStopEpoch())
+
 		opPB, _ := proto.Marshal(resp.GetResult())
 		spb, _ := proto.Marshal(resp)
-		doneRaw, err := json.Marshal(storedControlOp{
+		if err := b.commitControlOp(ctx, opKVKey, claimRev, storedControlOp{
 			Kind:           "emergency_stop",
 			OpResultPB:     opPB,
 			RequestDigest:  reqDigest,
 			StopResponsePB: spb,
 			StopEpoch:      resp.GetStopEpoch(),
-			State:          "PUBLISHED",
-		})
-		if err != nil {
+		}); err != nil {
 			return nil, err
 		}
-		if _, err := kv.Update(ctx, kvBucketControlOps, opKVKey, doneRaw, claimRev); err != nil {
-			if spi.ErrorCodeOf(err) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
-				if curEntry, gErr := kv.Get(ctx, kvBucketControlOps, opKVKey); gErr == nil {
-					var curRec storedControlOp
-					if json.Unmarshal(curEntry.Value, &curRec) == nil && curRec.State == "PUBLISHED" {
-						var prevResp nervv1.EmergencyStopResponse
-						if len(curRec.StopResponsePB) > 0 && proto.Unmarshal(curRec.StopResponsePB, &prevResp) == nil {
-							return &prevResp, nil
-						}
-					}
-				}
-			}
-			return nil, fmt.Errorf("持久化 Node EmergencyStop 控制回执失败: %w", err)
-		}
-		b.mu.Lock()
-		b.opsFallback[opKeyID(req.GetOpKey())] = proto.Clone(resp.GetResult()).(*nervv1.OpResult)
-		b.mu.Unlock()
 		return resp, nil
 	}
 
-	// Hub：先持久化 PENDING_PUBLISH（带待发信封），发布控制流成功后再原子升级为 PUBLISHED！
-	var outcomes []*nervv1.StopTargetOutcome
-	var targetIDs []string
+	// 2. Hub 全局 all_owned_nodes：按 caller.OwnerId 过滤自有节点并逐节点分配独立 stop_epoch 定向投递。
+	if req.GetAllOwnedNodes() {
+		ownerID := caller.GetOwnerId()
+		ownedSet := make(map[string]struct{})
+		nodeKeys, err := b.listBucketKeysStrict(ctx, kvBucketNodes)
+		if err != nil {
+			b.cleanupClaimedStop(opKVKey, claimRev)
+			return nil, fmt.Errorf("枚举节点桶失败: %w", err)
+		}
+		for _, nid := range nodeKeys {
+			var n nervv1.Node
+			if gErr := b.getProtoKV(ctx, kvBucketNodes, nid, &n); gErr != nil {
+				if isCardDefinitivelyNotFound(gErr) {
+					continue
+				}
+				b.cleanupClaimedStop(opKVKey, claimRev)
+				return nil, fmt.Errorf("读取节点 %s 失败: %w", nid, gErr)
+			}
+			if ownerID == "" || n.GetOwnerId() == ownerID {
+				if n.GetNodeId() != "" {
+					ownedSet[n.GetNodeId()] = struct{}{}
+				} else {
+					ownedSet[nid] = struct{}{}
+				}
+			}
+		}
+		agentKeys, err := b.listBucketKeysStrict(ctx, kvBucketAgents)
+		if err != nil {
+			b.cleanupClaimedStop(opKVKey, claimRev)
+			return nil, fmt.Errorf("枚举 Agent 桶失败: %w", err)
+		}
+		for _, aid := range agentKeys {
+			var ag nervv1.Agent
+			if gErr := b.getProtoKV(ctx, kvBucketAgents, aid, &ag); gErr != nil {
+				if isCardDefinitivelyNotFound(gErr) {
+					continue
+				}
+				b.cleanupClaimedStop(opKVKey, claimRev)
+				return nil, fmt.Errorf("读取 Agent %s 失败: %w", aid, gErr)
+			}
+			if ag.GetNodeId() != "" && ag.GetNodeId() != b.cfg.NodeID && (ownerID == "" || ag.GetOwnerId() == ownerID) {
+				ownedSet[ag.GetNodeId()] = struct{}{}
+			}
+		}
+		ownedNodes := make([]string, 0, len(ownedSet))
+		for nid := range ownedSet {
+			ownedNodes = append(ownedNodes, nid)
+		}
+		slices.Sort(ownedNodes)
+
+		if len(ownedNodes) == 0 {
+			opRes := &nervv1.OpResult{
+				Key:       proto.Clone(req.GetOpKey()).(*nervv1.OpKey),
+				Status:    nervv1.OutcomeStatus_OUTCOME_STATUS_UNKNOWN,
+				ErrorCode: nervv1.ErrorCode_ERROR_CODE_OUTCOME_UNKNOWN,
+				Reason:    "no_owned_nodes_found: 未解析到任何已登记自有节点，拒绝谎报已停机",
+			}
+			resp := &nervv1.EmergencyStopResponse{
+				Result:       opRes,
+				OverallPhase: nervv1.StopPhase_STOP_PHASE_UNKNOWN,
+			}
+			opPB, _ := proto.Marshal(opRes)
+			spb, _ := proto.Marshal(resp)
+			if err := b.commitControlOp(ctx, opKVKey, claimRev, storedControlOp{
+				Kind:           "emergency_stop",
+				OpResultPB:     opPB,
+				RequestDigest:  reqDigest,
+				StopResponsePB: spb,
+				IssuedByHub:    true,
+			}); err != nil {
+				return nil, err
+			}
+			return resp, nil
+		}
+
+		var outcomes []*nervv1.StopTargetOutcome
+		var targetIDs []string
+		var maxEpoch uint64
+		succeeded, failed := 0, 0
+		for _, nid := range ownedNodes {
+			nodeEpoch, eErr := b.nextStopEpochForScope(ctx, "node:"+nid)
+			if eErr != nil {
+				failed++
+				outcomes = append(outcomes, &nervv1.StopTargetOutcome{
+					TargetId:   nid,
+					TargetKind: "node",
+					Phase:      nervv1.StopPhase_STOP_PHASE_UNKNOWN,
+					Detail:     "分配节点 stop_epoch 失败: " + eErr.Error(),
+				})
+				continue
+			}
+			if nodeEpoch > maxEpoch {
+				maxEpoch = nodeEpoch
+			}
+			targetIDs = append(targetIDs, fmt.Sprintf("%s@%d", nid, nodeEpoch))
+			_, perEnv, err := buildEnv(nodeEpoch, nid)
+			if err != nil {
+				failed++
+				continue
+			}
+			perEnv.OpId = req.GetOpKey().GetOpId() + ":" + nid
+			subj := fmt.Sprintf("nerv.ctl.node.%s.emergency_stop", nid)
+			phase := nervv1.StopPhase_STOP_PHASE_STOP_REQUESTED
+			detail := fmt.Sprintf("已定向投递至自有节点 (stop_epoch=%d)", nodeEpoch)
+			if pErr := b.transport.ControlBus().PublishControl(ctx, subj, perEnv); pErr != nil {
+				phase = nervv1.StopPhase_STOP_PHASE_UNKNOWN
+				detail = "定向投递失败: " + pErr.Error()
+				failed++
+			} else {
+				succeeded++
+				b.publishStopControlSummary(nid, "", "", phase, nodeEpoch)
+			}
+			outcomes = append(outcomes, &nervv1.StopTargetOutcome{
+				TargetId:   nid,
+				TargetKind: "node",
+				StopEpoch:  nodeEpoch,
+				Phase:      phase,
+				Detail:     detail,
+			})
+		}
+
+		overall := nervv1.StopPhase_STOP_PHASE_STOP_REQUESTED
+		opRes := b.buildAcceptedOp(req.GetOpKey())
+		opRes.Reason = formatStopControlOpReason("emergency_stop", "all_owned_nodes", maxEpoch, "stop_all_owned:"+strings.Join(targetIDs, ","))
+		if failed > 0 {
+			if succeeded > 0 {
+				overall = nervv1.StopPhase_STOP_PHASE_PARTIAL
+			} else {
+				overall = nervv1.StopPhase_STOP_PHASE_UNKNOWN
+			}
+			opRes.Status = nervv1.OutcomeStatus_OUTCOME_STATUS_UNKNOWN
+			opRes.ErrorCode = nervv1.ErrorCode_ERROR_CODE_OUTCOME_UNKNOWN
+			opRes.Receipt = nil
+			opRes.Reason = formatStopControlOpReason("emergency_stop", "all_owned_nodes", maxEpoch,
+				fmt.Sprintf("stop_all_owned_partial: succeeded=%d failed=%d targets=%s", succeeded, failed, strings.Join(targetIDs, ",")))
+		}
+		resp := &nervv1.EmergencyStopResponse{
+			Result:       opRes,
+			OverallPhase: overall,
+			StopEpoch:    maxEpoch,
+			Targets:      outcomes,
+		}
+		opPB, _ := proto.Marshal(opRes)
+		spb, _ := proto.Marshal(resp)
+		if err := b.commitControlOp(ctx, opKVKey, claimRev, storedControlOp{
+			Kind:           "emergency_stop",
+			OpResultPB:     opPB,
+			RequestDigest:  reqDigest,
+			StopResponsePB: spb,
+			IssuedByHub:    true,
+			StopEpoch:      maxEpoch,
+		}); err != nil {
+			return nil, err
+		}
+		return resp, nil
+	}
+
+	// 3. Hub 定向（node_id）或广播（swarm_id / agent_id）STOP：先落 PENDING_PUBLISH，发布 ControlBus 后转 PUBLISHED。
+	if epoch == 0 {
+		var err error
+		epoch, err = b.nextStopEpochForScope(ctx, scopeKey)
+		if err != nil {
+			b.cleanupClaimedStop(opKVKey, claimRev)
+			return nil, err
+		}
+	}
+	_, env, err := buildEnv(epoch, req.GetNodeId())
+	if err != nil {
+		b.cleanupClaimedStop(opKVKey, claimRev)
+		return nil, err
+	}
+
 	var publishSubject string
+	var targetIDs []string
+	var outcomes []*nervv1.StopTargetOutcome
 	if req.GetNodeId() != "" {
-		publishSubject = fmt.Sprintf("nerv.ctl.node.%s.emergency_stop", req.GetNodeId())
-		targetIDs = append(targetIDs, req.GetNodeId())
+		nid := req.GetNodeId()
+		publishSubject = fmt.Sprintf("nerv.ctl.node.%s.emergency_stop", nid)
+		targetIDs = append(targetIDs, nid)
 		outcomes = append(outcomes, &nervv1.StopTargetOutcome{
-			TargetId: req.GetNodeId(),
-			Phase:    nervv1.StopPhase_STOP_PHASE_STOP_REQUESTED,
-			Detail:   "已通过 ControlBus 定向投递至目标节点",
+			TargetId:   nid,
+			TargetKind: "node",
+			StopEpoch:  epoch,
+			Phase:      nervv1.StopPhase_STOP_PHASE_STOP_REQUESTED,
+			Detail:     "已通过 ControlBus 定向投递至目标节点",
 		})
 	} else {
 		publishSubject = "nerv.ctl.broadcast.emergency_stop"
-		targetNodes := b.resolveTargetNodes(ctx, "", req.GetSwarmId(), req.GetAgentId())
-		for _, nodeID := range targetNodes {
-			targetIDs = append(targetIDs, nodeID)
-			outcomes = append(outcomes, &nervv1.StopTargetOutcome{
-				TargetId: nodeID,
-				Phase:    nervv1.StopPhase_STOP_PHASE_STOP_REQUESTED,
-				Detail:   "已通过 ControlBus 广播至目标节点",
-			})
+		targetKind := "swarm"
+		targetLabel := req.GetSwarmId()
+		if req.GetAgentId() != "" {
+			targetKind = "agent"
+			targetLabel = req.GetAgentId()
 		}
-		if len(outcomes) == 0 {
-			targetLabel := req.GetAgentId()
-			if targetLabel == "" {
-				targetLabel = req.GetSwarmId()
-			}
-			if targetLabel == "" {
-				targetLabel = "broadcast"
-			}
-			targetIDs = append(targetIDs, targetLabel)
-			outcomes = append(outcomes, &nervv1.StopTargetOutcome{
-				TargetId: targetLabel,
-				Phase:    nervv1.StopPhase_STOP_PHASE_STOP_REQUESTED,
-				Detail:   "已通过 ControlBus 广播停止指令",
-			})
-		}
+		targetIDs = append(targetIDs, targetLabel)
+		outcomes = append(outcomes, &nervv1.StopTargetOutcome{
+			TargetId:   targetLabel,
+			TargetKind: targetKind,
+			StopEpoch:  epoch,
+			Phase:      nervv1.StopPhase_STOP_PHASE_STOP_REQUESTED,
+			Detail:     "已通过 ControlBus 广播停止指令",
+		})
 	}
 
-	opRes := &nervv1.OpResult{
-		Key:    proto.Clone(req.GetOpKey()).(*nervv1.OpKey),
-		Status: nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED,
-		Reason: "stop_requested:" + strings.Join(targetIDs, ","),
-		Receipt: &nervv1.Receipt{
-			OpKey:         proto.Clone(req.GetOpKey()).(*nervv1.OpKey),
-			EvidenceLevel: nervv1.EvidenceLevel_EVIDENCE_LEVEL_COMMITTED,
-			AuthorityId:   b.cfg.AuthorityID,
-			IssuedAt:      timestamppb.Now(),
-			EffectEvidence: &nervv1.EffectEvidence{
-				EvidenceLevel: nervv1.EvidenceLevel_EVIDENCE_LEVEL_COMMITTED,
-				EffectRef:     "stop:" + strings.Join(targetIDs, ","),
-				EffectRev:     epoch,
-			},
-		},
+	opRes := b.buildAcceptedOp(req.GetOpKey())
+	opRes.Reason = formatStopControlOpReason("emergency_stop", scopeKey, epoch, "stop_requested:"+strings.Join(targetIDs, ","))
+	opRes.Receipt.EffectEvidence = &nervv1.EffectEvidence{
+		EvidenceLevel: nervv1.EvidenceLevel_EVIDENCE_LEVEL_COMMITTED,
+		EffectRef:     "stop:" + strings.Join(targetIDs, ","),
+		EffectRev:     epoch,
 	}
 	resp := &nervv1.EmergencyStopResponse{
 		Result:       opRes,
@@ -3022,16 +4224,8 @@ func (b *appBackend) executeClaimedStop(
 		StopEpoch:    epoch,
 		Targets:      outcomes,
 	}
-	opPB, err := proto.Marshal(opRes)
-	if err != nil {
-		b.cleanupClaimedStop(opKVKey, claimRev)
-		return nil, err
-	}
-	spb, err := proto.Marshal(resp)
-	if err != nil {
-		b.cleanupClaimedStop(opKVKey, claimRev)
-		return nil, err
-	}
+	opPB, _ := proto.Marshal(opRes)
+	spb, _ := proto.Marshal(resp)
 	rawEnv, err := proto.Marshal(env)
 	if err != nil {
 		b.cleanupClaimedStop(opKVKey, claimRev)
@@ -3043,9 +4237,11 @@ func (b *appBackend) executeClaimedStop(
 		OpResultPB:           opPB,
 		RequestDigest:        reqDigest,
 		StopResponsePB:       spb,
+		IssuedByHub:          true,
 		StopEpoch:            epoch,
 		PublishSubject:       publishSubject,
 		PublishEnvPB:         rawEnv,
+		OwnerBootID:          b.bootID,
 		State:                "PENDING_PUBLISH",
 		ClaimExpiresAtUnixNs: time.Now().Add(500 * time.Millisecond).UnixNano(),
 	}
@@ -3056,55 +4252,57 @@ func (b *appBackend) executeClaimedStop(
 	}
 	pendRev, err := kv.Update(ctx, kvBucketControlOps, opKVKey, pendingRaw, claimRev)
 	if err != nil {
-		b.cleanupClaimedStop(opKVKey, claimRev)
 		return nil, fmt.Errorf("持久化待发布 STOP 记录失败: %w", err)
 	}
-
-	// 实际发布至 ControlBus：若失败保留 PENDING_PUBLISH（查账诚实返 UNKNOWN，后台循环与同键重试自动补发）！
 	if err := b.transport.ControlBus().PublishControl(ctx, publishSubject, env); err != nil {
 		return nil, err
 	}
+	b.publishStopControlSummary(req.GetNodeId(), req.GetSwarmId(), req.GetAgentId(), nervv1.StopPhase_STOP_PHASE_STOP_REQUESTED, epoch)
 
-	pendingRec.State = "PUBLISHED"
 	pendingRec.PublishEnvPB = nil
-	pubRaw, err := json.Marshal(&pendingRec)
-	if err != nil {
+	if err := b.commitControlOp(ctx, opKVKey, pendRev, pendingRec); err != nil {
 		return nil, err
 	}
-	if _, err := kv.Update(ctx, kvBucketControlOps, opKVKey, pubRaw, pendRev); err != nil {
-		if spi.ErrorCodeOf(err) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
-			if curEntry, gErr := kv.Get(ctx, kvBucketControlOps, opKVKey); gErr == nil {
-				var curRec storedControlOp
-				if json.Unmarshal(curEntry.Value, &curRec) == nil && curRec.State == "PUBLISHED" {
-					var prevResp nervv1.EmergencyStopResponse
-					if len(curRec.StopResponsePB) > 0 && proto.Unmarshal(curRec.StopResponsePB, &prevResp) == nil {
-						return &prevResp, nil
-					}
-					return resp, nil
-				}
-			}
-		}
-		return nil, fmt.Errorf("提交已发布 STOP 状态失败: %w", err)
-	}
-	b.mu.Lock()
-	b.opsFallback[opKeyID(req.GetOpKey())] = proto.Clone(opRes).(*nervv1.OpResult)
-	b.mu.Unlock()
 	return resp, nil
 }
 
 func (b *appBackend) GetMeshOverview(ctx context.Context, _ *nervv1.GetMeshOverviewRequest) (*nervv1.GetMeshOverviewResponse, error) {
+	swSet := make(map[string]struct{})
+	cSet := make(map[string]struct{})
 	b.mu.RLock()
-	swKeys := make([]string, 0, len(b.swarmKeys))
 	for k := range b.swarmKeys {
-		swKeys = append(swKeys, k)
+		swSet[k] = struct{}{}
 	}
-	cKeys := make([]string, 0, len(b.cardKeys))
 	for k := range b.cardKeys {
-		cKeys = append(cKeys, k)
+		cSet[k] = struct{}{}
 	}
 	b.mu.RUnlock()
+	for _, k := range b.listBucketKeys(ctx, kvBucketSwarms) {
+		swSet[k] = struct{}{}
+	}
+	for _, k := range b.listBucketKeys(ctx, kvBucketCards) {
+		cSet[k] = struct{}{}
+	}
+	swKeys := make([]string, 0, len(swSet))
+	for k := range swSet {
+		swKeys = append(swKeys, k)
+	}
+	slices.Sort(swKeys)
 
 	var summaries []*nervv1.SwarmSummary
+	barriersByScope := make(map[string]*nervv1.EventRef)
+	mergeBarrier := func(ref *nervv1.EventRef) {
+		if ref == nil || ref.GetStreamKey() == nil {
+			return
+		}
+		sr, err := spi.FormatScopeRef(ref.GetStreamKey())
+		if err != nil {
+			return
+		}
+		if prev, ok := barriersByScope[sr]; !ok || ref.GetSeq() > prev.GetSeq() {
+			barriersByScope[sr] = proto.Clone(ref).(*nervv1.EventRef)
+		}
+	}
 	for _, k := range swKeys {
 		var sw nervv1.Swarm
 		if err := b.getProtoKV(ctx, kvBucketSwarms, k, &sw); err == nil {
@@ -3113,10 +4311,53 @@ func (b *appBackend) GetMeshOverview(ctx context.Context, _ *nervv1.GetMeshOverv
 				ProjectId:   sw.GetProjectId(),
 				StatusBadge: "green",
 			})
+			// S2-P1-10：按作用域采集真实 M3 AppliedThrough 进度证明，供前端判断是否追平断线屏障！
+			if sw.GetHomeStream() != nil && b.collabEngine != nil {
+				if at, atErr := b.collabEngine.AppliedThrough(ctx, sw.GetHomeStream()); atErr == nil && at != nil {
+					mergeBarrier(at)
+				}
+			}
 		}
 	}
+	// R10-P1-02：补齐 Room 及流中枢已记录的全部分作用域屏障，确保 GetMeshOverview.AppliedThrough
+	// 严格覆盖 WatchMeshSummary(InitialBarriers / MissedEvents) 声明的全部作用域（杜绝混合 ROOM+SWARM 永久断流）！
+	for _, rk := range b.listBucketKeys(ctx, kvBucketRooms) {
+		var rm nervv1.RoomSummary
+		if err := b.getProtoKV(ctx, kvBucketRooms, rk, &rm); err == nil && rm.GetRoomScopeRef() != "" && b.collabEngine != nil {
+			if parsed, pErr := spi.ParseScopeRef(rm.GetRoomScopeRef()); pErr == nil && parsed.StreamKey != nil {
+				if at, atErr := b.collabEngine.AppliedThrough(ctx, parsed.StreamKey); atErr == nil && at != nil {
+					mergeBarrier(at)
+				}
+			}
+		}
+	}
+	b.mu.RLock()
+	hubStreams := b.streams
+	b.mu.RUnlock()
+	if hubStreams != nil {
+		for _, ref := range hubStreams.SnapshotBarriers(ctx) {
+			if ref == nil || ref.GetStreamKey() == nil {
+				continue
+			}
+			mergeBarrier(ref)
+			if b.collabEngine != nil {
+				if at, atErr := b.collabEngine.AppliedThrough(ctx, ref.GetStreamKey()); atErr == nil && at != nil {
+					mergeBarrier(at)
+				}
+			}
+		}
+	}
+	barrierKeys := make([]string, 0, len(barriersByScope))
+	for sr := range barriersByScope {
+		barrierKeys = append(barrierKeys, sr)
+	}
+	slices.Sort(barrierKeys)
+	appliedThrough := make([]*nervv1.EventRef, 0, len(barrierKeys))
+	for _, sr := range barrierKeys {
+		appliedThrough = append(appliedThrough, barriersByScope[sr])
+	}
 	var pending uint32
-	for _, k := range cKeys {
+	for k := range cSet {
 		if rec, _, err := b.loadCardRecord(ctx, k); err == nil && rec.Card != nil && rec.Card.GetState() == nervv1.CardState_CARD_STATE_OPEN {
 			pending++
 		}
@@ -3124,6 +4365,7 @@ func (b *appBackend) GetMeshOverview(ctx context.Context, _ *nervv1.GetMeshOverv
 	return &nervv1.GetMeshOverviewResponse{
 		Swarms:            summaries,
 		PendingCardsTotal: pending,
+		AppliedThrough:    appliedThrough,
 		LocalTrustOnly:    b.cfg.LocalTrustOnly,
 	}, nil
 }
@@ -3234,14 +4476,20 @@ func (b *appBackend) SendDirectMessage(ctx context.Context, req *nervv1.SendDire
 		HomeEpoch:   1,
 	}
 	from := b.principalFor(ctx, req.GetOpKey()).GetSubjectId()
-	pair := []string{from, req.GetTo()}
-	slices.Sort(pair)
-	pairID := pair[0] + "_" + pair[1]
+	// S2-P1-09：统一使用 pkg/spi 单源可逆 DM v2 编码（免疫含下划线/冒号主体 ID）。
+	pairID, err := spi.FormatDMPairID(from, req.GetTo())
+	if err != nil {
+		return nil, err
+	}
+	dmChannel, err := spi.FormatDMChannel(from, req.GetTo())
+	if err != nil {
+		return nil, err
+	}
 	res, err := b.submitToCollab(
 		ctx,
 		req.GetOpKey(),
 		sk,
-		"dm."+pairID,
+		dmChannel,
 		from,
 		req.GetTo(),
 		"",
@@ -3258,6 +4506,7 @@ func (b *appBackend) SendDirectMessage(ctx context.Context, req *nervv1.SendDire
 	}
 	dmMsg := &nervv1.BoardMessage{
 		Ref:              res.GetReceipt().GetEventRef(),
+		Channel:          dmChannel,
 		From:             from,
 		Body:             req.GetBody(),
 		ExplicitMentions: []string{req.GetTo()},
@@ -3269,6 +4518,13 @@ func (b *appBackend) SendDirectMessage(ctx context.Context, req *nervv1.SendDire
 		}
 		if u, fErr := spi.FormatEventRefURI(dmMsg.GetRef()); fErr == nil {
 			dmMsg.EventUri = u
+		}
+		// B-04：同步发布私信到网关 TailScope 扇出中枢（频道 dm.<a>_<b>，受 S-03 双方鉴权保护）。
+		b.mu.RLock()
+		streamHub := b.streams
+		b.mu.RUnlock()
+		if streamHub != nil {
+			streamHub.PublishScopeMessage(dmMsg)
 		}
 		// R5-P0-01 + R5-P1-01：按 AuthorityLog 已提交私信广播并推进游标。
 		b.broadcastCommittedAfterSeq(ctx, sk, dmMsg.GetRef().GetSeq())
@@ -3343,6 +4599,14 @@ func (b *appBackend) CreateRoom(ctx context.Context, req *nervv1.CreateRoomReque
 		return nil, err
 	}
 	scopeRef, _ := spi.FormatScopeRef(sk)
+	b.saveRoomSummaryMeta(ctx, &nervv1.RoomSummary{
+		RoomScopeRef: scopeRef,
+		Config:       cfg,
+		CreatedBy:    b.principalFor(ctx, req.GetOpKey()),
+		ProjectId:    req.GetProjectId(),
+		Closed:       false,
+		CreatedAt:    timestamppb.Now(),
+	})
 	return &nervv1.CreateRoomResponse{
 		Result:       res,
 		RoomScopeRef: scopeRef,
@@ -3377,6 +4641,16 @@ func (b *appBackend) ControlRoom(ctx context.Context, req *nervv1.ControlRoomReq
 	case nervv1.RoomControlAction_ROOM_CONTROL_ACTION_CLOSE:
 		payloadType = collab.PayloadRoomArchived
 		payloadMsg = &nervv1.RoomArchivedEvent{Reason: "closed"}
+	case nervv1.RoomControlAction_ROOM_CONTROL_ACTION_VOID_ROUND:
+		// B-09：仅作废当前盲评轮次（严禁提交 RoomArchivedEvent 归档整个房间），并强验主持人角色。
+		caller := b.principalFor(ctx, req.GetOpKey())
+		if rm, gErr := b.GetRoom(ctx, caller, &nervv1.GetRoomRequest{RoomScopeRef: req.GetRoomScopeRef()}); gErr == nil && rm.GetRoom() != nil {
+			if rm.GetRoom().GetState().GetMyRole() != nervv1.RoomRole_ROOM_ROLE_MODERATOR {
+				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "仅会议室主持人（MODERATOR）可执行 VOID_ROUND 作废本轮")
+			}
+		}
+		payloadType = collab.PayloadRoomRevealReq
+		payloadMsg = req
 	default:
 		payloadType = collab.PayloadRoomRevealReq
 		payloadMsg = req
@@ -3385,11 +4659,19 @@ func (b *appBackend) ControlRoom(ctx context.Context, req *nervv1.ControlRoomReq
 	if err != nil {
 		return nil, err
 	}
+	// 同步更新会议室摘要元数据（G-04/G-05/G-19）。
+	if res.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		b.updateRoomMetaOnControl(ctx, req)
+	}
 	// R6-P0-01：若控制动作触发盲评揭晓（PayloadRoomRevealed），立即按 included_refs 投递已揭晓可见正文！
 	if res.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED && res.GetReceipt().GetEventRef() != nil {
 		b.broadcastCommittedAfterSeq(ctx, parsed.StreamKey, res.GetReceipt().GetEventRef().GetSeq())
 	}
-	return &nervv1.ControlRoomResponse{Result: res}, nil
+	var rs *nervv1.RoomStateHeader
+	if rm, rErr := b.GetRoom(ctx, b.principalFor(ctx, req.GetOpKey()), &nervv1.GetRoomRequest{RoomScopeRef: req.GetRoomScopeRef()}); rErr == nil && rm.GetRoom() != nil {
+		rs = rm.GetRoom().GetState()
+	}
+	return &nervv1.ControlRoomResponse{Result: res, RoomState: rs}, nil
 }
 
 func (b *appBackend) BrowseForum(ctx context.Context, req *nervv1.BrowseForumRequest) (*nervv1.BrowseForumResponse, error) {
@@ -3462,6 +4744,13 @@ func (b *appBackend) UpsertTrigger(ctx context.Context, req *nervv1.UpsertTrigge
 // ---------------- InboxBackend ----------------
 
 func (b *appBackend) ListInbox(ctx context.Context, req *nervv1.ListInboxRequest) (*nervv1.ListInboxResponse, error) {
+	viewerOwner := ""
+	viewerSub := ""
+	if ac, ok := gateway.AuthFromContext(ctx); ok && ac.Principal != nil {
+		viewerOwner = ac.Principal.GetOwnerId()
+		viewerSub = ac.Principal.GetSubjectId()
+	}
+
 	keySet := make(map[string]struct{})
 	b.mu.RLock()
 	for k := range b.cardKeys {
@@ -3485,6 +4774,10 @@ func (b *appBackend) ListInbox(ctx context.Context, req *nervv1.ListInboxRequest
 			continue
 		}
 		c := rec.Card
+		// S-03：严格按 Owner 过滤 Attention Inbox，禁止跨 Owner 窃看他人待批卡片。
+		if viewerOwner != "" && c.GetOwnerId() != "" && c.GetOwnerId() != viewerOwner && c.GetOwnerId() != viewerSub {
+			continue
+		}
 		if !req.GetIncludeResolved() && c.GetState() != nervv1.CardState_CARD_STATE_OPEN {
 			continue
 		}
@@ -3505,20 +4798,44 @@ func (b *appBackend) ListInbox(ctx context.Context, req *nervv1.ListInboxRequest
 }
 
 func (b *appBackend) GetCard(ctx context.Context, req *nervv1.GetCardRequest) (*nervv1.GetCardResponse, error) {
+	viewerOwner := ""
+	viewerSub := ""
+	if ac, ok := gateway.AuthFromContext(ctx); ok && ac.Principal != nil {
+		viewerOwner = ac.Principal.GetOwnerId()
+		viewerSub = ac.Principal.GetSubjectId()
+	}
+	checkOwner := func(c *nervv1.PendingConfirmationCard) error {
+		if viewerOwner != "" && c.GetOwnerId() != "" && c.GetOwnerId() != viewerOwner && c.GetOwnerId() != viewerSub {
+			if c.GetSovereignClass() != nervv1.SovereignActionClass_SOVEREIGN_ACTION_CLASS_ACCEPT_FEDERATION &&
+				c.GetSovereignClass() != nervv1.SovereignActionClass_SOVEREIGN_ACTION_CLASS_RELAX_GOVERNANCE_OR_CROSS_OWNER {
+				return spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "禁止跨 Owner 查看他人确认卡 %s", c.GetCardId())
+			}
+		}
+		return nil
+	}
 	if req.GetCardId() != "" {
 		if rec, _, err := b.loadCardRecord(ctx, req.GetCardId()); err == nil && rec.Card != nil {
+			if err := checkOwner(rec.Card); err != nil {
+				return nil, err
+			}
 			return &nervv1.GetCardResponse{Card: rec.Card}, nil
 		}
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "确认卡 %s 不存在", req.GetCardId())
 	}
+	seen := make(map[string]struct{})
 	b.mu.RLock()
-	keys := make([]string, 0, len(b.cardKeys))
 	for k := range b.cardKeys {
-		keys = append(keys, k)
+		seen[k] = struct{}{}
 	}
 	b.mu.RUnlock()
-	for _, k := range keys {
+	for _, k := range b.listBucketKeys(ctx, kvBucketCards) {
+		seen[k] = struct{}{}
+	}
+	for k := range seen {
 		if rec, _, err := b.loadCardRecord(ctx, k); err == nil && rec.Card != nil && strings.EqualFold(rec.Card.GetShortCode(), req.GetShortCode()) {
+			if err := checkOwner(rec.Card); err != nil {
+				return nil, err
+			}
 			return &nervv1.GetCardResponse{Card: rec.Card}, nil
 		}
 	}
@@ -3600,24 +4917,24 @@ func (b *appBackend) cleanupClaimedDecideOp(opKVKey string, claimRev uint64, own
 	_ = kv.Delete(cleanCtx, kvBucketControlOps, opKVKey, claimRev)
 }
 
-// finalizeDecideCardControlOp（R11-P1-01 + R11-P1-02 + R12-P1-02）：统一由首请、同参重试与后台对账共用的控制回执收口：
-// 1. 写入 PUBLISHED 前纵深强验目标卡片确已被同一 OpKey 与同一非空 DecideIntentDigest 决定，绝不替竞争败者落盘 PUBLISHED；
-// 2. 循环读取 kvBucketControlOps 最新修订号执行 CAS 升级至 PUBLISHED，遇并发修订冲突重读并复用到同一已落盘 OpResultPB；
-// 3. 遇容量/传输等写入失败严格返回错误，绝不吞错、绝不污染 opsFallback、绝不在磁盘仍为 CLAIMED 时谎报 ACCEPTED！
+// finalizeDecideCardControlOp 统一收口 DecideCard 控制回执为 PUBLISHED；写失败直接返回错误。
 func (b *appBackend) finalizeDecideCardControlOp(ctx context.Context, opKey *nervv1.OpKey, cardID, reqIntentDigest string) (*nervv1.OpResult, error) {
 	if opKey == nil {
 		return b.recordAcceptedOp(nil), nil
 	}
-	if b.transport == nil || b.transport.KVStore() == nil {
+	kv := b.kvStore()
+	if kv == nil {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "KVStore 未就绪，无法持久化 DecideCard 控制回执")
 	}
-	// R12-P1-02 纵深强验：仅当目标卡片已落盘为非 OPEN 且卡片上的 DecideOpKeyPB 与 DecideIntentDigest 严格属于本 OpKey，才允许收口为 PUBLISHED！
 	cardRec, _, cErr := b.loadCardRecord(ctx, cardID)
 	if cErr != nil {
 		return nil, fmt.Errorf("收口 DecideCard 控制回执前核验卡片失败: %w", cErr)
 	}
 	if cardRec == nil || cardRec.Card == nil || cardRec.Card.GetState() == nervv1.CardState_CARD_STATE_OPEN {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "目标确认卡 %s 尚未提交决定，拒绝收口 PUBLISHED", cardID)
+	}
+	if b.isLocalAuthorityCard(cardRec) && cardRec.Card.GetState() != nervv1.CardState_CARD_STATE_APPLIED {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "本权威域审批卡 %s 尚未进入 APPLIED 终态（当前 %s），拒绝收口 PUBLISHED(ACCEPTED)", cardID, cardRec.Card.GetState())
 	}
 	if !cardOpKeyMatches(cardRec.DecideOpKeyPB, opKey) {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "目标确认卡 %s 已被其他操作决定，竞争败者禁止收口 PUBLISHED", cardID)
@@ -3626,9 +4943,7 @@ func (b *appBackend) finalizeDecideCardControlOp(ctx context.Context, opKey *ner
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_IDEMPOTENCY_CONFLICT, "目标确认卡 %s 意图摘要不匹配，拒绝收口 PUBLISHED", cardID)
 	}
 
-	kv := b.transport.KVStore()
 	opKVKey := encodeSafeKVKey(opKeyID(opKey))
-
 	for attempt := 0; attempt < 8; attempt++ {
 		entry, err := kv.Get(ctx, kvBucketControlOps, opKVKey)
 		if err != nil {
@@ -3650,7 +4965,6 @@ func (b *appBackend) finalizeDecideCardControlOp(ctx context.Context, opKey *ner
 					return nil, mErr
 				}
 				if _, cErr := kv.Create(ctx, kvBucketControlOps, opKVKey, pubRaw); cErr == nil {
-					b.cacheOpFallback(opKey, opRes)
 					return opRes, nil
 				} else if spi.ErrorCodeOf(cErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
 					continue
@@ -3671,19 +4985,16 @@ func (b *appBackend) finalizeDecideCardControlOp(ctx context.Context, opKey *ner
 			existing = storedControlOp{OpResultPB: entry.Value, State: "PUBLISHED"}
 		}
 
-		// 1) 已是本版完整 PUBLISHED（且已达认证唯一性版本 2）且同卡同意图 -> 直接复用已落盘 OpResultPB 返回完全同一回执！
 		if existing.Kind == "decide_card" && existing.CardID == cardID &&
 			existing.DecideIntentDigest == reqIntentDigest && existing.State == "PUBLISHED" &&
 			existing.UniquenessVerifiedVersion >= currentDecideUniquenessVersion &&
 			len(existing.OpResultPB) > 0 {
 			var storedRes nervv1.OpResult
 			if proto.Unmarshal(existing.OpResultPB, &storedRes) == nil {
-				b.cacheOpFallback(opKey, &storedRes)
 				return &storedRes, nil
 			}
 		}
 
-		// 2) 允许升级的两种前置形态：同卡同意图占位(CLAIMED/COMMITTING/旧版未认证PUBLISHED) OR 已通过全桶唯一性验证的第 10 轮旧版控制记录
 		canUpgradeClaimed := existing.Kind == "decide_card" && existing.CardID == cardID && existing.DecideIntentDigest == reqIntentDigest
 		canUpgradeLegacy := existing.Kind == "" && existing.CardID == "" && existing.DecideIntentDigest == "" &&
 			existing.RequestDigest == "" && existing.StopEpoch == 0 && len(existing.OpResultPB) > 0 &&
@@ -3691,9 +5002,6 @@ func (b *appBackend) finalizeDecideCardControlOp(ctx context.Context, opKey *ner
 		if !canUpgradeClaimed && !canUpgradeLegacy {
 			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_IDEMPOTENCY_CONFLICT, "DecideCard 同 OpKey 跨卡或决策意图冲突")
 		}
-		// R13-P1-03 终极闭环：任何未达版本 3 的历史控制记录（无条件涵盖 "" / CLAIMED / COMMITTING / PUBLISHED 全状态），
-		// 升级至 PUBLISHED + 版本 3 前必须证实全桶严格仅 1 张已决卡携带该 OpKey 且与目标 (cardID, reqIntentDigest) 一致；
-		// 遇临时读卡错误原错返回，遇多卡歧义硬拒 IDEMPOTENCY_CONFLICT 且绝不改动原记录！
 		if existing.UniquenessVerifiedVersion < currentDecideUniquenessVersion {
 			matched, mErr := b.findAllDecidedCardsForOpKey(ctx, opKey)
 			if mErr != nil {
@@ -3705,7 +5013,6 @@ func (b *appBackend) finalizeDecideCardControlOp(ctx context.Context, opKey *ner
 			}
 		}
 
-		// 优先复用原记录中的 OpResultPB（确保历史升级重放与首请回执字节完全一致）
 		var opRes *nervv1.OpResult
 		var opPB []byte
 		if len(existing.OpResultPB) > 0 {
@@ -3735,7 +5042,6 @@ func (b *appBackend) finalizeDecideCardControlOp(ctx context.Context, opKey *ner
 			return nil, mErr
 		}
 		if _, uErr := kv.Update(ctx, kvBucketControlOps, opKVKey, pubRaw, entry.Revision); uErr == nil {
-			b.cacheOpFallback(opKey, opRes)
 			return opRes, nil
 		} else if spi.ErrorCodeOf(uErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
 			continue
@@ -3746,8 +5052,6 @@ func (b *appBackend) finalizeDecideCardControlOp(ctx context.Context, opKey *ner
 	return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_OUTCOME_UNKNOWN, "持久化 DecideCard 控制回执 CAS 重试耗尽")
 }
 
-// findAllDecidedCardsForOpKey 全桶严格扫描 kvBucketCards，返回所有已决且 DecideOpKeyPB 匹配 opKey 的卡片；
-// 遇任意非 NOT_FOUND 枚举/读卡错误立即原错返回，绝不静默跳过。
 func (b *appBackend) findAllDecidedCardsForOpKey(ctx context.Context, opKey *nervv1.OpKey) ([]*storedCardRecord, error) {
 	keys, err := b.listBucketKeysStrict(ctx, kvBucketCards)
 	if err != nil {
@@ -3772,29 +5076,11 @@ func (b *appBackend) findAllDecidedCardsForOpKey(ctx context.Context, opKey *ner
 	return matched, nil
 }
 
-// findUniqueLegacyDecidedCardForOpKey（R12-P1-04 + R13-P1-03）：全桶严格枚举 kvBucketCards，
-// 核验匹配该 OpKey 的已决卡严格唯一（len == 1）且与请求 (cardID, reqIntentDigest) 完全一致；
-// 遇任意读错、0 张匹配或 >=2 张多卡歧义，一律保守返 nil/false，严禁串用回执或改绑原控制记录！
-func (b *appBackend) findUniqueLegacyDecidedCardForOpKey(ctx context.Context, opKey *nervv1.OpKey, req *nervv1.DecideCardRequest, reqIntentDigest string) (*storedCardRecord, bool) {
-	matched, err := b.findAllDecidedCardsForOpKey(ctx, opKey)
-	if err != nil || len(matched) != 1 {
-		return nil, false
-	}
-	rec := matched[0]
-	if rec.Card.GetCardId() != req.GetCardId() {
-		return nil, false
-	}
-	if !verifyDecideReplayMatches(rec, req, reqIntentDigest) {
-		return nil, false
-	}
-	return rec, true
-}
-
 func (b *appBackend) claimDecideCardOp(ctx context.Context, req *nervv1.DecideCardRequest, reqIntentDigest string) (uint64, string, *nervv1.DecideCardResponse, error) {
-	if req.GetOpKey() == nil || b.transport == nil || b.transport.KVStore() == nil {
+	if req.GetOpKey() == nil || b.kvStore() == nil {
 		return 0, "", nil, nil
 	}
-	kv := b.transport.KVStore()
+	kv := b.kvStore()
 	opKVKey := encodeSafeKVKey(opKeyID(req.GetOpKey()))
 	makeClaim := func() (string, []byte, error) {
 		tok := uuid.NewString()
@@ -3810,7 +5096,6 @@ func (b *appBackend) claimDecideCardOp(ctx context.Context, req *nervv1.DecideCa
 		})
 		return tok, raw, err
 	}
-	// checkLegacyMissingReceiptAfterCreate（R13-P1-04）：新建占位后写目标卡前，核验全桶是否存在同 OpKey 却缺控制回执的历史已决卡！
 	checkLegacyMissingReceiptAfterCreate := func(cRev uint64, cTok string) (bool, error) {
 		matched, mErr := b.findAllDecidedCardsForOpKey(ctx, req.GetOpKey())
 		if mErr != nil {
@@ -3886,7 +5171,6 @@ func (b *appBackend) claimDecideCardOp(ctx context.Context, req *nervv1.DecideCa
 			existing = storedControlOp{OpResultPB: entry.Value, State: "PUBLISHED"}
 		}
 
-		// R13-P1-04：历史缺回执归属哨兵：跨卡/异参/多卡歧义一律硬拒 IDEMPOTENCY_CONFLICT；唯一同卡同参诚实返 OUTCOME_UNKNOWN！
 		if existing.State == "LEGACY_MISSING_RECEIPT" {
 			if existing.CardID != "" && existing.CardID == req.GetCardId() &&
 				existing.DecideIntentDigest != "" && existing.DecideIntentDigest == reqIntentDigest {
@@ -3894,9 +5178,6 @@ func (b *appBackend) claimDecideCardOp(ctx context.Context, req *nervv1.DecideCa
 			}
 			return 0, "", nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_IDEMPOTENCY_CONFLICT, "DecideCard 同 OpKey 与历史缺回执记录冲突")
 		}
-
-		// 第 17 轮前置跨类型冲突判定：对显式 cancel_turn 或历史无类型 CancelTurn 控制记录，
-		// 先于一切 kvBucketCards 全桶扫描直接硬返 IDEMPOTENCY_CONFLICT，避免透出无关卡片读错！
 		if existing.Kind == "cancel_turn" {
 			return 0, "", nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_IDEMPOTENCY_CONFLICT, "DecideCard 复用了 CancelTurn 的 OpKey")
 		}
@@ -3907,11 +5188,6 @@ func (b *appBackend) claimDecideCardOp(ctx context.Context, req *nervv1.DecideCa
 			}
 		}
 
-		// R11-P1-01 + R12-P1-04 + R13-P1-03：兼容一切未达认证版本 3 的历史记录（无条件涵盖 "" / CLAIMED / COMMITTING / PUBLISHED 全状态）：
-		// 1. 临时读卡错误立即原错返回，保留原占位与修订不变；
-		// 2. 多卡歧义（len>1）或唯一卡与请求不符一律保守返 IDEMPOTENCY_CONFLICT 且绝不改动原控制记录；
-		// 3. 严格唯一命中 1 张已决卡且完全匹配请求时，CAS 升级至 PUBLISHED + 版本 3 并复用首回执；
-		// 4. 仅当 len==0 且原记录为 CLAIMED/COMMITTING（尚未落卡的旧占位）时，继续走下方正常占位/接管逻辑。
 		isLegacyDecideControl := existing.Kind == "" && existing.CardID == "" && existing.DecideIntentDigest == "" &&
 			existing.RequestDigest == "" && existing.StopEpoch == 0 && len(existing.OpResultPB) > 0 &&
 			(existing.State == "" || existing.State == "PUBLISHED")
@@ -3932,7 +5208,7 @@ func (b *appBackend) claimDecideCardOp(ctx context.Context, req *nervv1.DecideCa
 				if rec.PendingDispatch != nil {
 					var env nervv1.CanonicalEnvelope
 					if proto.Unmarshal(rec.PendingDispatch.EnvBytes, &env) == nil {
-						if err := b.transport.ControlBus().PublishControl(ctx, rec.PendingDispatch.Subject, &env); err != nil {
+						if err := b.dispatchPendingCardControl(ctx, rec.Card.GetCardId(), rec.PendingDispatch.Subject, &env, false); err != nil {
 							return 0, "", nil, err
 						}
 					}
@@ -3947,13 +5223,11 @@ func (b *appBackend) claimDecideCardOp(ctx context.Context, req *nervv1.DecideCa
 					NewCardRev: rec.Card.GetCardRev(),
 				}, nil
 			}
-			// len(matched) == 0：若原记录已声称 PUBLISHED 或为旧格式控制记录，则 0 匹配属于不一致，保守冲突！
 			if isLegacyDecideControl || existing.State == "PUBLISHED" {
 				return 0, "", nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_IDEMPOTENCY_CONFLICT, "DecideCard 历史已发布控制记录未匹配到唯一已决卡片")
 			}
 		}
 
-		// R6-P1-01 全局 OpKey 防跨卡/防跨操作冲突：凡类型、目标 card_id 或规范意图摘要不一致，一律立刻硬拒！
 		if existing.Kind != "decide_card" ||
 			existing.CardID != req.GetCardId() ||
 			existing.DecideIntentDigest == "" ||
@@ -3961,18 +5235,13 @@ func (b *appBackend) claimDecideCardOp(ctx context.Context, req *nervv1.DecideCa
 			return 0, "", nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_IDEMPOTENCY_CONFLICT, "DecideCard 同 OpKey 跨卡或决策意图冲突")
 		}
 
-		// R13-P1-02：统一使用 isCardDefinitivelyNotFound 区分读卡故障与确定不存在——
-		// 凡超时、存储或解码等任何非确定性 NOT_FOUND 错误，一律立即原错返回，严禁接管、换代或删除原占位！
 		rec, _, lErr := b.loadCardRecord(ctx, req.GetCardId())
 		if lErr != nil && !isCardDefinitivelyNotFound(lErr) {
 			return 0, "", nil, lErr
 		}
 
-		// 同卡同规范意图：若卡片已非 OPEN，必须同时强验 cardOpKeyMatches(rec.DecideOpKeyPB, req.GetOpKey())（R12-P1-02）！
 		if lErr == nil && rec != nil && rec.Card != nil && rec.Card.GetState() != nervv1.CardState_CARD_STATE_OPEN {
 			if !cardOpKeyMatches(rec.DecideOpKeyPB, req.GetOpKey()) {
-				// R12-P1-02：卡片已被另一个 OpKey 决定，本 OpKey 为竞争败者！
-				// 若为非 COMMITTING 或跨进程旧占位，清理自身占位并明确报错；同进程 COMMITTING 留由原调用自然收口清理！
 				if existing.State != "PUBLISHED" && (existing.State != "COMMITTING" || existing.OwnerBootID != b.bootID) {
 					_ = kv.Delete(ctx, kvBucketControlOps, opKVKey, entry.Revision)
 				}
@@ -3981,10 +5250,25 @@ func (b *appBackend) claimDecideCardOp(ctx context.Context, req *nervv1.DecideCa
 			if !verifyDecideReplayMatches(rec, req, reqIntentDigest) {
 				return 0, "", nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_IDEMPOTENCY_CONFLICT, "DecideCard 同 OpKey 但历史卡片记录缺失意图摘要")
 			}
+			if b.isLocalAuthorityCard(rec) {
+				if rec.Card.GetState() == nervv1.CardState_CARD_STATE_STALE {
+					return 0, "", nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "审批卡 %s 已因资源版本漂移失效(STALE)", req.GetCardId())
+				}
+				if rec.Card.GetState() == nervv1.CardState_CARD_STATE_CANCELLED {
+					return 0, "", nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "审批卡 %s 已被取消(CANCELLED)", req.GetCardId())
+				}
+				if rec.Card.GetState() == nervv1.CardState_CARD_STATE_DECIDED {
+					finalCard, cErr := b.completeLocalCardEffects(ctx, req.GetCardId(), b.principalFor(ctx, req.GetOpKey()), req.GetDecisionOptionId())
+					if cErr != nil {
+						return 0, "", nil, cErr
+					}
+					rec.Card = finalCard
+				}
+			}
 			if rec.PendingDispatch != nil {
 				var env nervv1.CanonicalEnvelope
 				if proto.Unmarshal(rec.PendingDispatch.EnvBytes, &env) == nil {
-					if err := b.transport.ControlBus().PublishControl(ctx, rec.PendingDispatch.Subject, &env); err != nil {
+					if err := b.dispatchPendingCardControl(ctx, rec.Card.GetCardId(), rec.PendingDispatch.Subject, &env, false); err != nil {
 						return 0, "", nil, err
 					}
 				}
@@ -4004,10 +5288,8 @@ func (b *appBackend) claimDecideCardOp(ctx context.Context, req *nervv1.DecideCa
 			return 0, "", nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_IDEMPOTENCY_CONFLICT, "DecideCard 同 OpKey 已完成但目标卡状态不一致")
 		}
 
-		// R13-P1-01：进入 COMMITTING 后，同进程内（OwnerBootID == b.bootID 或未设）严禁降级回 CLAIMED、严禁接管、严禁删除占位！
-		// 仅跨进程重启后（OwnerBootID != "" && OwnerBootID != b.bootID，旧进程确定已退出）且明确证实卡未决，才允许接管。
 		if existing.State == "COMMITTING" {
-			if existing.OwnerBootID != "" && existing.OwnerBootID != b.bootID {
+			if existing.OwnerBootID != b.bootID {
 				newTok := uuid.NewString()
 				existing.OwnerToken = newTok
 				existing.OwnerBootID = b.bootID
@@ -4031,7 +5313,6 @@ func (b *appBackend) claimDecideCardOp(ctx context.Context, req *nervv1.DecideCa
 			continue
 		}
 
-		// CLAIMED 占位在租约过期后允许同卡同规范意图 CAS 换代接管（递增 entry.Revision 使滞后旧持有者在 COMMITTING CAS 栅栏立刻中止）
 		if existing.ClaimExpiresAtUnixNs == 0 || time.Now().UnixNano() >= existing.ClaimExpiresAtUnixNs {
 			newTok := uuid.NewString()
 			existing.OwnerToken = newTok
@@ -4058,7 +5339,6 @@ func (b *appBackend) claimDecideCardOp(ctx context.Context, req *nervv1.DecideCa
 
 func (b *appBackend) DecideCard(ctx context.Context, req *nervv1.DecideCardRequest) (*nervv1.DecideCardResponse, error) {
 	reqIntentDigest := decideIntentDigest(req)
-	// R6-P1-01 + R12-P1-01：先按完整 OpKey 在 kvBucketControlOps 全局原子占位，杜绝同一 OpKey 跨卡决定多张卡片或覆盖回执！
 	var claimRev uint64
 	var claimOwnerToken string
 	var opKVKey string
@@ -4089,34 +5369,44 @@ func (b *appBackend) DecideCard(ctx context.Context, req *nervv1.DecideCardReque
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "确认卡 %s 不存在", req.GetCardId())
 	}
 	card := rec.Card
-	// NEW-P0-02 + R6-P1-01：若同一 OpKey 重试已决卡片，先比对规范化意图摘要；
-	// 凡不一致或历史升级记录缺失摘要，一律硬返 IDEMPOTENCY_CONFLICT，绝不返回 ACCEPTED 也不重发旧信封！
 	if card.GetState() != nervv1.CardState_CARD_STATE_OPEN {
-		if req.GetOpKey() != nil && len(rec.DecideOpKeyPB) > 0 {
-			var prevKey nervv1.OpKey
-			if proto.Unmarshal(rec.DecideOpKeyPB, &prevKey) == nil && opKeyID(&prevKey) == opKeyID(req.GetOpKey()) {
-				if !verifyDecideReplayMatches(rec, req, reqIntentDigest) {
-					return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_IDEMPOTENCY_CONFLICT, "DecideCard 同 OpKey 但决策意图冲突或历史记录无法证明一致")
+		if req.GetOpKey() != nil && cardOpKeyMatches(rec.DecideOpKeyPB, req.GetOpKey()) {
+			if !verifyDecideReplayMatches(rec, req, reqIntentDigest) {
+				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_IDEMPOTENCY_CONFLICT, "DecideCard 同 OpKey 但决策意图冲突")
+			}
+			if b.isLocalAuthorityCard(rec) {
+				if card.GetState() == nervv1.CardState_CARD_STATE_STALE {
+					return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "审批卡 %s 已因资源版本漂移失效(STALE)", card.GetCardId())
 				}
-				if rec.PendingDispatch != nil {
-					var env nervv1.CanonicalEnvelope
-					if proto.Unmarshal(rec.PendingDispatch.EnvBytes, &env) == nil {
-						if pErr := b.transport.ControlBus().PublishControl(ctx, rec.PendingDispatch.Subject, &env); pErr != nil {
-							return nil, pErr
-						}
+				if card.GetState() == nervv1.CardState_CARD_STATE_CANCELLED {
+					return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "审批卡 %s 已被取消(CANCELLED)", card.GetCardId())
+				}
+				if card.GetState() == nervv1.CardState_CARD_STATE_DECIDED {
+					finalCard, cErr := b.completeLocalCardEffects(ctx, card.GetCardId(), b.principalFor(ctx, req.GetOpKey()), req.GetDecisionOptionId())
+					if cErr != nil {
+						return nil, cErr
+					}
+					card = finalCard
+				}
+			}
+			if rec.PendingDispatch != nil {
+				var env nervv1.CanonicalEnvelope
+				if proto.Unmarshal(rec.PendingDispatch.EnvBytes, &env) == nil {
+					if pErr := b.dispatchPendingCardControl(ctx, card.GetCardId(), rec.PendingDispatch.Subject, &env, false); pErr != nil {
+						return nil, pErr
 					}
 				}
-				cardCommitted = true
-				opRes, fErr := b.finalizeDecideCardControlOp(ctx, req.GetOpKey(), card.GetCardId(), reqIntentDigest)
-				if fErr != nil {
-					return nil, fErr
-				}
-				return &nervv1.DecideCardResponse{
-					Result:     opRes,
-					CardState:  card.GetState(),
-					NewCardRev: card.GetCardRev(),
-				}, nil
 			}
+			cardCommitted = true
+			opRes, fErr := b.finalizeDecideCardControlOp(ctx, req.GetOpKey(), card.GetCardId(), reqIntentDigest)
+			if fErr != nil {
+				return nil, fErr
+			}
+			return &nervv1.DecideCardResponse{
+				Result:     opRes,
+				CardState:  card.GetState(),
+				NewCardRev: card.GetCardRev(),
+			}, nil
 		}
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "确认卡已非 OPEN 状态: %s", card.GetState())
 	}
@@ -4205,6 +5495,18 @@ func (b *appBackend) DecideCard(ctx context.Context, req *nervv1.DecideCardReque
 		}
 	}
 
+	// 提案签字卡在进入 DECIDED 前先核验提案仍处于 PROPOSED。
+	if rec.ProposalChangeID != "" {
+		var curProp nervv1.ProposalChange
+		if pErr := b.getProtoKV(ctx, kvBucketProposals, rec.ProposalChangeID, &curProp); pErr != nil {
+			return nil, pErr
+		}
+		if curProp.GetState() != nervv1.ProposalState_PROPOSAL_STATE_PROPOSED {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH,
+				"提案 %s 已处于非待签状态 %s，拒绝决定确认卡 %s", rec.ProposalChangeID, curProp.GetState(), card.GetCardId())
+		}
+	}
+
 	openCardRev := card.GetCardRev()
 	card.State = nervv1.CardState_CARD_STATE_DECIDED
 	card.CardRev++
@@ -4228,13 +5530,7 @@ func (b *appBackend) DecideCard(ctx context.Context, req *nervv1.DecideCardReque
 		}
 	}
 	if targetNode != "" {
-		// 对齐 Node Supervisor 确定性派发键（card-dispatch-<cardID>-r<decidedRev>），供 handleCardResultControl 强校验（P1-07）。
-		expDispatchKey := &nervv1.OpKey{
-			Issuer:      b.cfg.AuthorityID,
-			SubjectId:   targetNode,
-			TargetScope: "card:" + card.GetCardId(),
-			OpId:        fmt.Sprintf("card-dispatch-%s-r%d", card.GetCardId(), card.GetCardRev()),
-		}
+		expDispatchKey := supervisor.CardDispatchOpKey(b.cfg.AuthorityID, targetNode, card.GetCardId(), card.GetCardRev())
 		if dpb, err := proto.Marshal(expDispatchKey); err == nil {
 			rec.ExpectedDispatchOpKeyPB = dpb
 		}
@@ -4279,7 +5575,6 @@ func (b *appBackend) DecideCard(ctx context.Context, req *nervv1.DecideCardReque
 		if err != nil {
 			return nil, fmt.Errorf("序列化 card.decided 信封失败: %w", err)
 		}
-		// NEW-P0-02：将待派发信封与 DECIDED 卡片合并写入同一条 KV 记录，彻底消除双桶部分提交！
 		rec.PendingDispatch = &pendingCardDispatch{
 			CardID:   card.GetCardId(),
 			Subject:  dispatchSubject,
@@ -4291,8 +5586,6 @@ func (b *appBackend) DecideCard(ctx context.Context, req *nervv1.DecideCardReque
 	if err != nil {
 		return nil, err
 	}
-	// R12-P1-01 + R13-P1-01：写卡片前先经 CAS 将 kvBucketControlOps 从 CLAIMED -> COMMITTING，
-	// 强验本请求仍独占 (claimRev, claimOwnerToken) 提交权并绑定当前进程 bootID；失去所有权立即中止，绝不写卡或发信封！
 	if req.GetOpKey() != nil && claimRev > 0 {
 		commitRaw, mErr := json.Marshal(storedControlOp{
 			Kind:                      "decide_card",
@@ -4312,6 +5605,7 @@ func (b *appBackend) DecideCard(ctx context.Context, req *nervv1.DecideCardReque
 			if spi.ErrorCodeOf(uErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
 				if curCard, _, lErr := b.loadCardRecord(ctx, card.GetCardId()); lErr == nil && curCard.Card != nil &&
 					curCard.Card.GetState() != nervv1.CardState_CARD_STATE_OPEN &&
+					(!b.isLocalAuthorityCard(curCard) || curCard.Card.GetState() == nervv1.CardState_CARD_STATE_APPLIED) &&
 					cardOpKeyMatches(curCard.DecideOpKeyPB, req.GetOpKey()) &&
 					verifyDecideReplayMatches(curCard, req, reqIntentDigest) {
 					if opRes, fErr := b.finalizeDecideCardControlOp(ctx, req.GetOpKey(), card.GetCardId(), reqIntentDigest); fErr == nil {
@@ -4324,17 +5618,16 @@ func (b *appBackend) DecideCard(ctx context.Context, req *nervv1.DecideCardReque
 					}
 				}
 			}
-			claimRev = 0 // 已失权，defer 绝不可误删他人占位
+			claimRev = 0
 			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "DecideCard 提交前失去 OpKey 占位所有权: %v", uErr)
 		}
 		claimRev = newRev
 	}
-	// Single-Winner 单 KV 原子 CAS：同时提交 DECIDED@N+1 与 PendingDispatch，要么全成要么全败！
 	if _, err := b.transport.KVStore().Update(ctx, kvBucketCards, card.GetCardId(), encodedRec, kvRev); err != nil {
-		// 第 13 轮 §5 并发一致性：若写卡 CAS 遇 EXPECTED_REV_MISMATCH 且目标卡确已被同一 OpKey 同一意图落盘决定，收敛返回同一 ACCEPTED 回执！
 		if spi.ErrorCodeOf(err) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH && req.GetOpKey() != nil {
 			if curCard, _, lErr := b.loadCardRecord(ctx, card.GetCardId()); lErr == nil && curCard.Card != nil &&
 				curCard.Card.GetState() != nervv1.CardState_CARD_STATE_OPEN &&
+				(!b.isLocalAuthorityCard(curCard) || curCard.Card.GetState() == nervv1.CardState_CARD_STATE_APPLIED) &&
 				cardOpKeyMatches(curCard.DecideOpKeyPB, req.GetOpKey()) &&
 				verifyDecideReplayMatches(curCard, req, reqIntentDigest) {
 				opRes, fErr := b.finalizeDecideCardControlOp(ctx, req.GetOpKey(), card.GetCardId(), reqIntentDigest)
@@ -4353,10 +5646,30 @@ func (b *appBackend) DecideCard(ctx context.Context, req *nervv1.DecideCardReque
 	}
 	cardCommitted = true
 
+	if b.isLocalAuthorityCard(rec) {
+		finalCard, cErr := b.completeLocalCardEffects(ctx, card.GetCardId(), caller, req.GetDecisionOptionId())
+		if cErr != nil {
+			return nil, cErr
+		}
+		card = finalCard
+	}
+
 	if targetNode != "" && dispatchEnv != nil {
-		if err := b.transport.ControlBus().PublishControl(ctx, dispatchSubject, dispatchEnv); err != nil {
+		if err := b.dispatchPendingCardControl(ctx, card.GetCardId(), dispatchSubject, dispatchEnv, false); err != nil {
 			return nil, err
 		}
+	}
+
+	b.mu.RLock()
+	sHub := b.streams
+	b.mu.RUnlock()
+	if sHub != nil && card != nil {
+		sHub.PublishInboxUpdate(&nervv1.InboxItem{
+			ItemId:    "item_" + card.GetCardId(),
+			Kind:      card.GetKind(),
+			Card:      card,
+			UpdatedAt: timestamppb.Now(),
+		})
 	}
 
 	opRes, err := b.finalizeDecideCardControlOp(ctx, req.GetOpKey(), card.GetCardId(), reqIntentDigest)
@@ -4368,6 +5681,290 @@ func (b *appBackend) DecideCard(ctx context.Context, req *nervv1.DecideCardReque
 		CardState:  card.GetState(),
 		NewCardRev: card.GetCardRev(),
 	}, nil
+}
+
+func (b *appBackend) isLocalAuthorityCard(rec *storedCardRecord) bool {
+	if rec == nil || rec.Card == nil {
+		return false
+	}
+	return rec.ProposalChangeID != "" || rec.Card.GetActionType() == "sign_proposal" ||
+		len(rec.PendingDelegationPB) > 0 || len(rec.PendingNodeUpdatePB) > 0
+}
+
+type storedDelegationRecord struct {
+	DelegationPB  []byte `json:"delegation_pb,omitempty"`
+	DelegationRev uint64 `json:"delegation_rev"`
+	Revoked       bool   `json:"revoked,omitempty"`
+	RevokedRev    uint64 `json:"revoked_rev,omitempty"`
+}
+
+func decodeDelegationRecord(raw []byte) (*storedDelegationRecord, error) {
+	if len(raw) > 0 && raw[0] == '{' {
+		var rec storedDelegationRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			return nil, err
+		}
+		return &rec, nil
+	}
+	var d nervv1.Delegation
+	if err := proto.Unmarshal(raw, &d); err != nil {
+		return nil, err
+	}
+	return &storedDelegationRecord{
+		DelegationPB:  slices.Clone(raw),
+		DelegationRev: d.GetDelegationRev(),
+	}, nil
+}
+
+func encodeDelegationRecord(rec *storedDelegationRecord) ([]byte, error) {
+	return json.Marshal(rec)
+}
+
+func (b *appBackend) cardEffectLock(cardID string) *sync.Mutex {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cardEffectMu == nil {
+		b.cardEffectMu = make(map[string]*sync.Mutex)
+	}
+	m, ok := b.cardEffectMu[cardID]
+	if !ok {
+		m = &sync.Mutex{}
+		b.cardEffectMu[cardID] = m
+	}
+	return m
+}
+
+func (b *appBackend) markCardTerminalStateCASStrict(ctx context.Context, cardID string, state nervv1.CardState) error {
+	kv := b.kvStore()
+	for sAtt := 0; sAtt < 8; sAtt++ {
+		sRec, sRev, sErr := b.loadCardRecord(ctx, cardID)
+		if sErr != nil {
+			return sErr
+		}
+		if sRec == nil || sRec.Card == nil {
+			return spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "确认卡 %s 不存在", cardID)
+		}
+		if sRec.Card.GetState() == state {
+			return nil
+		}
+		if isTerminalCardState(sRec.Card.GetState()) {
+			return spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH,
+				"确认卡 %s 已处于终态 %s，拒绝改写为 %s", cardID, sRec.Card.GetState(), state)
+		}
+		sRec.Card.State = state
+		sRec.Card.CardRev++
+		rawS, eErr := encodeCardRecord(sRec)
+		if eErr != nil {
+			return eErr
+		}
+		if _, uErr := kv.Update(ctx, kvBucketCards, cardID, rawS, sRev); uErr == nil {
+			return nil
+		} else if spi.ErrorCodeOf(uErr) != nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+			return uErr
+		}
+	}
+	return spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "更新卡片 %s 状态为 %s CAS 冲突超限", cardID, state)
+}
+
+// completeLocalCardEffects 执行本权威域待签卡的业务副作用并将卡片 CAS 推进至 CARD_STATE_APPLIED。
+func (b *appBackend) completeLocalCardEffects(ctx context.Context, cardID string, caller *nervv1.Principal, decisionOption string) (*nervv1.PendingConfirmationCard, error) {
+	cmu := b.cardEffectLock(cardID)
+	cmu.Lock()
+	defer cmu.Unlock()
+
+	kv := b.kvStore()
+	rec, _, err := b.loadCardRecord(ctx, cardID)
+	if err != nil || rec.Card == nil {
+		return nil, err
+	}
+	if rec.Card.GetState() == nervv1.CardState_CARD_STATE_APPLIED {
+		return rec.Card, nil
+	}
+	if rec.Card.GetState() == nervv1.CardState_CARD_STATE_STALE {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "审批卡 %s 已因资源版本漂移失效(STALE)", cardID)
+	}
+	if rec.Card.GetState() == nervv1.CardState_CARD_STATE_CANCELLED {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "审批卡 %s 已被取消(CANCELLED)", cardID)
+	}
+	isReject := strings.EqualFold(decisionOption, "reject") || strings.EqualFold(decisionOption, "deny")
+
+	// 1. 多签提案卡
+	if rec.ProposalChangeID != "" {
+		if err := b.applyProposalCardDecision(ctx, rec.ProposalChangeID, caller.GetSubjectId(), caller.GetOwnerId(), decisionOption); err != nil {
+			if errors.Is(err, errProposalAlreadyWithdrawn) || errors.Is(err, errProposalAlreadyTerminal) {
+				if uErr := b.markCardTerminalStateCASStrict(ctx, cardID, nervv1.CardState_CARD_STATE_CANCELLED); uErr != nil {
+					return nil, uErr
+				}
+				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "提案 %s 已进入非待签终态，投票卡 %s 已取消", rec.ProposalChangeID, cardID)
+			}
+			return nil, err
+		}
+		if isReject {
+			if err := b.cancelOpenProposalCards(ctx, rec.ProposalChangeID, cardID); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// 2. 委托签发卡
+	if len(rec.PendingDelegationPB) > 0 && !isReject {
+		var d nervv1.Delegation
+		if err := proto.Unmarshal(rec.PendingDelegationPB, &d); err != nil {
+			return nil, err
+		}
+		rawDel, err := proto.Marshal(&d)
+		if err != nil {
+			return nil, err
+		}
+		delID := d.GetDelegationId()
+		applied := false
+		for attempt := 0; attempt < 16; attempt++ {
+			dEntry, gErr := kv.Get(ctx, kvBucketDelegations, delID)
+			if gErr != nil {
+				if spi.ErrorCodeOf(gErr) != nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+					return nil, gErr
+				}
+				rawRec, mErr := encodeDelegationRecord(&storedDelegationRecord{
+					DelegationPB:  rawDel,
+					DelegationRev: d.GetDelegationRev(),
+				})
+				if mErr != nil {
+					return nil, mErr
+				}
+				if _, cErr := kv.Create(ctx, kvBucketDelegations, delID, rawRec); cErr != nil {
+					if spi.ErrorCodeOf(cErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+						continue
+					}
+					return nil, cErr
+				}
+				applied = true
+				break
+			}
+			curRec, dErr := decodeDelegationRecord(dEntry.Value)
+			if dErr != nil {
+				return nil, dErr
+			}
+			maxSeenRev := max(curRec.DelegationRev, curRec.RevokedRev)
+			if d.GetDelegationRev() <= maxSeenRev {
+				if uErr := b.markCardTerminalStateCASStrict(ctx, cardID, nervv1.CardState_CARD_STATE_STALE); uErr != nil {
+					return nil, uErr
+				}
+				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH,
+					"委托 %s 当前版本/撤销水位(%d)已不低于审批卡目标版本(%d)，审批卡 %s 已转入 STALE",
+					delID, maxSeenRev, d.GetDelegationRev(), cardID)
+			}
+			curRec.DelegationPB = rawDel
+			curRec.DelegationRev = d.GetDelegationRev()
+			curRec.Revoked = false
+			rawRec, mErr := encodeDelegationRecord(curRec)
+			if mErr != nil {
+				return nil, mErr
+			}
+			if _, uErr := kv.Update(ctx, kvBucketDelegations, delID, rawRec, dEntry.Revision); uErr != nil {
+				if spi.ErrorCodeOf(uErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+					continue
+				}
+				return nil, uErr
+			}
+			applied = true
+			break
+		}
+		if !applied {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "更新委托 %s CAS 冲突超限", delID)
+		}
+		if _, pErr := b.bumpPolicyRevStrict(ctx); pErr != nil {
+			return nil, pErr
+		}
+		b.appendKVIndex(ctx, kvBucketDelegations, delID)
+		b.mu.Lock()
+		b.delegationKeys[delID] = struct{}{}
+		b.mu.Unlock()
+	}
+
+	// 3. 节点变更审批卡
+	if len(rec.PendingNodeUpdatePB) > 0 && !isReject {
+		var uReq nervv1.UpdateNodeStateRequest
+		if err := proto.Unmarshal(rec.PendingNodeUpdatePB, &uReq); err != nil {
+			return nil, err
+		}
+		expectedEpoch := uReq.GetExpectedNodeStateEpoch()
+		if expectedEpoch == 0 {
+			expectedEpoch = rec.Card.GetResourceRev()
+		}
+		appliedNode := false
+		for attempt := 0; attempt < 16; attempt++ {
+			nEntry, gErr := kv.Get(ctx, kvBucketNodes, uReq.GetNodeId())
+			if gErr != nil {
+				return nil, gErr
+			}
+			var n nervv1.Node
+			if err := proto.Unmarshal(nEntry.Value, &n); err != nil {
+				return nil, err
+			}
+			if expectedEpoch > 0 && n.GetNodeStateEpoch() != expectedEpoch {
+				_ = b.markCardTerminalStateCASStrict(ctx, cardID, nervv1.CardState_CARD_STATE_STALE)
+				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH,
+					"节点 %s 版本已从 %d 变更为 %d，审批卡 %s 已转入 STALE",
+					n.GetNodeId(), expectedEpoch, n.GetNodeStateEpoch(), cardID)
+			}
+			n.State = uReq.GetTargetState()
+			n.NodeStateEpoch++
+			if len(uReq.GetAllowedSwarms()) > 0 {
+				n.AllowedSwarms = slices.Clone(uReq.GetAllowedSwarms())
+			}
+			if uReq.GetResourceOwner() != "" {
+				n.ResourceOwner = uReq.GetResourceOwner()
+			}
+			if uReq.GetBillingPayer() != "" {
+				n.BillingPayer = uReq.GetBillingPayer()
+			}
+			n.UpdatedAt = timestamppb.Now()
+			rawNode, mErr := proto.Marshal(&n)
+			if mErr != nil {
+				return nil, mErr
+			}
+			if _, uErr := kv.Update(ctx, kvBucketNodes, n.GetNodeId(), rawNode, nEntry.Revision); uErr != nil {
+				if spi.ErrorCodeOf(uErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+					continue
+				}
+				return nil, uErr
+			}
+			appliedNode = true
+			break
+		}
+		if !appliedNode {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "更新节点 %s 状态 CAS 冲突超限", uReq.GetNodeId())
+		}
+	}
+
+	// 4. 全部业务落盘完成后推进卡片至 CARD_STATE_APPLIED。
+	for attempt := 0; attempt < 8; attempt++ {
+		curRec, curRev, lErr := b.loadCardRecord(ctx, cardID)
+		if lErr != nil || curRec.Card == nil {
+			return nil, lErr
+		}
+		if curRec.Card.GetState() == nervv1.CardState_CARD_STATE_APPLIED {
+			return curRec.Card, nil
+		}
+		if isTerminalCardState(curRec.Card.GetState()) {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH,
+				"审批卡 %s 已处于其他终态(%s)，拒绝覆写为 APPLIED", cardID, curRec.Card.GetState())
+		}
+		curRec.Card.State = nervv1.CardState_CARD_STATE_APPLIED
+		curRec.Card.CardRev++
+		raw, eErr := encodeCardRecord(curRec)
+		if eErr != nil {
+			return nil, eErr
+		}
+		if _, uErr := kv.Update(ctx, kvBucketCards, cardID, raw, curRev); uErr != nil {
+			if spi.ErrorCodeOf(uErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+				continue
+			}
+			return nil, uErr
+		}
+		return curRec.Card, nil
+	}
+	return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "推进卡片 %s 至 APPLIED CAS 冲突超限", cardID)
 }
 
 func (b *appBackend) GetNativePayload(ctx context.Context, req *nervv1.GetNativePayloadRequest) (*nervv1.GetNativePayloadResponse, error) {
@@ -4400,7 +5997,6 @@ func (b *appBackend) LookupOperation(ctx context.Context, key *nervv1.OpKey) (*n
 		}
 	}
 	if _, storedRes, ok, err := b.loadControlOp(ctx, key); err != nil {
-		// 存储/解码故障严禁回退 opsFallback 返回旧 ACCEPTED，诚实返 UNKNOWN（无 Receipt）！
 		return &nervv1.OpResult{
 			Key:       proto.Clone(key).(*nervv1.OpKey),
 			Status:    nervv1.OutcomeStatus_OUTCOME_STATUS_UNKNOWN,
@@ -4410,7 +6006,6 @@ func (b *appBackend) LookupOperation(ctx context.Context, key *nervv1.OpKey) (*n
 	} else if ok && storedRes != nil {
 		return storedRes, nil
 	}
-	// R13-P1-04：控制桶缺键时回查 kvBucketCards；读错或存在携带同 OpKey 的历史已决卡均严禁回退 opsFallback，诚实返回 UNKNOWN！
 	if matched, mErr := b.findAllDecidedCardsForOpKey(ctx, key); mErr != nil || len(matched) >= 1 {
 		return &nervv1.OpResult{
 			Key:       proto.Clone(key).(*nervv1.OpKey),
@@ -4419,16 +6014,16 @@ func (b *appBackend) LookupOperation(ctx context.Context, key *nervv1.OpKey) (*n
 			Reason:    "发现历史已决卡片但控制回执缺失（LEGACY_MISSING_RECEIPT）",
 		}, nil
 	}
-	b.mu.RLock()
-	res, ok := b.opsFallback[opKeyID(key)]
-	b.mu.RUnlock()
-	if ok {
-		return proto.Clone(res).(*nervv1.OpResult), nil
-	}
 	return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "未找到操作记录")
 }
 
 func (b *appBackend) ExplainAgent(ctx context.Context, agentID string) (*nervv1.AgentExplanation, error) {
+	// S-03：强验调用方 Owner 隔离，禁止跨 Owner 窥探他人 Agent 白盒诊断详情！
+	if ac, ok := gateway.AuthFromContext(ctx); ok && ac.Principal != nil && ac.Principal.GetOwnerId() != "" {
+		if ownerID, found := b.lookupAgentOwner(ctx, agentID); found && ownerID != "" && ownerID != ac.Principal.GetOwnerId() {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "禁止跨 Owner 查看他人 Agent %s 的白盒诊断详情", agentID)
+		}
+	}
 	if b.rt != nil {
 		return b.rt.Runner.Explain(ctx, agentID)
 	}
@@ -4455,10 +6050,96 @@ func (b *appBackend) GetCacheMetrics(_ context.Context, _ *nervv1.GetCacheMetric
 
 // ---------------- FederationBackend ----------------
 
+func proposeRequestDigest(req *nervv1.ProposeRequest) string {
+	var expNs int64
+	if req.GetExpiresAt() != nil {
+		expNs = req.GetExpiresAt().AsTime().UnixNano()
+	}
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%d\x00%s\x00%d\x00%d\x00", req.GetResourceKind(), req.GetResourceKey(), req.GetBaseRev(), expNs)
+	h.Write(req.GetTypedDelta())
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (b *appBackend) proposalConfigFor(ctx context.Context, kind nervv1.GovernedResourceKind, resourceKey string, proposer *nervv1.Principal) policy.ProposalConfig {
+	proposerOwner := ""
+	if proposer != nil {
+		proposerOwner = strings.TrimSpace(proposer.GetOwnerId())
+		if proposerOwner == "" {
+			proposerOwner = strings.TrimSpace(proposer.GetSubjectId())
+		}
+	}
+	cfg := policy.ProposalConfig{
+		AuthorityOwnerID: proposerOwner,
+		Rules:            make(map[string]policy.GovernanceRule),
+	}
+	if kind == nervv1.GovernedResourceKind_GOVERNED_RESOURCE_KIND_SWARM_BRIEF && resourceKey != "" {
+		signers := []string{}
+		if proposer != nil && proposer.GetSubjectId() != "" {
+			signers = append(signers, proposer.GetSubjectId())
+		} else if proposerOwner != "" {
+			signers = append(signers, proposerOwner)
+		}
+		for _, k := range b.listBucketKeys(ctx, kvBucketAgents) {
+			var ag nervv1.Agent
+			if err := b.getProtoKV(ctx, kvBucketAgents, k, &ag); err == nil &&
+				ag.GetSwarmId() == resourceKey &&
+				ag.GetOwnerId() != "" &&
+				!slices.Contains(signers, ag.GetOwnerId()) &&
+				ag.GetOwnerId() != proposerOwner {
+				signers = append(signers, ag.GetOwnerId())
+			}
+		}
+		if len(signers) > 0 {
+			cfg.Rules[fmt.Sprintf("%d:%s", int32(kind), resourceKey)] = policy.GovernanceRule{
+				RequiredSigners: signers,
+				Threshold:       len(signers),
+			}
+		}
+	}
+	return cfg
+}
+
 func (b *appBackend) Propose(ctx context.Context, req *nervv1.ProposeRequest) (*nervv1.ProposeResponse, error) {
+	reqDigest := proposeRequestDigest(req)
+	opKVKey, claimRev, cachedOp, cErr := b.claimControlOp(ctx, "propose", req.GetOpKey(), reqDigest)
+	if cErr != nil {
+		return nil, cErr
+	}
+	if cachedOp != nil && len(cachedOp.ProposeRespPB) > 0 {
+		var cached nervv1.ProposeResponse
+		if proto.Unmarshal(cachedOp.ProposeRespPB, &cached) == nil {
+			return &cached, nil
+		}
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			b.releaseControlOp(opKVKey, claimRev)
+		}
+	}()
+
+	proposer := b.principalFor(ctx, req.GetOpKey())
+	proposerOwner := proposer.GetOwnerId()
+	if proposerOwner == "" {
+		proposerOwner = proposer.GetSubjectId()
+	}
+	propCfg := b.proposalConfigFor(ctx, req.GetResourceKind(), req.GetResourceKey(), proposer)
+	rule, _, rErr := policy.ResolveProposalRule(propCfg, nil, req.GetResourceKind(), req.GetResourceKey(), req.GetTypedDelta(), proposerOwner)
+	if rErr != nil {
+		return nil, rErr
+	}
+	requiredSigners := slices.Clone(rule.RequiredSigners)
+	if len(requiredSigners) == 0 {
+		requiredSigners = []string{proposer.GetSubjectId()}
+	}
+
 	id := "chg_" + uuid.NewString()[:8]
 	digest := sha256.Sum256(req.GetTypedDelta())
-	signer := b.principalFor(ctx, req.GetOpKey()).GetSubjectId()
+	expiresAt := req.GetExpiresAt()
+	if expiresAt == nil {
+		expiresAt = timestamppb.New(time.Now().UTC().Add(15 * time.Minute))
+	}
 	prop := &nervv1.ProposalChange{
 		ChangeId:        id,
 		ResourceKind:    req.GetResourceKind(),
@@ -4468,58 +6149,282 @@ func (b *appBackend) Propose(ctx context.Context, req *nervv1.ProposeRequest) (*
 		ChangeDigest:    digest[:],
 		GovernanceRev:   1,
 		SignerSetRev:    1,
-		RequiredSigners: []string{signer},
+		RequiredSigners: requiredSigners,
 		State:           nervv1.ProposalState_PROPOSAL_STATE_PROPOSED,
-		ExpiresAt:       req.GetExpiresAt(),
+		ExpiresAt:       expiresAt,
 		CreatedAt:       timestamppb.Now(),
 	}
-	if err := b.putProtoKV(ctx, kvBucketProposals, id, prop); err != nil {
+	rawProp, err := proto.Marshal(prop)
+	if err != nil {
 		return nil, err
 	}
-	cardID := "card_prop_" + id
-	card := &nervv1.PendingConfirmationCard{
-		CardId:        cardID,
-		CardRev:       1,
-		Kind:          nervv1.BlockedKind_BLOCKED_KIND_SOVEREIGN_SIGNOFF,
-		State:         nervv1.CardState_CARD_STATE_OPEN,
-		OwnerId:       b.principalFor(ctx, req.GetOpKey()).GetOwnerId(),
-		AuthorityId:   b.cfg.AuthorityID,
-		AuthorityName: b.cfg.AuthorityName,
-		ActionType:    "sign_proposal",
-		ActionDigest:  digest[:],
-		CreatedAt:     timestamppb.Now(),
+	if _, err := b.kvStore().Create(ctx, kvBucketProposals, id, rawProp); err != nil {
+		return nil, err
 	}
-	if rawPropCard, err := encodeCardRecord(&storedCardRecord{Card: card}); err == nil {
-		_, _ = b.transport.KVStore().Put(ctx, kvBucketCards, cardID, rawPropCard)
+	b.appendKVIndex(ctx, kvBucketProposals, id)
+
+	reqPresence := nervv1.PresenceTier_PRESENCE_TIER_DEVICE_BOUND
+	if b.cfg.LocalTrustOnly {
+		reqPresence = nervv1.PresenceTier_PRESENCE_TIER_SESSION_ONLY
+	}
+	openedCardIDs := make([]string, 0, len(requiredSigners))
+	myCardID := ""
+	for idx, signer := range requiredSigners {
+		cardID := fmt.Sprintf("card_prop_%s_%d", id, idx)
+		ownerID := signer
+		if signer == proposer.GetSubjectId() && proposer.GetOwnerId() != "" {
+			ownerID = proposer.GetOwnerId()
+		}
+		if ownerID == proposer.GetOwnerId() || ownerID == proposer.GetSubjectId() ||
+			signer == proposer.GetOwnerId() || signer == proposer.GetSubjectId() {
+			myCardID = cardID
+		}
+		nonce := make([]byte, 16)
+		_, _ = rand.Read(nonce)
+		cardDigest, dErr := spi.ComputeActionDigest(
+			"sign_proposal",
+			append([]byte(id+"\x00"+signer+"\x00"), req.GetTypedDelta()...),
+			req.GetBaseRev(),
+			1,
+			nonce,
+			expiresAt.AsTime().UnixNano(),
+		)
+		if dErr != nil {
+			return nil, dErr
+		}
+		shortCode := strings.ToUpper(hex.EncodeToString(nonce[:2]) + "-" + hex.EncodeToString(nonce[2:4]))
+		card := &nervv1.PendingConfirmationCard{
+			CardId:           cardID,
+			CardRev:          1,
+			Kind:             nervv1.BlockedKind_BLOCKED_KIND_SOVEREIGN_SIGNOFF,
+			State:            nervv1.CardState_CARD_STATE_OPEN,
+			OwnerId:          ownerID,
+			AuthorityId:      b.cfg.AuthorityID,
+			AuthorityName:    b.cfg.AuthorityName,
+			ShortCode:        shortCode,
+			ActionType:       "sign_proposal",
+			SovereignClass:   nervv1.SovereignActionClass_SOVEREIGN_ACTION_CLASS_RELAX_GOVERNANCE_OR_CROSS_OWNER,
+			ActionDigest:     cardDigest,
+			ResourceRev:      req.GetBaseRev(),
+			PolicyRev:        1,
+			Nonce:            nonce,
+			RequiredPresence: reqPresence,
+			LocalTrustOnly:   b.cfg.LocalTrustOnly,
+			RequiredSigners:  slices.Clone(requiredSigners),
+			RenderedParams: []*nervv1.RenderedParamLine{
+				{Label: "change_id", NewValue: id, Critical: true},
+				{Label: "resource_kind", NewValue: req.GetResourceKind().String(), Critical: true},
+				{Label: "resource_key", NewValue: req.GetResourceKey(), Critical: true},
+				{Label: "required_signers", NewValue: strings.Join(requiredSigners, ", "), Critical: true},
+			},
+			Options: []*nervv1.PermissionOption{
+				{OptionId: "approve", Label: "同意签署提案"},
+				{OptionId: "reject", Label: "拒绝提案"},
+			},
+			ExpiresAt: expiresAt,
+			CreatedAt: timestamppb.Now(),
+		}
+		rawPropCard, err := encodeCardRecord(&storedCardRecord{Card: card, ProposalChangeID: id})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := b.kvStore().Create(ctx, kvBucketCards, cardID, rawPropCard); err != nil {
+			return nil, err
+		}
 		b.appendKVIndex(ctx, kvBucketCards, cardID)
+		openedCardIDs = append(openedCardIDs, cardID)
 	}
 	b.mu.Lock()
 	b.proposalKeys[id] = struct{}{}
-	b.cardKeys[cardID] = struct{}{}
+	for _, cid := range openedCardIDs {
+		b.cardKeys[cid] = struct{}{}
+	}
 	b.mu.Unlock()
-	return &nervv1.ProposeResponse{
-		Result:        b.recordAcceptedOp(req.GetOpKey()),
+
+	opRes := b.recordAcceptedOp(req.GetOpKey())
+	resp := &nervv1.ProposeResponse{
+		Result:        opRes,
 		Proposal:      prop,
-		OpenedCardIds: []string{cardID},
-	}, nil
+		OpenedCardIds: openedCardIDs,
+		MyCardId:      myCardID,
+	}
+	if opKVKey != "" {
+		opPB, _ := proto.Marshal(opRes)
+		respPB, _ := proto.Marshal(resp)
+		if err := b.commitControlOp(ctx, opKVKey, claimRev, storedControlOp{
+			Kind:          "propose",
+			RequestDigest: reqDigest,
+			OpResultPB:    opPB,
+			ProposeRespPB: respPB,
+		}); err != nil {
+			return nil, err
+		}
+		committed = true
+	}
+	return resp, nil
+}
+
+func signProposalRequestDigest(req *nervv1.SignProposalRequest) string {
+	sum := sha256.Sum256([]byte(req.GetChangeId() + "\x00" + req.GetCardId()))
+	return hex.EncodeToString(sum[:])
 }
 
 func (b *appBackend) SignProposal(ctx context.Context, req *nervv1.SignProposalRequest) (*nervv1.SignProposalResponse, error) {
-	var prop nervv1.ProposalChange
-	if err := b.getProtoKV(ctx, kvBucketProposals, req.GetChangeId(), &prop); err != nil {
-		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "提案 %s 不存在", req.GetChangeId())
+	kv := b.kvStore()
+	if kv == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "KVStore 未就绪")
 	}
-	signer := b.principalFor(ctx, req.GetOpKey()).GetSubjectId()
-	if !slices.Contains(prop.SignedBy, signer) {
-		prop.SignedBy = append(prop.SignedBy, signer)
+	reqDigest := signProposalRequestDigest(req)
+	opKVKey, claimRev, cachedOp, cErr := b.claimControlOp(ctx, "sign_proposal", req.GetOpKey(), reqDigest)
+	if cErr != nil {
+		return nil, cErr
 	}
-	if len(prop.SignedBy) >= len(prop.RequiredSigners) {
-		prop.State = nervv1.ProposalState_PROPOSAL_STATE_COMMITTED
+	if cachedOp != nil && len(cachedOp.SignProposalRespPB) > 0 {
+		var cached nervv1.SignProposalResponse
+		if proto.Unmarshal(cachedOp.SignProposalRespPB, &cached) == nil {
+			return &cached, nil
+		}
 	}
-	if err := b.putProtoKV(ctx, kvBucketProposals, prop.GetChangeId(), &prop); err != nil {
+	committed := false
+	defer func() {
+		if !committed {
+			b.releaseControlOp(opKVKey, claimRev)
+		}
+	}()
+
+	caller := b.principalFor(ctx, req.GetOpKey())
+	entry0, err := kv.Get(ctx, kvBucketProposals, req.GetChangeId())
+	if err != nil {
+		if spi.ErrorCodeOf(err) == nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "提案 %s 不存在", req.GetChangeId())
+		}
 		return nil, err
 	}
-	return &nervv1.SignProposalResponse{Result: b.recordAcceptedOp(req.GetOpKey()), Proposal: &prop}, nil
+	var initProp nervv1.ProposalChange
+	if err := proto.Unmarshal(entry0.Value, &initProp); err != nil {
+		return nil, err
+	}
+	signer := caller.GetSubjectId()
+	if !slices.Contains(initProp.RequiredSigners, signer) && slices.Contains(initProp.RequiredSigners, caller.GetOwnerId()) {
+		signer = caller.GetOwnerId()
+	}
+	idx := slices.Index(initProp.RequiredSigners, signer)
+	if idx < 0 {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "调用方 %s 不在提案 %s 的法定签字人清单中", signer, initProp.GetChangeId())
+	}
+	signerCardID := fmt.Sprintf("card_prop_%s_%d", initProp.GetChangeId(), idx)
+	if req.GetCardId() != "" && req.GetCardId() != signerCardID {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "SignProposal 传入的 card_id %s 与本人提案签字卡 %s 不一致", req.GetCardId(), signerCardID)
+	}
+	if initProp.GetState() != nervv1.ProposalState_PROPOSAL_STATE_PROPOSED {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "提案 %s 已处于非待签状态 %s，拒绝签署", initProp.GetChangeId(), initProp.GetState())
+	}
+
+	// 步骤 1：CAS 锁定本人签字卡 OPEN -> DECIDED(approve)
+	cardLocked := false
+	for attempt := 0; attempt < 8; attempt++ {
+		cRec, cRev, cErr := b.loadCardRecord(ctx, signerCardID)
+		if cErr != nil {
+			if isCardDefinitivelyNotFound(cErr) {
+				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "提案 %s 关联签字卡 %s 不存在", initProp.GetChangeId(), signerCardID)
+			}
+			return nil, cErr
+		}
+		if cRec == nil || cRec.Card == nil {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "提案 %s 关联签字卡 %s 内容为空", initProp.GetChangeId(), signerCardID)
+		}
+		if cRec.Card.GetState() != nervv1.CardState_CARD_STATE_OPEN {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "提案签字卡 %s 已非 OPEN 状态: %s", signerCardID, cRec.Card.GetState())
+		}
+		cRec.Card.State = nervv1.CardState_CARD_STATE_DECIDED
+		cRec.Card.CardRev++
+		cRec.DecisionOptionID = "approve"
+		if req.GetOpKey() != nil {
+			if kpb, kErr := proto.Marshal(req.GetOpKey()); kErr == nil {
+				cRec.DecideOpKeyPB = kpb
+			}
+		}
+		rawCard, eErr := encodeCardRecord(cRec)
+		if eErr != nil {
+			return nil, eErr
+		}
+		if _, uErr := kv.Update(ctx, kvBucketCards, signerCardID, rawCard, cRev); uErr != nil {
+			if spi.ErrorCodeOf(uErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+				continue
+			}
+			return nil, uErr
+		}
+		cardLocked = true
+		break
+	}
+	if !cardLocked {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "锁定提案签字卡 %s CAS 冲突超限", signerCardID)
+	}
+
+	// 步骤 2：CAS 记票并检查法定人数
+	var finalProp *nervv1.ProposalChange
+	propUpdated := false
+	for attempt := 0; attempt < 16; attempt++ {
+		entry, err := kv.Get(ctx, kvBucketProposals, req.GetChangeId())
+		if err != nil {
+			return nil, err
+		}
+		prop := &nervv1.ProposalChange{}
+		if err := proto.Unmarshal(entry.Value, prop); err != nil {
+			return nil, err
+		}
+		if prop.GetState() != nervv1.ProposalState_PROPOSAL_STATE_PROPOSED {
+			_ = b.markCardTerminalStateCASStrict(ctx, signerCardID, nervv1.CardState_CARD_STATE_CANCELLED)
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "提案 %s 已处于非待签状态 %s，签字卡 %s 已取消", prop.GetChangeId(), prop.GetState(), signerCardID)
+		}
+		if !slices.Contains(prop.SignedBy, signer) {
+			prop.SignedBy = append(prop.SignedBy, signer)
+		}
+		propCfg := b.proposalConfigFor(ctx, prop.GetResourceKind(), prop.GetResourceKey(), caller)
+		if policy.CheckProposalQuorum(propCfg, nil, prop, prop.SignedBy) ||
+			(len(prop.RequiredSigners) > 0 && len(prop.SignedBy) >= len(prop.RequiredSigners)) {
+			prop.State = nervv1.ProposalState_PROPOSAL_STATE_COMMITTED
+		}
+		raw, err := proto.Marshal(prop)
+		if err != nil {
+			return nil, err
+		}
+		if _, uErr := kv.Update(ctx, kvBucketProposals, prop.GetChangeId(), raw, entry.Revision); uErr != nil {
+			if spi.ErrorCodeOf(uErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+				continue
+			}
+			return nil, uErr
+		}
+		finalProp = prop
+		propUpdated = true
+		break
+	}
+	if !propUpdated {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "签署提案 %s CAS 并发冲突超限", req.GetChangeId())
+	}
+
+	// 步骤 3：推进签字卡 DECIDED -> APPLIED
+	if err := b.markCardTerminalStateCASStrict(ctx, signerCardID, nervv1.CardState_CARD_STATE_APPLIED); err != nil {
+		return nil, fmt.Errorf("推进提案签字卡 %s 至 APPLIED 失败: %w", signerCardID, err)
+	}
+
+	opRes := b.recordAcceptedOp(req.GetOpKey())
+	resp := &nervv1.SignProposalResponse{Result: opRes, Proposal: finalProp}
+	if opKVKey != "" {
+		opPB, _ := proto.Marshal(opRes)
+		respPB, _ := proto.Marshal(resp)
+		if err := b.commitControlOp(ctx, opKVKey, claimRev, storedControlOp{
+			Kind:               "sign_proposal",
+			CardID:             signerCardID,
+			RequestDigest:      reqDigest,
+			OpResultPB:         opPB,
+			SignProposalRespPB: respPB,
+		}); err != nil {
+			return nil, err
+		}
+		committed = true
+	}
+	return resp, nil
 }
 
 func (b *appBackend) GetProposal(ctx context.Context, req *nervv1.GetProposalRequest) (*nervv1.GetProposalResponse, error) {
@@ -4530,62 +6435,362 @@ func (b *appBackend) GetProposal(ctx context.Context, req *nervv1.GetProposalReq
 	return &nervv1.GetProposalResponse{Proposal: &prop}, nil
 }
 
+func grantDelegationRequestDigest(req *nervv1.GrantDelegationRequest) string {
+	raw, _ := proto.Marshal(req.GetDelegation())
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
 func (b *appBackend) GrantDelegation(ctx context.Context, req *nervv1.GrantDelegationRequest) (*nervv1.GrantDelegationResponse, error) {
+	reqDigest := grantDelegationRequestDigest(req)
+	opKVKey, claimRev, cachedOp, cErr := b.claimControlOp(ctx, "grant_delegation", req.GetOpKey(), reqDigest)
+	if cErr != nil {
+		return nil, cErr
+	}
+	if cachedOp != nil && len(cachedOp.GrantDelegationRespPB) > 0 {
+		var cached nervv1.GrantDelegationResponse
+		if proto.Unmarshal(cachedOp.GrantDelegationRespPB, &cached) == nil {
+			return &cached, nil
+		}
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			b.releaseControlOp(opKVKey, claimRev)
+		}
+	}()
+
 	d := proto.Clone(req.GetDelegation()).(*nervv1.Delegation)
 	if d.GetDelegationId() == "" {
 		d.DelegationId = "del_" + uuid.NewString()[:8]
 	}
-	d.DelegationRev++
-	if err := b.putProtoKV(ctx, kvBucketDelegations, d.GetDelegationId(), d); err != nil {
+	caller := b.principalFor(ctx, req.GetOpKey())
+	if d.GetOwnerId() == "" {
+		d.OwnerId = caller.GetOwnerId()
+	}
+
+	nextRev := d.GetDelegationRev() + 1
+	if kv := b.kvStore(); kv != nil {
+		if dEntry, gErr := kv.Get(ctx, kvBucketDelegations, d.GetDelegationId()); gErr == nil {
+			curRec, dErr := decodeDelegationRecord(dEntry.Value)
+			if dErr != nil {
+				return nil, dErr
+			}
+			nextRev = max(d.GetDelegationRev(), curRec.DelegationRev, curRec.RevokedRev) + 1
+		} else if !isCardDefinitivelyNotFound(gErr) {
+			return nil, gErr
+		}
+	}
+	d.DelegationRev = nextRev
+
+	// 签发委托必须先创建 OPEN 主权签字卡，审批通过后才写入活跃委托表。
+	rawDel, err := proto.Marshal(d)
+	if err != nil {
 		return nil, err
 	}
-	b.bumpPolicyRev(ctx)
+	cardID := "card_del_" + uuid.NewString()[:8]
+	nonce := make([]byte, 16)
+	_, _ = rand.Read(nonce)
+	expires := time.Now().UTC().Add(15 * time.Minute)
+	digest, err := spi.ComputeActionDigest("grant_delegation", rawDel, d.GetDelegationRev(), 1, nonce, expires.UnixNano())
+	if err != nil {
+		return nil, err
+	}
+	shortCode := strings.ToUpper(hex.EncodeToString(nonce[:2]) + "-" + hex.EncodeToString(nonce[2:4]))
+	reqPresence := nervv1.PresenceTier_PRESENCE_TIER_DEVICE_BOUND
+	if b.cfg.LocalTrustOnly {
+		reqPresence = nervv1.PresenceTier_PRESENCE_TIER_SESSION_ONLY
+	}
+	card := &nervv1.PendingConfirmationCard{
+		CardId:           cardID,
+		CardRev:          1,
+		Kind:             nervv1.BlockedKind_BLOCKED_KIND_SOVEREIGN_SIGNOFF,
+		State:            nervv1.CardState_CARD_STATE_OPEN,
+		OwnerId:          d.GetOwnerId(),
+		AuthorityId:      b.cfg.AuthorityID,
+		AuthorityName:    b.cfg.AuthorityName,
+		ShortCode:        shortCode,
+		ActionType:       "grant_delegation",
+		SovereignClass:   nervv1.SovereignActionClass_SOVEREIGN_ACTION_CLASS_RELAX_GOVERNANCE_OR_CROSS_OWNER,
+		ActionDigest:     digest,
+		ResourceRev:      d.GetDelegationRev(),
+		PolicyRev:        1,
+		Nonce:            nonce,
+		RequiredPresence: reqPresence,
+		LocalTrustOnly:   b.cfg.LocalTrustOnly,
+		RequiredSigners:  []string{d.GetOwnerId()},
+		RenderedParams: []*nervv1.RenderedParamLine{
+			{Label: "delegation_id", NewValue: d.GetDelegationId(), Critical: true},
+			{Label: "owner_id", NewValue: d.GetOwnerId(), Critical: true},
+			{Label: "target_nodes", NewValue: strings.Join(d.GetTargetNodes(), ", "), Critical: true},
+		},
+		Options: []*nervv1.PermissionOption{
+			{OptionId: "approve", Label: "批准签发委托"},
+			{OptionId: "reject", Label: "拒绝签发委托"},
+		},
+		ExpiresAt: timestamppb.New(expires),
+		CreatedAt: timestamppb.Now(),
+	}
+	rawCard, err := encodeCardRecord(&storedCardRecord{
+		Card:                card,
+		PendingDelegationPB: rawDel,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := b.kvStore().Create(ctx, kvBucketCards, cardID, rawCard); err != nil {
+		return nil, err
+	}
+	b.appendKVIndex(ctx, kvBucketCards, cardID)
 	b.mu.Lock()
-	b.delegationKeys[d.GetDelegationId()] = struct{}{}
+	b.cardKeys[cardID] = struct{}{}
+	hub := b.streams
 	b.mu.Unlock()
-	return &nervv1.GrantDelegationResponse{Result: b.recordAcceptedOp(req.GetOpKey()), Delegation: d}, nil
+	if hub != nil {
+		hub.PublishInboxUpdate(&nervv1.InboxItem{
+			ItemId:    "item_" + cardID,
+			Kind:      card.GetKind(),
+			Card:      card,
+			UpdatedAt: card.GetCreatedAt(),
+		})
+	}
+
+	opRes := b.recordAcceptedOp(req.GetOpKey())
+	resp := &nervv1.GrantDelegationResponse{
+		Result:        opRes,
+		Delegation:    d,
+		PendingCardId: cardID,
+	}
+	if opKVKey != "" {
+		opPB, _ := proto.Marshal(opRes)
+		respPB, _ := proto.Marshal(resp)
+		if err := b.commitControlOp(ctx, opKVKey, claimRev, storedControlOp{
+			Kind:                  "grant_delegation",
+			CardID:                cardID,
+			RequestDigest:         reqDigest,
+			OpResultPB:            opPB,
+			GrantDelegationRespPB: respPB,
+		}); err != nil {
+			return nil, err
+		}
+		committed = true
+	}
+	return resp, nil
+}
+
+func revokeDelegationRequestDigest(req *nervv1.RevokeDelegationRequest) string {
+	sum := sha256.Sum256([]byte(req.GetDelegationId() + "\x00" + req.GetReason()))
+	return hex.EncodeToString(sum[:])
 }
 
 func (b *appBackend) RevokeDelegation(ctx context.Context, req *nervv1.RevokeDelegationRequest) (*nervv1.RevokeDelegationResponse, error) {
-	_ = b.transport.KVStore().Delete(ctx, kvBucketDelegations, req.GetDelegationId(), 0)
-	b.bumpPolicyRev(ctx)
+	kv := b.kvStore()
+	if kv == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "KVStore 未就绪")
+	}
+	delID := req.GetDelegationId()
+	if strings.TrimSpace(delID) == "" || strings.ContainsAny(delID, ":*>/\\ \t\r\n") {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "无效的 delegation_id: %q", delID)
+	}
+	reqDigest := revokeDelegationRequestDigest(req)
+	opKVKey, claimRev, cachedOp, cErr := b.claimControlOp(ctx, "revoke_delegation", req.GetOpKey(), reqDigest)
+	if cErr != nil {
+		return nil, cErr
+	}
+	if cachedOp != nil && len(cachedOp.RevokeDelegationRespPB) > 0 {
+		var cached nervv1.RevokeDelegationResponse
+		if proto.Unmarshal(cachedOp.RevokeDelegationRespPB, &cached) == nil {
+			return &cached, nil
+		}
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			b.releaseControlOp(opKVKey, claimRev)
+		}
+	}()
+
+	revokedDone := false
+	for attempt := 0; attempt < 16; attempt++ {
+		dEntry, gErr := kv.Get(ctx, kvBucketDelegations, delID)
+		if gErr != nil {
+			if spi.ErrorCodeOf(gErr) != nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+				return nil, fmt.Errorf("读取待撤销委托 %s 失败: %w", delID, gErr)
+			}
+			rawRec, mErr := encodeDelegationRecord(&storedDelegationRecord{
+				DelegationRev: 1,
+				Revoked:       true,
+				RevokedRev:    1,
+			})
+			if mErr != nil {
+				return nil, mErr
+			}
+			if _, cErr := kv.Create(ctx, kvBucketDelegations, delID, rawRec); cErr != nil {
+				if spi.ErrorCodeOf(cErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+					continue
+				}
+				return nil, fmt.Errorf("写入委托 %s 撤销记录失败: %w", delID, cErr)
+			}
+			revokedDone = true
+			break
+		}
+		curRec, dErr := decodeDelegationRecord(dEntry.Value)
+		if dErr != nil {
+			return nil, fmt.Errorf("解码待撤销委托 %s 失败: %w", delID, dErr)
+		}
+		rev := max(curRec.RevokedRev, curRec.DelegationRev, 1)
+		curRec.Revoked = true
+		curRec.DelegationPB = nil
+		curRec.RevokedRev = rev
+		curRec.DelegationRev = rev
+		rawRec, mErr := encodeDelegationRecord(curRec)
+		if mErr != nil {
+			return nil, mErr
+		}
+		if _, uErr := kv.Update(ctx, kvBucketDelegations, delID, rawRec, dEntry.Revision); uErr != nil {
+			if spi.ErrorCodeOf(uErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+				continue
+			}
+			return nil, fmt.Errorf("撤销委托 %s 失败: %w", delID, uErr)
+		}
+		revokedDone = true
+		break
+	}
+	if !revokedDone {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "撤销委托 %s CAS 冲突超限", delID)
+	}
+	if _, err := b.bumpPolicyRevStrict(ctx); err != nil {
+		return nil, fmt.Errorf("撤销委托 %s 推进 policy_rev 失败: %w", delID, err)
+	}
 	b.mu.Lock()
-	delete(b.delegationKeys, req.GetDelegationId())
+	delete(b.delegationKeys, delID)
 	b.mu.Unlock()
-	return &nervv1.RevokeDelegationResponse{Result: b.recordAcceptedOp(req.GetOpKey())}, nil
+
+	opRes := b.recordAcceptedOp(req.GetOpKey())
+	resp := &nervv1.RevokeDelegationResponse{Result: opRes}
+	if opKVKey != "" {
+		opPB, _ := proto.Marshal(opRes)
+		respPB, _ := proto.Marshal(resp)
+		if err := b.commitControlOp(ctx, opKVKey, claimRev, storedControlOp{
+			Kind:                   "revoke_delegation",
+			RequestDigest:          reqDigest,
+			OpResultPB:             opPB,
+			RevokeDelegationRespPB: respPB,
+		}); err != nil {
+			return nil, err
+		}
+		committed = true
+	}
+	return resp, nil
 }
 
 func (b *appBackend) ListDelegations(ctx context.Context, req *nervv1.ListDelegationsRequest) (*nervv1.ListDelegationsResponse, error) {
+	viewerOwner := ""
+	if ac, ok := gateway.AuthFromContext(ctx); ok && ac.Principal != nil {
+		viewerOwner = ac.Principal.GetOwnerId()
+	}
+	filterOwner := strings.TrimSpace(req.GetOwnerId())
+	if viewerOwner != "" {
+		if filterOwner == "" {
+			filterOwner = viewerOwner
+		} else if filterOwner != viewerOwner {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "禁止跨 Owner 查询他人节点委托列表")
+		}
+	}
+
+	seen := make(map[string]struct{})
 	b.mu.RLock()
-	keys := make([]string, 0, len(b.delegationKeys))
 	for k := range b.delegationKeys {
-		keys = append(keys, k)
+		seen[k] = struct{}{}
 	}
 	b.mu.RUnlock()
+	for _, k := range b.listBucketKeys(ctx, kvBucketDelegations) {
+		seen[k] = struct{}{}
+	}
 	var out []*nervv1.Delegation
-	for _, k := range keys {
-		var d nervv1.Delegation
-		if err := b.getProtoKV(ctx, kvBucketDelegations, k, &d); err == nil {
-			if req.GetOwnerId() == "" || d.GetOwnerId() == req.GetOwnerId() {
-				out = append(out, &d)
+	if kv := b.kvStore(); kv != nil {
+		for k := range seen {
+			entry, err := kv.Get(ctx, kvBucketDelegations, k)
+			if err != nil {
+				continue
+			}
+			rec, err := decodeDelegationRecord(entry.Value)
+			if err != nil || rec.Revoked || len(rec.DelegationPB) == 0 {
+				continue
+			}
+			var d nervv1.Delegation
+			if proto.Unmarshal(rec.DelegationPB, &d) == nil {
+				if filterOwner == "" || d.GetOwnerId() == filterOwner {
+					out = append(out, &d)
+				}
 			}
 		}
 	}
 	return &nervv1.ListDelegationsResponse{Delegations: out}, nil
 }
 
+func revokePeerRequestDigest(req *nervv1.RevokePeerRequest) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s", req.GetPeerOwnerId(), req.GetExpectedAuthEpoch(), req.GetReason())))
+	return hex.EncodeToString(sum[:])
+}
+
 func (b *appBackend) RevokePeer(ctx context.Context, req *nervv1.RevokePeerRequest) (*nervv1.RevokePeerResponse, error) {
-	var prev nervv1.RevocationStatus
-	var nextEpoch uint64 = 1
-	if err := b.getProtoKV(ctx, kvBucketRevocations, req.GetPeerOwnerId(), &prev); err == nil {
-		nextEpoch = prev.GetAuthEpoch() + 1
-	} else if req.GetExpectedAuthEpoch() > 0 {
+	kv := b.kvStore()
+	if kv == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "KVStore 未就绪")
+	}
+	peerID := strings.TrimSpace(req.GetPeerOwnerId())
+	if peerID == "" || peerID == "_index" {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "peer_owner_id 不能为空或保留标识 _index")
+	}
+	reqDigest := revokePeerRequestDigest(req)
+	opKVKey, claimRev, cachedOp, cErr := b.claimControlOp(ctx, "revoke_peer", req.GetOpKey(), reqDigest)
+	if cErr != nil {
+		return nil, cErr
+	}
+	if cachedOp != nil && len(cachedOp.RevokePeerRespPB) > 0 {
+		var cached nervv1.RevokePeerResponse
+		if proto.Unmarshal(cachedOp.RevokePeerRespPB, &cached) == nil {
+			return &cached, nil
+		}
+	}
+
+	peerMu := b.revokePeerLock(peerID)
+	peerMu.Lock()
+	defer peerMu.Unlock()
+
+	committed := false
+	defer func() {
+		if !committed {
+			b.releaseControlOp(opKVKey, claimRev)
+		}
+	}()
+
+	curSt, curKVRev, curErr := b.loadRevocationRecord(ctx, peerID)
+	if curErr != nil && !isCardDefinitivelyNotFound(curErr) {
+		return nil, fmt.Errorf("读取 Peer %s 撤权状态失败: %w", peerID, curErr)
+	}
+	var curEpoch uint64
+	if curErr == nil && curSt != nil {
+		curEpoch = curSt.GetAuthEpoch()
+	}
+	if curEpoch != 0 && req.GetExpectedAuthEpoch() != 0 && req.GetExpectedAuthEpoch() != curEpoch {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH,
+			"撤权代次失配：期望 %d，当前 %d", req.GetExpectedAuthEpoch(), curEpoch)
+	}
+	nextEpoch := curEpoch + 1
+	if curEpoch == 0 && req.GetExpectedAuthEpoch() > 0 {
 		nextEpoch = req.GetExpectedAuthEpoch() + 1
 	}
-	receipt, _ := b.transport.DisconnectPeerSessions(ctx, req.GetPeerOwnerId(), nextEpoch)
+
+	if _, err := b.bumpPolicyRevStrict(ctx); err != nil {
+		return nil, fmt.Errorf("撤销 Peer %s 推进 policy_rev 失败: %w", peerID, err)
+	}
+
+	receipt, _ := b.transport.DisconnectPeerSessions(ctx, peerID, nextEpoch)
 	st := &nervv1.RevocationStatus{
 		AuthorityId:  b.cfg.AuthorityID,
-		PeerOwnerId:  req.GetPeerOwnerId(),
+		PeerOwnerId:  peerID,
 		AuthEpoch:    nextEpoch,
 		Phase:        nervv1.RevocationPhase_REVOCATION_PHASE_DENIED,
 		AccessClosed: true,
@@ -4597,22 +6802,113 @@ func (b *appBackend) RevokePeer(ctx context.Context, req *nervv1.RevokePeerReque
 			st.Phase = nervv1.RevocationPhase_REVOCATION_PHASE_LOCAL_CLEANUP_VERIFIED
 		}
 	}
-	if err := b.putProtoKV(ctx, kvBucketRevocations, req.GetPeerOwnerId(), st); err != nil {
+	raw, err := encodeRevocationRecord(st)
+	if err != nil {
 		return nil, err
 	}
-	b.bumpPolicyRev(ctx)
+	if curErr != nil {
+		if _, err := kv.Create(ctx, kvBucketRevocations, peerID, raw); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := kv.Update(ctx, kvBucketRevocations, peerID, raw, curKVRev); err != nil {
+			return nil, err
+		}
+	}
+	b.appendKVIndex(ctx, kvBucketRevocations, peerID)
 	b.mu.Lock()
-	b.revocationKeys[req.GetPeerOwnerId()] = struct{}{}
+	b.revocationKeys[peerID] = struct{}{}
 	b.mu.Unlock()
-	return &nervv1.RevokePeerResponse{Result: b.recordAcceptedOp(req.GetOpKey()), Status: st}, nil
+	b.notifyPeerRevokedStream(peerID, st.GetAuthEpoch())
+
+	opRes := b.recordAcceptedOp(req.GetOpKey())
+	resp := &nervv1.RevokePeerResponse{Result: opRes, Status: st}
+	if opKVKey != "" {
+		opPB, _ := proto.Marshal(opRes)
+		respPB, _ := proto.Marshal(resp)
+		if err := b.commitControlOp(ctx, opKVKey, claimRev, storedControlOp{
+			Kind:             "revoke_peer",
+			RequestDigest:    reqDigest,
+			OpResultPB:       opPB,
+			RevokePeerRespPB: respPB,
+		}); err != nil {
+			return nil, err
+		}
+		committed = true
+	}
+	return resp, nil
+}
+
+func encodeRevocationRecord(st *nervv1.RevocationStatus) ([]byte, error) {
+	return proto.Marshal(st)
+}
+
+func decodeRevocationRecord(raw []byte) (*nervv1.RevocationStatus, error) {
+	if len(raw) > 0 && raw[0] == '{' {
+		var legacy struct {
+			StatusPB []byte `json:"status_pb"`
+		}
+		if err := json.Unmarshal(raw, &legacy); err != nil {
+			return nil, err
+		}
+		st := &nervv1.RevocationStatus{}
+		if len(legacy.StatusPB) > 0 {
+			if err := proto.Unmarshal(legacy.StatusPB, st); err != nil {
+				return nil, err
+			}
+		}
+		return st, nil
+	}
+	st := &nervv1.RevocationStatus{}
+	if err := proto.Unmarshal(raw, st); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+func (b *appBackend) loadRevocationRecord(ctx context.Context, peerID string) (*nervv1.RevocationStatus, uint64, error) {
+	kv := b.kvStore()
+	if kv == nil {
+		return nil, 0, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "KVStore 未就绪")
+	}
+	entry, err := kv.Get(ctx, kvBucketRevocations, peerID)
+	if err != nil {
+		return nil, 0, err
+	}
+	st, err := decodeRevocationRecord(entry.Value)
+	if err != nil {
+		return nil, 0, err
+	}
+	if st.GetAuthEpoch() == 0 {
+		return nil, entry.Revision, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "Peer %s 尚无已提交撤权状态", peerID)
+	}
+	return st, entry.Revision, nil
+}
+
+func (b *appBackend) revokePeerLock(peerID string) *sync.Mutex {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.revokePeerMu == nil {
+		b.revokePeerMu = make(map[string]*sync.Mutex)
+	}
+	m, ok := b.revokePeerMu[peerID]
+	if !ok {
+		m = &sync.Mutex{}
+		b.revokePeerMu[peerID] = m
+	}
+	return m
+}
+
+func (b *appBackend) HandlesPeerRevokeStreamInvalidation() bool {
+	return true
 }
 
 func (b *appBackend) GetRevocationStatus(ctx context.Context, req *nervv1.GetRevocationStatusRequest) (*nervv1.GetRevocationStatusResponse, error) {
-	var st nervv1.RevocationStatus
-	if err := b.getProtoKV(ctx, kvBucketRevocations, req.GetPeerOwnerId(), &st); err != nil {
+	st, _, err := b.loadRevocationRecord(ctx, req.GetPeerOwnerId())
+	if err != nil {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "未找到撤权记录: %s", req.GetPeerOwnerId())
 	}
-	return &nervv1.GetRevocationStatusResponse{Status: &st}, nil
+	return &nervv1.GetRevocationStatusResponse{Status: st}, nil
 }
 
 // ---------------- DraftBackend ----------------
@@ -4633,11 +6929,14 @@ func loadOwnerProfileBytes(profileName string) ([]byte, error) {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_PROFILE_POLICY_VIOLATION, "非法 profile 名称: %q", name)
 	}
 	home, err := os.UserHomeDir()
-	if err == nil && home != "" {
-		p := filepath.Join(home, ".config", "nerv", "profiles", name+".toml")
-		if raw, readErr := os.ReadFile(p); readErr == nil {
-			return raw, nil
-		}
+	if err != nil || home == "" {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "无法定位用户目录以加载 Owner Profile %q", name)
 	}
-	return profile.BuiltinLocalProfileTOML(), nil
+	p := filepath.Join(home, ".config", "nerv", "profiles", name+".toml")
+	raw, readErr := os.ReadFile(p)
+	if readErr != nil {
+		// S2-P1-06：显式指定的非默认 Profile 缺失或不可读时必须返回确定性错误，绝不静默回退内建 local Profile！
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "读取指定 Owner Profile %q 失败: %v", name, readErr)
+	}
+	return raw, nil
 }

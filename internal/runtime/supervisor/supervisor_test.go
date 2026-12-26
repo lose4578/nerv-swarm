@@ -242,10 +242,12 @@ func (s *mockControlSub) Close() error {
 }
 
 type mockControlBus struct {
-	mu         sync.Mutex
-	published  []*nervv1.CanonicalEnvelope
-	publishErr error
-	sub        *mockControlSub
+	mu              sync.Mutex
+	published       []*nervv1.CanonicalEnvelope
+	publishErr      error
+	publishDelay    time.Duration
+	publishFailures int
+	sub             *mockControlSub
 }
 
 func (b *mockControlBus) Submit(context.Context, string, *nervv1.SignedIntent) (*nervv1.OpResult, error) {
@@ -254,12 +256,25 @@ func (b *mockControlBus) Submit(context.Context, string, *nervv1.SignedIntent) (
 
 func (b *mockControlBus) PublishControl(_ context.Context, _ string, env *nervv1.CanonicalEnvelope) error {
 	b.mu.Lock()
+	delay := b.publishDelay
+	b.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.publishErr != nil {
+		b.publishFailures++
 		return b.publishErr
 	}
 	b.published = append(b.published, proto.Clone(env).(*nervv1.CanonicalEnvelope))
 	return nil
+}
+
+func (b *mockControlBus) publishFailureCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.publishFailures
 }
 
 func (b *mockControlBus) SubscribeControl(context.Context, string, string) (spi.ControlSubscription, error) {
@@ -840,20 +855,27 @@ func TestP1_07_UnreportedCardResultRetryAndNoFalseAckAndCardRevCheck(t *testing.
 		},
 	}
 
-	// 等待驱动完成 1 次 ForwardPermissionReply，且确认因发布失败未被误 Ack。
-	deadline := time.Now().Add(500 * time.Millisecond)
+	// R2-P2-01：确定性等待驱动完成 1 次 ForwardPermissionReply、本地终态已落盘(reported=false)且 ControlBus 真实捕获至少 1 次发布失败，
+	// 再关闭旧消费循环模拟故障恢复后执行 ReconcileOnStartup，彻底消除固定 30ms sleep 与后台 consumeLoop 的竞态。
+	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		drv.mu.Lock()
 		calls := drv.permCalls
 		drv.mu.Unlock()
-		if calls == 1 {
+		_, found, reported, _ := runner.LoadCardResult(ctx, "card-p107", 1)
+		if calls == 1 && found && !reported && bus.publishFailureCount() >= 1 {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
-	time.Sleep(30 * time.Millisecond)
+	if bus.publishFailureCount() < 1 {
+		t.Fatalf("等待模拟 ControlBus 发布失败超时")
+	}
 	if bus.sub.ackCount() != 0 {
 		t.Fatalf("publishCardResult 失败时严禁误 Ack，实际 ackCount=%d", bus.sub.ackCount())
+	}
+	if err := sup.Close(); err != nil {
+		t.Fatalf("关闭旧消费循环失败: %v", err)
 	}
 
 	// 恢复 ControlBus 后执行 ReconcileOnStartup：必须补发 card.result(APPLIED) 且绝不二次调用 ForwardPermissionReply！
@@ -1782,8 +1804,8 @@ func TestRound5AuditRegressions_PartialStopNeverKillsSuccessor_SharedConvergence
 			vpMu.Lock()
 			defer vpMu.Unlock()
 			vpCalls++
-			// 前置校验的两次读返回 (1,1,1)；起发前最终复核的第 1 读返 (1,1,1)、第 2 读返 (1,2,1) 模拟读取中途漂移！
-			if tearOnFinalCheck && vpCalls >= 4 {
+			// 前置校验（第 1 读）返回 (1,1,1)；起发前最终复核（第 2 读）返回 (1,2,1) 模拟跨栅栏并发漂移！
+			if tearOnFinalCheck && vpCalls >= 2 {
 				return 1, 2, 1
 			}
 			return 1, 1, 1
@@ -2099,7 +2121,7 @@ func TestRound6AuditRegressions_P0_04_And_P1_12_FinalReadCloseAndVersionFence(t 
 		n := callCount
 		ign := ignoreCtx
 		mu.Unlock()
-		if n == 4 {
+		if n == 2 {
 			select {
 			case entered4th <- struct{}{}:
 			default:
@@ -2373,4 +2395,733 @@ func TestRound7AuditRegressions_P0_05_CrossKindStopKeyAndMissingCloseReport(t *t
 	if rec, _ := runner.GetAgent(ctx, "w-norep"); rec.Agent.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD {
 		t.Fatalf("P0-05 违背：缺失 CloseReport 时严禁标 DEAD，实际 %v", rec.Agent.GetRuntimeState())
 	}
+}
+
+func TestG26_AnswerQuestionForwardsAnswerTextToDriver(t *testing.T) {
+	ctx := context.Background()
+	drv := newSupMockDriver("sdk")
+	sup, runner, _, _ := setupSupervisorEnv(t, drv, nil, 10)
+	defer sup.Close()
+	defer runner.Close()
+
+	if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "alice", TargetScope: "agent:w-q", OpId: "start-q",
+	}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{
+			AgentId: "w-q", SwarmId: "sw-q", OwnerId: "alice", NodeId: "node-1",
+			Harness: "sdk", InstanceId: "inst-q", RunEpoch: 1,
+			Ownership:  nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED,
+			PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE,
+		},
+	}); err != nil {
+		t.Fatalf("StartAgent 失败: %v", err)
+	}
+	reqDigest := sha256.Sum256([]byte("question-req"))
+	optDigest := sha256.Sum256([]byte("question-opts"))
+	rk := &nervv1.RequestKey{
+		OwnerId: "alice", NodeId: "node-1", InstanceId: "inst-q",
+		RunEpoch: 1, ConnEpoch: 1, NativeRequestId: "nr-q-1", RequestGeneration: 1,
+		CardRev: 1, RequestDigest: reqDigest[:], OptionsDigest: optDigest[:],
+	}
+	if err := runner.HandleDriverFact(ctx, "w-q", spi.DriverFact{
+		Offset: 1, Kind: spi.FactNativeRequestPending, InstanceID: "inst-q", RunEpoch: 1, ConnEpoch: 1,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: rk,
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_QUESTION,
+			Summary:    "是否保留向后兼容？",
+			ExpiresAt:  time.Now().Add(5 * time.Minute),
+		},
+	}); err != nil {
+		t.Fatalf("FactNativeRequestPending(QUESTION) 失败: %v", err)
+	}
+
+	wantAnswer := "采用方案 B 并保留向后兼容"
+	if err := sup.HandleCardDecided(ctx, &nervv1.CardDecidedEvent{
+		CardId:       "card-q-1",
+		CardRev:      2,
+		OpenCardRev:  1,
+		OwnerId:      "alice",
+		TargetNodeId: "node-1",
+		RequestKey:   rk,
+		AnswerText:   wantAnswer,
+		ExpiresAt:    timestamppb.New(time.Now().Add(5 * time.Minute)),
+	}); err != nil {
+		t.Fatalf("HandleCardDecided(AnswerQuestion) 失败: %v", err)
+	}
+
+	drv.mu.Lock()
+	gotDec := drv.lastPermDecision
+	calls := drv.permCalls
+	drv.mu.Unlock()
+	if calls != 1 || gotDec.AnswerText != wantAnswer || gotDec.OptionID != "" {
+		t.Fatalf("G-26 违背：ForwardPermissionReply 必须完整透传 AnswerText，实际 calls=%d decision=%+v", calls, gotDec)
+	}
+	saved, ok, _, err := runner.LoadCardResult(ctx, "card-q-1", 2)
+	if err != nil || !ok || saved.GetFinalState() != nervv1.CardState_CARD_STATE_APPLIED {
+		t.Fatalf("AnswerQuestion 回送后应落 CARD_STATE_APPLIED，实际 %+v ok=%v err=%v", saved, ok, err)
+	}
+	rec, _ := runner.GetAgent(ctx, "w-q")
+	if rec.Agent.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_BLOCKED {
+		t.Fatalf("AnswerQuestion 生效后 Agent 应脱离 BLOCKED(awaiting_human)，实际 %v", rec.Agent.GetRuntimeState())
+	}
+}
+
+func TestS2P105_AnswerQuestionControlEnvelopeAndCardResultDispatchKey(t *testing.T) {
+	ctx := context.Background()
+	drv := newSupMockDriver("sdk")
+	sup, runner, _, bus := setupSupervisorEnv(t, drv, nil, 10)
+	defer sup.Close()
+	defer runner.Close()
+
+	if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "alice", TargetScope: "agent:w-q2", OpId: "start-q2",
+	}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{
+			AgentId: "w-q2", SwarmId: "sw-q2", OwnerId: "alice", NodeId: "node-1",
+			Harness: "sdk", InstanceId: "inst-q2", RunEpoch: 1,
+			Ownership:  nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED,
+			PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE,
+		},
+	}); err != nil {
+		t.Fatalf("StartAgent 失败: %v", err)
+	}
+	if err := runner.HandleDriverFact(ctx, "w-q2", spi.DriverFact{
+		Offset: 1, Kind: spi.FactTurnOpened, InstanceID: "inst-q2", RunEpoch: 1, ConnEpoch: 1, TurnID: "turn-q2",
+	}); err != nil {
+		t.Fatalf("FactTurnOpened 失败: %v", err)
+	}
+
+	reqDigest := sha256.Sum256([]byte("question-req-2"))
+	optDigest := sha256.Sum256([]byte("question-opts-2"))
+	rk := &nervv1.RequestKey{
+		OwnerId: "alice", NodeId: "node-1", InstanceId: "inst-q2",
+		RunEpoch: 1, ConnEpoch: 1, NativeRequestId: "nr-q-2", RequestGeneration: 1,
+		CardRev: 1, RequestDigest: reqDigest[:], OptionsDigest: optDigest[:],
+	}
+	if err := runner.HandleDriverFact(ctx, "w-q2", spi.DriverFact{
+		Offset: 2, Kind: spi.FactNativeRequestPending, InstanceID: "inst-q2", RunEpoch: 1, ConnEpoch: 1,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: rk,
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_QUESTION,
+			Summary:    "请选择部署策略",
+			ExpiresAt:  time.Now().Add(5 * time.Minute),
+		},
+	}); err != nil {
+		t.Fatalf("FactNativeRequestPending(QUESTION) 失败: %v", err)
+	}
+	recBlocked, err := runner.GetAgent(ctx, "w-q2")
+	if err != nil || recBlocked.Agent.GetBlockedKind() != nervv1.BlockedKind_BLOCKED_KIND_QUESTION {
+		t.Fatalf("原生提问挂起后 BlockedKind 必须为 BLOCKED_KIND_QUESTION，实际 %+v err=%v", recBlocked.Agent.GetBlockedKind(), err)
+	}
+
+	// 1. 验证 card.open 完整透传 BLOCKED_KIND_QUESTION。
+	if err := sup.ReportNativeRequestOpenWithOptions(ctx, &nervv1.CardOpenedEvent{
+		CardId:       "card-q-2",
+		CardRev:      1,
+		Kind:         nervv1.BlockedKind_BLOCKED_KIND_QUESTION,
+		OwnerId:      "alice",
+		TargetNodeId: "node-1",
+		RequestKey:   rk,
+	}, nil); err != nil {
+		t.Fatalf("ReportNativeRequestOpenWithOptions 失败: %v", err)
+	}
+
+	// 2. 模拟 Hub AnswerQuestion 发出的 ControlBus 信封（DecisionOptionId="answer_text" + AnswerText + SESSION_ONLY）。
+	wantAnswer := "先灰度发布 10% 观察 15 分钟"
+	decidedEv := &nervv1.CardDecidedEvent{
+		CardId:           "card-q-2",
+		CardRev:          2,
+		OpenCardRev:      1,
+		OwnerId:          "alice",
+		TargetNodeId:     "node-1",
+		RequestKey:       rk,
+		DecisionOptionId: "answer_text",
+		AnswerText:       wantAnswer,
+		VerifiedPresence: nervv1.PresenceTier_PRESENCE_TIER_SESSION_ONLY,
+		ExpiresAt:        timestamppb.New(time.Now().Add(5 * time.Minute)),
+	}
+	rawEv, err := proto.Marshal(decidedEv)
+	if err != nil {
+		t.Fatalf("Marshal CardDecidedEvent 失败: %v", err)
+	}
+	if err := sup.HandleControlEnvelope(ctx, &nervv1.CanonicalEnvelope{
+		ProtocolVersion: "v1",
+		AuthorityId:     "hub-alice",
+		PayloadType:     PayloadTypeCardDecided,
+		Payload:         rawEv,
+	}); err != nil {
+		t.Fatalf("HandleControlEnvelope(CardDecidedEvent) 失败: %v", err)
+	}
+
+	// 3. 核验驱动收到精确 OptionID="answer_text" + AnswerText。
+	drv.mu.Lock()
+	gotDec := drv.lastPermDecision
+	calls := drv.permCalls
+	drv.mu.Unlock()
+	if calls != 1 || gotDec.OptionID != "answer_text" || gotDec.AnswerText != wantAnswer {
+		t.Fatalf("S2-P1-05 违背：驱动必须收到 answer_text 与自由文本，实际 calls=%d decision=%+v", calls, gotDec)
+	}
+
+	// 4. 核验上报至 ControlBus 的 card.result 携带确定性 DispatchOpKey 与 CARD_STATE_APPLIED。
+	wantDispatchKey := CardDispatchOpKey("hub-alice", "node-1", "card-q-2", 2)
+	results := bus.cardResults()
+	if len(results) != 1 {
+		t.Fatalf("预期上报 1 条 card.result，实际 %d", len(results))
+	}
+	resEv := results[0]
+	if resEv.GetCardId() != "card-q-2" || resEv.GetCardRev() != 2 || resEv.GetNodeId() != "node-1" ||
+		resEv.GetFinalState() != nervv1.CardState_CARD_STATE_APPLIED {
+		t.Fatalf("card.result 状态不符: %+v", resEv)
+	}
+	if !proto.Equal(resEv.GetDispatchOpKey(), wantDispatchKey) {
+		t.Fatalf("S2-P1-05 违背：card.result DispatchOpKey 不匹配，want=%+v got=%+v", wantDispatchKey, resEv.GetDispatchOpKey())
+	}
+
+	// 5. 核验本地挂起请求已清除，且 Agent 恢复 WORKING。
+	pendingReqs, err := runner.ListPendingRequestEntries(ctx, "w-q2")
+	if err != nil || len(pendingReqs) != 0 {
+		t.Fatalf("AnswerQuestion 应用后应清空本地挂起请求，实际 len=%d err=%v", len(pendingReqs), err)
+	}
+	recAfter, err := runner.GetAgent(ctx, "w-q2")
+	if err != nil || recAfter.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_WORKING ||
+		recAfter.Agent.GetBlockedKind() != nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED {
+		t.Fatalf("AnswerQuestion 应用后 Agent 应恢复 WORKING，实际 state=%v blocked=%v err=%v",
+			recAfter.Agent.GetRuntimeState(), recAfter.Agent.GetBlockedKind(), err)
+	}
+}
+
+func TestS1P102_SupervisorStopAlignsIncomingEpochAfterMissedDelivery(t *testing.T) {
+	ctx := context.Background()
+	drv := newSupMockDriver("codex")
+	sup, runner, db, _ := setupSupervisorEnv(t, drv, nil, 10)
+	defer sup.Close()
+	defer runner.Close()
+
+	// 1. 复现 Round 3 时间线：late@1 延迟未达，newer@2 先行到达 → local=stopped@2 → resume@2 → local=running@2。
+	resp2, err := sup.HandleEmergencyStop(ctx, &nervv1.EmergencyStopIssuedEvent{
+		StopEpoch:    2,
+		TargetNodeId: "node-1",
+		IssuedBy:     "alice",
+		Reason:       "newer-2",
+		IssuedAt:     timestamppb.New(time.Unix(1770001000, 0)),
+	})
+	if err != nil || resp2.GetStopEpoch() != 2 {
+		t.Fatalf("newer-2 期望 stop_epoch=2，实际 resp=%+v err=%v", resp2, err)
+	}
+	if err := runner.ClearStopScope(ctx, "node:node-1", 2); err != nil {
+		t.Fatalf("解停 epoch=2 失败: %v", err)
+	}
+
+	// 解停后新启一个活跃 Agent，验证晚到 late@1 绝不误杀在跑实例或抬高本地 stop_epoch！
+	if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "alice", TargetScope: "agent:w-post-resume", OpId: "start-post-resume",
+	}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{
+			AgentId: "w-post-resume", SwarmId: "sw-1", OwnerId: "alice", NodeId: "node-1",
+			Harness: "codex", InstanceId: "inst-pr", RunEpoch: 1,
+			Ownership:  nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED,
+			PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE,
+		},
+	}); err != nil {
+		t.Fatalf("解停后启动 Agent 失败: %v", err)
+	}
+
+	// 2. 经 ControlBus 补发晚到的 late@1：必须被幂等忽略，local 仍保持 running@2，新启 Agent 零受影响！
+	latePayload, _ := proto.Marshal(&nervv1.EmergencyStopIssuedEvent{
+		StopEpoch:    1,
+		TargetNodeId: "node-1",
+		IssuedBy:     "alice",
+		Reason:       "late-1",
+		IssuedAt:     timestamppb.New(time.Unix(1770000990, 0)),
+	})
+	if err := sup.HandleControlEnvelope(ctx, &nervv1.CanonicalEnvelope{
+		ProtocolVersion: "v1",
+		AuthorityId:     "hub-alice",
+		PayloadType:     PayloadTypeEmergencyStop,
+		Payload:         latePayload,
+	}); err != nil {
+		t.Fatalf("处理晚到 late@1 广播信封失败: %v", err)
+	}
+	stAfterLate, ok, err := db.GetStopState(ctx, "node:node-1")
+	if err != nil || !ok || stAfterLate.StopEpoch != 2 || stAfterLate.DesiredState != "running" {
+		t.Fatalf("S1-P1-02 违背：晚到 late@1 严禁改写或抬高本地锁，期望 running@2，实际 %+v ok=%v err=%v", stAfterLate, ok, err)
+	}
+	recAfterLate, err := runner.GetAgent(ctx, "w-post-resume")
+	if err != nil || recAfterLate.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_WAITING {
+		t.Fatalf("晚到 late@1 严禁停掉解停后新启 Agent，实际 state=%v err=%v", recAfterLate.Agent.GetRuntimeState(), err)
+	}
+
+	// 3. 随后 third@3 到达：精确对齐 stopped@3，按 Hub 回执 epoch=3 解停成功（绝不报 EXPECTED_REV_MISMATCH）！
+	resp3, err := sup.HandleEmergencyStop(ctx, &nervv1.EmergencyStopIssuedEvent{
+		StopEpoch:    3,
+		TargetNodeId: "node-1",
+		IssuedBy:     "alice",
+		Reason:       "third-3",
+		IssuedAt:     timestamppb.New(time.Unix(1770001010, 0)),
+	})
+	if err != nil || resp3.GetStopEpoch() != 3 {
+		t.Fatalf("third-3 期望 stop_epoch=3，实际 resp=%+v err=%v", resp3, err)
+	}
+	st3, ok, err := db.GetStopState(ctx, "node:node-1")
+	if err != nil || !ok || st3.StopEpoch != 3 || st3.DesiredState != "stopped" {
+		t.Fatalf("本地 STOP 锁期望 stopped@3，实际 %+v ok=%v err=%v", st3, ok, err)
+	}
+	if err := runner.ClearStopScope(ctx, "node:node-1", 3); err != nil {
+		t.Fatalf("按 Hub 回执 epoch=3 解停必须成功，实际 err=%v", err)
+	}
+
+	// 4. 跳代对齐：epoch=4 投递丢失后直接收到 epoch=5 → 精确对齐 stopped@5 并解停成功！
+	resp5, err := sup.HandleEmergencyStop(ctx, &nervv1.EmergencyStopIssuedEvent{
+		StopEpoch:    5,
+		TargetNodeId: "node-1",
+		IssuedBy:     "alice",
+		Reason:       "skip-4-to-5",
+		IssuedAt:     timestamppb.New(time.Unix(1770001020, 0)),
+	})
+	if err != nil || resp5.GetStopEpoch() != 5 {
+		t.Fatalf("跳代 epoch=5 期望 stop_epoch=5，实际 resp=%+v err=%v", resp5, err)
+	}
+	if err := runner.ClearStopScope(ctx, "node:node-1", 5); err != nil {
+		t.Fatalf("按 Hub 回执 epoch=5 解停必须成功，实际 err=%v", err)
+	}
+
+	// 5. 本地无代次急停（StopEpoch=0）继续严格单调递增至 6。
+	resp6, err := sup.HandleEmergencyStop(ctx, &nervv1.EmergencyStopIssuedEvent{
+		StopEpoch:    0,
+		TargetNodeId: "node-1",
+		IssuedBy:     "alice",
+		Reason:       "local-0",
+		IssuedAt:     timestamppb.New(time.Unix(1770001030, 0)),
+	})
+	if err != nil || resp6.GetStopEpoch() != 6 {
+		t.Fatalf("本地 StopEpoch=0 必须单调递增至 6，实际 resp=%+v err=%v", resp6, err)
+	}
+}
+
+func TestR3P001_ForeignNodeDirectStopRejectedWhileBroadcastIgnored(t *testing.T) {
+	ctx := context.Background()
+	drv := newSupMockDriver("codex")
+	sup, runner, db, _ := setupSupervisorEnv(t, drv, nil, 10)
+	defer sup.Close()
+	defer runner.Close()
+
+	foreignEv := &nervv1.EmergencyStopIssuedEvent{
+		StopEpoch:    1,
+		TargetNodeId: "worker-node-d",
+		IssuedBy:     "alice",
+		Reason:       "stop-other-node",
+		IssuedAt:     timestamppb.New(time.Unix(1770002000, 0)),
+	}
+	opKey := &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "alice", TargetScope: "node:worker-node-d", OpId: "stop-d-via-c",
+	}
+
+	// 1. 直调 HandleEmergencyStopWithOpKey / HandleEmergencyStop 指向非本节点：必须显式报错拒绝，绝不返回假 STOPPED！
+	if resp, err := sup.HandleEmergencyStopWithOpKey(ctx, opKey, foreignEv); err == nil || spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF {
+		t.Fatalf("R3-P0-01 违背：直调跨节点 HandleEmergencyStopWithOpKey 必须返 INVALID_SCOPE_REF，实际 resp=%+v err=%v", resp, err)
+	}
+	if resp, err := sup.HandleEmergencyStop(ctx, foreignEv); err == nil || spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF {
+		t.Fatalf("R3-P0-01 违背：直调跨节点 HandleEmergencyStop 必须返 INVALID_SCOPE_REF，实际 resp=%+v err=%v", resp, err)
+	}
+
+	// 2. ControlBus 广播通道收到指向其他节点的 STOP：本节点无害忽略（err==nil），且绝不误在本机落锁或抬高本机 stop_epoch！
+	rawForeign, _ := proto.Marshal(foreignEv)
+	if err := sup.HandleControlEnvelope(ctx, &nervv1.CanonicalEnvelope{
+		ProtocolVersion: "v1",
+		AuthorityId:     "hub-alice",
+		PayloadType:     PayloadTypeEmergencyStop,
+		Payload:         rawForeign,
+	}); err != nil {
+		t.Fatalf("ControlBus 广播收到其他节点 STOP 应无害忽略，实际 err=%v", err)
+	}
+	if _, ok, err := db.GetStopState(ctx, "node:node-1"); err != nil || ok {
+		t.Fatalf("其他节点 STOP 广播绝不可在本节点落锁，实际 ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := db.GetStopState(ctx, "node:worker-node-d"); err != nil || ok {
+		t.Fatalf("其他节点 STOP 广播绝不可在本节点写入他节点锁，实际 ok=%v err=%v", ok, err)
+	}
+}
+
+func TestR2P201_ConcurrentPublishAndReconcileSingleFlight(t *testing.T) {
+	ctx := context.Background()
+	drv := newSupMockDriver("codex")
+	sup, runner, _, bus := setupSupervisorEnv(t, drv, nil, 10)
+	defer sup.Close()
+	defer runner.Close()
+
+	if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "alice", TargetScope: "agent:w-r2", OpId: "start-r2",
+	}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{
+			AgentId: "w-r2", SwarmId: "sw-r2", OwnerId: "alice", NodeId: "node-1",
+			Harness: "codex", InstanceId: "inst-r2", RunEpoch: 1,
+			Ownership:  nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED,
+			PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE,
+		},
+	}); err != nil {
+		t.Fatalf("StartAgent 失败: %v", err)
+	}
+	rk := makeValidRequestKey("inst-r2", 1, 1, 1)
+	if err := runner.HandleDriverFact(ctx, "w-r2", spi.DriverFact{
+		Offset: 1, Kind: spi.FactNativeRequestPending, InstanceID: "inst-r2", RunEpoch: 1, ConnEpoch: 1,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: rk,
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+			Summary:    "concurrent report dedup",
+			ExpiresAt:  time.Now().Add(5 * time.Minute),
+		},
+	}); err != nil {
+		t.Fatalf("FactNativeRequestPending 失败: %v", err)
+	}
+
+	// 先制造一次发布失败，使终态 APPLIED 落盘但 reported=false。
+	bus.mu.Lock()
+	bus.publishErr = spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "transient publish fail")
+	bus.mu.Unlock()
+	decidedEv := &nervv1.CardDecidedEvent{
+		CardId:           "card-r2-dedup",
+		CardRev:          1,
+		OwnerId:          "alice",
+		TargetNodeId:     "node-1",
+		RequestKey:       rk,
+		DecisionOptionId: "allow_once",
+		ExpiresAt:        timestamppb.New(time.Now().Add(5 * time.Minute)),
+	}
+	if err := sup.HandleCardDecided(ctx, decidedEv); err == nil {
+		t.Fatalf("模拟发布失败时 HandleCardDecided 应返回错误")
+	}
+
+	// 恢复总线并人为拉长发布耗时，同时并发触发 4 个 ReconcileOnStartup + 4 个 HandleCardDecided 重投：
+	// 单飞槽位必须确保仅发布精确 1 条 APPLIED 回执，且绝不二次调用驱动！
+	bus.mu.Lock()
+	bus.publishErr = nil
+	bus.publishDelay = 15 * time.Millisecond
+	bus.mu.Unlock()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			errCh <- sup.ReconcileOnStartup(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			errCh <- sup.HandleCardDecided(ctx, decidedEv)
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("并发补发不应失败: %v", err)
+		}
+	}
+
+	if drv.permCalls != 1 {
+		t.Fatalf("并发补发严禁二次执行 ForwardPermissionReply，实际 permCalls=%d", drv.permCalls)
+	}
+	if res := bus.cardResults(); len(res) != 1 || res[0].GetFinalState() != nervv1.CardState_CARD_STATE_APPLIED {
+		t.Fatalf("R2-P2-01 违背：并发补发与实时回送仅允许发布 1 条 APPLIED 回执，实际 %d 条: %+v", len(res), res)
+	}
+}
+
+func TestCardOpenAndDecideRejectFailClosedSentinelVersions(t *testing.T) {
+	ctx := context.Background()
+	drv := newSupMockDriver("sdk")
+	dir := t.TempDir()
+	db, err := localstore.OpenLocalState(ctx, localstore.LocalStateConfig{
+		Path:       filepath.Join(dir, "local-state.db"),
+		Anchor:     localstore.NewFileAnchor(filepath.Join(dir, "anchor.json")),
+		Migrations: delivery.Migrations(),
+	})
+	if err != nil {
+		t.Fatalf("OpenLocalState 失败: %v", err)
+	}
+	defer db.Close()
+
+	reg := &supRegistry{drivers: map[string]spi.HarnessDriver{"sdk": drv}}
+	runner, err := delivery.NewRunner(delivery.Config{
+		NodeID:      "node-1",
+		AuthorityID: "hub-alice",
+		Store:       db,
+		Drivers:     reg,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner 失败: %v", err)
+	}
+	defer runner.Close()
+
+	bus := &mockControlBus{}
+	sup, err := New(Config{
+		NodeID:      "node-1",
+		AuthorityID: "hub-alice",
+		Store:       db,
+		Runner:      runner,
+		Drivers:     reg,
+		ControlBus:  bus,
+		VersionProvider: func(context.Context, string) (uint64, uint64, uint64) {
+			return ^uint64(0), ^uint64(0), ^uint64(0)
+		},
+	})
+	if err != nil {
+		t.Fatalf("New Supervisor 失败: %v", err)
+	}
+	defer sup.Close()
+
+	if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "alice", TargetScope: "agent:w-sent", OpId: "start-sent",
+	}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{
+			AgentId: "w-sent", SwarmId: "sw-1", OwnerId: "alice", NodeId: "node-1",
+			Harness: "sdk", InstanceId: "inst-sent", RunEpoch: 1,
+			Ownership:  nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED,
+			PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE,
+		},
+	}); err != nil {
+		t.Fatalf("StartAgent 失败: %v", err)
+	}
+	rk := makeValidRequestKey("inst-sent", 1, 1, 1)
+	if err := runner.HandleDriverFact(ctx, "w-sent", spi.DriverFact{
+		Offset: 1, Kind: spi.FactNativeRequestPending, InstanceID: "inst-sent", RunEpoch: 1, ConnEpoch: 1,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: rk,
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+			Summary:    "sentinel test",
+			ExpiresAt:  time.Now().Add(5 * time.Minute),
+		},
+	}); err != nil {
+		t.Fatalf("FactNativeRequestPending 失败: %v", err)
+	}
+
+	// 1. ReportNativeRequestOpenWithOptions 必须硬拒携带 ^uint64(0) 的毒卡，绝不写入 ControlBus！
+	if err := sup.ReportNativeRequestOpenWithOptions(ctx, &nervv1.CardOpenedEvent{
+		CardId:       "card-poison",
+		CardRev:      1,
+		Kind:         nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+		OwnerId:      "alice",
+		TargetNodeId: "node-1",
+		RequestKey:   rk,
+		ResourceRev:  ^uint64(0),
+		PolicyRev:    1,
+		PairingEpoch: 1,
+	}, nil); spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE {
+		t.Fatalf("#307 违背：携带 ^uint64(0) 的 card.open 必须返 HOME_UNAVAILABLE，实际 err=%v", err)
+	}
+	bus.mu.Lock()
+	pubCount := len(bus.published)
+	bus.mu.Unlock()
+	if pubCount != 0 {
+		t.Fatalf("毒卡被拒后 ControlBus 必须零发布，实际 %d", pubCount)
+	}
+
+	// 2. 即使卡片与 VersionProvider 同时出现 ^uint64(0)，validateCardBinding 亦必须拒收 STALE（0 次驱动调用）！
+	if err := sup.HandleCardDecided(ctx, &nervv1.CardDecidedEvent{
+		CardId:           "card-poison",
+		CardRev:          2,
+		OpenCardRev:      1,
+		ResourceRev:      ^uint64(0),
+		PolicyRev:        ^uint64(0),
+		PairingEpoch:     ^uint64(0),
+		OwnerId:          "alice",
+		TargetNodeId:     "node-1",
+		RequestKey:       rk,
+		DecisionOptionId: "allow_once",
+		ExpiresAt:        timestamppb.New(time.Now().Add(5 * time.Minute)),
+	}); err != nil {
+		t.Fatalf("HandleCardDecided 失败: %v", err)
+	}
+	if drv.permCalls != 0 {
+		t.Fatalf("#307 违背：^uint64(0) 与 ^uint64(0) 绝不可误相等放行，实际 permCalls=%d", drv.permCalls)
+	}
+	if res := bus.cardResults(); len(res) != 1 || res[0].GetFinalState() != nervv1.CardState_CARD_STATE_STALE {
+		t.Fatalf("哨兵版本卡片必须落 CARD_STATE_STALE，实际 %+v", res)
+	}
+}
+
+func TestCardDecidedTransientFailClosedRetriesAndReducesVersionReads(t *testing.T) {
+	ctx := context.Background()
+
+	newEnv := func(t *testing.T, vp VersionProvider, auth DispatchAuthorizer) (*Supervisor, *delivery.Runner, *localstore.LocalStateDB, *supMockDriver, *mockControlBus, *nervv1.RequestKey) {
+		t.Helper()
+		dir := t.TempDir()
+		db, err := localstore.OpenLocalState(ctx, localstore.LocalStateConfig{
+			Path:       filepath.Join(dir, "local-state.db"),
+			Anchor:     localstore.NewFileAnchor(filepath.Join(dir, "anchor.json")),
+			Migrations: delivery.Migrations(),
+		})
+		if err != nil {
+			t.Fatalf("OpenLocalState 失败: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+
+		drv := newSupMockDriver("sdk")
+		reg := &supRegistry{drivers: map[string]spi.HarnessDriver{"sdk": drv}}
+		runner, err := delivery.NewRunner(delivery.Config{
+			NodeID: "node-1", AuthorityID: "hub-alice", Store: db, Drivers: reg,
+		})
+		if err != nil {
+			t.Fatalf("NewRunner 失败: %v", err)
+		}
+		t.Cleanup(func() { _ = runner.Close() })
+
+		bus := &mockControlBus{}
+		sup, err := New(Config{
+			NodeID:            "node-1",
+			AuthorityID:       "hub-alice",
+			Store:             db,
+			Runner:            runner,
+			Drivers:           reg,
+			ControlBus:        bus,
+			VersionProvider:   vp,
+			AuthorizeDispatch: auth,
+		})
+		if err != nil {
+			t.Fatalf("New Supervisor 失败: %v", err)
+		}
+		t.Cleanup(func() { _ = sup.Close() })
+
+		if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+			Issuer: "hub-alice", SubjectId: "alice", TargetScope: "agent:w-323", OpId: "start-323",
+		}, spi.AgentStartSpec{
+			Agent: &nervv1.Agent{
+				AgentId: "w-323", SwarmId: "sw-323", OwnerId: "alice", NodeId: "node-1",
+				Harness: "sdk", InstanceId: "inst-323", RunEpoch: 1,
+				Ownership:  nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED,
+				PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE,
+			},
+		}); err != nil {
+			t.Fatalf("StartAgent 失败: %v", err)
+		}
+		rk := makeValidRequestKey("inst-323", 1, 1, 1)
+		if err := runner.HandleDriverFact(ctx, "w-323", spi.DriverFact{
+			Offset: 1, Kind: spi.FactNativeRequestPending, InstanceID: "inst-323", RunEpoch: 1, ConnEpoch: 1,
+			PendingRequest: &spi.PendingNativeRequest{
+				RequestKey: rk,
+				Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+				Summary:    "wan-323",
+				ExpiresAt:  time.Now().Add(5 * time.Minute),
+			},
+		}); err != nil {
+			t.Fatalf("FactNativeRequestPending 失败: %v", err)
+		}
+		return sup, runner, db, drv, bus, rk
+	}
+
+	// 1. 装配 AuthorizeDispatch 时单张正常 card.decided 仅触发 1 次 VersionProvider + 1 次 AuthorizeDispatch（共 2 次权威读，绝非 5 次！）。
+	t.Run("ProductionTwoReadBudget", func(t *testing.T) {
+		var vpCalls, authCalls int
+		sup, _, _, drv, bus, rk := newEnv(t,
+			func(context.Context, string) (uint64, uint64, uint64) {
+				vpCalls++
+				return 1, 1, 1
+			},
+			func(context.Context, *nervv1.CardDecidedEvent) (func(), error) {
+				authCalls++
+				return func() {}, nil
+			},
+		)
+		if err := sup.HandleCardDecided(ctx, &nervv1.CardDecidedEvent{
+			CardId: "card-budget", CardRev: 2, OpenCardRev: 1,
+			ResourceRev: 1, PolicyRev: 1, PairingEpoch: 1,
+			OwnerId: "alice", TargetNodeId: "node-1", RequestKey: rk,
+			DecisionOptionId: "allow_once", ExpiresAt: timestamppb.New(time.Now().Add(5 * time.Minute)),
+		}); err != nil {
+			t.Fatalf("HandleCardDecided 失败: %v", err)
+		}
+		if vpCalls != 1 || authCalls != 1 {
+			t.Fatalf("#323 违背：生产路径单张卡权威读应严格为 vp=1 + auth=1，实际 vp=%d auth=%d", vpCalls, authCalls)
+		}
+		if drv.permCalls != 1 || len(bus.cardResults()) != 1 || bus.cardResults()[0].GetFinalState() != nervv1.CardState_CARD_STATE_APPLIED {
+			t.Fatalf("期望 APPLIED 且 permCalls=1，实际 permCalls=%d results=%+v", drv.permCalls, bus.cardResults())
+		}
+	})
+
+	// 2. #323：有效卡在首读或二读遇瞬态 ^uint64(0) 时必须返回 HOME_UNAVAILABLE（不落 STALE、不占 DISPATCHING），恢复后重试成功 APPLIED！
+	t.Run("TransientFailClosedRetriedNotKilledAsStale", func(t *testing.T) {
+		var calls int
+		sup, runner, db, drv, bus, rk := newEnv(t,
+			func(context.Context, string) (uint64, uint64, uint64) {
+				calls++
+				if calls == 1 || calls == 3 {
+					// 第 1 次（首读）与第 3 次（第二次投递的二读）均模拟跨广域网瞬态超时 ^uint64(0)！
+					return ^uint64(0), ^uint64(0), ^uint64(0)
+				}
+				return 1, 1, 1
+			},
+			nil,
+		)
+		ev := &nervv1.CardDecidedEvent{
+			CardId: "card-transient", CardRev: 2, OpenCardRev: 1,
+			ResourceRev: 1, PolicyRev: 1, PairingEpoch: 1,
+			OwnerId: "alice", TargetNodeId: "node-1", RequestKey: rk,
+			DecisionOptionId: "allow_once", ExpiresAt: timestamppb.New(time.Now().Add(5 * time.Minute)),
+		}
+
+		// 第 1 次投递（首读 ^uint64(0)）→ 返回 HOME_UNAVAILABLE，0 STALE，0 DISPATCHING。
+		if err := sup.HandleCardDecided(ctx, ev); spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE {
+			t.Fatalf("首读瞬态 ^uint64(0) 必须返 HOME_UNAVAILABLE，实际 %v", err)
+		}
+		// 第 2 次投递（首读 1/1/1，二读 ^uint64(0)）→ 同样返回 HOME_UNAVAILABLE，0 STALE，0 DISPATCHING。
+		if err := sup.HandleCardDecided(ctx, ev); spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE {
+			t.Fatalf("二读瞬态 ^uint64(0) 必须返 HOME_UNAVAILABLE，实际 %v", err)
+		}
+		if _, found, _, _ := runner.LoadCardResult(ctx, "card-transient", 2); found {
+			t.Fatalf("#323 违背：瞬态超时严禁写入永久 CARD_STATE_STALE")
+		}
+		if disps, _ := db.ListPendingDispatches(ctx); len(disps) != 0 {
+			t.Fatalf("#323 违背：瞬态超时严禁残留挂起 DISPATCHING，实际 %d", len(disps))
+		}
+		if drv.permCalls != 0 || len(bus.cardResults()) != 0 {
+			t.Fatalf("瞬态超时期间严禁调用驱动或上报 STALE，实际 permCalls=%d results=%+v", drv.permCalls, bus.cardResults())
+		}
+
+		// 第 3 次投递（网络恢复，双读均为 1/1/1）→ 正常执行并上报 CARD_STATE_APPLIED！
+		if err := sup.HandleCardDecided(ctx, ev); err != nil {
+			t.Fatalf("网络恢复后重试应成功，实际 err=%v", err)
+		}
+		if drv.permCalls != 1 {
+			t.Fatalf("恢复后应调用驱动 1 次，实际 %d", drv.permCalls)
+		}
+		if res := bus.cardResults(); len(res) != 1 || res[0].GetFinalState() != nervv1.CardState_CARD_STATE_APPLIED {
+			t.Fatalf("恢复后应上报 1 条 CARD_STATE_APPLIED，实际 %+v", res)
+		}
+	})
+
+	// 3. #323：AuthorizeDispatch 返回瞬态 HOME_UNAVAILABLE 同样保留重试不写死 STALE，恢复后 APPLIED！
+	t.Run("AuthorizeDispatchTransientHomeUnavailableRetries", func(t *testing.T) {
+		var authCalls int
+		sup, runner, db, drv, bus, rk := newEnv(t,
+			func(context.Context, string) (uint64, uint64, uint64) { return 1, 1, 1 },
+			func(context.Context, *nervv1.CardDecidedEvent) (func(), error) {
+				authCalls++
+				if authCalls == 1 {
+					return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "simulated WAN auth timeout")
+				}
+				return func() {}, nil
+			},
+		)
+		ev := &nervv1.CardDecidedEvent{
+			CardId: "card-auth-transient", CardRev: 2, OpenCardRev: 1,
+			ResourceRev: 1, PolicyRev: 1, PairingEpoch: 1,
+			OwnerId: "alice", TargetNodeId: "node-1", RequestKey: rk,
+			DecisionOptionId: "allow_once", ExpiresAt: timestamppb.New(time.Now().Add(5 * time.Minute)),
+		}
+		if err := sup.HandleCardDecided(ctx, ev); spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE {
+			t.Fatalf("AuthorizeDispatch 瞬态超时应返 HOME_UNAVAILABLE，实际 %v", err)
+		}
+		if _, found, _, _ := runner.LoadCardResult(ctx, "card-auth-transient", 2); found {
+			t.Fatalf("AuthorizeDispatch 瞬态超时严禁写死 STALE")
+		}
+		if disps, _ := db.ListPendingDispatches(ctx); len(disps) != 0 {
+			t.Fatalf("AuthorizeDispatch 瞬态超时严禁残留 DISPATCHING")
+		}
+		if err := sup.HandleCardDecided(ctx, ev); err != nil {
+			t.Fatalf("恢复后重试应成功，实际 err=%v", err)
+		}
+		if drv.permCalls != 1 || len(bus.cardResults()) != 1 || bus.cardResults()[0].GetFinalState() != nervv1.CardState_CARD_STATE_APPLIED {
+			t.Fatalf("恢复后应 APPLIED，实际 permCalls=%d results=%+v", drv.permCalls, bus.cardResults())
+		}
+	})
 }

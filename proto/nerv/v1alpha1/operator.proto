@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package nerv.v1alpha1;
+
+import "nerv/v1/envelope.proto";
+
+// G-16：Wave 2 Personal Operator 会话发现服务（默认随 --enable-operator-mcp 启用）。
+message GetOperatorSessionRequest {}
+
+message GetOperatorSessionResponse {
+  bool enabled = 1;
+  string agent_id = 2;
+  string swarm_id = 3;
+  string scope_ref = 4;
+  string channel = 5;
+  nerv.v1.RuntimeState runtime_state = 6;
+}
+
+service OperatorService {
+  rpc GetOperatorSession(GetOperatorSessionRequest) returns (GetOperatorSessionResponse);
+}

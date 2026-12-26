@@ -32,6 +32,9 @@ import (
 // TCBStrictCSP 是 /tcb/confirm 独立可信路由强制下发的严格 CSP（零 unsafe-inline / unsafe-eval）。
 const TCBStrictCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
 
+// WebConsoleCSP 是常规 Web Console 主控台静态路由响应头（S-02：去 'unsafe-inline'、img-src 增 blob:、含 frame-ancestors 'none'）。
+const WebConsoleCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
+
 // DefaultSupportedFeatures 声明 Wave 1 网关支持的标准协议特性集合。
 var DefaultSupportedFeatures = []string{
 	"event_ref_barriers",
@@ -40,6 +43,7 @@ var DefaultSupportedFeatures = []string{
 	"draft_wait_60s",
 	"op_key_lookup",
 	"tcb_csp_isolation",
+	"emergency_stop_all_owned",
 }
 
 // Deps 汇集网关全部注入依赖（均通过接口注入，严禁直接依赖存储或横向模块）。
@@ -52,6 +56,13 @@ type Deps struct {
 	Diagnostic       gateway.DiagnosticBackend
 	Federation       gateway.FederationBackend
 	Draft            gateway.DraftBackend
+	GlobalForum      gateway.GlobalForumBackend
+	SurfaceDetail    gateway.SurfaceDetailBackend
+	FederationAdmin  gateway.FederationAdminBackend
+	Operator         gateway.OperatorBackend
+	HomePlacement    gateway.HomePlacementBackend
+	AgentLifecycle   gateway.AgentLifecycleBackend
+	ScopeReplayer    gateway.ScopeReplayer
 	Barriers         streaming.BarrierProvider
 	Streams          *streaming.Hub
 	DefaultPrincipal *nervv1.Principal
@@ -63,10 +74,12 @@ type Server struct {
 	deps              Deps
 	hub               *streaming.Hub
 	mux               *http.ServeMux
+	tcbMux            *http.ServeMux
 	supportedFeatures map[string]struct{}
 	services          []string
 	mu                sync.Mutex
 	httpServer        *http.Server
+	tcbServer         *http.Server
 	udsServer         *http.Server
 }
 
@@ -97,12 +110,19 @@ func New(cfg gateway.Config, deps Deps) *Server {
 		nervv1connect.DiagnosticServiceName,
 		nervv1connect.FederationServiceName,
 		nervv1alpha1connect.PreferenceServiceName,
+		nervv1alpha1connect.GlobalForumServiceName,
+		nervv1alpha1connect.SurfaceDetailServiceName,
+		nervv1alpha1connect.FederationAdminServiceName,
+		nervv1alpha1connect.OperatorServiceName,
+		nervv1alpha1connect.HomePlacementServiceName,
+		nervv1alpha1connect.AgentLifecycleServiceName,
 	}
 
 	seenStore := prefs.NewSeenStore(deps.KV)
 	prefHandler := prefs.NewPreferenceHandler(deps.KV)
 
 	mux := http.NewServeMux()
+	tcbMux := http.NewServeMux()
 	mount := func(p string, h http.Handler) {
 		mux.Handle(p, h)
 	}
@@ -112,6 +132,7 @@ func New(cfg gateway.Config, deps Deps) *Server {
 		deps:              deps,
 		hub:               hub,
 		mux:               mux,
+		tcbMux:            tcbMux,
 		supportedFeatures: featSet,
 		services:          services,
 	}
@@ -120,19 +141,43 @@ func New(cfg gateway.Config, deps Deps) *Server {
 		connect.WithInterceptors(s.requiredFeaturesInterceptor()),
 	}
 
+	inboxHandler := handlers.NewInboxHandler(deps.Inbox, seenStore, hub, cfg.AllowUDSNativeReply, cfg.LocalTrustOnly)
+	fedHandler := handlers.NewFederationHandler(deps.Federation, hub)
+
 	mount(nervv1connect.NewMeshServiceHandler(handlers.NewMeshHandler(deps.Mesh), handlerOpts...))
 	mount(nervv1connect.NewSwarmServiceHandler(handlers.NewSwarmHandler(deps.Swarm, cfg.LocalTrustOnly), handlerOpts...))
 	mount(nervv1connect.NewCollabServiceHandler(handlers.NewCollabHandler(deps.Collab, hub), handlerOpts...))
-	mount(nervv1connect.NewInboxServiceHandler(handlers.NewInboxHandler(deps.Inbox, seenStore, hub, cfg.AllowUDSNativeReply, cfg.LocalTrustOnly), handlerOpts...))
-	mount(nervv1connect.NewStreamServiceHandler(handlers.NewStreamHandler(hub, deps.Draft), handlerOpts...))
+	mount(nervv1connect.NewInboxServiceHandler(inboxHandler, handlerOpts...))
+	mount(nervv1connect.NewStreamServiceHandler(handlers.NewStreamHandlerWithReplayer(hub, deps.Draft, deps.ScopeReplayer), handlerOpts...))
 	mount(nervv1connect.NewDiagnosticServiceHandler(handlers.NewDiagnosticHandler(deps.Diagnostic, cfg, services), handlerOpts...))
-	mount(nervv1connect.NewFederationServiceHandler(handlers.NewFederationHandler(deps.Federation, hub), handlerOpts...))
+	mount(nervv1connect.NewFederationServiceHandler(fedHandler, handlerOpts...))
 	mount(nervv1alpha1connect.NewPreferenceServiceHandler(prefHandler, handlerOpts...))
+	mount(nervv1alpha1connect.NewGlobalForumServiceHandler(handlers.NewGlobalForumHandler(deps.GlobalForum, hub), handlerOpts...))
+	mount(nervv1alpha1connect.NewSurfaceDetailServiceHandler(handlers.NewSurfaceDetailHandler(deps.SurfaceDetail), handlerOpts...))
+	mount(nervv1alpha1connect.NewFederationAdminServiceHandler(handlers.NewFederationAdminHandler(deps.FederationAdmin), handlerOpts...))
+	mount(nervv1alpha1connect.NewOperatorServiceHandler(handlers.NewOperatorHandler(deps.Operator), handlerOpts...))
+	mount(nervv1alpha1connect.NewHomePlacementServiceHandler(handlers.NewHomePlacementHandler(deps.HomePlacement), handlerOpts...))
+	mount(nervv1alpha1connect.NewAgentLifecycleServiceHandler(handlers.NewAgentLifecycleHandler(deps.AgentLifecycle), handlerOpts...))
 
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.Handle("/tcb/", s.tcbStaticHandler())
 	mux.Handle("/tcb", http.RedirectHandler("/tcb/confirm", http.StatusTemporaryRedirect))
 	mux.Handle("/", s.webConsoleStaticHandler())
+
+	// S-04：独立 TCB 监听器仅挂载 /tcb/* 与签字所需最小 RPC（GetCard / DecideCard / GetNativePayload / SignProposal），零 CORS。
+	inboxPath, inboxHTTP := nervv1connect.NewInboxServiceHandler(inboxHandler, handlerOpts...)
+	tcbMux.Handle(inboxPath, tcbAllowedMethodsOnly(inboxHTTP, map[string]bool{
+		nervv1connect.InboxServiceGetCardProcedure:          true,
+		nervv1connect.InboxServiceDecideCardProcedure:       true,
+		nervv1connect.InboxServiceGetNativePayloadProcedure: true,
+	}))
+	fedPath, fedHTTP := nervv1connect.NewFederationServiceHandler(fedHandler, handlerOpts...)
+	tcbMux.Handle(fedPath, tcbAllowedMethodsOnly(fedHTTP, map[string]bool{
+		nervv1connect.FederationServiceSignProposalProcedure: true,
+	}))
+	tcbMux.Handle("/tcb/", s.tcbStaticHandler())
+	tcbMux.Handle("/tcb", http.RedirectHandler("/tcb/confirm", http.StatusTemporaryRedirect))
+	tcbMux.HandleFunc("/", s.handleTCBRootRedirect)
 
 	return s
 }
@@ -142,14 +187,54 @@ func (s *Server) StreamHub() *streaming.Hub {
 	return s.hub
 }
 
-// Handler 返回标准 HTTP/h2c 处理器（标记 viaUDS=false）。
+// Handler 返回标准 HTTP/h2c 处理器（标记 viaUDS=false, viaTCB=false）。
 func (s *Server) Handler() http.Handler {
-	return s.wrapHandler(false)
+	return s.wrapHandler(false, false)
+}
+
+// TCBHandler 返回独立 TCB origin 监听器处理器（S-04：标记 viaTCB=true、零 CORS、仅放行签字最小面）。
+func (s *Server) TCBHandler() http.Handler {
+	return s.wrapHandler(false, true)
 }
 
 // UDSHandler 返回面向本机 Unix Domain Socket 的处理器（标记 viaUDS=true 以执行 FA-6 门禁）。
 func (s *Server) UDSHandler() http.Handler {
-	return s.wrapHandler(true)
+	return s.wrapHandler(true, false)
+}
+
+// ServeTCB 在独立 net.Listener 上启动 TCB 隔离 origin 服务器并在 ctx 取消时优雅关闭（S-04）。
+func (s *Server) ServeTCB(ctx context.Context, ln net.Listener) error {
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	srv := &http.Server{
+		Addr:              ln.Addr().String(),
+		Handler:           s.TCBHandler(),
+		Protocols:         &protocols,
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	s.mu.Lock()
+	s.tcbServer = srv
+	s.mu.Unlock()
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		return <-errCh
+	}
 }
 
 // NewHTTPServer 创建同时支持 HTTP/1.1、Connect、gRPC-Web 与 h2c（非加密 HTTP/2）的单端口服务器。
@@ -257,12 +342,18 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	httpSrv := s.httpServer
+	tcbSrv := s.tcbServer
 	udsSrv := s.udsServer
 	s.mu.Unlock()
 
 	var firstErr error
 	if httpSrv != nil {
 		if err := httpSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			firstErr = err
+		}
+	}
+	if tcbSrv != nil {
+		if err := tcbSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -274,11 +365,36 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return firstErr
 }
 
-func (s *Server) wrapHandler(viaUDS bool) http.Handler {
+func (s *Server) wrapHandler(viaUDS, viaTCB bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 对非 TCB 路由支持浏览器 Connect/gRPC-Web CORS 预检。
-		if !strings.HasPrefix(r.URL.Path, "/tcb") {
-			applyCORSHeaders(w, r)
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		secFetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
+
+		// S2-P1-14：服务端 Host 白名单独立校验（UDS 除外；当配置 AllowedHosts 时逐请求硬验）。
+		if !viaUDS && !s.isAllowedHost(r.Host) {
+			http.Error(w, "Host 不在允许白名单内", http.StatusForbidden)
+			return
+		}
+
+		if viaTCB {
+			// S-04：独立 TCB 监听器严禁发出任何 CORS 头；若携带 Origin 则必须与本监听器 Host 或配置 TCBOrigin 精确同源。
+			if origin != "" && !s.isAllowedTCBOrigin(origin, r.Host) {
+				http.Error(w, "TCB origin 不匹配，拒绝跨源请求", http.StatusForbidden)
+				return
+			}
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+		} else if !strings.HasPrefix(r.URL.Path, "/tcb") {
+			// S-01 / S2-P1-14：独立校验浏览器 Origin 白名单，严禁反射任意外部 Origin！
+			if origin != "" {
+				if !s.isAllowedCORSOrigin(origin, r.Host) {
+					http.Error(w, "CORS Origin 不在允许白名单内", http.StatusForbidden)
+					return
+				}
+				applyAllowedCORSHeaders(w, origin)
+			}
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -313,6 +429,9 @@ func (s *Server) wrapHandler(viaUDS bool) http.Handler {
 		ac := gateway.AuthContext{
 			Principal:        principal,
 			ViaUDS:           viaUDS,
+			ViaTCBListener:   viaTCB,
+			BrowserOrigin:    origin,
+			SecFetchSite:     secFetchSite,
 			Localhost:        localHost,
 			LocalTrustOnly:   s.cfg.LocalTrustOnly || localHost,
 			ClientRoute:      clientRoute,
@@ -321,6 +440,10 @@ func (s *Server) wrapHandler(viaUDS bool) http.Handler {
 		ctx := gateway.WithAuthContext(r.Context(), ac)
 		if len(reqFeatures) > 0 {
 			ctx = spi.WithRequiredFeatures(ctx, reqFeatures)
+		}
+		if viaTCB {
+			s.tcbMux.ServeHTTP(w, r.WithContext(ctx))
+			return
 		}
 		s.mux.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -448,6 +571,18 @@ func (s *Server) tcbStaticHandler() http.Handler {
 			w.Header().Set("X-Nerv-Trust-Notice", "LOCAL_TRUST_ONLY")
 		}
 
+		// S-04 / S2-P1-04：若已配置独立 TCB origin 且请求落到主监听器，则仅重定向到独立 TCB origin，且查询参数严格白名单仅保留 card_id。
+		if ac, ok := gateway.AuthFromContext(r.Context()); (!ok || !ac.ViaTCBListener) && strings.TrimSpace(s.cfg.TCBOrigin) != "" {
+			target := strings.TrimRight(strings.TrimSpace(s.cfg.TCBOrigin), "/") + "/tcb/confirm"
+			if cid := strings.TrimSpace(r.URL.Query().Get("card_id")); cid != "" {
+				q := url.Values{}
+				q.Set("card_id", cid)
+				target += "?" + q.Encode()
+			}
+			http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+			return
+		}
+
 		// NEW-P1-01：严禁在缺失独立 TCBDistDir 或与普通 WebDistDir 同路径/包含 WebDistDir 时开放确认页（fail-closed）。
 		distDir, isolated := resolveIsolatedTCBDir(s.cfg.TCBDistDir, s.cfg.WebDistDir)
 		if !isolated {
@@ -534,6 +669,8 @@ func serveTCBStatic(w http.ResponseWriter, r *http.Request, rootDir string) {
 // webConsoleStaticHandler 静态托管常规 Web Console（主路由 /），与 /tcb/* 物理隔离。
 func (s *Server) webConsoleStaticHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", WebConsoleCSP)
+		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if ac, ok := gateway.AuthFromContext(r.Context()); (ok && ac.LocalTrustOnly) || s.cfg.LocalTrustOnly {
@@ -559,6 +696,11 @@ func serveSPAStatic(w http.ResponseWriter, r *http.Request, rootDir, reqPath str
 		http.ServeFileFS(w, r, rootFS, rel)
 		return
 	}
+	// 静态构建资源缺失返回 404，避免误将 HTML 当作 JS/CSS 下发。
+	if strings.HasPrefix(rel, "assets/") {
+		http.NotFound(w, r)
+		return
+	}
 	if _, err := fs.Stat(rootFS, "index.html"); err == nil {
 		http.ServeFileFS(w, r, rootFS, "index.html")
 		return
@@ -566,11 +708,84 @@ func serveSPAStatic(w http.ResponseWriter, r *http.Request, rootDir, reqPath str
 	http.NotFound(w, r)
 }
 
-func applyCORSHeaders(w http.ResponseWriter, r *http.Request) {
-	origin := r.Header.Get("Origin")
-	if origin == "" {
+func (s *Server) handleTCBRootRedirect(w http.ResponseWriter, r *http.Request) {
+	if co := strings.TrimSpace(s.cfg.ConsoleOrigin); co != "" {
+		http.Redirect(w, r, co, http.StatusTemporaryRedirect)
 		return
 	}
+	http.NotFound(w, r)
+}
+
+func tcbAllowedMethodsOnly(next http.Handler, allowed map[string]bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !allowed[r.URL.Path] {
+			writeConnectError(w, connect.CodePermissionDenied, errors.New("TCB 独立监听器仅开放签字最小面 RPC"))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) isAllowedTCBOrigin(origin, reqHost string) bool {
+	if s.cfg.TCBOrigin != "" && strings.EqualFold(strings.TrimRight(origin, "/"), strings.TrimRight(s.cfg.TCBOrigin, "/")) {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	return strings.EqualFold(u.Host, reqHost)
+}
+
+// isAllowedHost 独立校验 HTTP Host 头（S2-P1-14）：
+// 当显式配置 AllowedHosts 时，仅精确匹配白名单 Host（或 TCBOrigin/ConsoleOrigin 的 Host）；未配置时拒绝空白或含非法空白/斜杠的 Host。
+func (s *Server) isAllowedHost(reqHost string) bool {
+	h := strings.TrimSpace(reqHost)
+	if h == "" || strings.ContainsAny(h, " \t\r\n/@\\") {
+		return false
+	}
+	if len(s.cfg.AllowedHosts) == 0 {
+		return true
+	}
+	for _, allowed := range s.cfg.AllowedHosts {
+		if strings.EqualFold(strings.TrimSpace(allowed), h) {
+			return true
+		}
+	}
+	for _, rawOrigin := range []string{s.cfg.TCBOrigin, s.cfg.ConsoleOrigin} {
+		if u, err := url.Parse(strings.TrimSpace(rawOrigin)); err == nil && u.Host != "" && strings.EqualFold(u.Host, h) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isAllowedCORSOrigin(origin, reqHost string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	// S2-P1-14：当显式配置 AllowedOrigins 时，严格只接受白名单内的 Origin（绝不因 sameHost 绕过显式 Origin 白名单）；
+	// 仅在未配置 AllowedOrigins 时才按精确同 Host 同源放行。
+	norm := strings.TrimRight(origin, "/")
+	if len(s.cfg.AllowedOrigins) > 0 {
+		for _, allowed := range s.cfg.AllowedOrigins {
+			if strings.EqualFold(strings.TrimRight(strings.TrimSpace(allowed), "/"), norm) {
+				return true
+			}
+		}
+		if s.cfg.ConsoleOrigin != "" && strings.EqualFold(strings.TrimRight(strings.TrimSpace(s.cfg.ConsoleOrigin), "/"), norm) {
+			return true
+		}
+		return false
+	}
+	if s.cfg.ConsoleOrigin != "" && strings.EqualFold(strings.TrimRight(strings.TrimSpace(s.cfg.ConsoleOrigin), "/"), norm) {
+		return true
+	}
+	return strings.EqualFold(u.Host, reqHost)
+}
+
+func applyAllowedCORSHeaders(w http.ResponseWriter, origin string) {
 	w.Header().Set("Access-Control-Allow-Origin", origin)
 	w.Header().Set("Vary", "Origin")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")

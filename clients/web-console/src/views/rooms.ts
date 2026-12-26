@@ -1,0 +1,756 @@
+// 模块 ④：会议室与盲评辩论（Rooms & Blind Rounds）— RFC-0003 §4.4。
+// 红线：操作按钮完全由服务端 allowed_actions[] 驱动；COMMITTING 阶段他人立场仅显遮蔽占位条，零正文/长度泄露。
+
+import { create } from "@bufbuild/protobuf";
+import { TimestampSchema } from "@bufbuild/protobuf/wkt";
+import {
+  BlindRoundOpenSpecSchema,
+  BlindRoundPhase,
+  EarlyRevealPolicy,
+  IntentKind,
+  MembershipMode,
+  RoomControlAction,
+  RoomParticipantSchema,
+  RoomRhythm,
+  RoomRole,
+  ScopeConfigSchema,
+  ScopeKind,
+  ShortfallPolicy,
+  WakePolicy,
+  type BoardMessage,
+  type RoomParticipant,
+  type RoomStateHeader,
+  type RoomSummary,
+  type ScopeConfig,
+  type BlindRoundOpenSpec,
+} from "@nerv/sdk-ts";
+import {
+  BLIND_PHASE_SEMANTICS,
+  cliRoomStart,
+  formatClockTime,
+  formatRelativeTime,
+  ROOM_RHYTHM_CODES,
+  stableScopeFromURI,
+} from "@nerv/ui-core";
+import { icon } from "../components/icons";
+import {
+  renderEmptyState,
+  renderMarkdown,
+  renderRefChip,
+  renderStatusCode,
+  renderTcbSignLink,
+} from "../components/primitives";
+import type { AppContext } from "../context";
+import { clearChildren, el } from "../dom";
+
+/** S2-P1-11：按 pkg/spi/collab.go 契约构造合法会议室 ScopeConfig（盲评必配 ALL_MEMBERS + escrow）。 */
+export function buildRoomScopeConfig(params: {
+  preset: string;
+  scopeId: string;
+  participants: readonly RoomParticipant[];
+  topic: string;
+}): ScopeConfig {
+  const isBlind = params.preset === "room_blind_round";
+  return create(ScopeConfigSchema, {
+    preset: isBlind ? "room_blind_round" : "room_free_floor",
+    scopeKind: ScopeKind.ROOM,
+    scopeId: params.scopeId,
+    membershipMode: MembershipMode.EXPLICIT_INVITE,
+    wakePolicy: isBlind ? WakePolicy.ALL_MEMBERS : WakePolicy.MENTIONS_ONLY,
+    rhythm: isBlind ? RoomRhythm.BLIND_ROUND : RoomRhythm.FREE_FLOOR,
+    escrowEnabled: isBlind,
+    participants: params.participants.slice(),
+    topic: params.topic,
+    maxMsgs: 100,
+    ttlSeconds: 7200n,
+  });
+}
+
+/** S2-P1-11：根据真实参与者名单构造 BlindRoundOpenSpec（含非空 voters 与合规法定人数）。 */
+export function buildBlindRoundOpenSpec(params: {
+  round: number;
+  participants: readonly RoomParticipant[];
+  minQuorum: number;
+  nowSec?: number;
+}): BlindRoundOpenSpec {
+  const voterIds = params.participants
+    .filter((p) => p.role !== RoomRole.OBSERVER && p.participantId.trim() !== "")
+    .map((p) => p.participantId.trim());
+  const uniqueVoters = Array.from(new Set(voterIds));
+  const clampedQuorum =
+    uniqueVoters.length > 0
+      ? Math.min(uniqueVoters.length, Math.max(1, params.minQuorum || 1))
+      : Math.max(1, params.minQuorum || 1);
+  const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
+  return create(BlindRoundOpenSpecSchema, {
+    round: params.round,
+    voters: uniqueVoters,
+    minQuorum: clampedQuorum,
+    onShortfall: ShortfallPolicy.VOID,
+    earlyReveal: EarlyRevealPolicy.MODERATOR_AFTER_OWN_COMMIT,
+    deadline: create(TimestampSchema, {
+      seconds: BigInt(nowSec + 600),
+      nanos: 0,
+    }),
+  });
+}
+
+/** S2-P1-11：与后端 internal/app/web_console_backend.go:708-724 100% 对齐的允许动作解析表。 */
+export function parseRoomAllowedActions(
+  allowedActions: readonly string[],
+  isBlind: boolean,
+  closed: boolean,
+): {
+  openRound: boolean;
+  reveal: boolean;
+  voidRound: boolean;
+  promoteToBoard: boolean;
+  promoteToForum: boolean;
+  close: boolean;
+  commitEntry: boolean;
+  postMessage: boolean;
+} {
+  const set = new Set(allowedActions.map((a) => a.toLowerCase()));
+  return {
+    openRound: set.has("open_round"),
+    reveal: set.has("reveal") || set.has("reveal_round"),
+    voidRound: set.has("void_round"),
+    promoteToBoard: set.has("promote_to_board"),
+    promoteToForum: set.has("promote_to_forum"),
+    close: set.has("close"),
+    commitEntry: isBlind && !closed && (set.has("commit_entry") || set.has("commit")),
+    postMessage: !isBlind && !closed && (set.has("post_message") || set.has("post") || set.has("message")),
+  };
+}
+
+// S2-P1-11：按房间持久化用户建房时指定的最低法定人数，供首轮/后续开轮精确复用
+const preferredQuorumByRoom = new Map<string, number>();
+
+export function setPreferredRoomQuorum(roomScopeRef: string, quorum: number): void {
+  if (roomScopeRef && Number.isFinite(quorum) && quorum >= 1) {
+    preferredQuorumByRoom.set(roomScopeRef, Math.floor(quorum));
+  }
+}
+
+export function getPreferredRoomQuorum(roomScopeRef: string): number | undefined {
+  return preferredQuorumByRoom.get(roomScopeRef);
+}
+
+export interface RoomsViewHandle {
+  readonly destroy: () => void;
+  readonly update: () => void;
+}
+
+export function openCreateRoomDrawer(ctx: AppContext): void {
+  ctx.openDrawer({
+    title: "新建会议室",
+    badge: "CREATE ROOM",
+    render: (body) => {
+      const st = ctx.store.get();
+      const presetSel = el(
+        "select",
+        { class: "select" },
+        el("option", { value: "room_blind_round" }, "盲评辩论室 (room_blind_round)"),
+        el("option", { value: "room_free_floor" }, "自由发言室 (room_free_floor)"),
+      ) as HTMLSelectElement;
+
+      const roomIdInput = el("input", {
+        class: "input mono",
+        type: "text",
+        placeholder: "rm-debate-1",
+      }) as HTMLInputElement;
+      const topicInput = el("input", {
+        class: "input",
+        type: "text",
+        placeholder: "会议室议题…",
+      }) as HTMLInputElement;
+      const participantsInput = el("input", {
+        class: "input mono",
+        type: "text",
+        placeholder: "参会者逗号分隔（如 codex,opencode,you）",
+      }) as HTMLInputElement;
+      const quorumInput = el("input", { class: "input mono", type: "number", value: "2", min: "1" }) as HTMLInputElement;
+      const projectSel = el(
+        "select",
+        { class: "select" },
+        el("option", { value: "" }, "默认 Project"),
+        ...st.projects.map((p) => el("option", { value: p.projectId }, `${p.name} (${p.projectId})`)),
+      ) as HTMLSelectElement;
+
+      const cliLine = el("div", { class: "cli-preview" });
+      const updateCli = () => {
+        cliLine.textContent = cliRoomStart({
+          rhythm: presetSel.value === "room_blind_round" ? "blind_round" : "free_floor",
+          invite: participantsInput.value.trim() || undefined,
+          topic: topicInput.value.trim() || undefined,
+        });
+      };
+      for (const n of [presetSel, participantsInput, topicInput]) {
+        n.addEventListener("input", updateCli);
+        n.addEventListener("change", updateCli);
+      }
+      updateCli();
+
+      const cardSlot = el("div");
+      const submitBtn = el("button", { type: "submit", class: "btn btn-primary" }, "创建会议室");
+
+      const form = el(
+        "form",
+        { class: "form-stack" },
+        el("div", { class: "field" }, el("label", undefined, "会议室预设"), presetSel),
+        el("div", { class: "field" }, el("label", undefined, "会议室 ID"), roomIdInput),
+        el("div", { class: "field" }, el("label", undefined, "议题 (Topic)"), topicInput),
+        el("div", { class: "field" }, el("label", undefined, "邀请参会者"), participantsInput),
+        el("div", { class: "field" }, el("label", undefined, "最低法定人数 (min_quorum)"), quorumInput),
+        el("div", { class: "field" }, el("label", undefined, "归属 Project"), projectSel),
+        cliLine,
+        submitBtn,
+        cardSlot,
+      );
+
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        void (async () => {
+          submitBtn.disabled = true;
+          const scopeId = roomIdInput.value.trim() || `rm-${Date.now().toString(36)}`;
+          const ids = participantsInput.value
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const myId = ctx.store.get().principal?.subjectId || ctx.store.get().principal?.ownerId || "";
+          if (ids.length === 0 && myId) ids.push(myId);
+          const participants = ids.map((pid, idx) =>
+            create(RoomParticipantSchema, {
+              participantId: pid,
+              role: idx === 0 ? RoomRole.MODERATOR : RoomRole.VOTER,
+            }),
+          );
+          const isBlindPreset = (presetSel.value || "room_blind_round") === "room_blind_round";
+          const parsedQuorum = Math.max(1, Number.parseInt(quorumInput.value, 10) || 2);
+          const opKey = ctx.makeOpKey(`room:${scopeId}`);
+          const res = await ctx.executeOp(`创建会议室 ${scopeId}`, opKey, () =>
+            ctx.clients.collab.createRoom({
+              opKey,
+              projectId: projectSel.value,
+              config: buildRoomScopeConfig({
+                preset: isBlindPreset ? "room_blind_round" : "room_free_floor",
+                scopeId,
+                participants,
+                topic: topicInput.value.trim(),
+              }),
+            }),
+          );
+          submitBtn.disabled = false;
+          if (res?.pendingCardId) {
+            clearChildren(cardSlot);
+            cardSlot.appendChild(
+              el(
+                "div",
+                { class: "needs-you-strip" },
+                el("span", undefined, "跨 Owner 建房需要主权签字"),
+                renderTcbSignLink(res.pendingCardId, "前往签字", ctx.store.get().tcbOrigin),
+              ),
+            );
+          } else if (res?.roomScopeRef) {
+            // S2-P1-11：记录用户输入的 min_quorum，确保开轮时精确携带用户输入值而非硬编码 2
+            if (isBlindPreset) {
+              setPreferredRoomQuorum(res.roomScopeRef, parsedQuorum);
+            }
+            await ctx.refreshAll();
+            ctx.closeDrawer();
+            ctx.navigate(`/rooms/${encodeURIComponent(res.roomScopeRef)}`);
+          }
+        })();
+      });
+
+      body.appendChild(form);
+    },
+  });
+}
+
+export function mountRoomsView(
+  container: HTMLElement,
+  ctx: AppContext,
+  selectedRoomRef?: string,
+): RoomsViewHandle {
+  let rhythmFilter: "all" | "free" | "blind" = "all";
+  let showClosed = false;
+  let activeRef = selectedRoomRef || "";
+  let activeRoom: RoomSummary | undefined;
+  let activeHeader: RoomStateHeader | undefined;
+  let roomMessages: BoardMessage[] = [];
+  let streamAbort: AbortController | null = null;
+  let roomRefreshTimer = 0;
+  let disposed = false;
+
+  const refCb = { resolveRef: (uri: string) => ctx.resolveRefCached(uri) };
+  const root = el("div", { class: "view-container" });
+  const stageSlot = el("div", { class: "form-stack" });
+
+  const renderRoomStage = () => {
+    clearChildren(stageSlot);
+    if (!activeRef) {
+      renderRoomList();
+      return;
+    }
+
+    const header = activeHeader ?? activeRoom?.state;
+    const isBlind = header?.rhythm === RoomRhythm.BLIND_ROUND;
+    const perms = parseRoomAllowedActions(
+      header?.allowedActions ?? [],
+      isBlind,
+      Boolean(activeRoom?.closed),
+    );
+
+    const backBtn = el("button", { type: "button", class: "btn btn-sm" }, "← 返回会议室列表");
+    backBtn.addEventListener("click", () => {
+      streamAbort?.abort();
+      activeRef = "";
+      ctx.navigate("/rooms");
+    });
+
+    // 吸顶 RoomStateHeader — 按钮完全由服务端 allowed_actions[] 驱动（对齐 commit_entry/reveal/void_round/post_message）
+    const actionBar = el("div", { class: "inline-bar" });
+    const runControl = (label: string, action: RoomControlAction, extra?: { targetScopeRef?: string; summaryTitle?: string; summaryBody?: string; openSpec?: boolean }) => {
+      // R2-P1-01：OpKey.target_scope 严格使用不含 home_epoch 的稳定作用域
+      const opKey = ctx.makeOpKey(stableScopeFromURI(activeRef));
+      const nextRound = (header?.round ?? 0) + 1;
+      const desiredQuorum = getPreferredRoomQuorum(activeRef) ?? (header?.minQuorum || 2);
+      void ctx
+        .executeOp(label, opKey, () =>
+          ctx.clients.collab.controlRoom({
+            opKey,
+            roomScopeRef: activeRef,
+            action,
+            round: action === RoomControlAction.OPEN_ROUND ? nextRound : (header?.round ?? 1),
+            roundSpec: extra?.openSpec
+              ? buildBlindRoundOpenSpec({
+                  round: nextRound,
+                  participants: activeRoom?.config?.participants ?? [],
+                  minQuorum: desiredQuorum,
+                })
+              : undefined,
+            targetScopeRef: extra?.targetScopeRef ?? "",
+            summaryTitle: extra?.summaryTitle ?? "",
+            summaryBody: extra?.summaryBody ?? "",
+          }),
+        )
+        .then(() => void loadRoomDetail());
+    };
+
+    if (perms.openRound) {
+      const b = el("button", { type: "button", class: "btn btn-primary btn-sm", "data-room-action": "open_round" }, "开启下一盲评轮");
+      b.addEventListener("click", () => runControl("开启盲评轮", RoomControlAction.OPEN_ROUND, { openSpec: true }));
+      actionBar.appendChild(b);
+    }
+    if (perms.reveal) {
+      const b = el("button", { type: "button", class: "btn btn-signal btn-sm", "data-room-action": "reveal" }, "提前揭晓 (Reveal)");
+      b.addEventListener("click", () => runControl("提前揭晓盲评轮", RoomControlAction.REVEAL_ROUND));
+      actionBar.appendChild(b);
+    }
+    if (perms.voidRound) {
+      const b = el("button", { type: "button", class: "btn btn-danger btn-sm", "data-room-action": "void_round" }, "作废本轮 (VOID)");
+      b.addEventListener("click", () => runControl("作废本轮", RoomControlAction.VOID_ROUND));
+      actionBar.appendChild(b);
+    }
+    if (perms.promoteToBoard) {
+      const b = el("button", { type: "button", class: "btn btn-sm", "data-room-action": "promote_to_board" }, "毕业 → 看板");
+      b.addEventListener("click", () => {
+        const target = window.prompt("目标看板 scope_ref（如 board://hub-a/sw-1/1）：")?.trim();
+        if (!target) return;
+        const title = window.prompt("毕业结论标题：")?.trim() || "会议室毕业结论";
+        runControl("毕业至看板", RoomControlAction.PROMOTE_TO_BOARD, {
+          targetScopeRef: target,
+          summaryTitle: title,
+          summaryBody: activeRoom?.config?.topic || title,
+        });
+      });
+      actionBar.appendChild(b);
+    }
+    if (perms.promoteToForum) {
+      const b = el("button", { type: "button", class: "btn btn-sm", "data-room-action": "promote_to_forum" }, "毕业 → 论坛");
+      b.addEventListener("click", () => {
+        const target = window.prompt("目标论坛 scope_ref（如 forum://hub-a/project.core/1）：")?.trim();
+        if (!target) return;
+        const title = window.prompt("毕业帖标题：")?.trim() || "盲评毕业结论";
+        runControl("毕业至论坛", RoomControlAction.PROMOTE_TO_FORUM, {
+          targetScopeRef: target,
+          summaryTitle: title,
+          summaryBody: activeRoom?.config?.topic || title,
+        });
+      });
+      actionBar.appendChild(b);
+    }
+    if (perms.close) {
+      const b = el("button", { type: "button", class: "btn btn-ghost btn-sm", "data-room-action": "close" }, "关闭会议室");
+      b.addEventListener("click", () => runControl("关闭会议室", RoomControlAction.CLOSE));
+      actionBar.appendChild(b);
+    }
+
+    const headerPanel = el(
+      "div",
+      { class: "panel panel-body form-stack" },
+      el(
+        "div",
+        { class: "inline-bar row-between" },
+        el(
+          "div",
+          { class: "inline-bar" },
+          backBtn,
+          el("strong", { class: "mono" }, activeRoom?.config?.scopeId || activeRef),
+          activeRoom?.redacted
+            ? renderStatusCode({ code: "ISOLATED", label: "跨 Owner 裁剪只读", tone: "isolated", needsHuman: false })
+            : renderStatusCode(BLIND_PHASE_SEMANTICS[header?.phase ?? BlindRoundPhase.OPEN]),
+        ),
+        activeRoom?.redacted ? null : actionBar,
+      ),
+      el(
+        "div",
+        { class: "inline-bar mono fg2" },
+        el("span", undefined, `模式: ${ROOM_RHYTHM_CODES[header?.rhythm ?? RoomRhythm.FREE_FLOOR]}`),
+        el("span", undefined, `轮次: R${header?.round ?? 0}`),
+        el("span", undefined, `已承诺: ${header?.committedCount ?? 0}/${header?.voterCount || activeRoom?.config?.participants.length || 0}`),
+        el("span", undefined, `法定人数: ≥${header?.minQuorum || "—"}`),
+        el("span", undefined, `截止: ${formatRelativeTime(header?.deadline)}`),
+        el("span", undefined, `我的角色: ${RoomRole[header?.myRole ?? RoomRole.UNSPECIFIED]}`),
+      ),
+    );
+
+    // 盲评 COMMITTING 阶段：等宽 32px 匿名席位条（仅标注自己，其余严格匿名等高，零内容/长度泄露）
+    const isRevealed = isBlind && header?.phase === BlindRoundPhase.REVEALED;
+    const timeline = el("div", { class: isRevealed ? "form-stack blind-reveal-list" : "form-stack" });
+    if (isBlind && header?.phase === BlindRoundPhase.COMMITTING) {
+      const totalVoters = Math.max(
+        1,
+        header.voterCount || activeRoom?.config?.participants.length || header.committedCount || 1,
+      );
+      const committed = Math.min(totalVoters, header.committedCount);
+      const hasMyCommit = Boolean(header.myCommitRef);
+      const otherCommitted = Math.max(0, committed - (hasMyCommit ? 1 : 0));
+      const seatBars = el("div", { class: "blind-seats", "data-blind-masked": "true" });
+
+      // 自己的席位（明确标出，不泄露任何他人身份）
+      seatBars.appendChild(
+        el(
+          "div",
+          { class: "blind-seat" },
+          el("span", undefined, "你的席位"),
+          el("span", undefined, hasMyCommit ? "已承诺（首交即定）" : "待提交"),
+        ),
+      );
+      // 其余席位全部等宽匿名（先已承诺后等待中，零顺序/长度侧信道）
+      for (let i = 1; i < totalVoters; i++) {
+        const isDoneSeat = i <= otherCommitted;
+        seatBars.appendChild(
+          el(
+            "div",
+            { class: "blind-seat" },
+            el("span", undefined, `匿名席位 #${i}`),
+            el("span", undefined, isDoneSeat ? "已承诺 · 托管密封" : "等待提交"),
+          ),
+        );
+      }
+
+      timeline.append(
+        el(
+          "div",
+          { class: "mono muted text-11" },
+          `盲评密封中（${committed}/${totalVoters} 已承诺）：所有他人立场正文与字节长度在原子齐揭前严格不可见。`,
+        ),
+        seatBars,
+      );
+    } else if (roomMessages.length === 0) {
+      timeline.appendChild(renderEmptyState("暂无已揭晓消息。"));
+    } else {
+      for (const m of roomMessages) {
+        timeline.appendChild(
+          el(
+            "div",
+            { class: "msg-row" },
+            el("div", { class: "msg-spine" }),
+            el("div", { class: "msg-avatar" }, (m.from || "?").slice(0, 1).toUpperCase()),
+            el(
+              "div",
+              { class: "msg-content" },
+              el("div", { class: "msg-meta" }, el("strong", { class: "mono" }, m.from || "unknown")),
+              renderMarkdown(m.body, refCb),
+              m.refUris.length > 0
+                ? el("div", { class: "inline-bar mt-6" }, ...m.refUris.map((u) => renderRefChip(u, refCb)))
+                : null,
+            ),
+            el("div", { class: "msg-side" }, el("span", undefined, formatClockTime(m.createdAt))),
+          ),
+        );
+      }
+    }
+
+    // 参会者侧栏
+    const participantsPanel = el(
+      "div",
+      { class: "panel" },
+      el("div", { class: "panel-head" }, el("span", { class: "caps" }, "PARTICIPANTS")),
+      el(
+        "div",
+        { class: "panel-body form-stack" },
+        ...(activeRoom?.config?.participants ?? []).map((p) =>
+          el(
+            "div",
+            { class: "inline-bar row-between" },
+            el("span", { class: "mono" }, p.participantId),
+            el("span", { class: "caps" }, RoomRole[p.role] ?? "VOTER"),
+          ),
+        ),
+      ),
+    );
+
+    // 发言 / 盲交提交框（严格服从服务端 allowed_actions[]：commit_entry / post_message）
+    const submitBox = el("div", { class: "panel panel-body form-stack" });
+
+    if (activeRoom?.redacted) {
+      submitBox.appendChild(el("div", { class: "mono muted" }, "跨 Owner 裁剪只读视图，不渲染发言入口。"));
+    } else if (isBlind && header?.myCommitRef) {
+      submitBox.appendChild(
+        el("div", { class: "mono fg2" }, `✓ 本轮已提交盲评承诺（首交即定）：${header.myCommitRef}`),
+      );
+    } else if (perms.commitEntry || perms.postMessage) {
+      const ta = el("textarea", {
+        class: "textarea",
+        "data-room-composer": isBlind ? "commit_entry" : "post_message",
+        placeholder: isBlind ? "输入盲评立场正文（首交即定，提交后不可修改）…" : "输入发言内容…",
+      }) as HTMLTextAreaElement;
+      const btn = el(
+        "button",
+        { type: "button", class: isBlind ? "btn btn-signal" : "btn btn-primary" },
+        isBlind ? "承诺提交（首交即定）" : "发送发言",
+      );
+      btn.addEventListener("click", () => {
+        const text = ta.value.trim();
+        if (!text) return;
+        if (isBlind && !window.confirm("盲评严格首交即定，提交后不可修改，确认提交？")) return;
+        // R2-P1-01：OpKey.target_scope 严格使用不含 home_epoch 的稳定作用域
+        const opKey = ctx.makeOpKey(stableScopeFromURI(activeRef));
+        void ctx
+          .executeOp(isBlind ? "提交盲评承诺" : "发送会议室发言", opKey, () =>
+            ctx.clients.collab.postMessage({
+              opKey,
+              scopeRef: activeRef,
+              intent: isBlind ? IntentKind.ROUND_ENTRY : IntentKind.MESSAGE,
+              round: isBlind ? (header?.round || 1) : 0,
+              body: text,
+            }),
+          )
+          .then(() => {
+            ta.value = "";
+            void loadRoomDetail();
+          });
+      });
+      submitBox.append(
+        ta,
+        el(
+          "div",
+          { class: "inline-bar row-between" },
+          isBlind ? el("span", { class: "muted" }, "⚠ 首交即定，提交后不可修改") : el("span"),
+          btn,
+        ),
+      );
+    }
+
+    stageSlot.append(
+      headerPanel,
+      el("div", { class: "two-col-grid" }, el("div", { class: "panel panel-body" }, timeline), participantsPanel),
+      submitBox,
+    );
+  };
+
+  const renderRoomList = () => {
+    clearChildren(stageSlot);
+    const st = ctx.store.get();
+    const filtered = st.rooms.filter((r) => {
+      if (!showClosed && r.closed) return false;
+      if (rhythmFilter === "free" && r.config?.rhythm !== RoomRhythm.FREE_FLOOR) return false;
+      if (rhythmFilter === "blind" && r.config?.rhythm !== RoomRhythm.BLIND_ROUND) return false;
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      stageSlot.appendChild(
+        renderEmptyState("暂无符合条件的会议室。", "新建会议室", () => openCreateRoomDrawer(ctx)),
+      );
+      return;
+    }
+
+    const tbody = el("tbody");
+    for (const r of filtered) {
+      const h = r.state;
+      const needsMyCommit =
+        h?.rhythm === RoomRhythm.BLIND_ROUND &&
+        h.phase === BlindRoundPhase.COMMITTING &&
+        !h.myCommitRef;
+      const row = el(
+        "tr",
+        { class: r.redacted ? "row-isolated cursor-pointer" : "cursor-pointer" },
+        el("td", { class: "mono" }, `${ROOM_RHYTHM_CODES[h?.rhythm ?? RoomRhythm.FREE_FLOOR]}·R${h?.round ?? 0}`),
+        el("td", { class: "mono" }, r.config?.scopeId || r.roomScopeRef),
+        el(
+          "td",
+          undefined,
+          r.redacted
+            ? renderStatusCode({ code: "ISOLATED", label: "跨 Owner 裁剪只读", tone: "isolated", needsHuman: false })
+            : renderStatusCode(BLIND_PHASE_SEMANTICS[h?.phase ?? BlindRoundPhase.OPEN]),
+        ),
+        el("td", { class: "mono" }, `${h?.committedCount ?? 0}/${h?.voterCount || r.config?.participants.length || 0}`),
+        el("td", { class: "mono fg2" }, `≥${h?.minQuorum || "—"}`),
+        el("td", { class: "mono fg2" }, formatRelativeTime(h?.deadline)),
+        el("td", undefined, needsMyCommit ? renderStatusCode({ code: "◔ 你未提交", label: "等待你的盲评提交", tone: "signal", needsHuman: true }) : el("span", { class: "muted" }, r.closed ? "已关闭" : "—")),
+      );
+      row.addEventListener("click", () => {
+        activeRef = r.roomScopeRef;
+        ctx.navigate(`/rooms/${encodeURIComponent(r.roomScopeRef)}`);
+      });
+      tbody.appendChild(row);
+    }
+
+    stageSlot.appendChild(
+      el(
+        "section",
+        { class: "panel" },
+        el(
+          "table",
+          { class: "data-table" },
+          el(
+            "thead",
+            undefined,
+            el(
+              "tr",
+              undefined,
+              el("th", undefined, "RHYTHM"),
+              el("th", undefined, "ROOM"),
+              el("th", undefined, "PHASE"),
+              el("th", undefined, "COMMITS"),
+              el("th", undefined, "QUORUM"),
+              el("th", undefined, "DEADLINE"),
+              el("th", undefined, "MY STATUS"),
+            ),
+          ),
+          tbody,
+        ),
+      ),
+    );
+  };
+
+  // P0 修复：以 GetRoom 个人视角 state 为唯一权威（包含 my_role / allowed_actions / my_commit_ref / min_quorum / voter_count），
+  // 严禁用广播安全的 ReadMessages.roomState 或 TailScope roomState 帧覆盖个人字段。
+  const refreshRoomHeader = async () => {
+    if (!activeRef || disposed) return;
+    const roomRes = await ctx.clients.collab.getRoom({ roomScopeRef: activeRef }).catch(() => undefined);
+    if (disposed || !roomRes?.room) return;
+    activeRoom = roomRes.room;
+    if (roomRes.room.state) activeHeader = roomRes.room.state;
+    renderRoomStage();
+  };
+
+  const scheduleRoomHeaderRefresh = () => {
+    window.clearTimeout(roomRefreshTimer);
+    roomRefreshTimer = window.setTimeout(() => void refreshRoomHeader(), 120);
+  };
+
+  const loadRoomDetail = async () => {
+    if (!activeRef) {
+      renderRoomList();
+      return;
+    }
+    const [roomRes, msgRes] = await Promise.all([
+      ctx.clients.collab.getRoom({ roomScopeRef: activeRef }).catch(() => undefined),
+      ctx.clients.collab.readMessages({ scopeRef: activeRef, limit: 100 }).catch(() => undefined),
+    ]);
+    if (disposed) return;
+    if (roomRes?.room) activeRoom = roomRes.room;
+    activeHeader = roomRes?.room?.state ?? msgRes?.roomState ?? activeHeader;
+    if (msgRes?.messages) roomMessages = msgRes.messages;
+    renderRoomStage();
+
+    streamAbort?.abort();
+    const ac = new AbortController();
+    streamAbort = ac;
+    void (async () => {
+      try {
+        for await (const frame of ctx.clients.stream.tailScope(
+          { scopeRef: activeRef, maxBufferItems: 100 },
+          { signal: ac.signal },
+        )) {
+          if (disposed || ac.signal.aborted) break;
+          if (frame.frame.case === "roomState") {
+            // 广播帧剥离了个人视角字段，收到后重拉 GetRoom 保持主持人按钮与 my_commit_ref 精确
+            scheduleRoomHeaderRefresh();
+          } else if (frame.frame.case === "message") {
+            roomMessages = [...roomMessages, frame.frame.value];
+            renderRoomStage();
+          }
+        }
+      } catch {
+        // ignore
+      }
+    })();
+  };
+
+  const tabs = el("div", { class: "tabs" });
+  const renderFilterTabs = () => {
+    clearChildren(tabs);
+    for (const [k, label] of [
+      ["all", "全部"],
+      ["free", "free_floor"],
+      ["blind", "blind_round"],
+    ] as const) {
+      const b = el("button", { type: "button", class: rhythmFilter === k ? "tab-btn active" : "tab-btn" }, label);
+      b.addEventListener("click", () => {
+        rhythmFilter = k;
+        renderFilterTabs();
+        renderRoomList();
+      });
+      tabs.appendChild(b);
+    }
+  };
+
+  const closedToggle = el("button", { type: "button", class: "btn btn-sm" }, "含已关闭");
+  closedToggle.addEventListener("click", () => {
+    showClosed = !showClosed;
+    closedToggle.textContent = showClosed ? "仅进行中" : "含已关闭";
+    renderRoomList();
+  });
+
+  const newBtn = el("button", { type: "button", class: "btn btn-primary" }, icon("plus", 14), "新建会议室");
+  newBtn.addEventListener("click", () => openCreateRoomDrawer(ctx));
+
+  root.append(
+    el(
+      "div",
+      { class: "view-header" },
+      el("h1", { class: "view-title" }, "会议室与盲评辩论"),
+      el("div", { class: "inline-bar" }, tabs, closedToggle, newBtn),
+    ),
+    stageSlot,
+  );
+  renderFilterTabs();
+  clearChildren(container);
+  container.appendChild(root);
+
+  if (activeRef) {
+    void loadRoomDetail();
+  } else {
+    renderRoomList();
+  }
+
+  return {
+    update: () => {
+      if (disposed) return;
+      if (!activeRef) {
+        renderRoomList();
+      }
+    },
+    destroy: () => {
+      disposed = true;
+      window.clearTimeout(roomRefreshTimer);
+      streamAbort?.abort();
+    },
+  };
+}

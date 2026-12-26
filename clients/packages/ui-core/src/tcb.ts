@@ -101,12 +101,19 @@ export function canOfferSessionOnly(card: PendingConfirmationCard): boolean {
   return card.requiredPresence === PresenceTier.SESSION_ONLY;
 }
 
-/** 生成异机 DEVICE_BOUND 签字引导命令（严格遵守红线：只印权威名与卡 ID，绝不印 URL）。 */
+function quoteCliArg(val: string): string {
+  return /[\s"'\\]/.test(val) ? JSON.stringify(val) : val;
+}
+
+/**
+ * 生成异机 DEVICE_BOUND 签字引导命令（严格对齐 clients/cli-tui/cmd_security.go runDeviceSign）：
+ * 仅印权威名与卡 ID，绝不印 URL；含空白字符的权威名自动加引号确保命令行可直接执行。
+ */
 export function buildDeviceBoundSignCommand(
   card: Pick<PendingConfirmationCard, "cardId" | "authorityName" | "authorityId">,
 ): string {
-  const authority = card.authorityName || card.authorityId || "unknown-authority";
-  return `nervctl device sign --authority ${authority} --card ${card.cardId}`;
+  const authority = (card.authorityName || card.authorityId || "unknown-authority").trim();
+  return `nervctl device sign --authority ${quoteCliArg(authority)} --card ${quoteCliArg(card.cardId)}`;
 }
 
 /**

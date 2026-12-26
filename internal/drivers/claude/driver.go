@@ -868,6 +868,18 @@ func buildClaudePermissionDecision(pending *pendingPermission, decision spi.Perm
 		"behavior":     "allow",
 		"updatedInput": pending.rawInput,
 	}
+	if decision.AnswerText != "" {
+		out["answer"] = decision.AnswerText
+		// 对 AskUserQuestion 自由文本提问将回答注入 updatedInput.answers
+		if strings.EqualFold(pending.toolName, "AskUserQuestion") {
+			merged := map[string]any{}
+			_ = json.Unmarshal(pending.rawInput, &merged)
+			merged["answers"] = map[string]string{"answer": decision.AnswerText}
+			if b, err := json.Marshal(merged); err == nil {
+				out["updatedInput"] = json.RawMessage(b)
+			}
+		}
+	}
 
 	isSessionAlways := decision.OptionID == "allow_always" ||
 		decision.Scope == nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_PERSISTENT_SESSION ||

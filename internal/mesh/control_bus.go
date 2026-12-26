@@ -77,6 +77,49 @@ func (b *NATSControlBus) checkOwnerNotRevoked(ownerID string, authEpoch uint64) 
 	return nil
 }
 
+func isTransientControlSetupErr(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, nats.ErrTimeout) ||
+		errors.Is(err, nats.ErrNoResponders) ||
+		errors.Is(err, jetstream.ErrNoStreamResponse)
+}
+
+// retryIdempotentControlSetup 仅用于 100% 幂等的控制面声明调用（CreateOrUpdateStream / CreateOrUpdateConsumer），
+// 防止广域网 DERP LeafNode 瞬时抖动丢掉单次 API 应答导致节点启动卡死；
+// 严禁用于 Submit 或 PublishControl（恪守副作用绝不盲重试红线）。
+func retryIdempotentControlSetup[T any](ctx context.Context, fn func(attemptCtx context.Context) (T, error)) (T, error) {
+	const (
+		maxAttempts    = 4
+		attemptTimeout = 5 * time.Second
+		retryBackoff   = 200 * time.Millisecond
+	)
+	var zero T
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return zero, ctx.Err()
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		res, err := fn(attemptCtx)
+		cancel()
+		if err == nil {
+			return res, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil || !isTransientControlSetupErr(err) {
+			return zero, err
+		}
+		if attempt < maxAttempts-1 {
+			select {
+			case <-ctx.Done():
+				return zero, ctx.Err()
+			case <-time.After(retryBackoff):
+			}
+		}
+	}
+	return zero, lastErr
+}
+
 func (b *NATSControlBus) ensureControlStream(ctx context.Context) error {
 	b.mu.Lock()
 	if b.streamOK {
@@ -89,7 +132,7 @@ func (b *NATSControlBus) ensureControlStream(ctx context.Context) error {
 	if b.controlPrefix != "ctl" {
 		subjects = append(subjects, "ctl.>")
 	}
-	_, err := b.js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+	streamCfg := jetstream.StreamConfig{
 		Name:        b.streamName,
 		Subjects:    subjects,
 		Storage:     jetstream.FileStorage,
@@ -97,6 +140,9 @@ func (b *NATSControlBus) ensureControlStream(ctx context.Context) error {
 		DenyPurge:   true,
 		AllowRollup: false,
 		Discard:     jetstream.DiscardNew,
+	}
+	_, err := retryIdempotentControlSetup(ctx, func(attemptCtx context.Context) (jetstream.Stream, error) {
+		return b.js.CreateOrUpdateStream(attemptCtx, streamCfg)
 	})
 	if err != nil {
 		return mapJetStreamErr(err)
@@ -337,7 +383,9 @@ func (b *NATSControlBus) SubscribeControlMulti(ctx context.Context, consumerName
 	} else {
 		cfg.FilterSubjects = filters
 	}
-	cons, err := b.js.CreateOrUpdateConsumer(ctx, b.streamName, cfg)
+	cons, err := retryIdempotentControlSetup(ctx, func(attemptCtx context.Context) (jetstream.Consumer, error) {
+		return b.js.CreateOrUpdateConsumer(attemptCtx, b.streamName, cfg)
+	})
 	if err != nil {
 		return nil, mapJetStreamErr(err)
 	}

@@ -41,6 +41,7 @@ type Transport struct {
 	seqConn     *nats.Conn
 	clientConn  *nats.Conn
 	seqJS       jetstream.JetStream
+	sharedJS    jetstream.JetStream
 	authLog     *NATSAuthorityLog
 	kvStore     *NATSKVStore
 	controlBus  *NATSControlBus
@@ -166,7 +167,7 @@ func (t *Transport) Start(ctx context.Context) error {
 		return fmt.Errorf("连接受限客户端 NATS 会话失败: %w", err)
 	}
 
-	seqJS, err := jetstream.New(seqConn)
+	seqJS, err := jetstream.New(seqConn, jetstream.WithDefaultTimeout(t.cfg.RequestTimeout))
 	if err != nil {
 		cliConn.Close()
 		seqConn.Close()
@@ -183,9 +184,10 @@ func (t *Transport) Start(ctx context.Context) error {
 		return err
 	}
 
-	// 若配置了 LeafRemotes（Node 角色），等待 LeafNode 建链成功
+	// 若配置了 LeafRemotes（Node 角色），等待 LeafNode 建链成功（兼容高 RTT DERP/SOCKS5 冷链）
+	leafReadyBudget := max(20*time.Second, t.cfg.RequestTimeout*2)
 	if len(t.cfg.LeafRemotes) > 0 {
-		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		waitCtx, cancel := context.WithTimeout(ctx, leafReadyBudget)
 		defer cancel()
 		for srv.NumLeafNodes() < 1 {
 			select {
@@ -205,7 +207,8 @@ func (t *Transport) Start(ctx context.Context) error {
 	sharedJS := seqJS
 	ctlAuthID := t.cfg.AuthorityID
 	if t.cfg.Role == RoleNode && t.cfg.HubJetStreamDomain != "" {
-		sharedJS, err = jetstream.NewWithDomain(seqConn, t.cfg.HubJetStreamDomain)
+		crossDomainTimeout := max(15*time.Second, t.cfg.RequestTimeout)
+		sharedJS, err = jetstream.NewWithDomain(seqConn, t.cfg.HubJetStreamDomain, jetstream.WithDefaultTimeout(crossDomainTimeout))
 		if err != nil {
 			_ = t.peerXfer.Close(context.Background())
 			cliConn.Close()
@@ -213,6 +216,16 @@ func (t *Transport) Start(ctx context.Context) error {
 			srv.Shutdown()
 			closeLeafProxies()
 			return fmt.Errorf("初始化跨 Hub 域 %q JetStream 失败: %w", t.cfg.HubJetStreamDomain, err)
+		}
+		// 强制等待上游 Hub 的 $JS.<HubDomain>.API.> 兴趣与 _INBOX.> 回包路由完成异步传播，
+		// 彻底消除高 RTT（如 DERP 400-1100ms）下首条跨域 JetStream API 请求静默丢包超时。
+		if err := waitHubJetStreamReady(ctx, sharedJS, leafReadyBudget); err != nil {
+			_ = t.peerXfer.Close(context.Background())
+			cliConn.Close()
+			seqConn.Close()
+			srv.Shutdown()
+			closeLeafProxies()
+			return spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "等待上游 Hub JetStream 域 %q 兴趣就绪超时: %v", t.cfg.HubJetStreamDomain, err)
 		}
 		if t.cfg.HubAuthorityID != "" {
 			ctlAuthID = t.cfg.HubAuthorityID
@@ -225,6 +238,7 @@ func (t *Transport) Start(ctx context.Context) error {
 	t.seqConn = seqConn
 	t.clientConn = cliConn
 	t.seqJS = seqJS
+	t.sharedJS = sharedJS
 	t.authLog = NewNATSAuthorityLog(seqJS)
 	t.kvStore = NewNATSKVStore(sharedJS)
 	t.controlBus = NewNATSControlBus(seqConn, cliConn, sharedJS, ctlAuthID, t.cfg.ControlStreamPrefix, t.cfg.RequestTimeout)
@@ -232,6 +246,32 @@ func (t *Transport) Start(ctx context.Context) error {
 	t.localNode.UpdatedAt = timestamppb.Now()
 	t.started = true
 	return nil
+}
+
+// waitHubJetStreamReady 在总预算内以短单次探测轮询上游 Hub JetStream AccountInfo，
+// 实证 $JS.<HubDomain>.API.> 订阅兴趣与 _INBOX.> 回包路由均已传播就绪后才放行 Start 返回。
+func waitHubJetStreamReady(ctx context.Context, js jetstream.JetStream, budget time.Duration) error {
+	waitCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	var lastErr error
+	for {
+		probeCtx, probeCancel := context.WithTimeout(waitCtx, 3*time.Second)
+		_, err := js.AccountInfo(probeCtx)
+		probeCancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		select {
+		case <-waitCtx.Done():
+			if lastErr != nil {
+				return lastErr
+			}
+			return waitCtx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
 }
 
 // Close 优雅关闭 P2P 监听器、NATS 连接与嵌入式 JetStream 服务器。
@@ -568,6 +608,15 @@ func (t *Transport) SequencerJetStream() jetstream.JetStream {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.seqJS
+}
+
+// KVJetStream 返回与 KVStore/ControlBus 对齐的共享域 JetStream 上下文：
+// Hub/Standalone 返回本地 seqJS；联网 LeafNode Worker 返回指向 HubJetStreamDomain 的 sharedJS，
+// 确保上层枚举共享 KV 桶键时命中正确域（R20-P0-01 / R20-P1-01）。
+func (t *Transport) KVJetStream() jetstream.JetStream {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.sharedJS
 }
 
 // SendBeacon 广播节点存活心跳信标并写入 KV 快照。

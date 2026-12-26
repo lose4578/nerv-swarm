@@ -10,6 +10,7 @@ import (
 
 	"connectrpc.com/connect"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 )
 
@@ -37,6 +38,9 @@ const (
 type AuthContext struct {
 	Principal        *nervv1.Principal
 	ViaUDS           bool
+	ViaTCBListener   bool // S-04/S-05：标记是否来自独立 TCB origin 监听器
+	BrowserOrigin    string
+	SecFetchSite     string
 	Localhost        bool
 	LocalTrustOnly   bool
 	ClientRoute      string
@@ -68,6 +72,10 @@ type Config struct {
 	AllowUDSNativeReply  bool // FA-6：默认 false，仅显式 SESSION_ONLY 时放开本机 UDS 应答原生弹窗
 	WebDistDir           string
 	TCBDistDir           string
+	TCBOrigin            string   // S-04：独立 TCB 监听器的公开 origin（如 http://127.0.0.1:7421 或 https://tcb.example.com）
+	ConsoleOrigin        string   // S-04：主控台公开 origin（供 TCB 监听器根路径重定向回主控台）
+	AllowedHosts         []string // S2-P1-14：显式允许的服务端 Host 白名单（与 AllowedOrigins 独立校验）
+	AllowedOrigins       []string // S-01 / S2-P1-14：显式允许的浏览器 CORS Origin 白名单（严禁反射任意 Origin）
 }
 
 // MeshBackend 定义 MeshService 注入的后端端口。
@@ -92,6 +100,9 @@ type SwarmBackend interface {
 	GetMeshOverview(ctx context.Context, req *nervv1.GetMeshOverviewRequest) (*nervv1.GetMeshOverviewResponse, error)
 	GetSwarmSnapshot(ctx context.Context, req *nervv1.GetSwarmSnapshotRequest) (*nervv1.GetSwarmSnapshotResponse, error)
 	NotifySelf(ctx context.Context, req *nervv1.NotifySelfRequest) (*nervv1.NotifySelfResponse, error)
+	ListAgents(ctx context.Context, viewer *nervv1.Principal, req *nervv1.ListAgentsRequest) (*nervv1.ListAgentsResponse, error)
+	ListSwarms(ctx context.Context, req *nervv1.ListSwarmsRequest) (*nervv1.ListSwarmsResponse, error)
+	ResumeAfterStop(ctx context.Context, req *nervv1.ResumeAfterStopRequest) (*nervv1.ResumeAfterStopResponse, error)
 }
 
 // CollabBackend 定义 CollabService 注入的后端端口。
@@ -111,6 +122,11 @@ type CollabBackend interface {
 	PublishRef(ctx context.Context, req *nervv1.PublishRefRequest) (*nervv1.PublishRefResponse, error)
 	QueryTrace(ctx context.Context, viewer *nervv1.Principal, req *nervv1.QueryTraceRequest) (*nervv1.QueryTraceResponse, error)
 	UpsertTrigger(ctx context.Context, req *nervv1.UpsertTriggerRequest) (*nervv1.UpsertTriggerResponse, error)
+	ListRooms(ctx context.Context, viewer *nervv1.Principal, req *nervv1.ListRoomsRequest) (*nervv1.ListRoomsResponse, error)
+	GetRoom(ctx context.Context, viewer *nervv1.Principal, req *nervv1.GetRoomRequest) (*nervv1.GetRoomResponse, error)
+	ListChannels(ctx context.Context, viewer *nervv1.Principal, req *nervv1.ListChannelsRequest) (*nervv1.ListChannelsResponse, error)
+	GetThread(ctx context.Context, viewer *nervv1.Principal, req *nervv1.GetThreadRequest) (*nervv1.GetThreadResponse, error)
+	ReadDirectMessages(ctx context.Context, viewer *nervv1.Principal, req *nervv1.ReadDirectMessagesRequest) (*nervv1.ReadDirectMessagesResponse, error)
 }
 
 // InboxBackend 定义 InboxService 注入的后端端口（领域权威归属 M2，经 Home 流落地）。
@@ -119,6 +135,7 @@ type InboxBackend interface {
 	GetCard(ctx context.Context, req *nervv1.GetCardRequest) (*nervv1.GetCardResponse, error)
 	PrepareSignRequest(ctx context.Context, req *nervv1.PrepareSignRequestRequest) (*nervv1.PrepareSignRequestResponse, error)
 	DecideCard(ctx context.Context, req *nervv1.DecideCardRequest) (*nervv1.DecideCardResponse, error)
+	AnswerQuestion(ctx context.Context, req *nervv1.AnswerQuestionRequest) (*nervv1.AnswerQuestionResponse, error)
 	GetNativePayload(ctx context.Context, req *nervv1.GetNativePayloadRequest) (*nervv1.GetNativePayloadResponse, error)
 }
 
@@ -127,6 +144,8 @@ type DiagnosticBackend interface {
 	LookupOperation(ctx context.Context, key *nervv1.OpKey) (*nervv1.OpResult, error)
 	ExplainAgent(ctx context.Context, agentID string) (*nervv1.AgentExplanation, error)
 	GetCacheMetrics(ctx context.Context, req *nervv1.GetCacheMetricsRequest) (*nervv1.GetCacheMetricsResponse, error)
+	ListCapabilityEvidence(ctx context.Context, req *nervv1.ListCapabilityEvidenceRequest) (*nervv1.ListCapabilityEvidenceResponse, error)
+	ListOperations(ctx context.Context, viewer *nervv1.Principal, req *nervv1.ListOperationsRequest) (*nervv1.ListOperationsResponse, error)
 }
 
 // FederationBackend 定义 FederationService 注入的后端端口。
@@ -134,6 +153,8 @@ type FederationBackend interface {
 	Propose(ctx context.Context, req *nervv1.ProposeRequest) (*nervv1.ProposeResponse, error)
 	SignProposal(ctx context.Context, req *nervv1.SignProposalRequest) (*nervv1.SignProposalResponse, error)
 	GetProposal(ctx context.Context, req *nervv1.GetProposalRequest) (*nervv1.GetProposalResponse, error)
+	ListProposals(ctx context.Context, viewer *nervv1.Principal, req *nervv1.ListProposalsRequest) (*nervv1.ListProposalsResponse, error)
+	WithdrawProposal(ctx context.Context, req *nervv1.WithdrawProposalRequest) (*nervv1.WithdrawProposalResponse, error)
 	GrantDelegation(ctx context.Context, req *nervv1.GrantDelegationRequest) (*nervv1.GrantDelegationResponse, error)
 	RevokeDelegation(ctx context.Context, req *nervv1.RevokeDelegationRequest) (*nervv1.RevokeDelegationResponse, error)
 	ListDelegations(ctx context.Context, req *nervv1.ListDelegationsRequest) (*nervv1.ListDelegationsResponse, error)
@@ -144,6 +165,51 @@ type FederationBackend interface {
 // DraftBackend 定义 60s draft_wait 避让状态端口（可选注入 M4 AgentRunner，未注入时由网关内置追踪器处理）。
 type DraftBackend interface {
 	UpdateDraft(ctx context.Context, ownerID string, req *nervv1.UpdateDraftRequest) (*nervv1.DraftState, error)
+}
+
+// ScopeReplayer 为 TailScope 提供基于 after_ref 的增量重放能力（B-02）。
+type ScopeReplayer interface {
+	ReplayScopeAfter(ctx context.Context, viewer *nervv1.Principal, scopeRef, channel string, afterRef *nervv1.EventRef) ([]*nervv1.BoardMessage, error)
+}
+
+// GlobalForumBackend 定义 Wave 2 跨项目公共广场论坛后端端口（严禁 blind_commit，复用 M3 forum:// 权威流与 FTS5 索引）。
+type GlobalForumBackend interface {
+	BrowseGlobalForum(ctx context.Context, req *nervv1alpha1.BrowseGlobalForumRequest) (*nervv1alpha1.BrowseGlobalForumResponse, error)
+	SearchGlobalForum(ctx context.Context, req *nervv1alpha1.SearchGlobalForumRequest) (*nervv1alpha1.SearchGlobalForumResponse, error)
+	PostGlobalForum(ctx context.Context, req *nervv1alpha1.PostGlobalForumRequest) (*nervv1alpha1.PostGlobalForumResponse, error)
+}
+
+// SurfaceDetailBackend 定义 Wave 2 L2 按需聚焦详细流后端端口（严格跨 Owner 隔离与单调 interest_rev）。
+type SurfaceDetailBackend interface {
+	WatchSurfaceDetail(ctx context.Context, viewer *nervv1.Principal, req *nervv1alpha1.WatchSurfaceDetailRequest) (<-chan *nervv1alpha1.WatchSurfaceDetailResponse, func(), error)
+	UpdateSurfaceInterest(ctx context.Context, viewer *nervv1.Principal, req *nervv1alpha1.UpdateSurfaceInterestRequest) (*nervv1alpha1.UpdateSurfaceInterestResponse, error)
+}
+
+// FederationMtlsBackend 定义 Wave 3 跨 Operator mTLS 应用网关后端端口（复用 v1 SignedIntent 与 Receipt）。
+type FederationMtlsBackend interface {
+	SubmitSignedIntent(ctx context.Context, peer *nervv1.Principal, req *nervv1alpha1.SubmitSignedIntentRequest) (*nervv1alpha1.SubmitSignedIntentResponse, error)
+	SyncAuthorizedStream(ctx context.Context, peer *nervv1.Principal, req *nervv1alpha1.SyncAuthorizedStreamRequest) (<-chan *nervv1alpha1.SyncAuthorizedStreamResponse, error)
+}
+
+// FederationAdminBackend 定义面向本机管理面的跨 Operator 对端与 mTLS 状态查询端口（G-15）。
+type FederationAdminBackend interface {
+	ListPeers(ctx context.Context, req *nervv1alpha1.ListPeersRequest) (*nervv1alpha1.ListPeersResponse, error)
+}
+
+// OperatorBackend 定义 Personal Operator 会话发现端口（G-16）。
+type OperatorBackend interface {
+	GetOperatorSession(ctx context.Context, viewer *nervv1.Principal, req *nervv1alpha1.GetOperatorSessionRequest) (*nervv1alpha1.GetOperatorSessionResponse, error)
+}
+
+// HomePlacementBackend 定义合作式 Mirror Promotion Home 状态只读查询端口（G-17）。
+type HomePlacementBackend interface {
+	ListSwarmHomes(ctx context.Context, req *nervv1alpha1.ListSwarmHomesRequest) (*nervv1alpha1.ListSwarmHomesResponse, error)
+}
+
+// AgentLifecycleBackend 定义演进期 Agent 出生计划展开与 Profile 查询端口（G-29）。
+type AgentLifecycleBackend interface {
+	StartAgent(ctx context.Context, req *nervv1alpha1.StartAgentRequest) (*nervv1alpha1.StartAgentResponse, error)
+	ListProfiles(ctx context.Context, req *nervv1alpha1.ListProfilesRequest) (*nervv1alpha1.ListProfilesResponse, error)
 }
 
 // ToConnectError 将规范 spi.SPIError 或普通错误映射为标准 ConnectRPC 错误码，

@@ -1,511 +1,814 @@
-// 主路由（/）L1 Swarm 看板、Room（free_floor / blind_round）、Inbox 待批与 Agent 卡住处置面板。
+// Nerv Web Console 一等公民主入口（NERV Instrument v2 × 9 态反射弧 × 七大模块 × 零 innerHTML / 零内联 style）。
 
-import { create } from "@bufbuild/protobuf";
-import {
-  AgentControlAction,
-  createNervClients,
-  OpKeySchema,
-  parseScopeRef,
-  type AgentExplanation,
-} from "@nerv/sdk-ts";
+import { EvidenceLevel, StopPhase, type NervClients } from "@nerv/sdk-ts";
+import type { NervV1Alpha1Clients } from "@nerv/sdk-ts/v1alpha1";
 import {
   applyInboxList,
   applyInboxUpdate,
-  applyMarkSeen,
-  applyMeshOverview,
   applyMissedEvents,
   applySummaryEvent,
-  buildAgentHealthView,
-  buildRoomViewModel,
-  createInitialDashboardState,
-  detectLocalTrustOnly,
-  formatBlockedKindLabel,
-  formatStopPhase,
-  formatUsdMicros,
-  type DashboardState,
-  type RoomViewModel,
+  computePulseTone,
+  countPendingMyProposals,
+  formatBarrierSummary,
+  isOpenInboxCard,
+  isStopStateSyncCompleteBadge,
+  parseStopStateSummaryBadge,
+  pushPulseSample,
 } from "@nerv/ui-core";
+import { icon, type IconName } from "./components/icons";
+import { renderPulseTrace, syncTcbSignLinks } from "./components/primitives";
+import {
+  computeReflexArcSpec,
+  renderReflexArcButton,
+  syncFaviconAndTitle,
+} from "./components/reflex-arc";
+import {
+  createAppContext,
+  type AppContext,
+  type DrawerRequest,
+  type StopGateScope,
+  type ToastNotice,
+} from "./context";
 import { clearChildren, el } from "./dom";
+import { createCommandPalette } from "./shell/palette";
+import { parseRoute, SECTION_TITLES, type NavSection, type RouteMatch } from "./shell/router";
+import { createStopGateModal } from "./shell/stop-gate";
+import { createToastHost } from "./shell/toasts";
+import { mountAgentsView } from "./views/agents";
+import { mountChatView, openQuickOperatorDrawer } from "./views/chat";
+import { mountForumsView } from "./views/forums";
+import { mountGovernanceView } from "./views/governance";
+import { mountInboxView, renderInboxPrimaryAction } from "./views/inbox";
+import { mountNodesView } from "./views/nodes";
+import { renderOverviewView } from "./views/overview";
+import { mountRoomsView } from "./views/rooms";
 
-function randomOpId(prefix: string): string {
-  if (typeof globalThis.crypto?.randomUUID === "function") {
-    return `${prefix}-${globalThis.crypto.randomUUID()}`;
-  }
-  return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+const NAV_ITEMS: ReadonlyArray<{ section: NavSection; path: string; label: string; icon: IconName }> = [
+  { section: "overview", path: "/overview", label: "总览", icon: "overview" },
+  { section: "chat", path: "/chat", label: "对话", icon: "chat" },
+  { section: "agents", path: "/agents", label: "Agent", icon: "agents" },
+  { section: "rooms", path: "/rooms", label: "会议室", icon: "rooms" },
+  { section: "forums", path: "/forums/global", label: "论坛", icon: "forums" },
+  { section: "nodes", path: "/nodes", label: "节点", icon: "nodes" },
+  { section: "inbox", path: "/inbox", label: "收件箱", icon: "inbox" },
+  { section: "governance", path: "/governance/proposals", label: "治理", icon: "governance" },
+];
+
+/** 构造对话视图规范路径，确保侧栏切群后 URL、面包屑与顶栏 STOP 单源同步。 */
+export function buildChatRoutePath(swarmId: string, dmPeer = ""): string {
+  const sid = swarmId.trim();
+  if (!sid) return "/chat";
+  const peer = dmPeer.trim();
+  return peer
+    ? `/chat/${encodeURIComponent(sid)}/dm/${encodeURIComponent(peer)}`
+    : `/chat/${encodeURIComponent(sid)}`;
 }
 
-function mountConsoleApp(): void {
-  const root = document.getElementById("app-root");
-  if (!root) return;
-
-  const origin = window.location.origin;
-  const clients = createNervClients({ baseUrl: origin });
-  const clientId = `web-console-${randomOpId("c").slice(0, 12)}`;
-
-  let state: DashboardState = createInitialDashboardState();
-  let currentRoom: RoomViewModel | undefined;
-  let currentExplanation: AgentExplanation | undefined;
-  let statusMessage = "正在连接 nervd 网关…";
-
-  const statusLine = el("div", { class: "status-box", role: "status" }, statusMessage);
-  const bannerSlot = el("div");
-  const swarmsSlot = el("div", { class: "card-grid" });
-  const inboxSlot = el("div");
-  const roomSlot = el("div");
-  const agentSlot = el("div");
-
-  function setStatus(msg: string): void {
-    statusMessage = msg;
-    statusLine.textContent = msg;
+/** 单源解析顶栏 Emergency STOP 默认作用域（优先对齐当前会话实时选中的 Swarm）。 */
+export function resolveTopbarStopScope(route: RouteMatch, activeChatSwarmId = ""): StopGateScope {
+  if (route.section === "agents" && route.param) {
+    return { kind: "agent", targetId: route.param };
   }
+  if (route.section === "chat") {
+    const sid = (activeChatSwarmId || route.param || "").trim();
+    return sid ? { kind: "swarm", targetId: sid } : { kind: "global" };
+  }
+  if (route.section === "nodes" && route.param) {
+    return { kind: "node", targetId: route.param };
+  }
+  return { kind: "global" };
+}
 
-  function renderAll(): void {
-    // 顶部 LOCAL_TRUST_ONLY 与重同步提示
-    clearChildren(bannerSlot);
-    if (detectLocalTrustOnly(origin, state.localTrustOnly)) {
-      bannerSlot.appendChild(
-        el(
-          "div",
-          { class: "banner-danger", role: "alert" },
-          "LOCAL_TRUST_ONLY — 当前控制台运行在本地/非公信 HTTPS 源。",
-        ),
-      );
-    }
-    if (state.needsResync) {
-      bannerSlot.appendChild(
-        el(
-          "div",
-          { class: "banner-warn", role: "alert" },
-          `流式订阅发生 MissedEvents（${state.resyncReason}），正在按分作用域 EventRef 屏障执行快照重同步…`,
-        ),
-      );
-    }
+export interface ConsoleAppMountOptions {
+  readonly origin?: string;
+  readonly clients?: NervClients;
+  readonly v1alpha1?: NervV1Alpha1Clients;
+  readonly disableStreams?: boolean;
+}
 
-    // 1. L1 Swarm 看板
-    clearChildren(swarmsSlot);
-    if (state.swarms.length === 0) {
-      swarmsSlot.appendChild(el("p", { class: "muted" }, "暂无活跃 Swarm。"));
-    } else {
-      for (const sw of state.swarms) {
-        swarmsSlot.appendChild(
-          el(
-            "article",
-            { class: "swarm-card" },
-            el(
-              "div",
-              { class: "swarm-card-head" },
-              el("strong", undefined, sw.swarmId),
-              el("span", { class: "badge-neutral" }, sw.statusBadge || "idle"),
-            ),
-            el(
-              "div",
-              { class: "swarm-metrics" },
-              el("span", undefined, `Project: ${sw.projectId || "—"}`),
-              el(
-                "span",
-                undefined,
-                `工作 ${sw.workingAgents} · 等待 ${sw.waitingAgents} · 阻塞 ${sw.blockedAgents}`,
-              ),
-              el(
-                "span",
-                undefined,
-                `Inbox 未读 ${sw.unreadInboxCount} · 待签主权卡 ${sw.pendingSovereignCards}`,
-              ),
-              el("span", undefined, `估算开销 ${formatUsdMicros(sw.estimatedUsdMicros)}`),
-            ),
-          ),
-        );
+export function mountConsoleApp(
+  rootOverride?: HTMLElement,
+  opts: ConsoleAppMountOptions = {},
+): { destroy: () => void; ctx: AppContext } | undefined {
+  const root = rootOverride ?? document.getElementById("app-root");
+  if (!root) return undefined;
+
+  let currentRoute: RouteMatch = parseRoute(window.location.pathname, window.location.search);
+  let activeChatSwarmId = currentRoute.section === "chat" ? currentRoute.param || "" : "";
+  let cleanupView: (() => void) | undefined;
+  let updateView: (() => void) | undefined;
+  let cleanupDrawer: (() => void) | undefined;
+  let updateDrawer: (() => void) | undefined;
+  let drawerPinned = false;
+  let pendingG = false;
+  let pendingGTimer = 0;
+  let lastWaitingCount = 0;
+  let closingApplied = false;
+  let closingTimer = 0;
+  let inboxSyncTimer = 0;
+  let appDisposed = false;
+  let lastSyncedTcbOrigin = "";
+  let l1SummaryAbort: AbortController | null = null;
+  let l1BeaconsAbort: AbortController | null = null;
+  let summaryReconnectTimer = 0;
+  let beaconsReconnectTimer = 0;
+
+  // 壳层 DOM 骨架
+  const shell = el("div", { class: "shell" });
+  const rail = el("nav", { class: "rail", "aria-label": "主导航" });
+  const topbar = el("header", { class: "topbar" });
+  const resyncSlot = el("div");
+  const workspaceInner = el("div", { class: "full-h" });
+  const workspace = el("main", { class: "workspace" }, resyncSlot, workspaceInner);
+  const drawer = el("aside", { class: "drawer hidden", "aria-label": "详情抽屉" });
+  const drawerResizer = el("div", { class: "drawer-resizer" });
+  const drawerHeader = el("div", { class: "drawer-header" });
+  const drawerBody = el("div", { class: "drawer-body" });
+  drawer.append(drawerResizer, drawerHeader, drawerBody);
+
+  const statusbar = el("footer", { class: "statusbar" });
+
+  let stopGate!: ReturnType<typeof createStopGateModal>;
+  let palette!: ReturnType<typeof createCommandPalette>;
+  let ctx!: AppContext;
+
+  const toastCtrl = createToastHost({
+    getTcbOrigin: () => ctx.store.get().tcbOrigin,
+    getEvidenceLevel: (opId) => ctx.ledger.get(opId)?.evidenceLevel,
+    onLookupOp: (opKey) => void ctx.lookupOp(opKey),
+  });
+  const toastHost = toastCtrl.element;
+
+  const closeDrawer = (force = false) => {
+    if (drawerPinned && !force) return;
+    cleanupDrawer?.();
+    cleanupDrawer = undefined;
+    updateDrawer = undefined;
+    drawer.classList.add("hidden");
+    drawerPinned = false;
+  };
+
+  const openDrawer = (req: DrawerRequest) => {
+    cleanupDrawer?.();
+    cleanupDrawer = undefined;
+    updateDrawer = undefined;
+    clearChildren(drawerHeader);
+    clearChildren(drawerBody);
+    drawerBody.classList.remove("drawer-flush");
+
+    const pinBtn = el(
+      "button",
+      { type: "button", class: drawerPinned ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm", title: "钉住抽屉" },
+      icon("pin", 13),
+    );
+    pinBtn.addEventListener("click", () => {
+      drawerPinned = !drawerPinned;
+      pinBtn.className = drawerPinned ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm";
+    });
+    const closeBtn = el(
+      "button",
+      { type: "button", class: "btn btn-ghost btn-sm", title: "关闭 (Esc)" },
+      icon("close", 13),
+    );
+    closeBtn.addEventListener("click", () => closeDrawer(true));
+
+    drawerHeader.append(
+      el(
+        "div",
+        { class: "drawer-title" },
+        req.badge ? el("span", { class: "caps" }, req.badge) : null,
+        el("span", undefined, req.title),
+      ),
+      el("div", { class: "inline-bar" }, pinBtn, closeBtn),
+    );
+
+    drawer.classList.remove("hidden");
+    const ret = req.render(drawerBody);
+    if (typeof ret === "function") cleanupDrawer = ret;
+    if (req.onStoreUpdate) {
+      const cb = req.onStoreUpdate;
+      updateDrawer = () => {
+        if (!drawer.classList.contains("hidden")) cb(drawerBody);
+      };
+    }
+  };
+
+  const navigate = (path: string) => {
+    if (window.location.pathname + window.location.search !== path) {
+      window.history.pushState({}, "", path);
+    }
+    currentRoute = parseRoute(window.location.pathname, window.location.search);
+    activeChatSwarmId = currentRoute.section === "chat" ? currentRoute.param || "" : "";
+    if (!drawerPinned) closeDrawer(true);
+    renderChrome();
+    mountActiveRoute();
+  };
+
+  const syncChatContext = (swarmId: string, dmPeer = "") => {
+    if (currentRoute.section !== "chat") return;
+    const nextSwarmId = swarmId.trim();
+    if (!nextSwarmId) return;
+    activeChatSwarmId = nextSwarmId;
+    const nextPath = buildChatRoutePath(nextSwarmId, dmPeer);
+    if (window.location.pathname + window.location.search !== nextPath) {
+      window.history.replaceState({}, "", nextPath);
+    }
+    currentRoute = parseRoute(nextPath, window.location.search);
+    renderTopbar();
+  };
+
+  ctx = createAppContext({
+    navigate,
+    openDrawer,
+    closeDrawer: () => closeDrawer(true),
+    openStopGate: (scope?: StopGateScope) => stopGate.open(scope),
+    openPalette: () => palette.open(),
+    openQuickOperator: () => openQuickOperatorDrawer(ctx),
+    onToast: (t: ToastNotice) => toastCtrl.push(t),
+    origin: opts.origin,
+    clients: opts.clients,
+    v1alpha1: opts.v1alpha1,
+  });
+  toastCtrl.attachStore(ctx.store);
+  lastSyncedTcbOrigin = ctx.store.get().tcbOrigin;
+
+  stopGate = createStopGateModal(ctx);
+  palette = createCommandPalette(ctx);
+
+  // 抽屉宽度拖拽（CSSOM 动态宽度，零内联 style 属性）
+  drawerResizer.addEventListener("pointerdown", (ev) => {
+    ev.preventDefault();
+    const startX = ev.clientX;
+    const startW = drawer.getBoundingClientRect().width;
+    const onMove = (e: PointerEvent) => {
+      const next = Math.min(760, Math.max(360, startW + (startX - e.clientX)));
+      drawer.style.setProperty("width", `${next}px`);
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      ctx.setDrawerWidth(drawer.getBoundingClientRect().width);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  });
+
+  const openReflexInboxDrawer = () => {
+    const renderReflexBody = (body: HTMLElement) => {
+      clearChildren(body);
+      const st = ctx.store.get();
+      const cards = st.dashboard.inboxItems.filter(isOpenInboxCard);
+      if (cards.length === 0) {
+        body.appendChild(el("div", { class: "muted text-12" }, "当前无待签卡片。"));
+        return;
       }
-    }
-
-    // 2. Attention Inbox 待批卡片列表
-    clearChildren(inboxSlot);
-    if (state.inboxItems.length === 0) {
-      inboxSlot.appendChild(el("p", { class: "muted" }, "Attention Inbox 为空。"));
-    } else {
-      const list = el("ul", { class: "inbox-list" });
-      for (const item of state.inboxItems) {
-        const seenBtn = el(
-          "button",
-          { type: "button", class: "btn btn-small" },
-          item.seen ? "标为未读" : "标为已读",
-        );
-        seenBtn.addEventListener("click", () => {
-          void toggleSeen(item.itemId, !item.seen);
-        });
-
-        const rowActions = el("div", { class: "inline-actions" }, seenBtn);
-        if (item.card?.cardId) {
-          rowActions.appendChild(
-            el(
-              "a",
-              {
-                href: `/tcb/confirm?card_id=${encodeURIComponent(item.card.cardId)}`,
-                class: "btn btn-primary btn-small",
-              },
-              "前往 TCB 确认页签字",
-            ),
-          );
-        }
-
-        list.appendChild(
-          el(
-            "li",
-            { class: item.seen ? "inbox-item seen" : "inbox-item" },
-            el(
-              "div",
-              undefined,
-              el("strong", undefined, formatBlockedKindLabel(item.kind, item.runtimeBlockedReason)),
-              el(
-                "div",
-                { class: "muted mono" },
-                `item=${item.itemId} · swarm=${item.swarmId || "—"} · agent=${item.agentId || "—"}`,
-              ),
-            ),
-            rowActions,
-          ),
-        );
-      }
-      inboxSlot.appendChild(list);
-    }
-
-    // 3. Room (free_floor / blind_round) 状态展示
-    clearChildren(roomSlot);
-    if (!currentRoom) {
-      roomSlot.appendChild(
-        el("p", { class: "muted" }, "输入 room://<authority>/<room>/<epoch> 查询会议室状态与发言。"),
-      );
-    } else {
-      roomSlot.appendChild(
-        el(
-          "div",
-          { class: "room-summary" },
+      for (const it of cards) {
+        body.appendChild(
           el(
             "div",
-            { class: "kv-inline" },
-            el("span", undefined, `作用域：${currentRoom.scopeRef}`),
-            el("span", undefined, `模式：${currentRoom.rhythmLabel}`),
-            el("span", undefined, `阶段：${currentRoom.phaseLabel}`),
+            { class: "panel panel-body inline-bar row-between" },
             el(
-              "span",
+              "div",
               undefined,
-              `回合 #${currentRoom.round} · 已提交承诺 ${currentRoom.committedCount}`,
+              el("div", { class: "mono" }, it.card!.actionType),
+              el(
+                "div",
+                { class: "muted mono text-11" },
+                `${it.card!.authorityName || it.card!.authorityId} · ${it.card!.cardId}`,
+              ),
             ),
-            el("span", undefined, `消息数：${currentRoom.messages.length}`),
+            renderInboxPrimaryAction(ctx, it),
           ),
-          el(
-            "ul",
-            { class: "msg-list" },
-            ...(currentRoom.messages.length > 0
-              ? currentRoom.messages.map((m) =>
-                  el(
-                    "li",
-                    undefined,
-                    el("strong", undefined, `${m.from || "unknown"}: `),
-                    el("span", undefined, m.body),
-                  ),
-                )
-              : [el("li", { class: "muted" }, "当前回合暂无已揭晓消息。")]),
-          ),
-        ),
-      );
-    }
-
-    // 4. Agent 健康与卡住处置四件套
-    clearChildren(agentSlot);
-    if (!currentExplanation) {
-      agentSlot.appendChild(
-        el("p", { class: "muted" }, "输入 agent_id 点击 Explain 获取白盒状态与卡住处置能力。"),
-      );
-    } else {
-      const view = buildAgentHealthView(currentExplanation);
-      agentSlot.appendChild(
-        el(
-          "dl",
-          { class: "kv-grid" },
-          el("dt", undefined, "Agent / Swarm / Node"),
-          el("dd", { class: "mono" }, `${view.agentId} · ${view.swarmId} · ${view.nodeId}`),
-          el("dt", undefined, "运行态 / 双谓词"),
-          el(
-            "dd",
-            undefined,
-            `${view.runtimeStateLabel} · turn_open=${String(view.turnOpen)} · quiescent=${String(view.quiescent)}`,
-          ),
-          el("dt", undefined, "阻塞归因"),
-          el("dd", undefined, view.blockedLabel),
-          el("dt", undefined, "stop_epoch / draft_wait"),
-          el(
-            "dd",
-            undefined,
-            `stop_epoch=${view.stopEpoch.toString()} · draft_wait=${view.draftWaitActive ? `${view.draftWaitRemainingMs}ms` : "off"}`,
-          ),
-          el("dt", undefined, "关联待批卡"),
-          el("dd", { class: "mono" }, view.pendingCardIds.join(", ") || "无"),
-        ),
-      );
-    }
-  }
-
-  async function refreshSnapshot(): Promise<void> {
-    try {
-      const [overview, inbox] = await Promise.all([
-        clients.swarm.getMeshOverview({ pageSize: 50 }),
-        clients.inbox.listInbox({ clientId }),
-      ]);
-      state = applyMeshOverview(state, overview);
-      state = applyInboxList(state, inbox);
-      setStatus(
-        `已同步 L1 快照：${state.swarms.length} 个 Swarm · ${state.pendingCardsTotal} 张待批卡片。`,
-      );
-      renderAll();
-    } catch (err) {
-      setStatus(`同步 L1 快照失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  async function startL1Stream(): Promise<void> {
-    try {
-      for await (const frame of clients.stream.watchMeshSummary({
-        clientId,
-        afterBarriers: Object.values(state.scopeBarriers),
-      })) {
-        if (frame.frame.case === "summary") {
-          state = applySummaryEvent(state, frame.frame.value);
-          renderAll();
-        } else if (frame.frame.case === "inboxUpdate") {
-          state = applyInboxUpdate(state, frame.frame.value);
-          renderAll();
-        } else if (frame.frame.case === "missed") {
-          state = applyMissedEvents(state, frame.frame.value);
-          renderAll();
-          await refreshSnapshot();
-          break;
-        }
+        );
       }
-    } catch {
-      // 网关尚未开启或断连时保持降级轮询/手动刷新，不抛出未捕获异常
+    };
+
+    const st0 = ctx.store.get();
+    const cards0 = st0.dashboard.inboxItems.filter(isOpenInboxCard);
+    if (cards0.length === 0) {
+      navigate("/inbox");
+      return;
     }
-  }
+    openDrawer({
+      title: `等待你处理 (${st0.dashboard.pendingCardsTotal} 张待签卡)`,
+      badge: "NEEDS YOU",
+      render: renderReflexBody,
+      onStoreUpdate: renderReflexBody,
+    });
+  };
 
-  async function toggleSeen(itemId: string, seen: boolean): Promise<void> {
-    try {
-      await clients.inbox.markSeen({ clientId, itemId, seen });
-      state = applyMarkSeen(state, itemId, seen);
-      renderAll();
-    } catch (err) {
-      setStatus(`更新已读状态失败：${err instanceof Error ? err.message : String(err)}`);
+  const renderRail = () => {
+    const st = ctx.store.get();
+    shell.classList.toggle("rail-expanded", st.railExpanded);
+    drawer.style.setProperty("width", `${st.drawerWidth}px`);
+    clearChildren(rail);
+
+    const baseSpec = computeReflexArcSpec(st, false);
+    if (lastWaitingCount > 0 && baseSpec.waitingCount === 0 && st.connection === "live") {
+      closingApplied = true;
+      window.clearTimeout(closingTimer);
+      closingTimer = window.setTimeout(() => {
+        closingApplied = false;
+        renderRail();
+      }, 360);
     }
-  }
-
-  async function triggerEmergencyStop(): Promise<void> {
-    setStatus("正在通过高优控制通道触发 Emergency STOP…");
-    try {
-      const res = await clients.swarm.emergencyStop({
-        opKey: create(OpKeySchema, {
-          issuer: "web-console",
-          subjectId: clientId,
-          targetScope: "global",
-          opId: randomOpId("stop"),
-        }),
-        reason: "web-console emergency stop",
-      });
-      setStatus(
-        `Emergency STOP 回执：phase=${formatStopPhase(res.overallPhase)} · stop_epoch=${res.stopEpoch.toString()}`,
-      );
-    } catch (err) {
-      setStatus(`Emergency STOP 失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  // Room 查询表单
-  const roomInput = el("input", {
-    class: "input mono",
-    type: "text",
-    placeholder: "room://hub-a/rm-debate/1",
-  }) as HTMLInputElement;
-  const roomForm = el(
-    "form",
-    { class: "inline-form" },
-    roomInput,
-    el("button", { type: "submit", class: "btn" }, "查看 Room"),
-  );
-  roomForm.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    void (async () => {
-      try {
-        parseScopeRef(roomInput.value.trim());
-        const res = await clients.collab.readMessages({
-          scopeRef: roomInput.value.trim(),
-          limit: 50,
-        });
-        if (!res.roomState) {
-          setStatus("该作用域未返回 RoomStateHeader。");
-          return;
-        }
-        currentRoom = buildRoomViewModel(roomInput.value.trim(), res.roomState, res.messages);
-        renderAll();
-      } catch (err) {
-        setStatus(`读取 Room 失败：${err instanceof Error ? err.message : String(err)}`);
-      }
-    })();
-  });
-
-  // Agent 卡住处置四件套表单（explain / cancel / steer / respawn）
-  const agentIdInput = el("input", {
-    class: "input mono",
-    type: "text",
-    placeholder: "agent_id",
-  }) as HTMLInputElement;
-  const steerBodyInput = el("input", {
-    class: "input",
-    type: "text",
-    placeholder: "Steer 纠偏指令内容",
-  }) as HTMLInputElement;
-
-  const explainBtn = el("button", { type: "button", class: "btn" }, "Explain");
-  const cancelBtn = el("button", { type: "button", class: "btn btn-warn" }, "Cancel Turn");
-  const steerBtn = el("button", { type: "button", class: "btn" }, "Steer");
-  const respawnBtn = el("button", { type: "button", class: "btn btn-danger" }, "Respawn (Handoff)");
-
-  explainBtn.addEventListener("click", () => {
-    void (async () => {
-      const agentId = agentIdInput.value.trim();
-      if (!agentId) return setStatus("请先输入 agent_id。");
-      try {
-        const res = await clients.diagnostic.explainAgent({ agentId });
-        currentExplanation = res.explanation;
-        setStatus(`已获取 ${agentId} 白盒诊断。`);
-        renderAll();
-      } catch (err) {
-        setStatus(`Explain 失败：${err instanceof Error ? err.message : String(err)}`);
-      }
-    })();
-  });
-
-  cancelBtn.addEventListener("click", () => {
-    void (async () => {
-      const agentId = agentIdInput.value.trim();
-      if (!agentId) return setStatus("请先输入 agent_id。");
-      try {
-        await clients.swarm.cancelTurn({
-          opKey: create(OpKeySchema, {
-            issuer: "web-console",
-            subjectId: clientId,
-            targetScope: agentId,
-            opId: randomOpId("cancel"),
-          }),
-          agentId,
-          reason: "web-console cancel turn",
-        });
-        setStatus(`已向 ${agentId} 下发 CancelTurn。`);
-      } catch (err) {
-        setStatus(`CancelTurn 失败：${err instanceof Error ? err.message : String(err)}`);
-      }
-    })();
-  });
-
-  steerBtn.addEventListener("click", () => {
-    void (async () => {
-      const agentId = agentIdInput.value.trim();
-      const steerBody = steerBodyInput.value.trim();
-      if (!agentId || !steerBody) return setStatus("请输入 agent_id 与 Steer 内容。");
-      try {
-        await clients.swarm.controlAgent({
-          opKey: create(OpKeySchema, {
-            issuer: "web-console",
-            subjectId: clientId,
-            targetScope: agentId,
-            opId: randomOpId("steer"),
-          }),
-          agentId,
-          action: AgentControlAction.STEER,
-          steerBody,
-        });
-        setStatus(`已向 ${agentId} 发送 Steer 纠偏。`);
-      } catch (err) {
-        setStatus(`Steer 失败：${err instanceof Error ? err.message : String(err)}`);
-      }
-    })();
-  });
-
-  respawnBtn.addEventListener("click", () => {
-    void (async () => {
-      const agentId = agentIdInput.value.trim();
-      if (!agentId) return setStatus("请先输入 agent_id。");
-      try {
-        await clients.swarm.controlAgent({
-          opKey: create(OpKeySchema, {
-            issuer: "web-console",
-            subjectId: clientId,
-            targetScope: agentId,
-            opId: randomOpId("respawn"),
-          }),
-          agentId,
-          action: AgentControlAction.RESPAWN_FROM_HANDOFF,
-          reason: "web-console respawn from handoff",
-        });
-        setStatus(`已对 ${agentId} 触发 Respawn (--from-handoff)。`);
-      } catch (err) {
-        setStatus(`Respawn 失败：${err instanceof Error ? err.message : String(err)}`);
-      }
-    })();
-  });
-
-  const refreshBtn = el("button", { type: "button", class: "btn" }, "刷新快照");
-  refreshBtn.addEventListener("click", () => {
-    void refreshSnapshot();
-  });
-  const stopBtn = el("button", { type: "button", class: "btn btn-danger" }, "Emergency STOP");
-  stopBtn.addEventListener("click", () => {
-    void triggerEmergencyStop();
-  });
-
-  clearChildren(root);
-  root.appendChild(
-    el(
-      "main",
-      { class: "container" },
+    lastWaitingCount = baseSpec.waitingCount;
+    const arcSpec = closingApplied ? computeReflexArcSpec(st, true) : baseSpec;
+    syncFaviconAndTitle(arcSpec);
+    rail.appendChild(
       el(
-        "header",
-        { class: "page-header" },
-        el("h1", undefined, "Nerv L1 Swarm 控制台"),
+        "div",
+        { class: "rail-brand" },
+        renderReflexArcButton(arcSpec, openReflexInboxDrawer),
+        st.railExpanded ? el("span", undefined, "NERV") : null,
+      ),
+    );
+
+    const nav = el("div", { class: "rail-nav" });
+    const pendingProposals = countPendingMyProposals(st);
+
+    for (const item of NAV_ITEMS) {
+      const badgeCount =
+        item.section === "inbox"
+          ? st.dashboard.pendingCardsTotal
+          : item.section === "governance"
+            ? pendingProposals
+            : 0;
+      const btn = el(
+        "button",
+        {
+          type: "button",
+          class: currentRoute.section === item.section ? "rail-item active" : "rail-item",
+          title: item.label,
+        },
+        icon(item.icon, 16),
+        el("span", { class: "rail-label" }, item.label),
+        badgeCount > 0 ? el("span", { class: "rail-badge" }, String(badgeCount)) : null,
+      );
+      btn.addEventListener("click", () => navigate(item.path));
+      nav.appendChild(btn);
+    }
+
+    const themeBtn = el(
+      "button",
+      { type: "button", class: "rail-item", title: "切换暖石墨 / 骨白主题" },
+      icon("theme", 16),
+      el("span", { class: "rail-label" }, st.theme === "dark" ? "骨白纸面" : "暖石墨暗色"),
+    );
+    themeBtn.addEventListener("click", () => void ctx.setTheme(st.theme === "dark" ? "light" : "dark"));
+
+    const expandBtn = el(
+      "button",
+      { type: "button", class: "rail-item", title: "展开/收起导航 ([)" },
+      icon("sidebar", 16),
+      el("span", { class: "rail-label" }, "收起导航"),
+    );
+    expandBtn.addEventListener("click", () => void ctx.toggleRail());
+
+    rail.append(nav, el("div", { class: "rail-footer" }, themeBtn, expandBtn));
+  };
+
+  const renderTopbar = () => {
+    const st = ctx.store.get();
+    clearChildren(topbar);
+
+    const crumb = el(
+      "div",
+      { class: "breadcrumb" },
+      el("span", { class: "mono fg2" }, "nerv"),
+      el("span", { class: "breadcrumb-sep" }, "▸"),
+      el("span", undefined, SECTION_TITLES[currentRoute.section]),
+      currentRoute.param ? el("span", { class: "breadcrumb-sep" }, "▸") : null,
+      currentRoute.param ? el("span", { class: "mono fg2" }, currentRoute.param) : null,
+    );
+
+    const tone = computePulseTone(st);
+    const pulseBox = el(
+      "button",
+      { type: "button", class: "pulse-box", title: "集群实时脉冲（点击返回总览）" },
+      renderPulseTrace(st.pulseBins, tone, st.connection === "disconnected"),
+      el(
+        "span",
+        { class: "pulse-stats" },
+        `${st.nodes.length} nodes · ${st.dashboard.swarms.length} swarms · ${st.agents.length} agents`,
+      ),
+    );
+    pulseBox.addEventListener("click", () => navigate("/overview"));
+
+    const cmdBtn = el(
+      "button",
+      { type: "button", class: "cmd-trigger" },
+      icon("search", 13),
+      "命令",
+      el("span", { class: "kbd" }, "⌘K"),
+    );
+    cmdBtn.addEventListener("click", () => palette.open());
+
+    const opBtn = el("button", { type: "button", class: "btn btn-sm", title: "主控快捷对话 (⌘J)" }, icon("operator", 13), "主控");
+    opBtn.addEventListener("click", () => openQuickOperatorDrawer(ctx));
+
+    const isStopped =
+      st.stopPhase === StopPhase.STOPPED ||
+      st.stopPhase === StopPhase.STOPPING ||
+      st.stopPhase === StopPhase.STOP_REQUESTED ||
+      st.stopPhase === StopPhase.PARTIAL;
+    const stopLabel =
+      st.stopPhase === StopPhase.PARTIAL
+        ? `PARTIAL · e#${st.stopEpoch.toString()}`
+        : st.stopPhase === StopPhase.STOP_REQUESTED
+          ? `STOP_REQUESTED · e#${st.stopEpoch.toString()}`
+          : isStopped
+            ? `STOPPED · e#${st.stopEpoch.toString()}`
+            : "STOP";
+    const stopBtn = el(
+      "button",
+      {
+        type: "button",
+        class: isStopped ? "stop-trigger active-stopped" : "stop-trigger",
+        title: "Emergency STOP 安全门 (⌘⇧.)",
+      },
+      el("span", { class: "stop-sq" }),
+      stopLabel,
+    );
+    stopBtn.addEventListener("click", () => {
+      stopGate.open(resolveTopbarStopScope(currentRoute, activeChatSwarmId));
+    });
+
+    topbar.append(
+      el("div", { class: "topbar-left" }, crumb),
+      el("div", { class: "topbar-center" }, pulseBox),
+      el("div", { class: "topbar-right" }, cmdBtn, opBtn, stopBtn),
+    );
+  };
+
+  const renderStatusbar = () => {
+    const st = ctx.store.get();
+    clearChildren(statusbar);
+    const connText =
+      st.connection === "live"
+        ? "● 已连接"
+        : st.connection === "resyncing"
+          ? "◔ 重同步中"
+          : st.connection === "connecting"
+            ? "○ 连接中"
+            : "✕ 已断开（STOP/撤权仍可用）";
+
+    statusbar.append(
+      el(
+        "div",
+        { class: "statusbar-group" },
+        el("span", { class: "statusbar-item" }, connText),
+        el("span", { class: "statusbar-item" }, formatBarrierSummary(st.dashboard.scopeBarriers)),
+        el("span", { class: "statusbar-item" }, `authority ${st.authorityName || st.authorityId || "—"}`),
+        el("span", { class: "statusbar-item" }, `you ${st.principal?.ownerId || st.principal?.subjectId || "—"}`),
+      ),
+      el(
+        "div",
+        { class: "statusbar-group" },
+        el("span", { class: "statusbar-item" }, st.protocolVersion),
+        st.localTrustOnly ? el("span", { class: "trust-pill" }, "⚠ LOCAL_TRUST_ONLY") : null,
+      ),
+    );
+
+    clearChildren(resyncSlot);
+    if (st.dashboard.needsResync) {
+      resyncSlot.appendChild(
         el(
           "div",
-          { class: "inline-actions" },
-          el("a", { href: "/tcb/confirm", class: "btn btn-primary" }, "TCB 主权确认页"),
-          refreshBtn,
-          stopBtn,
+          { class: "banner-resync", role: "alert" },
+          `⚠ 流订阅触发 MissedEvents（${st.dashboard.resyncReason}），正在刷新服务端权威快照…`,
         ),
-      ),
-      bannerSlot,
-      statusLine,
-      el("section", { class: "panel" }, el("h2", undefined, "L1 Swarm 总览"), swarmsSlot),
-      el("section", { class: "panel" }, el("h2", undefined, "Attention Inbox 待批卡片"), inboxSlot),
-      el(
-        "section",
-        { class: "panel" },
-        el("h2", undefined, "Room 会议室状态（free_floor / blind_round）"),
-        roomForm,
-        roomSlot,
-      ),
-      el(
-        "section",
-        { class: "panel" },
-        el("h2", undefined, "Agent 健康与卡住处置（explain / cancel / steer / respawn）"),
-        el("div", { class: "inline-form" }, agentIdInput, steerBodyInput),
-        el("div", { class: "action-bar" }, explainBtn, cancelBtn, steerBtn, respawnBtn),
-        agentSlot,
-      ),
-    ),
-  );
+      );
+    }
+  };
 
-  renderAll();
-  void refreshSnapshot().then(() => startL1Stream());
+  const renderChrome = () => {
+    renderRail();
+    renderTopbar();
+    renderStatusbar();
+  };
+
+  const mountActiveRoute = () => {
+    cleanupView?.();
+    cleanupView = undefined;
+    updateView = undefined;
+    workspace.classList.toggle("workspace-flush", currentRoute.section === "chat");
+
+    if (currentRoute.section === "overview") {
+      renderOverviewView(workspaceInner, ctx);
+      updateView = () => renderOverviewView(workspaceInner, ctx);
+    } else if (currentRoute.section === "chat") {
+      const handle = mountChatView(workspaceInner, ctx, {
+        swarmId: currentRoute.param,
+        dmPeer: currentRoute.subParam,
+        onContextChange: syncChatContext,
+      });
+      cleanupView = handle.destroy;
+      updateView = handle.update;
+    } else if (currentRoute.section === "agents") {
+      const handle = mountAgentsView(workspaceInner, ctx, currentRoute.param);
+      updateView = handle.update;
+    } else if (currentRoute.section === "rooms") {
+      const handle = mountRoomsView(workspaceInner, ctx, currentRoute.param);
+      cleanupView = handle.destroy;
+      updateView = handle.update;
+    } else if (currentRoute.section === "forums") {
+      const isGlobal = currentRoute.param === "global";
+      const handle = mountForumsView(
+        workspaceInner,
+        ctx,
+        isGlobal ? "global" : "project",
+        currentRoute.subParam,
+        currentRoute.query.get("q") || "",
+      );
+      updateView = handle.update;
+    } else if (currentRoute.section === "nodes") {
+      const v = currentRoute.query.get("view");
+      const handle = mountNodesView(
+        workspaceInner,
+        ctx,
+        currentRoute.param,
+        v === "topology" || v === "matrix" ? v : "list",
+      );
+      updateView = handle.update;
+    } else if (currentRoute.section === "inbox") {
+      const handle = mountInboxView(workspaceInner, ctx);
+      updateView = handle.update;
+    } else if (currentRoute.section === "governance") {
+      const handle = mountGovernanceView(workspaceInner, ctx, currentRoute.param || "proposals");
+      updateView = handle.update;
+    }
+  };
+
+  ctx.store.subscribe((nextState) => {
+    const tcbOriginChanged = nextState.tcbOrigin !== lastSyncedTcbOrigin;
+    lastSyncedTcbOrigin = nextState.tcbOrigin;
+    renderChrome();
+    updateView?.();
+    if (updateDrawer) updateDrawer();
+    if (tcbOriginChanged) {
+      for (const host of [drawerBody, stopGate.element, workspaceInner]) {
+        syncTcbSignLinks(host, nextState.tcbOrigin);
+      }
+    }
+  });
+
+  // 全局快捷键（IME 组字期间全部禁用）
+  window.addEventListener("keydown", (ev) => {
+    if (ev.isComposing) return;
+    const tag = (ev.target as HTMLElement | null)?.tagName;
+    const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
+      ev.preventDefault();
+      palette.open();
+      return;
+    }
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "j") {
+      ev.preventDefault();
+      openQuickOperatorDrawer(ctx);
+      return;
+    }
+    if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key === ".") {
+      ev.preventDefault();
+      stopGate.open({ kind: "global" });
+      return;
+    }
+    if (ev.key === "Escape") {
+      palette.close();
+      stopGate.close();
+      closeDrawer(false);
+      return;
+    }
+    if (typing) return;
+
+    if (ev.key === "[") {
+      ev.preventDefault();
+      void ctx.toggleRail();
+      return;
+    }
+    if (ev.key === "g") {
+      pendingG = true;
+      window.clearTimeout(pendingGTimer);
+      pendingGTimer = window.setTimeout(() => {
+        pendingG = false;
+      }, 900);
+      return;
+    }
+    if (pendingG) {
+      pendingG = false;
+      const map: Record<string, string> = {
+        o: "/overview",
+        c: "/chat",
+        a: "/agents",
+        r: "/rooms",
+        f: "/forums/global",
+        n: "/nodes",
+        i: "/inbox",
+        g: "/governance/proposals",
+      };
+      if (map[ev.key]) {
+        ev.preventDefault();
+        navigate(map[ev.key]);
+      }
+    }
+  });
+
+  window.addEventListener("popstate", () => {
+    currentRoute = parseRoute(window.location.pathname, window.location.search);
+    activeChatSwarmId = currentRoute.section === "chat" ? currentRoute.param || "" : "";
+    renderChrome();
+    mountActiveRoute();
+  });
+
+  const syncInboxSnapshot = () => {
+    if (appDisposed) return;
+    void ctx.clients.inbox
+      .listInbox({ clientId: ctx.clientId })
+      .then((res) => {
+        if (appDisposed) return;
+        ctx.store.update((prev) => ({
+          ...prev,
+          dashboard: applyInboxList(prev.dashboard, res),
+        }));
+      })
+      .catch(() => {
+        // 下次流更新或定时刷新自动补齐
+      });
+  };
+
+  const scheduleInboxSync = () => {
+    window.clearTimeout(inboxSyncTimer);
+    inboxSyncTimer = window.setTimeout(syncInboxSnapshot, 250);
+  };
+
+  // L1 实时摘要流：直接信任服务端权威事件与 stop_state:* 回放，断流后指数退避重连并刷新快照
+  const startSummaryStream = (backoffMs = 1000) => {
+    l1SummaryAbort?.abort();
+    window.clearTimeout(summaryReconnectTimer);
+    const ac = new AbortController();
+    l1SummaryAbort = ac;
+
+    void (async () => {
+      let receivedAny = false;
+      try {
+        for await (const frame of ctx.clients.stream.watchMeshSummary(
+          {
+            clientId: ctx.clientId,
+            afterBarriers: Object.values(ctx.store.get().dashboard.scopeBarriers),
+          },
+          { signal: ac.signal },
+        )) {
+          if (ac.signal.aborted) return;
+          receivedAny = true;
+          if (frame.frame.case === "initialBarriers") {
+            stopGate.onStreamConnected();
+            ctx.store.update((prev) => ({ ...prev, connection: "live" }));
+            syncInboxSnapshot();
+          } else if (frame.frame.case === "summary") {
+            const ev = frame.frame.value;
+            if (isStopStateSyncCompleteBadge(ev.statusBadge)) {
+              stopGate.onStopStateSyncComplete();
+            } else {
+              const stopSignal = parseStopStateSummaryBadge(ev.statusBadge);
+              if (stopSignal) {
+                stopGate.onAuthoritativeStopSignal(stopSignal);
+              }
+            }
+            ctx.store.update((prev) => ({
+              ...prev,
+              connection: "live",
+              pulseBins: pushPulseSample(prev.pulseBins, 2),
+              dashboard: applySummaryEvent(prev.dashboard, ev),
+            }));
+          } else if (frame.frame.case === "inboxUpdate") {
+            const item = frame.frame.value;
+            ctx.store.update((prev) => ({
+              ...prev,
+              connection: "live",
+              pulseBins: pushPulseSample(prev.pulseBins, 2),
+              dashboard: applyInboxUpdate(prev.dashboard, item),
+            }));
+            scheduleInboxSync();
+          } else if (frame.frame.case === "missed") {
+            const missed = frame.frame.value;
+            stopGate.onStreamDisconnected();
+            ctx.store.update((prev) => ({
+              ...prev,
+              connection: "resyncing",
+              dashboard: applyMissedEvents(prev.dashboard, missed),
+            }));
+            await ctx.refreshAll();
+            if (!ac.signal.aborted) startSummaryStream(1000);
+            return;
+          }
+        }
+      } catch {
+        // 断流统一进入下方重连
+      }
+      if (ac.signal.aborted) return;
+      stopGate.onStreamDisconnected();
+      ctx.store.update((prev) => ({ ...prev, connection: "disconnected" }));
+      const nextBackoff = receivedAny ? 1000 : Math.min(15_000, backoffMs * 2);
+      summaryReconnectTimer = window.setTimeout(() => {
+        void ctx.refreshAll();
+        startSummaryStream(nextBackoff);
+      }, backoffMs);
+    })();
+  };
+
+  const startBeaconsStream = (backoffMs = 1000) => {
+    l1BeaconsAbort?.abort();
+    window.clearTimeout(beaconsReconnectTimer);
+    const ac = new AbortController();
+    l1BeaconsAbort = ac;
+
+    void (async () => {
+      let receivedAny = false;
+      try {
+        for await (const frame of ctx.clients.mesh.watchNodeBeacons({}, { signal: ac.signal })) {
+          if (ac.signal.aborted) return;
+          receivedAny = true;
+          if (frame.node?.nodeId) {
+            const updated = frame.node;
+            ctx.store.update((prev) => {
+              const exists = prev.nodes.some((n) => n.nodeId === updated.nodeId);
+              return {
+                ...prev,
+                nodes: exists
+                  ? prev.nodes.map((n) =>
+                      n.nodeId === updated.nodeId
+                        ? {
+                            ...n,
+                            online: updated.online,
+                            directLatencyMs: updated.directLatencyMs || n.directLatencyMs,
+                            relayRegion: updated.relayRegion || n.relayRegion,
+                            beacon: updated.beacon ?? n.beacon,
+                            ownerId: updated.ownerId || n.ownerId,
+                            state: updated.state || n.state,
+                            track: updated.track || n.track,
+                            nodeStateEpoch:
+                              updated.nodeStateEpoch > n.nodeStateEpoch
+                                ? updated.nodeStateEpoch
+                                : n.nodeStateEpoch,
+                            resourceOwner: updated.resourceOwner || n.resourceOwner,
+                            billingPayer: updated.billingPayer || n.billingPayer,
+                            allowedSwarms:
+                              updated.allowedSwarms.length > 0 ? updated.allowedSwarms : n.allowedSwarms,
+                          }
+                        : n,
+                    )
+                  : [...prev.nodes, updated],
+              };
+            });
+          }
+        }
+      } catch {
+        // 断流后静默指数退避重连
+      }
+      if (ac.signal.aborted) return;
+      const nextBackoff = receivedAny ? 1000 : Math.min(15_000, backoffMs * 2);
+      beaconsReconnectTimer = window.setTimeout(() => startBeaconsStream(nextBackoff), backoffMs);
+    })();
+  };
+
+  shell.append(rail, topbar, workspace, drawer, statusbar);
+  clearChildren(root);
+  root.append(shell, palette.element, stopGate.element, toastHost);
+
+  renderChrome();
+  mountActiveRoute();
+  if (!opts.disableStreams) {
+    startSummaryStream();
+    startBeaconsStream();
+    void ctx.refreshAll();
+  }
+  void EvidenceLevel;
+
+  return {
+    ctx,
+    destroy: () => {
+      appDisposed = true;
+      cleanupView?.();
+      cleanupDrawer?.();
+      stopGate.destroy();
+      ctx.dispose();
+      l1SummaryAbort?.abort();
+      l1BeaconsAbort?.abort();
+      window.clearTimeout(pendingGTimer);
+      window.clearTimeout(closingTimer);
+      window.clearTimeout(inboxSyncTimer);
+      window.clearTimeout(summaryReconnectTimer);
+      window.clearTimeout(beaconsReconnectTimer);
+    },
+  };
 }
 
-if (typeof document !== "undefined") {
+if (typeof document !== "undefined" && typeof document.getElementById === "function") {
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", mountConsoleApp);
+    document.addEventListener("DOMContentLoaded", () => {
+      mountConsoleApp();
+    });
   } else {
     mountConsoleApp();
   }

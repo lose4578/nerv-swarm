@@ -1333,3 +1333,357 @@ func TestRound7_BlindRoundTwoVotersAutoRevealCommitRefAndAuthorPrincipal(t *test
 		t.Fatalf("expected RoomRoundRevealed trigger principal='voter-2', got %q", revealTriggerSub)
 	}
 }
+
+// TestWebConsoleV3_VoidRoundG22AndReadDirectMessages 覆盖 #231 M3 改动：
+// B-09 VOID_ROUND（仅作废当前轮次至 VOIDED、严禁归档房间、强验 MODERATOR、随后可开下一轮）、
+// B-08 RoomCommitRef 辅助、G-22 ReadMessages before_ref/latest 升序翻页与互斥校验、G-24 ReadDirectMessages 双方隔离读取。
+func TestWebConsoleV3_VoidRoundG22AndReadDirectMessages(t *testing.T) {
+	ctx := context.Background()
+	curTime := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	log := newMemAuthorityLog()
+	ls, err := localstore.OpenLocalState(ctx, localstore.LocalStateConfig{Path: filepath.Join(dir, "ls.db"), Migrations: LocalStateMigrations()})
+	if err != nil {
+		t.Fatalf("OpenLocalState: %v", err)
+	}
+	t.Cleanup(func() { _ = ls.Close() })
+	proj, err := localstore.OpenProjection(ctx, localstore.ProjectionConfig{Path: filepath.Join(dir, "proj.db"), Migrations: ProjectionMigrations()})
+	if err != nil {
+		t.Fatalf("OpenProjection: %v", err)
+	}
+	t.Cleanup(func() { _ = proj.Close() })
+	eng, err := NewEngine(Config{
+		AuthorityID:  "h1",
+		LocalNodeID:  "node-local",
+		AuthorityLog: log,
+		LocalState:   ls,
+		Projection:   proj,
+		ArtifactDir:  filepath.Join(dir, "art"),
+		Now:          func() time.Time { return curTime },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// -------- 1. B-09 VOID_ROUND 仅作废本轮 + 强验 MODERATOR + 不归档房间可续开 R2 --------
+	roomSK := &nervv1.StreamKey{
+		AuthorityId: "h1",
+		HomeEpoch:   1,
+		ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_ROOM,
+		ScopeId:     "blind-void-b09",
+	}
+	roomScopeRef, _ := spi.FormatScopeRef(roomSK)
+	mod := &nervv1.Principal{Issuer: "h1", SubjectId: "mod-1", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, OwnerId: "owner-a"}
+	voter := &nervv1.Principal{Issuer: "h1", SubjectId: "voter-2", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT, OwnerId: "owner-a"}
+	obs := &nervv1.Principal{Issuer: "h1", SubjectId: "obs-3", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT, OwnerId: "owner-a"}
+
+	if r, err := eng.Submit(ctx, makeSignedIntent(t, roomSK, mod, "op-rm-create", PayloadRoomCreated, &nervv1.RoomCreatedEvent{
+		Config: &nervv1.ScopeConfig{
+			Preset:         "room_blind_round",
+			ScopeKind:      nervv1.ScopeKind_SCOPE_KIND_ROOM,
+			ScopeId:        "blind-void-b09",
+			MembershipMode: nervv1.MembershipMode_MEMBERSHIP_MODE_EXPLICIT_INVITE,
+			WakePolicy:     nervv1.WakePolicy_WAKE_POLICY_ALL_MEMBERS,
+			Rhythm:         nervv1.RoomRhythm_ROOM_RHYTHM_BLIND_ROUND,
+			EscrowEnabled:  true,
+			Participants: []*nervv1.RoomParticipant{
+				{ParticipantId: "mod-1", Principal: mod, Role: nervv1.RoomRole_ROOM_ROLE_MODERATOR},
+				{ParticipantId: "voter-2", Principal: voter, Role: nervv1.RoomRole_ROOM_ROLE_VOTER},
+				{ParticipantId: "obs-3", Principal: obs, Role: nervv1.RoomRole_ROOM_ROLE_OBSERVER},
+			},
+		},
+	}, nil)); err != nil || r.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("create blind room: %+v err=%v", r, err)
+	}
+	if r, err := eng.Submit(ctx, makeSignedIntent(t, roomSK, mod, "op-r1-open", PayloadRoomRoundOpened, &nervv1.RoomRoundOpenedEvent{
+		Spec: &nervv1.BlindRoundOpenSpec{
+			Round:       1,
+			PhaseRev:    1,
+			Voters:      []string{"mod-1", "voter-2"},
+			MinQuorum:   2,
+			Deadline:    timestamppb.New(curTime.Add(10 * time.Minute)),
+			OnShortfall: nervv1.ShortfallPolicy_SHORTFALL_POLICY_VOID,
+		},
+	}, nil)); err != nil || r.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("open r1: %+v err=%v", r, err)
+	}
+	if r, err := eng.Submit(ctx, makeSignedIntent(t, roomSK, voter, "op-r1-commit", PayloadMessagePosted, &nervv1.MessagePostedEvent{
+		Intent: nervv1.IntentKind_INTENT_KIND_ROUND_ENTRY, Round: 1, Body: "secret-blind-entry-r1",
+	}, nil)); err != nil || r.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("voter commit r1: %+v err=%v", r, err)
+	}
+	// B-08 辅助验证：RoomCommitRef 仅返回已提交者承诺 URI
+	if ref := eng.RoomCommitRef(roomScopeRef, "voter-2"); ref == "" {
+		t.Fatal("已提交者 voter-2 的 RoomCommitRef 不应为空")
+	}
+	if ref := eng.RoomCommitRef(roomScopeRef, "mod-1"); ref != "" {
+		t.Fatalf("未提交者 mod-1 的 RoomCommitRef 应为空，实际 %q", ref)
+	}
+
+	// 非主持人（voter / observer）或直接偷渡 RoomRoundVoidedEvent 或错误轮次均必须被拒
+	for _, tc := range []struct {
+		name     string
+		actor    *nervv1.Principal
+		pt       string
+		msg      proto.Message
+		wantCode nervv1.ErrorCode
+	}{
+		{
+			name:     "VOTER不可VOID_ROUND",
+			actor:    voter,
+			pt:       PayloadRoomRevealReq,
+			msg:      &nervv1.ControlRoomRequest{RoomScopeRef: roomScopeRef, Action: nervv1.RoomControlAction_ROOM_CONTROL_ACTION_VOID_ROUND, Round: 1},
+			wantCode: nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED,
+		},
+		{
+			name:     "OBSERVER不可VOID_ROUND",
+			actor:    obs,
+			pt:       PayloadRoomRevealReq,
+			msg:      &nervv1.ControlRoomRequest{RoomScopeRef: roomScopeRef, Action: nervv1.RoomControlAction_ROOM_CONTROL_ACTION_VOID_ROUND, Round: 1},
+			wantCode: nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED,
+		},
+		{
+			name:     "禁止直接偷渡PayloadRoomVoided绕过主持人校验",
+			actor:    voter,
+			pt:       PayloadRoomVoided,
+			msg:      &nervv1.RoomRoundVoidedEvent{Round: 1},
+			wantCode: nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED,
+		},
+		{
+			name:     "错误轮次号拒绝VOID_ROUND",
+			actor:    mod,
+			pt:       PayloadRoomRevealReq,
+			msg:      &nervv1.ControlRoomRequest{RoomScopeRef: roomScopeRef, Action: nervv1.RoomControlAction_ROOM_CONTROL_ACTION_VOID_ROUND, Round: 99},
+			wantCode: nervv1.ErrorCode_ERROR_CODE_ROUND_MISMATCH,
+		},
+	} {
+		if r, err := eng.Submit(ctx, makeSignedIntent(t, roomSK, tc.actor, "op-void-neg-"+tc.name, tc.pt, tc.msg, nil)); err != nil || r.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_REJECTED || r.GetErrorCode() != tc.wantCode {
+			t.Fatalf("[%s] 期望 REJECTED(%v)，实际 r=%+v err=%v", tc.name, tc.wantCode, r, err)
+		}
+	}
+
+	// 主持人合法执行 VOID_ROUND -> 产出 RoomRoundVoidedEvent（绝非 RoomArchivedEvent），房间未归档，盲稿明文零泄露
+	voidRes, err := eng.Submit(ctx, makeSignedIntent(t, roomSK, mod, "op-r1-void", PayloadRoomRevealReq, &nervv1.ControlRoomRequest{
+		RoomScopeRef: roomScopeRef,
+		Action:       nervv1.RoomControlAction_ROOM_CONTROL_ACTION_VOID_ROUND,
+		Round:        1,
+	}, nil))
+	if err != nil || voidRes.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("主持人 VOID_ROUND 应成功: %+v err=%v", voidRes, err)
+	}
+	rawEvts, _ := log.Read(ctx, roomSK, 0, 100)
+	sawVoided := false
+	for _, ev := range rawEvts {
+		if ev.GetPayloadType() == PayloadRoomArchived {
+			t.Fatal("B-09 违例：VOID_ROUND 严禁写入 RoomArchivedEvent 归档整个房间")
+		}
+		if ev.GetPayloadType() == PayloadRoomVoided {
+			sawVoided = true
+		}
+	}
+	if !sawVoided {
+		t.Fatal("VOID_ROUND 必须写入 RoomRoundVoidedEvent")
+	}
+
+	rmRead, err := eng.ReadMessages(ctx, &nervv1.ReadMessagesRequest{ScopeRef: roomScopeRef, Limit: 20})
+	if err != nil {
+		t.Fatalf("ReadMessages(room): %v", err)
+	}
+	if rmRead.GetRoomState().GetPhase() != nervv1.BlindRoundPhase_BLIND_ROUND_PHASE_VOIDED {
+		t.Fatalf("VOID_ROUND 后房间阶段应为 VOIDED，实际: %v", rmRead.GetRoomState().GetPhase())
+	}
+	if len(rmRead.GetMessages()) != 0 {
+		t.Fatalf("作废盲评轮后盲稿正文绝不可进入可见消息，实际 len=%d", len(rmRead.GetMessages()))
+	}
+
+	// 不能重复开启已作废的 R1，但必须可以继续开启 R2（证明房间未被归档）
+	if r, err := eng.Submit(ctx, makeSignedIntent(t, roomSK, mod, "op-r1-reopen", PayloadRoomRoundOpened, &nervv1.RoomRoundOpenedEvent{
+		Spec: &nervv1.BlindRoundOpenSpec{Round: 1, PhaseRev: 2, Voters: []string{"mod-1", "voter-2"}, MinQuorum: 2, Deadline: timestamppb.New(curTime.Add(20 * time.Minute))},
+	}, nil)); err != nil || r.GetErrorCode() != nervv1.ErrorCode_ERROR_CODE_ROUND_MISMATCH {
+		t.Fatalf("禁止重复开启已作废的第 1 轮，实际: %+v err=%v", r, err)
+	}
+	if r, err := eng.Submit(ctx, makeSignedIntent(t, roomSK, mod, "op-r2-open", PayloadRoomRoundOpened, &nervv1.RoomRoundOpenedEvent{
+		Spec: &nervv1.BlindRoundOpenSpec{Round: 2, PhaseRev: 2, Voters: []string{"mod-1", "voter-2"}, MinQuorum: 2, Deadline: timestamppb.New(curTime.Add(20 * time.Minute))},
+	}, nil)); err != nil || r.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("VOID_ROUND 后应可开启第 2 轮（房间未归档）: %+v err=%v", r, err)
+	}
+	rmRead2, _ := eng.ReadMessages(ctx, &nervv1.ReadMessagesRequest{ScopeRef: roomScopeRef, Limit: 20})
+	if rmRead2.GetRoomState().GetRound() != 2 || rmRead2.GetRoomState().GetPhase() != nervv1.BlindRoundPhase_BLIND_ROUND_PHASE_COMMITTING ||
+		rmRead2.GetRoomState().GetVoterCount() != 2 || rmRead2.GetRoomState().GetMinQuorum() != 2 {
+		t.Fatalf("开启 R2 后房间头应为 R2/COMMITTING(voters=2,quorum=2)，实际: %+v", rmRead2.GetRoomState())
+	}
+	// S1-P1-03：验证 RoomStateForViewer 同步返回最新第 2 轮 COMMITTING（绝不回退旧 VOIDED），且个人视角字段精确
+	modHdr, archived2, err := eng.RoomStateForViewer(ctx, roomScopeRef, mod)
+	if err != nil || archived2 || modHdr.GetRound() != 2 || modHdr.GetPhase() != nervv1.BlindRoundPhase_BLIND_ROUND_PHASE_COMMITTING ||
+		modHdr.GetMyRole() != nervv1.RoomRole_ROOM_ROLE_MODERATOR || modHdr.GetMyCommitRef() != "" {
+		t.Fatalf("S1-P1-03 RoomStateForViewer(mod) 异常: hdr=%+v archived=%v err=%v", modHdr, archived2, err)
+	}
+	// S2-P1-11：新开盲评轮 voters=[] 或含 observer 或 min_quorum > len(voters) 必须硬拒 INVALID_SCOPE_REF
+	roomSK2 := &nervv1.StreamKey{AuthorityId: "h1", HomeEpoch: 1, ScopeKind: nervv1.ScopeKind_SCOPE_KIND_ROOM, ScopeId: "blind-guard-s2p111"}
+	if r, err := eng.Submit(ctx, makeSignedIntent(t, roomSK2, mod, "op-rm2-create", PayloadRoomCreated, &nervv1.RoomCreatedEvent{
+		Config: &nervv1.ScopeConfig{
+			Preset: "room_blind_round", ScopeKind: nervv1.ScopeKind_SCOPE_KIND_ROOM, ScopeId: "blind-guard-s2p111",
+			MembershipMode: nervv1.MembershipMode_MEMBERSHIP_MODE_EXPLICIT_INVITE, WakePolicy: nervv1.WakePolicy_WAKE_POLICY_ALL_MEMBERS,
+			Rhythm: nervv1.RoomRhythm_ROOM_RHYTHM_BLIND_ROUND, EscrowEnabled: true,
+			Participants: []*nervv1.RoomParticipant{
+				{ParticipantId: "mod-1", Principal: mod, Role: nervv1.RoomRole_ROOM_ROLE_MODERATOR},
+				{ParticipantId: "obs-3", Principal: obs, Role: nervv1.RoomRole_ROOM_ROLE_OBSERVER},
+			},
+		},
+	}, nil)); err != nil || r.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("create blind-guard room: %+v err=%v", r, err)
+	}
+	for _, tc := range []struct {
+		name string
+		spec *nervv1.BlindRoundOpenSpec
+	}{
+		{name: "空voters", spec: &nervv1.BlindRoundOpenSpec{Round: 1, Voters: nil, MinQuorum: 1}},
+		{name: "observer入voters", spec: &nervv1.BlindRoundOpenSpec{Round: 1, Voters: []string{"mod-1", "obs-3"}, MinQuorum: 1}},
+		{name: "min_quorum大于voters数", spec: &nervv1.BlindRoundOpenSpec{Round: 1, Voters: []string{"mod-1"}, MinQuorum: 2}},
+	} {
+		if r, err := eng.Submit(ctx, makeSignedIntent(t, roomSK2, mod, "op-bad-open-"+tc.name, PayloadRoomRoundOpened, &nervv1.RoomRoundOpenedEvent{Spec: tc.spec}, nil)); err != nil || r.GetErrorCode() != nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF {
+			t.Fatalf("S2-P1-11 [%s] 必须拒收 INVALID_SCOPE_REF，实际: %+v err=%v", tc.name, r, err)
+		}
+	}
+
+	// -------- 2. G-22 ReadMessages before_ref / latest / 互斥校验 --------
+	swarmSK := &nervv1.StreamKey{
+		AuthorityId: "h1",
+		HomeEpoch:   1,
+		ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_SWARM,
+		ScopeId:     "sw-g22",
+	}
+	swarmRef, _ := spi.FormatScopeRef(swarmSK)
+	alice := &nervv1.Principal{Issuer: "h1", SubjectId: "alice", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, OwnerId: "owner-a"}
+	bob := &nervv1.Principal{Issuer: "h1", SubjectId: "bob", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT, OwnerId: "owner-a"}
+	carol := &nervv1.Principal{Issuer: "h1", SubjectId: "carol", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT, OwnerId: "owner-a"}
+
+	for i := 1; i <= 5; i++ {
+		if r, err := eng.Submit(ctx, makeSignedIntent(t, swarmSK, alice, fmt.Sprintf("op-m-%d", i), PayloadMessagePosted, &nervv1.MessagePostedEvent{
+			Intent: nervv1.IntentKind_INTENT_KIND_MESSAGE, Body: fmt.Sprintf("msg-%d", i),
+		}, nil)); err != nil || r.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+			t.Fatalf("post msg %d: %+v err=%v", i, r, err)
+		}
+	}
+	latestResp, err := eng.ReadMessages(ctx, &nervv1.ReadMessagesRequest{ScopeRef: swarmRef, Latest: true, Limit: 2})
+	if err != nil || len(latestResp.GetMessages()) != 2 ||
+		latestResp.GetMessages()[0].GetBody() != "msg-4" || latestResp.GetMessages()[1].GetBody() != "msg-5" {
+		t.Fatalf("G-22 latest=true,limit=2 应按升序返回 msg-4,msg-5，实际: %+v err=%v", latestResp.GetMessages(), err)
+	}
+	beforeResp, err := eng.ReadMessages(ctx, &nervv1.ReadMessagesRequest{
+		ScopeRef:  swarmRef,
+		BeforeRef: latestResp.GetMessages()[0].GetRef(), // before #4 -> #2, #3
+		Limit:     2,
+	})
+	if err != nil || len(beforeResp.GetMessages()) != 2 ||
+		beforeResp.GetMessages()[0].GetBody() != "msg-2" || beforeResp.GetMessages()[1].GetBody() != "msg-3" {
+		t.Fatalf("G-22 before_ref=#4,limit=2 应按升序返回 msg-2,msg-3，实际: %+v err=%v", beforeResp.GetMessages(), err)
+	}
+	if _, err := eng.ReadMessages(ctx, &nervv1.ReadMessagesRequest{
+		ScopeRef:  swarmRef,
+		BeforeRef: latestResp.GetMessages()[0].GetRef(),
+		Latest:    true,
+	}); spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF {
+		t.Fatalf("G-22 同时填 before_ref 与 latest 必须拒绝 INVALID_SCOPE_REF，实际 err=%v", err)
+	}
+
+	// -------- 3. G-24 ReadDirectMessages 双方隔离与翻页 --------
+	postDM := func(opID string, from *nervv1.Principal, to, pairID, body string) {
+		env := &nervv1.CanonicalEnvelope{
+			ProtocolVersion: "1.0.0",
+			TargetStream:    swarmSK,
+			OpId:            opID,
+			Principal:       from,
+			AuthorityId:     "h1",
+			SubjectSubpath:  "dm." + pairID,
+			From:            from.GetSubjectId(),
+			To:              to,
+			PayloadType:     PayloadDirectMessage,
+		}
+		b, _ := proto.Marshal(&nervv1.DirectMessageSentEvent{PairId: pairID, Body: body})
+		env.Payload = b
+		dig, _ := spi.ComputeIntentDigest(env)
+		rawEnv, _ := proto.Marshal(env)
+		stableScope, _ := spi.StableStreamTargetScope(swarmSK)
+		r, err := eng.Submit(ctx, &nervv1.SignedIntent{
+			ProtocolVersion:   "1.0.0",
+			OpKey:             &nervv1.OpKey{Issuer: from.GetIssuer(), SubjectId: from.GetSubjectId(), TargetScope: stableScope, OpId: opID},
+			IntentDigest:      dig,
+			RawEnvelopeBytes:  rawEnv,
+			Signer:            from,
+			TargetAuthorityId: "h1",
+		})
+		if err != nil || r.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+			t.Fatalf("submit DM %s failed: %+v err=%v", opID, r, err)
+		}
+	}
+	postDM("op-dm-1", alice, "bob", "alice_bob", "dm-ab-1")
+	postDM("op-dm-2", bob, "alice", "alice_bob", "dm-ab-2")
+	postDM("op-dm-3", carol, "bob", "bob_carol", "dm-cb-secret")
+	postDM("op-dm-4", alice, "bob", "alice_bob", "dm-ab-3")
+
+	wantABChannel, err := spi.FormatDMChannel("alice", "bob")
+	if err != nil {
+		t.Fatalf("FormatDMChannel(alice,bob): %v", err)
+	}
+	dmLatest, err := eng.ReadDirectMessages(ctx, alice, &nervv1.ReadDirectMessagesRequest{
+		SwarmId: "sw-g22",
+		Peer:    "bob",
+		Latest:  true,
+		Limit:   2,
+	})
+	if err != nil || len(dmLatest.GetMessages()) != 2 ||
+		dmLatest.GetMessages()[0].GetBody() != "dm-ab-2" || dmLatest.GetMessages()[1].GetBody() != "dm-ab-3" ||
+		dmLatest.GetMessages()[0].GetChannel() != wantABChannel {
+		t.Fatalf("G-24 ReadDirectMessages(alice,bob,latest=2) 异常: wantCh=%q got=%+v err=%v", wantABChannel, dmLatest.GetMessages(), err)
+	}
+	// S2-P1-09 黄金向量：含下划线与冒号的合法主体 human:alice_1 <-> human:bob 必须双方可逆读写
+	aliceUnderscore := &nervv1.Principal{Issuer: "h1", SubjectId: "human:alice_1", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, OwnerId: "owner-a"}
+	bobColon := &nervv1.Principal{Issuer: "h1", SubjectId: "human:bob", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, OwnerId: "owner-b"}
+	v2Pair, err := spi.FormatDMPairID("human:alice_1", "human:bob")
+	if err != nil {
+		t.Fatalf("FormatDMPairID: %v", err)
+	}
+	postDM("op-dm-u1", aliceUnderscore, "human:bob", v2Pair, "dm-underscore-1")
+	const goldenCh = "dm.v2.68756d616e3a616c6963655f31_68756d616e3a626f62"
+	for _, tc := range []struct {
+		viewer *nervv1.Principal
+		peer   string
+	}{
+		{viewer: aliceUnderscore, peer: "human:bob"},
+		{viewer: bobColon, peer: "human:alice_1"},
+	} {
+		resp, err := eng.ReadDirectMessages(ctx, tc.viewer, &nervv1.ReadDirectMessagesRequest{SwarmId: "sw-g22", Peer: tc.peer})
+		if err != nil || len(resp.GetMessages()) != 1 || resp.GetMessages()[0].GetChannel() != goldenCh || resp.GetMessages()[0].GetBody() != "dm-underscore-1" {
+			t.Fatalf("S2-P1-09 含下划线主体 DM 读取失败(viewer=%s): resp=%+v err=%v", tc.viewer.GetSubjectId(), resp, err)
+		}
+		p1, p2, pErr := spi.ParseDMChannel(resp.GetMessages()[0].GetChannel())
+		if pErr != nil || p1 != "human:alice_1" || p2 != "human:bob" {
+			t.Fatalf("S2-P1-09 ParseDMChannel 反向解码失配: p1=%q p2=%q err=%v", p1, p2, pErr)
+		}
+	}
+	dmBefore, err := eng.ReadDirectMessages(ctx, bob, &nervv1.ReadDirectMessagesRequest{
+		SwarmId:   "sw-g22",
+		Peer:      "alice",
+		BeforeRef: dmLatest.GetMessages()[0].GetRef(),
+		Limit:     5,
+	})
+	if err != nil || len(dmBefore.GetMessages()) != 1 || dmBefore.GetMessages()[0].GetBody() != "dm-ab-1" {
+		t.Fatalf("G-24 ReadDirectMessages(bob,alice,before_ref) 异常: %+v err=%v", dmBefore.GetMessages(), err)
+	}
+	// 第三方 Carol 绝对看不到 Alice<->Bob 的私信
+	dmCarol, err := eng.ReadDirectMessages(ctx, carol, &nervv1.ReadDirectMessagesRequest{
+		SwarmId: "sw-g22",
+		Peer:    "alice",
+	})
+	if err != nil || len(dmCarol.GetMessages()) != 0 {
+		t.Fatalf("G-24 第三方 Carol 绝不能读到 Alice<->Bob 私信: %+v err=%v", dmCarol.GetMessages(), err)
+	}
+	// DM 绝不泄露到公共 ReadMessages
+	pubMsgs, _ := eng.ReadMessages(ctx, &nervv1.ReadMessagesRequest{ScopeRef: swarmRef, Limit: 50})
+	for _, m := range pubMsgs.GetMessages() {
+		if m.GetBody() == "dm-ab-1" || m.GetBody() == "dm-cb-secret" {
+			t.Fatalf("私信违规泄露到公共 ReadMessages: %+v", m)
+		}
+	}
+}

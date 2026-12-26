@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -518,10 +519,15 @@ func TestLaunchDetachedHolder_RespectsContextCancelDuringSystemdProbeAndUDSWait(
 
 	stateDirA := t.TempDir()
 	ctxA, cancelA := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(80 * time.Millisecond)
+	if runtime.GOOS == "linux" {
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			cancelA()
+		}()
+	} else {
+		// 非 Linux 平台无 systemd-run 慢探测，直接验证已取消上下文绝不调用 cmd.Start()
 		cancelA()
-	}()
+	}
 
 	_, err := holder.LaunchDetachedHolder(ctxA, holder.LaunchOptions{
 		HolderBinary: fakeHolderA,

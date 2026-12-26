@@ -1,0 +1,29 @@
+[package]
+name = "nerv-desktop"
+version = "0.1.0"
+description = "Nerv macOS 桌面端（Tauri v2）：DEVICE_BOUND 钥匙串签字、物理隔离 TCB 窗口与 L1 Swarm 控制台"
+authors = ["Nerv Project"]
+license = "Apache-2.0"
+edition = "2021"
+default-run = "nerv-desktop"
+
+[lib]
+name = "nerv_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tauri = { version = "2", features = ["tray-icon"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }
+url = "2"

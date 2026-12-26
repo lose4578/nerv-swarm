@@ -1,6 +1,6 @@
 # `nerv` 系统规范与不变量真相源（`SPEC.md`）
 
-> **状态**：Pre-Wave-0 四域实机探针全部完结（Gate P0 外部契约晋升证据齐全：`codex/app-server`、`opencode/serve`、`antigravity/acp` 必过集 3/3 全通 + `claude/stream-json` 实测通过；原生契约 `proto/nerv/v1/` 与 `proto/nerv/holder/v1/` 将于 `Gate W0` 双进程 `skeleton-e2e` 绿基线后锁定 `buf breaking`）  
+> **状态**：Milestone 1（`16e5d13`）已正式通过 19 轮跨模型 `codex gpt-6.3-astra xhigh` 独立终审 **`APPROVE`**——Pre-Wave-0（Gate P0）、Wave 0（Gate W0）与 Wave 1（Gate W1，含 22/22 混沌套件与实机跨机 T14+T15）全部收口锁定；`proto/nerv/v1/` 与 `proto/nerv/holder/v1/` 已基于 `16e5d13` 启用 `buf breaking` 不可破坏基线，`sdk/go/` 与 `sdk/ts/src/gen/` 已在 Gate W1 解禁入库并启用零漂移校验；现进入 Wave 2 & Wave 3 最终收口。  
 > **项目与许可**：`nerv`（单二进制多角色 `nervd hub|node|standalone|holder|connect`，保留 `nervhub` 别名；统一 CLI `nervctl`） ｜ **Apache 2.0**  
 > **Go Module**：`github.com/nerv-project/nerv`
 
@@ -11,7 +11,7 @@
 `nerv` 是面向异构编码 Agent 的 **零行为套壳、Headless-First 多节点协作神经网络**，永久锁定 4 个一等实体（逻辑轴 `Project → Swarm → Agent` × 物理轴 `Owner → Node` + 一等运行时元数据 `WorkspaceBinding`），并通过清晰分离 **模块边界 / 存储边界 / 进程边界** 消灭隐式耦合：
 
 1. **模块编译边界（Rule G1–G6，由 `internal/archtest` 正面许可矩阵与依赖闭包静态强制守护）**：
-   - `M0`（`proto/nerv/{v1,v1alpha1,holder/v1}`、`pkg/nervpb/**`、`pkg/spi/**`）：全仓唯一数据模型与 SPI 真相源。`pkg/nervpb/**` 仅生成纯 Protobuf 消息（零 `connectrpc` 依赖）；ConnectRPC 桩隔离生成至 `sdk/go/**`（仅 `M6` 与 `clients/cli-tui` 导入）；TypeScript 桩生成至 `sdk/ts/src/gen/**`（Wave 0–1 构建产物不入库，Gate W1 起入库）。
+   - `M0`（`proto/nerv/{v1,v1alpha1,holder/v1}`、`pkg/nervpb/**`、`pkg/spi/**`）：全仓唯一数据模型与 SPI 真相源。`pkg/nervpb/**` 仅生成纯 Protobuf 消息（零 `connectrpc` 依赖）；ConnectRPC 桩隔离生成至 `sdk/go/**`（仅 `M6` 与 `clients/cli-tui` 导入）；TypeScript 桩生成至 `sdk/ts/src/gen/**`（Gate W1 已正式入库并启用 `buf lint && buf breaking --against '.git#ref=16e5d13' && buf generate` 零漂移校验）。
    - `M1`–`M6`（`internal/{mesh,policy,collab,runtime,drivers,gateway}`）之间 **零仓内横向导入**；`M5` 子驱动间零互导、`drivers/shared` 禁反导子驱动；`M1`/`M5` 严禁 `bufio.Scanner`。
    - `M7`（`clients/*` 与 `cmd/nervctl`）零 `internal/**` 导入，100% 消费 Headless ConnectRPC 契约；`cmd/nervd`/`cmd/nervhub` 仅可导入 `internal/app`。
    - `testkit/**` 与 `cmd/probe/**` 严禁进入任何生产发行二进制传递依赖闭包；未归类 Go 生产包在 `internal/archtest` 中硬报错。
@@ -114,11 +114,19 @@
 
 ---
 
-## 4. 两级证据冻结门与 Wave 0 泳道接口清单
+## 4. 里程碑锁定状态、证据冻结门与 Wave 2/3 收口边界
 
-- **Gate P0 → Wave 0**：四域脱敏轨迹与 `capability-matrix.json` 落盘（零金丝雀/密文）、`{codex, opencode, antigravity/acp}` 过门、M0 契约通过 `buf lint && buf generate && go test -race ./pkg/... ./internal/archtest/... ./testkit/...`。
-- **Gate W0（锁定 `proto/nerv/v1/` 与 `proto/nerv/holder/v1/` 的 `buf breaking`）**：通过 `standalone` 单进程与真实双进程（Hub + Node）`skeleton-e2e`（含至少 1 张真实跨进程 `card.open` → `card.decided` → `card.result` 闭环、丢回执 `UNKNOWN` 经 `Lookup` 幂等计数 = 1、挂卡 `CancelTurn`/`EmergencyStop` 非阻塞且重启不复活）。
-- **Wave 0 并行泳道对接 SPI**：
+- **Milestone 1（`16e5d13`，已获 19 轮跨模型终审 `APPROVE`）**：
+  - **Gate P0（已通过）**：四域脱敏轨迹与 `capability-matrix.json` 落盘（零金丝雀/密文）、`{codex, opencode, antigravity/acp}` + `claude` 过门；
+  - **Gate W0（已通过并锁定）**：`standalone` 单进程与真实双进程（独立 `nervd hub` + `nervd node` + 独立 OS `nervd holder` + 真实受管 SDK Worker + 生产投递泵与事实泵 + 真实 MCP `/mcp/v1/worker`）`skeleton-e2e` 全绿；`proto/nerv/v1/` 与 `proto/nerv/holder/v1/` 已基于 `16e5d13` 启用 `buf breaking` 不可破坏锁定；
+  - **Gate W1（已通过并解禁 `sdk/` 入库）**：全仓 37/37 Go 测试包（`-race`）、22/22 混沌套件（T1–T13、T15、双形态真实 Gate W0、R5–R7 回归）、实机跨机 T14+T15（`cs8000d` ↔ `l20x-2` 7/7 活 Harness）、8/8 TypeScript 包与 TCB 双向物理隔离全绿；`.gitignore` 已移除 `sdk/go/` 与 `sdk/ts/src/gen/` 忽略，纳入仓库执行 `buf generate` 零漂移门禁。
+- **Wave 2 & Wave 3 收口与前置架构 RFC**：
+  - **Wave 2 实装收口**：合作式跨 domain Mirror Promotion（`#120 → #121 seal → #122` 续号与零双写）、`GlobalForumService`（`forum://<authority>/global/<epoch>` + `promote_to_forum`，严禁论坛 `blind_commit`）、`SurfaceDetailService`（L2 实时详情流 + 严格跨 Owner 隔离与单调 `interest_rev`）、`/mcp/v1/operator` 显式 `--enable-operator-mcp` 开关隔离（默认关闭保护 Wave 1 7/8/10/13 Golden）；
+  - **Wave 3 实装与前置 RFC**：
+    - 跨 Operator 双向 mTLS 应用网关（`FederationMtlsService`，零重写复用 `v1` `SignedIntent`/`Receipt` 与 `M2` 策略引擎，配跨 Operator `T10` 撤权提交线验证）；
+    - `M2` 可插拔 `ProofVerifier` 注册表与 `proof_kind = "nerv.attenuated_cap.v1"` Ed25519 多跳衰减能力证明（未知 `proof_kind` fail-closed 拒收，不建僵尸 `biscuit.proto`）；
+    - 前置架构 RFC 正式落盘：[RFC-0001 `nervd connect --via` 临时云沙箱信任契约](docs/rfcs/0001-via-ephemeral-sandbox.md) 与 [RFC-0002 Wave 3 高阶扩展架构迁移评估（MLS / Firecracker MicroVM / A2A & AP2+x402 / Zulip Bridge）](docs/rfcs/0002-wave3-migration-assessments.md)。
+- **各泳道对接 SPI 速查**：
   - **Lane B1 (`internal/mesh`)**：实现 `spi.MeshTransport`、`spi.AuthorityLog`（及可选 `spi.AtomicBatchAuthorityLog`）、`spi.KVStore`、`spi.ControlBus`、`spi.PeerTransfer`。
   - **Lane B2 (`internal/collab` + `internal/platform/localstore`)**：实现 `spi.CollabEngine`、`spi.RefResolver`、`spi.WorkspaceManager`、`spi.TriggerScheduler`（权威事件持久化完整 `CanonicalEnvelope.op_key`，扇出预算调用 `spi.AllocateFanoutBudget` 并同提交于 `MessagePostedEvent.fanout_decision`）。
   - **Lane C (`internal/policy`)**：实现零存储纯函数 `spi.PolicyEngine`（`Evaluate`/`Decide`/`Apply`/`VerifyPresence`）、`spi.ProfileLoader`、`spi.BudgetGuard`。

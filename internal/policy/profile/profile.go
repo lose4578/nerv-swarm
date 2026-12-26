@@ -619,6 +619,15 @@ func computeRepoConfigDigest(r *repoConfigDoc) string {
 }
 
 func computeEffectivePlanDigest(p *spi.EffectiveLaunchPlan) []byte {
+	return ComputeEffectivePlanDigest(p)
+}
+
+// ComputeEffectivePlanDigest 基于完整冻结的 spi.EffectiveLaunchPlan（覆盖全部配置项与全部 Agent 规格含 role_flags）
+// 计算 32 字节确定性 SHA-256 摘要（S2-P1-06）。
+func ComputeEffectivePlanDigest(p *spi.EffectiveLaunchPlan) []byte {
+	if p == nil {
+		p = &spi.EffectiveLaunchPlan{}
+	}
 	b := newCanonWriter(domainEffectivePlanV1)
 	writeString(b, p.ProfileName)
 	writeString(b, p.OwnerProfileDigest)
@@ -643,6 +652,118 @@ func computeEffectivePlanDigest(p *spi.EffectiveLaunchPlan) []byte {
 		writeUint32(b, uint32(ag.PromptMode))
 		writeString(b, ag.RoleCard)
 	}
+	sum := sha256.Sum256(b.Bytes())
+	return append([]byte(nil), sum[:]...)
+}
+
+// AgentLaunchSpec 描述单次 StartAgent 展开后的全部影响执行计划参数，供 G-29 / S2-P1-06 统一冻结 32 字节有效计划摘要。
+type AgentLaunchSpec struct {
+	SwarmID          string
+	Name             string
+	Role             string
+	RoleFlags        []string
+	Harness          string
+	Model            string
+	NodeID           string
+	PromptMode       nervv1.PromptMode
+	WorkspaceBinding *nervv1.WorkspaceBinding
+	InitialTaskBody  string
+	RefURIs          []string
+}
+
+const domainAgentLaunchPlanV1 = "nerv.agent_launch_plan.v1\x00"
+
+// FreezeAgentLaunchPlan 校验 Owner Profile（与可选仓库 nerv.toml）并将单次 StartAgent 全量参数展开冻结为带 32B 摘要的 EffectiveLaunchPlan。
+func (l *Loader) FreezeAgentLaunchPlan(ownerProfileBytes, repoConfigBytes []byte, spec AgentLaunchSpec) (*spi.EffectiveLaunchPlan, error) {
+	plan, err := l.LoadAndFreezePlan(ownerProfileBytes, repoConfigBytes, spec.PromptMode == nervv1.PromptMode_PROMPT_MODE_NONE)
+	if err != nil {
+		return nil, err
+	}
+	effPromptMode := plan.PromptMode
+	if spec.PromptMode != nervv1.PromptMode_PROMPT_MODE_UNSPECIFIED {
+		effPromptMode = spec.PromptMode
+	}
+	plan.PromptMode = effPromptMode
+
+	role := strings.TrimSpace(spec.Role)
+	if role == "" {
+		role = "worker"
+	}
+	harness := strings.TrimSpace(spec.Harness)
+	if harness == "" {
+		harness = "sdk"
+	}
+	var flags []string
+	for _, f := range spec.RoleFlags {
+		if t := strings.TrimSpace(f); t != "" && !slices.Contains(flags, t) {
+			flags = append(flags, t)
+		}
+	}
+	slices.Sort(flags)
+
+	mcpRole, err := resolveMcpRole(role, flags, "")
+	if err != nil {
+		return nil, err
+	}
+	trustTier, err := resolveTrustTier(plan.TrustMode, role, "")
+	if err != nil {
+		return nil, err
+	}
+	roleCard := ""
+	if effPromptMode != nervv1.PromptMode_PROMPT_MODE_NONE {
+		for _, existing := range plan.Agents {
+			if existing.Role == role && existing.RoleCard != "" {
+				roleCard = existing.RoleCard
+				break
+			}
+		}
+		if roleCard == "" {
+			if card, ok := BuiltinRoleCards()[role]; ok {
+				roleCard = card
+			}
+		}
+	}
+
+	agSpec := spi.PlannedAgentSpec{
+		Name:       strings.TrimSpace(spec.Name),
+		Role:       role,
+		RoleFlags:  flags,
+		Harness:    harness,
+		Model:      strings.TrimSpace(spec.Model),
+		NodeID:     strings.TrimSpace(spec.NodeID),
+		McpRole:    mcpRole,
+		TrustTier:  trustTier,
+		PromptMode: effPromptMode,
+		RoleCard:   roleCard,
+	}
+	plan.Agents = []spi.PlannedAgentSpec{agSpec}
+	if agSpec.NodeID != "" && !slices.Contains(plan.TargetNodes, agSpec.NodeID) {
+		plan.TargetNodes = append(slices.Clone(plan.TargetNodes), agSpec.NodeID)
+		slices.Sort(plan.TargetNodes)
+	}
+	plan.EffectivePlanDigest = ComputeAgentLaunchPlanDigest(plan, spec)
+	return plan, nil
+}
+
+// ComputeAgentLaunchPlanDigest 在完整 EffectiveLaunchPlan 基础上合并单次启动上下文（swarm/workspace/initial_task/ref_uris），
+// 产出 32 字节确定性摘要（任何参数变动如 role_flags=[] vs ["reviewer"] 必产生不同摘要）。
+func ComputeAgentLaunchPlanDigest(plan *spi.EffectiveLaunchPlan, spec AgentLaunchSpec) []byte {
+	b := newCanonWriter(domainAgentLaunchPlanV1)
+	base := ComputeEffectivePlanDigest(plan)
+	writeUint32(b, uint32(len(base)))
+	b.Write(base)
+	writeString(b, strings.TrimSpace(spec.SwarmID))
+	if wb := spec.WorkspaceBinding; wb != nil {
+		writeBool(b, true)
+		writeString(b, wb.GetRepoId())
+		writeString(b, wb.GetWorktreeId())
+		writeString(b, wb.GetBaseCommit())
+		writeString(b, wb.GetTreeDigest())
+	} else {
+		writeBool(b, false)
+	}
+	writeString(b, spec.InitialTaskBody)
+	writeSortedStrings(b, spec.RefURIs)
 	sum := sha256.Sum256(b.Bytes())
 	return append([]byte(nil), sum[:]...)
 }

@@ -259,7 +259,17 @@ func isPolicyPayload(payloadType string) bool {
 		strings.HasPrefix(payloadType, "nerv.v1.PeerRevocation") ||
 		strings.HasPrefix(payloadType, "nerv.v1.PeerCleanup") ||
 		strings.HasPrefix(payloadType, "nerv.v1.NodeState") ||
-		strings.HasPrefix(payloadType, "nerv.v1.EmergencyStop")
+		strings.HasPrefix(payloadType, "nerv.v1.EmergencyStop") ||
+		payloadType == "nerv.v1.DecideCardRequest" ||
+		payloadType == "nerv.v1.AnswerQuestionRequest" ||
+		payloadType == "nerv.v1.PrepareSignRequestRequest" ||
+		payloadType == "nerv.v1.ProposeRequest" ||
+		payloadType == "nerv.v1.SignProposalRequest" ||
+		payloadType == "nerv.v1.WithdrawProposalRequest" ||
+		payloadType == "nerv.v1.GrantDelegationRequest" ||
+		payloadType == "nerv.v1.RevokeDelegationRequest" ||
+		payloadType == "nerv.v1.RevokePeerRequest" ||
+		payloadType == "nerv.v1.UpdateNodeStateRequest"
 }
 
 // ensureNonEmptyStreamRecoveredLocked 核查尚未加载的目标权威流：若底层日志已存在历史事件，
@@ -576,6 +586,33 @@ func (e *Engine) decideCollabLocked(ctx context.Context, env *nervv1.CanonicalEn
 		if rr.activeRound != nil && rr.activeRound.phase == nervv1.BlindRoundPhase_BLIND_ROUND_PHASE_COMMITTING {
 			return nil, nervv1.ErrorCode_ERROR_CODE_ROUND_MISMATCH, "上一盲评轮尚未结束", nil
 		}
+		if _, done := rr.completedRound[ev.GetSpec().GetRound()]; done {
+			return nil, nervv1.ErrorCode_ERROR_CODE_ROUND_MISMATCH, fmt.Sprintf("盲评第 %d 轮已结束，禁止重复开启同一轮次", ev.GetSpec().GetRound()), nil
+		}
+		// S2-P1-11 根治：严禁空 voters、非参会者/OBSERVER 混入投票人名单，以及 min_quorum 超过有效投票人数导致死锁轮。
+		uniqueVoters := make(map[string]struct{}, len(ev.GetSpec().GetVoters()))
+		for _, v := range ev.GetSpec().GetVoters() {
+			vid := strings.TrimSpace(v)
+			if vid == "" {
+				return nil, nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "盲评开轮 voters 含空主体 ID", nil
+			}
+			if len(rr.participants) > 0 {
+				part, exists := rr.participants[vid]
+				if !exists {
+					return nil, nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, fmt.Sprintf("盲评开轮投票人 %q 不在会议室参会者名单中", vid), nil
+				}
+				if part.GetRole() == nervv1.RoomRole_ROOM_ROLE_OBSERVER {
+					return nil, nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, fmt.Sprintf("observer 角色 %q 无盲评投票权", vid), nil
+				}
+			}
+			uniqueVoters[vid] = struct{}{}
+		}
+		if len(uniqueVoters) == 0 {
+			return nil, nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "盲评开轮必须指定至少 1 名有效投票人（voters 不能为空）", nil
+		}
+		if ev.GetSpec().GetMinQuorum() > uint32(len(uniqueVoters)) {
+			return nil, nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, fmt.Sprintf("盲评开轮 min_quorum=%d 超过有效投票人数 %d", ev.GetSpec().GetMinQuorum(), len(uniqueVoters)), nil
+		}
 		return []*nervv1.CanonicalEnvelope{env}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
 
 	case PayloadMessagePosted:
@@ -647,6 +684,9 @@ func (e *Engine) decideCollabLocked(ctx context.Context, env *nervv1.CanonicalEn
 			return nil, nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "解析 ControlRoomRequest 失败", nil
 		}
 		return e.decideControlRoomLocked(ctx, scopeRef, env, req)
+
+	case PayloadRoomVoided:
+		return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "禁止直接提交 RoomRoundVoidedEvent 绕过主持人校验，请经 ControlRoom(VOID_ROUND) 执行", nil
 
 	case PayloadRoomArchived, PayloadDirectMessage, PayloadChannelChanged, PayloadRoomGraduated:
 		return []*nervv1.CanonicalEnvelope{env}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
@@ -956,6 +996,46 @@ func (e *Engine) decideControlRoomLocked(ctx context.Context, scopeRef string, e
 		gradEnv.Payload = gradBytes
 		return []*nervv1.CanonicalEnvelope{gradEnv}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
 
+	case nervv1.RoomControlAction_ROOM_CONTROL_ACTION_VOID_ROUND:
+		// B-09 根治：仅作废当前提交期盲评轮至 VOIDED（绝不归档整个房间），并严格校验 MODERATOR 角色。
+		if rr.archived {
+			return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "会议室已归档只读，无法作废盲评轮", nil
+		}
+		if rr.activeRound == nil || rr.activeRound.phase != nervv1.BlindRoundPhase_BLIND_ROUND_PHASE_COMMITTING {
+			return nil, nervv1.ErrorCode_ERROR_CODE_ROUND_CLOSED, "当前没有处于提交期的盲评轮可作废", nil
+		}
+		ar := rr.activeRound
+		if req.GetRound() != 0 && req.GetRound() != ar.spec.GetRound() {
+			return nil, nervv1.ErrorCode_ERROR_CODE_ROUND_MISMATCH, fmt.Sprintf("目标轮次 %d 与当前活动盲评轮 %d 不匹配", req.GetRound(), ar.spec.GetRound()), nil
+		}
+		pid := participantIDOf(env.GetPrincipal())
+		part, ok := rr.participants[pid]
+		if !ok || part.GetRole() != nervv1.RoomRole_ROOM_ROLE_MODERATOR {
+			return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "仅主持人（MODERATOR）可作废当前盲评轮", nil
+		}
+		var committed, missing []string
+		for _, v := range ar.spec.GetVoters() {
+			if _, ok := ar.commits[v]; ok {
+				committed = append(committed, v)
+			} else {
+				missing = append(missing, v)
+			}
+		}
+		voidBytes, err := proto.Marshal(&nervv1.RoomRoundVoidedEvent{
+			Round:           ar.spec.GetRound(),
+			CommittedVoters: committed,
+			MissingVoters:   missing,
+			ReasonCode:      nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED,
+		})
+		if err != nil {
+			return nil, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", err
+		}
+		voidEnv := proto.Clone(env).(*nervv1.CanonicalEnvelope)
+		voidEnv.SubjectSubpath = fmt.Sprintf("ctl.room_round_voided.r%d", ar.spec.GetRound())
+		voidEnv.PayloadType = PayloadRoomVoided
+		voidEnv.Payload = voidBytes
+		return []*nervv1.CanonicalEnvelope{voidEnv}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
+
 	case nervv1.RoomControlAction_ROOM_CONTROL_ACTION_CLOSE:
 		archBytes, _ := proto.Marshal(&nervv1.RoomArchivedEvent{Reason: "closed_by_control"})
 		archEnv := proto.Clone(env).(*nervv1.CanonicalEnvelope)
@@ -1210,6 +1290,28 @@ func participantIDOf(p *nervv1.Principal) string {
 		return ""
 	}
 	return p.GetSubjectId()
+}
+
+// RoomCommitRef 返回指定参会者在会议室当前活动盲评轮中的承诺事件 URI（未提交返回空串，供 B-08 个人视角头填充）。
+func (e *Engine) RoomCommitRef(scopeRef, participantID string) string {
+	if scopeRef == "" || participantID == "" {
+		return ""
+	}
+	e.seqMu.Lock()
+	defer e.seqMu.Unlock()
+	rr, ok := e.rooms[scopeRef]
+	if !ok || rr.activeRound == nil {
+		return ""
+	}
+	rec, ok := rr.activeRound.commits[participantID]
+	if !ok || rec == nil || rec.commitRef == nil {
+		return ""
+	}
+	uri, err := spi.FormatEventRefURI(rec.commitRef)
+	if err != nil {
+		return ""
+	}
+	return uri
 }
 
 func rejectedResult(key *nervv1.OpKey, code nervv1.ErrorCode, reason string) *nervv1.OpResult {

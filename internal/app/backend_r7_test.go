@@ -1318,8 +1318,6 @@ func TestR14_HistoricalClaimedAndVersion2UniquenessReverification(t *testing.T) 
 			pb, _ := proto.Marshal(hub.backend.buildAcceptedOp(dupKey))
 			rec.OpResultPB = pb
 		}
-		// 刻意预填 opsFallback，验证歧义与故障时绝不回退内存缓存！
-		hub.backend.cacheOpFallback(dupKey, hub.backend.buildAcceptedOp(dupKey))
 		origRaw, _ := json.Marshal(&rec)
 		origRev, err := hub.Transport.KVStore().Create(ctx, kvBucketControlOps, dupOpKV, origRaw)
 		if err != nil {
@@ -1372,7 +1370,6 @@ func TestR14_HistoricalClaimedAndVersion2UniquenessReverification(t *testing.T) 
 		UniquenessVerifiedVersion: 2, OpResultPB: fPB, State: "PUBLISHED",
 	})
 	_, _ = hub.Transport.KVStore().Create(ctx, kvBucketControlOps, faultOpKV, fRaw)
-	hub.backend.cacheOpFallback(faultKey, hub.backend.buildAcceptedOp(faultKey))
 	_, _ = hub.Transport.KVStore().Put(ctx, kvBucketCards, "card-r15-readfault", []byte("{corrupt-r15"))
 	if lkFault, err := hub.backend.LookupOperation(ownerCtx, faultKey); err != nil || lkFault.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_UNKNOWN || lkFault.GetReceipt() != nil {
 		t.Fatalf("R15 读卡故障违例：LookupOperation 必须返 UNKNOWN 且无 Receipt（绝不回退 opsFallback），实际 lk=%+v err=%v", lkFault, err)
@@ -1518,8 +1515,7 @@ func TestR16_CancelTurnControlOpUnaffectedByCorruptCardAndRestart(t *testing.T) 
 				t.Fatalf("[%s] R16 违例(%s)：DecideCard 跨类型复用 CancelTurn 键必须报 IDEMPOTENCY_CONFLICT，实际 err=%v", tag, tc.name, err)
 			}
 		}
-		// 对照：同一损坏卡片故障下，历史未认证 DecideCard 查账必须仍保守返 UNKNOWN（绝不回退 opsFallback）！
-		b.cacheOpFallback(decKey, b.buildAcceptedOp(decKey))
+		// 对照：同一损坏卡片故障下，历史未认证 DecideCard 查账必须仍保守返 UNKNOWN！
 		if lkDec, err := b.LookupOperation(ownerCtx, decKey); err != nil || lkDec.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_UNKNOWN || lkDec.GetReceipt() != nil {
 			t.Fatalf("[%s] R16 对照违例：未认证 DecideCard 遇卡片损坏必须仍返 UNKNOWN 无 Receipt，实际 lk=%+v err=%v", tag, lkDec, err)
 		}

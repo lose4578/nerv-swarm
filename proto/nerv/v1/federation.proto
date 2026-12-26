@@ -87,6 +87,8 @@ message ProposeResponse {
   OpResult result = 1;
   ProposalChange proposal = 2;
   repeated string opened_card_ids = 3;
+  // R2-P0-04：直接返回归属当前调用方本人的 sovereign_signoff card_id（无本人卡时为空，前端严禁误取 opened_card_ids[0]）。
+  string my_card_id = 4;
 }
 
 message SignProposalRequest {
@@ -171,6 +173,38 @@ message GetRevocationStatusResponse {
   repeated EventRef applied_through = 2;
 }
 
+// G-06：多签治理提案列表查询（支持筛选待我签署项）。
+message ListProposalsRequest {
+  repeated ProposalState states = 1;
+  GovernedResourceKind resource_kind = 2;
+  string resource_key = 3;
+  bool awaiting_my_signature = 4;
+  EventRef min_event_ref = 5;
+  uint32 page_size = 6;
+  string page_token = 7;
+}
+
+message ListProposalsResponse {
+  repeated ProposalChange proposals = 1;
+  string next_page_token = 2;
+  repeated EventRef applied_through = 3;
+  // G-27：change_id -> 当前查看者自己的 sovereign_signoff card_id。
+  map<string, string> my_card_ids = 4;
+}
+
+// G-25：撤回未提交的多签提案。
+message WithdrawProposalRequest {
+  OpKey op_key = 1;
+  string change_id = 2;
+  string reason = 3;
+  repeated string required_features = 4;
+}
+
+message WithdrawProposalResponse {
+  OpResult result = 1;
+  ProposalChange proposal = 2;
+}
+
 // 统一多签治理、节点级委托与可证伪撤权服务（SignedIntent/Receipt 稳定消息体定义于 nerv.v1）。
 service FederationService {
   rpc Propose(ProposeRequest) returns (ProposeResponse);
@@ -181,4 +215,6 @@ service FederationService {
   rpc ListDelegations(ListDelegationsRequest) returns (ListDelegationsResponse);
   rpc RevokePeer(RevokePeerRequest) returns (RevokePeerResponse);
   rpc GetRevocationStatus(GetRevocationStatusRequest) returns (GetRevocationStatusResponse);
+  rpc ListProposals(ListProposalsRequest) returns (ListProposalsResponse);
+  rpc WithdrawProposal(WithdrawProposalRequest) returns (WithdrawProposalResponse);
 }

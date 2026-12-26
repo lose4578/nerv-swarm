@@ -24,6 +24,12 @@ import (
 const envWorkerHelper = "NERV_SDK_TEST_WORKER_HELPER"
 
 func TestMain(m *testing.M) {
+	if len(os.Args) >= 2 && os.Args[1] == "sdk-worker" {
+		if err := sdk.RunCLI(context.Background(), os.Args[2:]); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "holder" {
 		if err := holder.RunCLI(context.Background(), os.Args[2:]); err != nil {
 			os.Exit(1)
@@ -795,5 +801,142 @@ func TestSDKDriver_ForwardPermissionReplyAbortsZeroBytesOnCanceledContext(t *tes
 	if err != nil || okRes.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED ||
 		okRes.GetReceipt().GetEvidenceLevel() != nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED {
 		t.Fatalf("后续正常回复应获 L4 EFFECT_CONFIRMED: res=%+v err=%v", okRes, err)
+	}
+}
+
+// TestSDKDriver_SurfaceChunksAndFreeTextAnswerQuestion 验证 B-06 L2 FactSurfaceChunk 与 G-26 AnswerText 自由文本回送。
+func TestSDKDriver_SurfaceChunksAndFreeTextAnswerQuestion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	drv := sdk.New(
+		sdk.WithStateRootDir(t.TempDir()),
+		sdk.WithOwnerNode("owner-alice", "node-surface"),
+	)
+	h, res, err := drv.Spawn(ctx, &nervv1.OpKey{Issuer: "hub", SubjectId: "sup", TargetScope: "sw/ag", OpId: "op-spawn-surf"}, testWorkerSpawnSpec(t, "sdk-surf-1"))
+	if err != nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("Spawn 失败: res=%+v err=%v", res, err)
+	}
+	defer func() {
+		_, _ = drv.Close(ctx, h, &nervv1.OpKey{Issuer: "hub", SubjectId: "sup", TargetScope: "sw/ag", OpId: "op-close-surf"}, spi.CloseTerminateOwned)
+	}()
+
+	stream, err := drv.StreamEvents(ctx, h, 0)
+	if err != nil {
+		t.Fatalf("StreamEvents 失败: %v", err)
+	}
+	defer stream.Close()
+
+	// 1. 验证显式 L2 tool_diff 与 token_delta FactSurfaceChunk 透传
+	if _, err := drv.SubmitTurn(ctx, h, &nervv1.OpKey{Issuer: "hub", SubjectId: "run", TargetScope: "sw/ag", OpId: "op-surf-1"}, &nervv1.DeliveryFrame{
+		DeliveryId: "dlv-surf-1",
+		Payload:    []byte("emit_surface:tool_diff:--- a/foo\n+++ b/foo"),
+	}); err != nil {
+		t.Fatalf("SubmitTurn(emit_surface) 失败: %v", err)
+	}
+
+	sawToolDiff := false
+	sawTokenDelta := false
+	for {
+		select {
+		case f := <-stream.Events():
+			if f.Kind == spi.FactSurfaceChunk {
+				if f.SurfaceChunkKind == "tool_diff" && string(f.SurfacePayload) == "--- a/foo\n+++ b/foo" {
+					sawToolDiff = true
+				}
+				if f.SurfaceChunkKind == "token_delta" && string(f.SurfacePayload) == "surface:tool_diff" {
+					sawTokenDelta = true
+				}
+			}
+			if f.Kind == spi.FactTurnClosed {
+				goto checkSurf1
+			}
+		case <-ctx.Done():
+			t.Fatal("等待 emit_surface 回合闭环超时")
+		}
+	}
+checkSurf1:
+	if !sawToolDiff || !sawTokenDelta {
+		t.Fatalf("L2 FactSurfaceChunk 未完整收到: sawToolDiff=%v sawTokenDelta=%v", sawToolDiff, sawTokenDelta)
+	}
+
+	// 2. 验证 G-26 AnswerQuestion 自由文本 AnswerText 经 ForwardPermissionReply 透传至真实 Worker 并产出对应输出
+	if _, err := drv.SubmitTurn(ctx, h, &nervv1.OpKey{Issuer: "hub", SubjectId: "run", TargetScope: "sw/ag", OpId: "op-ask-1"}, &nervv1.DeliveryFrame{
+		DeliveryId: "dlv-ask-1",
+		Payload:    []byte("ask_question:q-free-1"),
+	}); err != nil {
+		t.Fatalf("SubmitTurn(ask_question) 失败: %v", err)
+	}
+
+	var pendingReq *spi.PendingNativeRequest
+	for pendingReq == nil {
+		select {
+		case f := <-stream.Events():
+			if f.Kind == spi.FactNativeRequestPending {
+				pendingReq = f.PendingRequest
+			}
+		case <-ctx.Done():
+			t.Fatal("等待 ask_question 挂起请求超时")
+		}
+	}
+	if pendingReq.Kind != nervv1.BlockedKind_BLOCKED_KIND_QUESTION {
+		t.Fatalf("ask_question 必须分类为 BLOCKED_KIND_QUESTION，实际: %v", pendingReq.Kind)
+	}
+
+	const freeAnswer = "请改用 SQLite WAL 模式"
+	ansRes, err := drv.ForwardPermissionReply(ctx, &nervv1.OpKey{Issuer: "hub", SubjectId: "sup", TargetScope: "sw/ag", OpId: "op-ans-1"}, pendingReq.RequestKey, spi.PermissionDecision{
+		OptionID:   "allow_once",
+		Scope:      nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_ONCE,
+		AnswerText: freeAnswer,
+	})
+	if err != nil || ansRes.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED ||
+		ansRes.GetReceipt().GetEvidenceLevel() != nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED {
+		t.Fatalf("自由文本 AnswerText 回送失败: res=%+v err=%v", ansRes, err)
+	}
+
+	sawAnswerChunk := false
+	for {
+		select {
+		case f := <-stream.Events():
+			if f.Kind == spi.FactSurfaceChunk && f.SurfaceChunkKind == "token_delta" && string(f.SurfacePayload) == "answer:"+freeAnswer {
+				sawAnswerChunk = true
+			}
+			if f.Kind == spi.FactTurnClosed {
+				if !sawAnswerChunk {
+					t.Fatal("真实 Worker 未收到或未回显自由文本 AnswerText")
+				}
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("等待 ask_question 闭环超时")
+		}
+	}
+}
+
+// TestSDKDriver_DefaultWorkerFromHolderBinarySubcommand 验证 S2-P1-06：
+// 仅配置 WithHolderBinary（省略 SpawnSpec.Binary）时自动调用 "<holderBinary> sdk-worker" 正常启动真实 Worker。
+func TestSDKDriver_DefaultWorkerFromHolderBinarySubcommand(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("获取测试二进制失败: %v", err)
+	}
+	drv := sdk.New(
+		sdk.WithStateRootDir(t.TempDir()),
+		sdk.WithHolderBinary(exe),
+		sdk.WithOwnerNode("owner-alice", "node-default-sdk"),
+	)
+	h, res, err := drv.Spawn(ctx, &nervv1.OpKey{Issuer: "hub", SubjectId: "sup", TargetScope: "sw/ag", OpId: "op-spawn-def-sdk"}, spi.SpawnSpec{
+		InstanceID: "sdk-default-bin-1",
+		RunEpoch:   1,
+	})
+	if err != nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("省略 SpawnSpec.Binary 时默认走 <holderBinary> sdk-worker 应成功: res=%+v err=%v", res, err)
+	}
+	clRes, clErr := drv.Close(ctx, h, &nervv1.OpKey{Issuer: "hub", SubjectId: "sup", TargetScope: "sw/ag", OpId: "op-close-def-sdk"}, spi.CloseTerminateOwned)
+	if clErr != nil || clRes.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("关闭默认 SDK Worker 失败: res=%+v err=%v", clRes, clErr)
 	}
 }

@@ -9,7 +9,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 REMOTE_HOST="${NERV_T14_REMOTE_HOST:-l20x-2}"
 RUN_TAG="t14-script-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-SNAPSHOT_DIR="/tmp/nerv-${RUN_TAG}"
+export NERV_T14_RUN_TAG="${RUN_TAG}"
+LOCAL_RUN_DIR="/tmp/nerv-${RUN_TAG}"
+REMOTE_RUN_DIR="/tmp/nerv-${RUN_TAG}"
+SNAPSHOT_DIR="/tmp/nerv-t15-snap-${RUN_TAG}"
 SSH_CTRL="/tmp/nerv-ssh-${RUN_TAG}.sock"
 export NERV_T14_SSH_CTRL="${SSH_CTRL}"
 SSH_OPTS=(-o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o BatchMode=yes -o ControlMaster=auto -o ControlPersist=300 -o "ControlPath=${SSH_CTRL}")
@@ -49,28 +52,59 @@ cleanup_and_audit() {
     local exit_code=$?
     echo ""
     echo "=== [T15 清理与双机零污染终审] ==="
-    ssh "${SSH_OPTS[@]}" "${REMOTE_HOST}" \
-        'python3 -c "import os,signal,shutil,glob
-for p in os.listdir(\"/proc\"):
- if p.isdigit() and int(p)!=os.getpid():
-  try:
-   if b\"/tmp/nerv-t14-\" in open(f\"/proc/{p}/cmdline\",\"rb\").read(): os.kill(int(p),signal.SIGKILL)
-  except Exception: pass
-for d in glob.glob(\"/tmp/nerv-t14-*\"): shutil.rmtree(d,ignore_errors=True)"' 2>/dev/null || true
-    rm -rf /tmp/nerv-t14-* 2>/dev/null || true
+    if ! ssh "${SSH_OPTS[@]}" "${REMOTE_HOST}" \
+        "python3 -c $(printf '%q' "import os, re, signal, shutil, sys
+target = sys.argv[1].rstrip('/')
+pat = re.compile(r'(?:^|[\x00\s=:\x27\x22\x60])' + re.escape(target) + r'(?=/|$|[\x00\s\x27\x22\x60:,;])')
+skip = {os.getpid(), os.getppid()}
+for p in os.listdir('/proc'):
+    if p.isdigit() and int(p) not in skip:
+        try:
+            cmd = open(f'/proc/{p}/cmdline', 'rb').read().decode('latin-1')
+            if pat.search(cmd):
+                os.kill(int(p), signal.SIGKILL)
+        except Exception:
+            pass
+if os.path.exists(target):
+    shutil.rmtree(target)
+") $(printf '%q' "${REMOTE_RUN_DIR}")"; then
+        echo "[FAIL] 清理 ${REMOTE_HOST} (${REMOTE_RUN_DIR}) 失败！" >&2
+        exit_code=1
+    fi
+    if [[ -e "${LOCAL_RUN_DIR}" ]]; then
+        if ! rm -rf "${LOCAL_RUN_DIR}"; then
+            echo "[FAIL] 清理本机目录 ${LOCAL_RUN_DIR} 失败！" >&2
+            exit_code=1
+        fi
+    fi
 
-    if [[ -f "${SNAPSHOT_DIR}/local.before.json" && -f "${SNAPSHOT_DIR}/remote.before.json" ]]; then
-        python3 -c "${snapshot_configs_py}" > "${SNAPSHOT_DIR}/local.after.json"
-        ssh "${SSH_OPTS[@]}" "${REMOTE_HOST}" "python3 -c $(printf '%q' "${snapshot_configs_py}")" > "${SNAPSHOT_DIR}/remote.after.json"
+    local missing_before=0
+    for key in local remote; do
+        if [[ ! -s "${SNAPSHOT_DIR}/${key}.before.json" ]]; then
+            echo "[FAIL] 缺少基线配置快照 ${SNAPSHOT_DIR}/${key}.before.json，禁止跳过 T15 审计！" >&2
+            missing_before=1
+            exit_code=1
+        fi
+    done
 
-        if ! diff -u "${SNAPSHOT_DIR}/local.before.json" "${SNAPSHOT_DIR}/local.after.json"; then
-            echo "[FAIL] cs8000d 全局 Harness 配置 SHA-256 发生变动！" >&2
+    if [[ "${missing_before}" -eq 0 ]]; then
+        if ! python3 -c "${snapshot_configs_py}" > "${SNAPSHOT_DIR}/local.after.json"; then
+            echo "[FAIL] 采集 cs8000d 终审配置快照失败！" >&2
+            exit_code=1
+        fi
+        if ! ssh "${SSH_OPTS[@]}" "${REMOTE_HOST}" "python3 -c $(printf '%q' "${snapshot_configs_py}")" > "${SNAPSHOT_DIR}/remote.after.json"; then
+            echo "[FAIL] 采集 ${REMOTE_HOST} 终审配置快照失败！" >&2
+            exit_code=1
+        fi
+
+        if [[ ! -s "${SNAPSHOT_DIR}/local.after.json" ]] || ! diff -u "${SNAPSHOT_DIR}/local.before.json" "${SNAPSHOT_DIR}/local.after.json"; then
+            echo "[FAIL] cs8000d 全局 Harness 配置 SHA-256 发生变动或缺失！" >&2
             exit_code=1
         else
             echo "[PASS] cs8000d 全局 Harness 配置 SHA-256 100% 一致"
         fi
-        if ! diff -u "${SNAPSHOT_DIR}/remote.before.json" "${SNAPSHOT_DIR}/remote.after.json"; then
-            echo "[FAIL] ${REMOTE_HOST} 全局 Harness 配置 SHA-256 发生变动！" >&2
+        if [[ ! -s "${SNAPSHOT_DIR}/remote.after.json" ]] || ! diff -u "${SNAPSHOT_DIR}/remote.before.json" "${SNAPSHOT_DIR}/remote.after.json"; then
+            echo "[FAIL] ${REMOTE_HOST} 全局 Harness 配置 SHA-256 发生变动或缺失！" >&2
             exit_code=1
         else
             echo "[PASS] ${REMOTE_HOST} 全局 Harness 配置 SHA-256 100% 一致"

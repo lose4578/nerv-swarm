@@ -37,6 +37,7 @@ type LaunchResult struct {
 	UDSPath        string
 	StateDir       string
 	UsedSystemdRun bool
+	UsedLaunchd    bool
 	UnitName       string
 }
 
@@ -86,6 +87,7 @@ func LaunchDetachedHolder(ctx context.Context, opts LaunchOptions) (*LaunchResul
 		opts.UDSPath = filepath.Join(opts.StateDir, "holder.sock")
 	}
 	opts.UDSPath = NormalizeUDSPath(opts.UDSPath)
+	_ = os.Remove(opts.UDSPath)
 	if opts.ReadyTimeout <= 0 {
 		opts.ReadyTimeout = 10 * time.Second
 	}
@@ -219,6 +221,9 @@ func ApplySelfKeepalive(logPath string, redirectStdio bool) (*holderv1.StartupSe
 		Current:         true,
 	}, nil
 }
+
+// cleanupSelfKeepalive Linux systemd --collect 自动回收 transient scope，无需额外清理。
+func cleanupSelfKeepalive() {}
 
 func getsid(pid int) (int, error) {
 	r1, _, errno := syscall.RawSyscall(syscall.SYS_GETSID, uintptr(pid), 0, 0)

@@ -74,6 +74,7 @@ enum RoomControlAction {
   ROOM_CONTROL_ACTION_PROMOTE_TO_BOARD = 5;
   ROOM_CONTROL_ACTION_PROMOTE_TO_FORUM = 6;
   ROOM_CONTROL_ACTION_CLOSE = 7;
+  ROOM_CONTROL_ACTION_VOID_ROUND = 8;
 }
 
 // 仓库租约动作（含 publish 直连受管 git update-ref CAS）。
@@ -160,6 +161,12 @@ message RoomStateHeader {
   RoomRole my_role = 6;
   string my_commit_ref = 7;
   repeated string allowed_actions = 8;
+  // G-05：盲评实时状态头扩展字段（供 UI 与 TailScope 直接展示法定人数与策略）。
+  uint32 min_quorum = 9;
+  uint32 voter_count = 10;
+  uint64 phase_rev = 11;
+  ShortfallPolicy on_shortfall = 12;
+  EarlyRevealPolicy early_reveal = 13;
 }
 
 // 4 宫格通用已决消息视图。
@@ -246,11 +253,15 @@ message PostMessageResponse {
 message ReadMessagesRequest {
   string scope_ref = 1;
   string channel = 2;
-  // 定点拉取指定 seq，绝不推进消费游标。
+  // 定点拉取指定 seq，绝不推进消费游标（seqs / after_ref / before_ref / latest 四者至多填一项）。
   repeated uint64 seqs = 3;
   EventRef after_ref = 4;
   EventRef min_event_ref = 5;
   uint32 limit = 6;
+  // G-22：返回该引用之前的最多 limit 条（升序输出）。
+  EventRef before_ref = 7;
+  // G-22：true 时返回最新 limit 条（升序输出）。
+  bool latest = 8;
 }
 
 message ReadMessagesResponse {
@@ -445,6 +456,107 @@ message UpsertTriggerResponse {
   TriggerRule rule = 2;
 }
 
+// G-04：会议室只读摘要与列表/详情查询。
+message RoomSummary {
+  string room_scope_ref = 1;
+  ScopeConfig config = 2;
+  RoomStateHeader state = 3;
+  Principal created_by = 4;
+  string project_id = 5;
+  bool closed = 6;
+  string pending_card_id = 7;
+  google.protobuf.Timestamp created_at = 8;
+  BlindRoundOpenSpec current_round_spec = 9;
+  // G-30：跨 Owner 视角裁剪敏感字段时置 true。
+  bool redacted = 10;
+}
+
+message ListRoomsRequest {
+  string project_id = 1;
+  string swarm_id = 2;
+  RoomRhythm rhythm = 3;
+  bool include_closed = 4;
+  EventRef min_event_ref = 5;
+  uint32 page_size = 6;
+  string page_token = 7;
+}
+
+message ListRoomsResponse {
+  repeated RoomSummary rooms = 1;
+  string next_page_token = 2;
+  repeated EventRef applied_through = 3;
+}
+
+message GetRoomRequest {
+  string room_scope_ref = 1;
+  EventRef min_event_ref = 2;
+}
+
+message GetRoomResponse {
+  RoomSummary room = 1;
+  repeated EventRef applied_through = 2;
+}
+
+// G-09：频道与群内 DM 会话列表查询（DM 仅返回调用方为其中一方的会话）。
+enum ChannelKind {
+  CHANNEL_KIND_UNSPECIFIED = 0;
+  CHANNEL_KIND_MAIN = 1;
+  CHANNEL_KIND_TOPIC = 2;
+  CHANNEL_KIND_DM = 3;
+}
+
+message ChannelInfo {
+  string swarm_id = 1;
+  string channel = 2;
+  ChannelKind kind = 3;
+  repeated string members = 4;
+  EventRef last_ref = 5;
+  google.protobuf.Timestamp last_at = 6;
+  bool archived = 7;
+  bool subscribed = 8;
+}
+
+message ListChannelsRequest {
+  string swarm_id = 1;
+  ChannelKind kind = 2;
+  bool include_archived = 3;
+  EventRef min_event_ref = 4;
+}
+
+message ListChannelsResponse {
+  repeated ChannelInfo channels = 1;
+  repeated EventRef applied_through = 2;
+}
+
+// G-20：按根事件 URI 查询论坛/看板回复线程。
+message GetThreadRequest {
+  string root_uri = 1;
+  EventRef min_event_ref = 2;
+  uint32 limit = 3;
+}
+
+message GetThreadResponse {
+  BoardMessage root = 1;
+  repeated BoardMessage replies = 2;
+  repeated EventRef applied_through = 3;
+}
+
+// G-24：群内双人私信读取（服务端强制校验调用方必须为 DM 双方之一）。
+message ReadDirectMessagesRequest {
+  string swarm_id = 1;
+  string peer = 2;
+  EventRef after_ref = 3;
+  EventRef before_ref = 4;
+  bool latest = 5;
+  uint32 limit = 6;
+  EventRef min_event_ref = 7;
+}
+
+message ReadDirectMessagesResponse {
+  repeated BoardMessage messages = 1;
+  repeated EventRef applied_through = 2;
+}
+
 // 4 宫格通信空间、Artifact CAS、受管仓库发布与触发引擎服务。
 service CollabService {
   rpc PostMessage(PostMessageRequest) returns (PostMessageResponse);
@@ -462,4 +574,9 @@ service CollabService {
   rpc PublishRef(PublishRefRequest) returns (PublishRefResponse);
   rpc QueryTrace(QueryTraceRequest) returns (QueryTraceResponse);
   rpc UpsertTrigger(UpsertTriggerRequest) returns (UpsertTriggerResponse);
+  rpc ListRooms(ListRoomsRequest) returns (ListRoomsResponse);
+  rpc GetRoom(GetRoomRequest) returns (GetRoomResponse);
+  rpc ListChannels(ListChannelsRequest) returns (ListChannelsResponse);
+  rpc GetThread(GetThreadRequest) returns (GetThreadResponse);
+  rpc ReadDirectMessages(ReadDirectMessagesRequest) returns (ReadDirectMessagesResponse);
 }

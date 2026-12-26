@@ -111,6 +111,14 @@ func (h *InboxHandler) DecideCard(ctx context.Context, req *connect.Request[nerv
 		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "card_id 与 decision_option_id 不能为空"))
 	}
 
+	// S-05：主监听器严禁浏览器来源（携带 Origin 或 Sec-Fetch-Site 头）调用签字类 RPC，须跳转独立 TCB origin 完成签字。
+	if ac, ok := gateway.AuthFromContext(ctx); ok && !ac.ViaTCBListener && (ac.BrowserOrigin != "" || ac.SecFetchSite != "") {
+		return nil, gateway.ToConnectError(spi.NewError(
+			nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED,
+			"S-05 安全阻断：主监听器拒绝浏览器来源调用 DecideCard，请通过独立 TCB origin 完成签字",
+		))
+	}
+
 	// FA-6 安全底线：本机 UDS 默认禁止应答原生权限弹窗，防止同 UID 满权限 Shell Agent 自行批准弹窗。
 	if ac, ok := gateway.AuthFromContext(ctx); ok && ac.ViaUDS && !h.allowUDSNativeReply {
 		cardResp, err := h.backend.GetCard(ctx, &nervv1.GetCardRequest{CardId: req.Msg.GetCardId()})
@@ -132,9 +140,35 @@ func (h *InboxHandler) DecideCard(ctx context.Context, req *connect.Request[nerv
 	return connect.NewResponse(resp), nil
 }
 
+func (h *InboxHandler) AnswerQuestion(ctx context.Context, req *connect.Request[nervv1.AnswerQuestionRequest]) (*connect.Response[nervv1.AnswerQuestionResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("InboxBackend 未配置"))
+	}
+	if err := spi.ValidateOpKey(req.Msg.GetOpKey()); err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	if req.Msg.GetCardId() == "" || req.Msg.GetAnswerText() == "" {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "AnswerQuestion 必须提供 card_id 与 answer_text"))
+	}
+	resp, err := h.backend.AnswerQuestion(ctx, req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	if h.hub != nil && resp.GetNewCardRev() > 0 {
+		h.hub.SetControlRev("card_rev", resp.GetNewCardRev())
+	}
+	return connect.NewResponse(resp), nil
+}
+
 func (h *InboxHandler) GetNativePayload(ctx context.Context, req *connect.Request[nervv1.GetNativePayloadRequest]) (*connect.Response[nervv1.GetNativePayloadResponse], error) {
 	if h.backend == nil {
 		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("InboxBackend 未配置"))
+	}
+	if ac, ok := gateway.AuthFromContext(ctx); ok && !ac.ViaTCBListener && (ac.BrowserOrigin != "" || ac.SecFetchSite != "") {
+		return nil, gateway.ToConnectError(spi.NewError(
+			nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED,
+			"S-05 安全阻断：主监听器拒绝浏览器来源调用 GetNativePayload，请通过独立 TCB origin 读取原生审批载荷",
+		))
 	}
 	if req.Msg.GetCardId() == "" {
 		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "card_id 不能为空"))
@@ -175,5 +209,46 @@ func (h *InboxHandler) MarkSeen(ctx context.Context, req *connect.Request[nervv1
 		Seen:       req.Msg.GetSeen(),
 		KvRevision: rev,
 		Result:     opResult,
+	}), nil
+}
+
+func (h *InboxHandler) MarkSeenBatch(ctx context.Context, req *connect.Request[nervv1.MarkSeenBatchRequest]) (*connect.Response[nervv1.MarkSeenBatchResponse], error) {
+	if h.seen == nil {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "KVStore 未配置，无法批量更新已读状态"))
+	}
+	if err := spi.ValidateOpKey(req.Msg.GetOpKey()); err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	if req.Msg.GetClientId() == "" || len(req.Msg.GetItemIds()) == 0 {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "client_id 与 item_ids 不能为空"))
+	}
+	var updated uint32
+	for _, itemID := range req.Msg.GetItemIds() {
+		if itemID == "" {
+			continue
+		}
+		itemOpKey := &nervv1.OpKey{
+			Issuer:      req.Msg.GetOpKey().GetIssuer(),
+			SubjectId:   req.Msg.GetOpKey().GetSubjectId(),
+			TargetScope: req.Msg.GetOpKey().GetTargetScope(),
+			OpId:        req.Msg.GetOpKey().GetOpId() + ":" + itemID,
+		}
+		if _, err := h.seen.MarkSeenIdempotent(ctx, itemOpKey, req.Msg.GetClientId(), itemID, req.Msg.GetSeen()); err != nil {
+			return nil, gateway.ToConnectError(err)
+		}
+		updated++
+	}
+	opResult := &nervv1.OpResult{
+		Key:    req.Msg.GetOpKey(),
+		Status: nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED,
+		Receipt: &nervv1.Receipt{
+			OpKey:         req.Msg.GetOpKey(),
+			EvidenceLevel: nervv1.EvidenceLevel_EVIDENCE_LEVEL_COMMITTED,
+			IssuedAt:      timestamppb.Now(),
+		},
+	}
+	return connect.NewResponse(&nervv1.MarkSeenBatchResponse{
+		UpdatedCount: updated,
+		Result:       opResult,
 	}), nil
 }

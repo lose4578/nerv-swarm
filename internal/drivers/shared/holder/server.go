@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/nerv-project/nerv/internal/drivers/shared"
@@ -47,6 +46,9 @@ type Server struct {
 	cmd       *exec.Cmd
 	childPID  int
 	childPGID int
+
+	trackedMu   sync.Mutex
+	trackedPIDs map[int]struct{}
 
 	stdinMu        sync.Mutex
 	stdin          io.WriteCloser
@@ -204,7 +206,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		cmd.Dir = specCopy.GetWorkDir()
 	}
 	cmd.Env = mergeEnv(os.Environ(), specCopy.GetInjectedEnv())
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureChildProcAttr(cmd)
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
@@ -236,14 +238,11 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	childPID := cmd.Process.Pid
-	childPGID := childPID
-	if pgid, pgErr := syscall.Getpgid(childPID); pgErr == nil && pgid > 0 {
-		childPGID = pgid
-	}
+	childPGID := resolveChildPGID(childPID)
 
 	lis, err := net.Listen("unix", cfg.UDSPath)
 	if err != nil {
-		_ = syscall.Kill(-childPGID, syscall.SIGKILL)
+		killProcessGroupHard(childPGID)
 		_ = cmd.Wait()
 		_ = upLog.Close()
 		_ = stderrLog.Close()
@@ -281,6 +280,7 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		cmd:           cmd,
 		childPID:      childPID,
 		childPGID:     childPGID,
+		trackedPIDs:   map[int]struct{}{childPID: {}},
 		stdin:         stdinWriter,
 		selfCheck:     selfCheck,
 		doneCh:        make(chan struct{}),
@@ -390,6 +390,7 @@ func (s *Server) Close() error {
 	s.stdinMu.Unlock()
 
 	s.wg.Wait()
+	ClearTrackedProcessTree(s.childPID, s.childPGID)
 	_ = s.upLog.Close()
 	_ = s.stderrLog.Close()
 	_ = s.ring.Close()
@@ -451,16 +452,7 @@ func (s *Server) waitChild() {
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok {
-				if ws.Signaled() {
-					notice.ExitCode = -1
-					notice.SignalName = ws.Signal().String()
-				} else {
-					notice.ExitCode = int32(ws.ExitStatus())
-				}
-			} else {
-				notice.ExitCode = int32(exitErr.ExitCode())
-			}
+			notice.ExitCode, notice.SignalName = extractExitStatus(exitErr)
 		} else {
 			notice.ExitCode = -1
 		}
@@ -938,14 +930,43 @@ func buildUpstreamWriteResp(key *nervv1.OpKey, state holderv1.UpstreamWriteState
 	}
 }
 
+func (s *Server) snapshotTrackedPIDs() []int {
+	s.trackedMu.Lock()
+	defer s.trackedMu.Unlock()
+	out := make([]int, 0, len(s.trackedPIDs))
+	for pid := range s.trackedPIDs {
+		out = append(out, pid)
+	}
+	return out
+}
+
+func (s *Server) mergeTrackedPIDs(pids []int32) {
+	if len(pids) == 0 {
+		return
+	}
+	s.trackedMu.Lock()
+	for _, pid := range pids {
+		if pid > 0 {
+			s.trackedPIDs[int(pid)] = struct{}{}
+		}
+	}
+	s.trackedMu.Unlock()
+}
+
 func (s *Server) handleSignalPG(sess *attachedSession, req *holderv1.SignalProcessGroupRequest) *holderv1.SignalProcessGroupResponse {
 	if !s.isCurrentController(sess, req.GetControlRev()) {
 		return &holderv1.SignalProcessGroupResponse{Accepted: false, ErrorMessage: "control_rev 已失效或非当前附着控制端"}
 	}
 	grace := time.Duration(req.GetGraceMs()) * time.Millisecond
-	rem, allExited, err := SignalTree(s.childPID, s.childPGID, req.GetSignal(), grace)
+	rem, allExited, err := SignalTreeWithTracked(s.childPID, s.childPGID, s.snapshotTrackedPIDs(), req.GetSignal(), grace)
+	s.mergeTrackedPIDs(rem)
 	if err != nil {
-		return &holderv1.SignalProcessGroupResponse{Accepted: false, ErrorMessage: err.Error()}
+		return &holderv1.SignalProcessGroupResponse{
+			Accepted:           false,
+			RemainingChildPids: rem,
+			AllExited:          false,
+			ErrorMessage:       err.Error(),
+		}
 	}
 	return &holderv1.SignalProcessGroupResponse{
 		Accepted:           true,
@@ -962,7 +983,8 @@ func (s *Server) handleQueryPG(sess *attachedSession, req *holderv1.QueryProcess
 			Reason:     "control_rev 已失效或非当前附着控制端",
 		}
 	}
-	pids, obs, reason := InspectProcessTree(s.childPID, s.childPGID)
+	pids, obs, reason := InspectProcessTreeWithTracked(s.childPID, s.childPGID, s.snapshotTrackedPIDs())
+	s.mergeTrackedPIDs(pids)
 	return &holderv1.QueryProcessGroupResponse{
 		Pgid:          int32(s.childPGID),
 		LiveChildPids: pids,

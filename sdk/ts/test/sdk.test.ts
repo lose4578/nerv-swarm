@@ -320,9 +320,14 @@ test("ConnectRPC 客户端工厂可经自定义 fetch 发起一元调用", async
   let calledUrl = "";
   const mockFetch: typeof globalThis.fetch = async (input) => {
     calledUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    // 模拟浏览器/Undici 透明解压 gzip 后仍残留 content-encoding 与压缩前 content-length 的真实响应头
     return new Response(JSON.stringify({ items: [], pendingCardsTotal: 0, appliedThrough: [] }), {
       status: 200,
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+        "content-length": "12",
+      },
     });
   };
 
@@ -336,7 +341,7 @@ test("ConnectRPC 客户端工厂可经自定义 fetch 发起一元调用", async
   assert.equal(res2.items.length, 0);
 });
 
-test("Wave 2 v1alpha1 独立模块客户端可发起 Preference / SurfaceDetail / GlobalForum 调用", async () => {
+test("Wave 2 v1alpha1 独立模块与新增 v1 G-01..G-30 客户端可正常发起调用", async () => {
   const { createV1Alpha1Clients } = await import("../src/v1alpha1");
   const calledUrls: string[] = [];
   const mockFetch: typeof globalThis.fetch = async (input) => {
@@ -347,7 +352,21 @@ test("Wave 2 v1alpha1 独立模块客户端可发起 Preference / SurfaceDetail 
       headers: { "content-type": "application/json" },
     });
   };
-  const v1a = createV1Alpha1Clients({ baseUrl: "https://hub.example.ts.net", fetch: mockFetch });
+  const v1 = createNervClients({ baseUrl: "https://hub.example.ts.net", fetch: mockFetch });
+  await v1.swarm.listSwarms({});
+  await v1.swarm.listAgents({});
+  await v1.collab.listRooms({});
+  await v1.collab.listChannels({ swarmId: "sw-1" });
+  await v1.collab.readDirectMessages({ swarmId: "sw-1", peer: "codex", latest: true, limit: 20 });
+  await v1.federation.listProposals({});
+  await v1.federation.withdrawProposal({ changeId: "chg-1", reason: "superseded" });
+  await v1.inbox.answerQuestion({ cardId: "card-q1", expectedCardRev: 1n, answerText: "使用方案 A" });
+  await v1.diagnostic.listCapabilityEvidence({});
+  await v1.diagnostic.listOperations({});
+
+  const v1a = createV1Alpha1Clients(v1.transport);
+  await v1a.agentLifecycle.listProfiles({});
+  await v1a.agentLifecycle.startAgent({ swarmId: "sw-1", nodeId: "node-1", harness: "codex", role: "worker" });
   await v1a.preference.getUserPreferenceDoc({ ownerId: "owner-a" });
   await v1a.surfaceDetail.updateSurfaceInterest({
     subscriptionId: "sub-1",
@@ -356,9 +375,28 @@ test("Wave 2 v1alpha1 独立模块客户端可发起 Preference / SurfaceDetail 
     agentIds: ["ag-1"],
   });
   await v1a.globalForum.browseGlobalForum({ limit: 10 });
+  await v1a.federationAdmin.listPeers({});
+  await v1a.operator.getOperatorSession({});
+  await v1a.homePlacement.listSwarmHomes({});
+
   assert.deepEqual(calledUrls, [
+    "https://hub.example.ts.net/nerv.v1.SwarmService/ListSwarms",
+    "https://hub.example.ts.net/nerv.v1.SwarmService/ListAgents",
+    "https://hub.example.ts.net/nerv.v1.CollabService/ListRooms",
+    "https://hub.example.ts.net/nerv.v1.CollabService/ListChannels",
+    "https://hub.example.ts.net/nerv.v1.CollabService/ReadDirectMessages",
+    "https://hub.example.ts.net/nerv.v1.FederationService/ListProposals",
+    "https://hub.example.ts.net/nerv.v1.FederationService/WithdrawProposal",
+    "https://hub.example.ts.net/nerv.v1.InboxService/AnswerQuestion",
+    "https://hub.example.ts.net/nerv.v1.DiagnosticService/ListCapabilityEvidence",
+    "https://hub.example.ts.net/nerv.v1.DiagnosticService/ListOperations",
+    "https://hub.example.ts.net/nerv.v1alpha1.AgentLifecycleService/ListProfiles",
+    "https://hub.example.ts.net/nerv.v1alpha1.AgentLifecycleService/StartAgent",
     "https://hub.example.ts.net/nerv.v1alpha1.PreferenceService/GetUserPreferenceDoc",
     "https://hub.example.ts.net/nerv.v1alpha1.SurfaceDetailService/UpdateSurfaceInterest",
     "https://hub.example.ts.net/nerv.v1alpha1.GlobalForumService/BrowseGlobalForum",
+    "https://hub.example.ts.net/nerv.v1alpha1.FederationAdminService/ListPeers",
+    "https://hub.example.ts.net/nerv.v1alpha1.OperatorService/GetOperatorSession",
+    "https://hub.example.ts.net/nerv.v1alpha1.HomePlacementService/ListSwarmHomes",
   ]);
 });

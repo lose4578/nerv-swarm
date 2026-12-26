@@ -91,9 +91,18 @@ function createFetchHttpClient(
       },
     };
 
+    // Fetch API（浏览器与 Node Undici）会自动透明解压 HTTP Content-Encoding 响应体，
+    // 解压后原始 content-encoding 与压缩态 content-length 均不再匹配解压流长度，
+    // 需一并剔除（与官方 @connectrpc/connect-web 行为一致）。
+    const responseHeaders = new Headers(res.headers);
+    if (responseHeaders.has("content-encoding")) {
+      responseHeaders.delete("content-encoding");
+      responseHeaders.delete("content-length");
+    }
+
     return {
       status: res.status,
-      header: res.headers,
+      header: responseHeaders,
       body: responseBody,
       trailer: new Headers(),
     };

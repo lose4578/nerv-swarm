@@ -1687,6 +1687,272 @@ func (x *MarkSeenResponse) GetResult() *OpResult {
 	return nil
 }
 
+// G-18：批量标记 Attention Inbox 条目已读/未读（仍通过单 OpKey 幂等保护）。
+type MarkSeenBatchRequest struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	ClientId         string                 `protobuf:"bytes,1,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
+	ItemIds          []string               `protobuf:"bytes,2,rep,name=item_ids,json=itemIds,proto3" json:"item_ids,omitempty"`
+	Seen             bool                   `protobuf:"varint,3,opt,name=seen,proto3" json:"seen,omitempty"`
+	OpKey            *OpKey                 `protobuf:"bytes,4,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,5,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *MarkSeenBatchRequest) Reset() {
+	*x = MarkSeenBatchRequest{}
+	mi := &file_nerv_v1_inbox_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MarkSeenBatchRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MarkSeenBatchRequest) ProtoMessage() {}
+
+func (x *MarkSeenBatchRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_inbox_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MarkSeenBatchRequest.ProtoReflect.Descriptor instead.
+func (*MarkSeenBatchRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_inbox_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *MarkSeenBatchRequest) GetClientId() string {
+	if x != nil {
+		return x.ClientId
+	}
+	return ""
+}
+
+func (x *MarkSeenBatchRequest) GetItemIds() []string {
+	if x != nil {
+		return x.ItemIds
+	}
+	return nil
+}
+
+func (x *MarkSeenBatchRequest) GetSeen() bool {
+	if x != nil {
+		return x.Seen
+	}
+	return false
+}
+
+func (x *MarkSeenBatchRequest) GetOpKey() *OpKey {
+	if x != nil {
+		return x.OpKey
+	}
+	return nil
+}
+
+func (x *MarkSeenBatchRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
+}
+
+type MarkSeenBatchResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	UpdatedCount  uint32                 `protobuf:"varint,1,opt,name=updated_count,json=updatedCount,proto3" json:"updated_count,omitempty"`
+	Result        *OpResult              `protobuf:"bytes,2,opt,name=result,proto3" json:"result,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MarkSeenBatchResponse) Reset() {
+	*x = MarkSeenBatchResponse{}
+	mi := &file_nerv_v1_inbox_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MarkSeenBatchResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MarkSeenBatchResponse) ProtoMessage() {}
+
+func (x *MarkSeenBatchResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_inbox_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MarkSeenBatchResponse.ProtoReflect.Descriptor instead.
+func (*MarkSeenBatchResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_inbox_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *MarkSeenBatchResponse) GetUpdatedCount() uint32 {
+	if x != nil {
+		return x.UpdatedCount
+	}
+	return 0
+}
+
+func (x *MarkSeenBatchResponse) GetResult() *OpResult {
+	if x != nil {
+		return x.Result
+	}
+	return nil
+}
+
+// G-26：自由文本回答原生提问卡（服务端强制 kind == BLOCKED_KIND_QUESTION，与签字类 DecideCard 物理隔离）。
+type AnswerQuestionRequest struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	CardId           string                 `protobuf:"bytes,2,opt,name=card_id,json=cardId,proto3" json:"card_id,omitempty"`
+	ExpectedCardRev  uint64                 `protobuf:"varint,3,opt,name=expected_card_rev,json=expectedCardRev,proto3" json:"expected_card_rev,omitempty"`
+	AnswerText       string                 `protobuf:"bytes,4,opt,name=answer_text,json=answerText,proto3" json:"answer_text,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,5,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *AnswerQuestionRequest) Reset() {
+	*x = AnswerQuestionRequest{}
+	mi := &file_nerv_v1_inbox_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AnswerQuestionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AnswerQuestionRequest) ProtoMessage() {}
+
+func (x *AnswerQuestionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_inbox_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AnswerQuestionRequest.ProtoReflect.Descriptor instead.
+func (*AnswerQuestionRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_inbox_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *AnswerQuestionRequest) GetOpKey() *OpKey {
+	if x != nil {
+		return x.OpKey
+	}
+	return nil
+}
+
+func (x *AnswerQuestionRequest) GetCardId() string {
+	if x != nil {
+		return x.CardId
+	}
+	return ""
+}
+
+func (x *AnswerQuestionRequest) GetExpectedCardRev() uint64 {
+	if x != nil {
+		return x.ExpectedCardRev
+	}
+	return 0
+}
+
+func (x *AnswerQuestionRequest) GetAnswerText() string {
+	if x != nil {
+		return x.AnswerText
+	}
+	return ""
+}
+
+func (x *AnswerQuestionRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
+}
+
+type AnswerQuestionResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Result        *OpResult              `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"`
+	CardState     CardState              `protobuf:"varint,2,opt,name=card_state,json=cardState,proto3,enum=nerv.v1.CardState" json:"card_state,omitempty"`
+	NewCardRev    uint64                 `protobuf:"varint,3,opt,name=new_card_rev,json=newCardRev,proto3" json:"new_card_rev,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AnswerQuestionResponse) Reset() {
+	*x = AnswerQuestionResponse{}
+	mi := &file_nerv_v1_inbox_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AnswerQuestionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AnswerQuestionResponse) ProtoMessage() {}
+
+func (x *AnswerQuestionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_inbox_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AnswerQuestionResponse.ProtoReflect.Descriptor instead.
+func (*AnswerQuestionResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_inbox_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *AnswerQuestionResponse) GetResult() *OpResult {
+	if x != nil {
+		return x.Result
+	}
+	return nil
+}
+
+func (x *AnswerQuestionResponse) GetCardState() CardState {
+	if x != nil {
+		return x.CardState
+	}
+	return CardState_CARD_STATE_UNSPECIFIED
+}
+
+func (x *AnswerQuestionResponse) GetNewCardRev() uint64 {
+	if x != nil {
+		return x.NewCardRev
+	}
+	return 0
+}
+
 var File_nerv_v1_inbox_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_inbox_proto_rawDesc = "" +
@@ -1832,7 +2098,29 @@ const file_nerv_v1_inbox_proto_rawDesc = "" +
 	"\x04seen\x18\x01 \x01(\bR\x04seen\x12\x1f\n" +
 	"\vkv_revision\x18\x02 \x01(\x04R\n" +
 	"kvRevision\x12)\n" +
-	"\x06result\x18\x03 \x01(\v2\x11.nerv.v1.OpResultR\x06result*\x8a\x02\n" +
+	"\x06result\x18\x03 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"\xb6\x01\n" +
+	"\x14MarkSeenBatchRequest\x12\x1b\n" +
+	"\tclient_id\x18\x01 \x01(\tR\bclientId\x12\x19\n" +
+	"\bitem_ids\x18\x02 \x03(\tR\aitemIds\x12\x12\n" +
+	"\x04seen\x18\x03 \x01(\bR\x04seen\x12%\n" +
+	"\x06op_key\x18\x04 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12+\n" +
+	"\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"g\n" +
+	"\x15MarkSeenBatchResponse\x12#\n" +
+	"\rupdated_count\x18\x01 \x01(\rR\fupdatedCount\x12)\n" +
+	"\x06result\x18\x02 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"\xd1\x01\n" +
+	"\x15AnswerQuestionRequest\x12%\n" +
+	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x17\n" +
+	"\acard_id\x18\x02 \x01(\tR\x06cardId\x12*\n" +
+	"\x11expected_card_rev\x18\x03 \x01(\x04R\x0fexpectedCardRev\x12\x1f\n" +
+	"\vanswer_text\x18\x04 \x01(\tR\n" +
+	"answerText\x12+\n" +
+	"\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"\x98\x01\n" +
+	"\x16AnswerQuestionResponse\x12)\n" +
+	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x121\n" +
+	"\n" +
+	"card_state\x18\x02 \x01(\x0e2\x12.nerv.v1.CardStateR\tcardState\x12 \n" +
+	"\fnew_card_rev\x18\x03 \x01(\x04R\n" +
+	"newCardRev*\x8a\x02\n" +
 	"\x14SovereignActionClass\x12&\n" +
 	"\"SOVEREIGN_ACTION_CLASS_UNSPECIFIED\x10\x00\x12'\n" +
 	"#SOVEREIGN_ACTION_CLASS_APPROVE_NODE\x10\x01\x12,\n" +
@@ -1851,7 +2139,7 @@ const file_nerv_v1_inbox_proto_rawDesc = "" +
 	"!PAYLOAD_DELIVERY_MODE_UNSPECIFIED\x10\x00\x12%\n" +
 	"!PAYLOAD_DELIVERY_MODE_DIRECT_NODE\x10\x01\x120\n" +
 	",PAYLOAD_DELIVERY_MODE_PERSONAL_HUB_TTL_RELAY\x10\x02\x12$\n" +
-	" PAYLOAD_DELIVERY_MODE_LOCAL_ONLY\x10\x032\xd0\x03\n" +
+	" PAYLOAD_DELIVERY_MODE_LOCAL_ONLY\x10\x032\xf3\x04\n" +
 	"\fInboxService\x12B\n" +
 	"\tListInbox\x12\x19.nerv.v1.ListInboxRequest\x1a\x1a.nerv.v1.ListInboxResponse\x12<\n" +
 	"\aGetCard\x12\x17.nerv.v1.GetCardRequest\x1a\x18.nerv.v1.GetCardResponse\x12]\n" +
@@ -1859,7 +2147,9 @@ const file_nerv_v1_inbox_proto_rawDesc = "" +
 	"\n" +
 	"DecideCard\x12\x1a.nerv.v1.DecideCardRequest\x1a\x1b.nerv.v1.DecideCardResponse\x12W\n" +
 	"\x10GetNativePayload\x12 .nerv.v1.GetNativePayloadRequest\x1a!.nerv.v1.GetNativePayloadResponse\x12?\n" +
-	"\bMarkSeen\x12\x18.nerv.v1.MarkSeenRequest\x1a\x19.nerv.v1.MarkSeenResponseB\x8e\x01\n" +
+	"\bMarkSeen\x12\x18.nerv.v1.MarkSeenRequest\x1a\x19.nerv.v1.MarkSeenResponse\x12N\n" +
+	"\rMarkSeenBatch\x12\x1d.nerv.v1.MarkSeenBatchRequest\x1a\x1e.nerv.v1.MarkSeenBatchResponse\x12Q\n" +
+	"\x0eAnswerQuestion\x12\x1e.nerv.v1.AnswerQuestionRequest\x1a\x1f.nerv.v1.AnswerQuestionResponseB\x8e\x01\n" +
 	"\vcom.nerv.v1B\n" +
 	"InboxProtoP\x01Z6github.com/nerv-project/nerv/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\aNerv.V1\xca\x02\aNerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\bNerv::V1b\x06proto3"
 
@@ -1876,7 +2166,7 @@ func file_nerv_v1_inbox_proto_rawDescGZIP() []byte {
 }
 
 var file_nerv_v1_inbox_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_nerv_v1_inbox_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
+var file_nerv_v1_inbox_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
 var file_nerv_v1_inbox_proto_goTypes = []any{
 	(SovereignActionClass)(0),          // 0: nerv.v1.SovereignActionClass
 	(PermissionOptionScope)(0),         // 1: nerv.v1.PermissionOptionScope
@@ -1898,68 +2188,81 @@ var file_nerv_v1_inbox_proto_goTypes = []any{
 	(*GetNativePayloadResponse)(nil),   // 17: nerv.v1.GetNativePayloadResponse
 	(*MarkSeenRequest)(nil),            // 18: nerv.v1.MarkSeenRequest
 	(*MarkSeenResponse)(nil),           // 19: nerv.v1.MarkSeenResponse
-	(BlockedKind)(0),                   // 20: nerv.v1.BlockedKind
-	(CardState)(0),                     // 21: nerv.v1.CardState
-	(*RequestKey)(nil),                 // 22: nerv.v1.RequestKey
-	(PresenceTier)(0),                  // 23: nerv.v1.PresenceTier
-	(*timestamppb.Timestamp)(nil),      // 24: google.protobuf.Timestamp
-	(*EventRef)(nil),                   // 25: nerv.v1.EventRef
-	(*OpKey)(nil),                      // 26: nerv.v1.OpKey
-	(*OpResult)(nil),                   // 27: nerv.v1.OpResult
+	(*MarkSeenBatchRequest)(nil),       // 20: nerv.v1.MarkSeenBatchRequest
+	(*MarkSeenBatchResponse)(nil),      // 21: nerv.v1.MarkSeenBatchResponse
+	(*AnswerQuestionRequest)(nil),      // 22: nerv.v1.AnswerQuestionRequest
+	(*AnswerQuestionResponse)(nil),     // 23: nerv.v1.AnswerQuestionResponse
+	(BlockedKind)(0),                   // 24: nerv.v1.BlockedKind
+	(CardState)(0),                     // 25: nerv.v1.CardState
+	(*RequestKey)(nil),                 // 26: nerv.v1.RequestKey
+	(PresenceTier)(0),                  // 27: nerv.v1.PresenceTier
+	(*timestamppb.Timestamp)(nil),      // 28: google.protobuf.Timestamp
+	(*EventRef)(nil),                   // 29: nerv.v1.EventRef
+	(*OpKey)(nil),                      // 30: nerv.v1.OpKey
+	(*OpResult)(nil),                   // 31: nerv.v1.OpResult
 }
 var file_nerv_v1_inbox_proto_depIdxs = []int32{
 	1,  // 0: nerv.v1.PermissionOption.scope:type_name -> nerv.v1.PermissionOptionScope
-	20, // 1: nerv.v1.PendingConfirmationCard.kind:type_name -> nerv.v1.BlockedKind
-	21, // 2: nerv.v1.PendingConfirmationCard.state:type_name -> nerv.v1.CardState
+	24, // 1: nerv.v1.PendingConfirmationCard.kind:type_name -> nerv.v1.BlockedKind
+	25, // 2: nerv.v1.PendingConfirmationCard.state:type_name -> nerv.v1.CardState
 	0,  // 3: nerv.v1.PendingConfirmationCard.sovereign_class:type_name -> nerv.v1.SovereignActionClass
-	22, // 4: nerv.v1.PendingConfirmationCard.request_key:type_name -> nerv.v1.RequestKey
-	23, // 5: nerv.v1.PendingConfirmationCard.required_presence:type_name -> nerv.v1.PresenceTier
+	26, // 4: nerv.v1.PendingConfirmationCard.request_key:type_name -> nerv.v1.RequestKey
+	27, // 5: nerv.v1.PendingConfirmationCard.required_presence:type_name -> nerv.v1.PresenceTier
 	3,  // 6: nerv.v1.PendingConfirmationCard.rendered_params:type_name -> nerv.v1.RenderedParamLine
 	4,  // 7: nerv.v1.PendingConfirmationCard.options:type_name -> nerv.v1.PermissionOption
 	2,  // 8: nerv.v1.PendingConfirmationCard.payload_delivery_mode:type_name -> nerv.v1.PayloadDeliveryMode
-	24, // 9: nerv.v1.PendingConfirmationCard.expires_at:type_name -> google.protobuf.Timestamp
-	24, // 10: nerv.v1.PendingConfirmationCard.created_at:type_name -> google.protobuf.Timestamp
-	23, // 11: nerv.v1.PresenceProof.tier:type_name -> nerv.v1.PresenceTier
-	24, // 12: nerv.v1.PresenceProof.signed_at:type_name -> google.protobuf.Timestamp
-	20, // 13: nerv.v1.InboxItem.kind:type_name -> nerv.v1.BlockedKind
+	28, // 9: nerv.v1.PendingConfirmationCard.expires_at:type_name -> google.protobuf.Timestamp
+	28, // 10: nerv.v1.PendingConfirmationCard.created_at:type_name -> google.protobuf.Timestamp
+	27, // 11: nerv.v1.PresenceProof.tier:type_name -> nerv.v1.PresenceTier
+	28, // 12: nerv.v1.PresenceProof.signed_at:type_name -> google.protobuf.Timestamp
+	24, // 13: nerv.v1.InboxItem.kind:type_name -> nerv.v1.BlockedKind
 	5,  // 14: nerv.v1.InboxItem.card:type_name -> nerv.v1.PendingConfirmationCard
-	24, // 15: nerv.v1.InboxItem.updated_at:type_name -> google.protobuf.Timestamp
-	20, // 16: nerv.v1.ListInboxRequest.kind_filters:type_name -> nerv.v1.BlockedKind
-	25, // 17: nerv.v1.ListInboxRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	28, // 15: nerv.v1.InboxItem.updated_at:type_name -> google.protobuf.Timestamp
+	24, // 16: nerv.v1.ListInboxRequest.kind_filters:type_name -> nerv.v1.BlockedKind
+	29, // 17: nerv.v1.ListInboxRequest.min_event_ref:type_name -> nerv.v1.EventRef
 	7,  // 18: nerv.v1.ListInboxResponse.items:type_name -> nerv.v1.InboxItem
-	25, // 19: nerv.v1.ListInboxResponse.applied_through:type_name -> nerv.v1.EventRef
-	25, // 20: nerv.v1.GetCardRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	29, // 19: nerv.v1.ListInboxResponse.applied_through:type_name -> nerv.v1.EventRef
+	29, // 20: nerv.v1.GetCardRequest.min_event_ref:type_name -> nerv.v1.EventRef
 	5,  // 21: nerv.v1.GetCardResponse.card:type_name -> nerv.v1.PendingConfirmationCard
-	25, // 22: nerv.v1.GetCardResponse.applied_through:type_name -> nerv.v1.EventRef
-	26, // 23: nerv.v1.PrepareSignRequestRequest.op_key:type_name -> nerv.v1.OpKey
-	27, // 24: nerv.v1.PrepareSignRequestResponse.result:type_name -> nerv.v1.OpResult
-	23, // 25: nerv.v1.PrepareSignRequestResponse.required_presence:type_name -> nerv.v1.PresenceTier
-	24, // 26: nerv.v1.PrepareSignRequestResponse.expires_at:type_name -> google.protobuf.Timestamp
-	26, // 27: nerv.v1.DecideCardRequest.op_key:type_name -> nerv.v1.OpKey
+	29, // 22: nerv.v1.GetCardResponse.applied_through:type_name -> nerv.v1.EventRef
+	30, // 23: nerv.v1.PrepareSignRequestRequest.op_key:type_name -> nerv.v1.OpKey
+	31, // 24: nerv.v1.PrepareSignRequestResponse.result:type_name -> nerv.v1.OpResult
+	27, // 25: nerv.v1.PrepareSignRequestResponse.required_presence:type_name -> nerv.v1.PresenceTier
+	28, // 26: nerv.v1.PrepareSignRequestResponse.expires_at:type_name -> google.protobuf.Timestamp
+	30, // 27: nerv.v1.DecideCardRequest.op_key:type_name -> nerv.v1.OpKey
 	6,  // 28: nerv.v1.DecideCardRequest.presence_proof:type_name -> nerv.v1.PresenceProof
-	27, // 29: nerv.v1.DecideCardResponse.result:type_name -> nerv.v1.OpResult
-	21, // 30: nerv.v1.DecideCardResponse.card_state:type_name -> nerv.v1.CardState
+	31, // 29: nerv.v1.DecideCardResponse.result:type_name -> nerv.v1.OpResult
+	25, // 30: nerv.v1.DecideCardResponse.card_state:type_name -> nerv.v1.CardState
 	2,  // 31: nerv.v1.GetNativePayloadResponse.delivery_mode:type_name -> nerv.v1.PayloadDeliveryMode
-	24, // 32: nerv.v1.GetNativePayloadResponse.expires_at:type_name -> google.protobuf.Timestamp
-	26, // 33: nerv.v1.MarkSeenRequest.op_key:type_name -> nerv.v1.OpKey
-	27, // 34: nerv.v1.MarkSeenResponse.result:type_name -> nerv.v1.OpResult
-	8,  // 35: nerv.v1.InboxService.ListInbox:input_type -> nerv.v1.ListInboxRequest
-	10, // 36: nerv.v1.InboxService.GetCard:input_type -> nerv.v1.GetCardRequest
-	12, // 37: nerv.v1.InboxService.PrepareSignRequest:input_type -> nerv.v1.PrepareSignRequestRequest
-	14, // 38: nerv.v1.InboxService.DecideCard:input_type -> nerv.v1.DecideCardRequest
-	16, // 39: nerv.v1.InboxService.GetNativePayload:input_type -> nerv.v1.GetNativePayloadRequest
-	18, // 40: nerv.v1.InboxService.MarkSeen:input_type -> nerv.v1.MarkSeenRequest
-	9,  // 41: nerv.v1.InboxService.ListInbox:output_type -> nerv.v1.ListInboxResponse
-	11, // 42: nerv.v1.InboxService.GetCard:output_type -> nerv.v1.GetCardResponse
-	13, // 43: nerv.v1.InboxService.PrepareSignRequest:output_type -> nerv.v1.PrepareSignRequestResponse
-	15, // 44: nerv.v1.InboxService.DecideCard:output_type -> nerv.v1.DecideCardResponse
-	17, // 45: nerv.v1.InboxService.GetNativePayload:output_type -> nerv.v1.GetNativePayloadResponse
-	19, // 46: nerv.v1.InboxService.MarkSeen:output_type -> nerv.v1.MarkSeenResponse
-	41, // [41:47] is the sub-list for method output_type
-	35, // [35:41] is the sub-list for method input_type
-	35, // [35:35] is the sub-list for extension type_name
-	35, // [35:35] is the sub-list for extension extendee
-	0,  // [0:35] is the sub-list for field type_name
+	28, // 32: nerv.v1.GetNativePayloadResponse.expires_at:type_name -> google.protobuf.Timestamp
+	30, // 33: nerv.v1.MarkSeenRequest.op_key:type_name -> nerv.v1.OpKey
+	31, // 34: nerv.v1.MarkSeenResponse.result:type_name -> nerv.v1.OpResult
+	30, // 35: nerv.v1.MarkSeenBatchRequest.op_key:type_name -> nerv.v1.OpKey
+	31, // 36: nerv.v1.MarkSeenBatchResponse.result:type_name -> nerv.v1.OpResult
+	30, // 37: nerv.v1.AnswerQuestionRequest.op_key:type_name -> nerv.v1.OpKey
+	31, // 38: nerv.v1.AnswerQuestionResponse.result:type_name -> nerv.v1.OpResult
+	25, // 39: nerv.v1.AnswerQuestionResponse.card_state:type_name -> nerv.v1.CardState
+	8,  // 40: nerv.v1.InboxService.ListInbox:input_type -> nerv.v1.ListInboxRequest
+	10, // 41: nerv.v1.InboxService.GetCard:input_type -> nerv.v1.GetCardRequest
+	12, // 42: nerv.v1.InboxService.PrepareSignRequest:input_type -> nerv.v1.PrepareSignRequestRequest
+	14, // 43: nerv.v1.InboxService.DecideCard:input_type -> nerv.v1.DecideCardRequest
+	16, // 44: nerv.v1.InboxService.GetNativePayload:input_type -> nerv.v1.GetNativePayloadRequest
+	18, // 45: nerv.v1.InboxService.MarkSeen:input_type -> nerv.v1.MarkSeenRequest
+	20, // 46: nerv.v1.InboxService.MarkSeenBatch:input_type -> nerv.v1.MarkSeenBatchRequest
+	22, // 47: nerv.v1.InboxService.AnswerQuestion:input_type -> nerv.v1.AnswerQuestionRequest
+	9,  // 48: nerv.v1.InboxService.ListInbox:output_type -> nerv.v1.ListInboxResponse
+	11, // 49: nerv.v1.InboxService.GetCard:output_type -> nerv.v1.GetCardResponse
+	13, // 50: nerv.v1.InboxService.PrepareSignRequest:output_type -> nerv.v1.PrepareSignRequestResponse
+	15, // 51: nerv.v1.InboxService.DecideCard:output_type -> nerv.v1.DecideCardResponse
+	17, // 52: nerv.v1.InboxService.GetNativePayload:output_type -> nerv.v1.GetNativePayloadResponse
+	19, // 53: nerv.v1.InboxService.MarkSeen:output_type -> nerv.v1.MarkSeenResponse
+	21, // 54: nerv.v1.InboxService.MarkSeenBatch:output_type -> nerv.v1.MarkSeenBatchResponse
+	23, // 55: nerv.v1.InboxService.AnswerQuestion:output_type -> nerv.v1.AnswerQuestionResponse
+	48, // [48:56] is the sub-list for method output_type
+	40, // [40:48] is the sub-list for method input_type
+	40, // [40:40] is the sub-list for extension type_name
+	40, // [40:40] is the sub-list for extension extendee
+	0,  // [0:40] is the sub-list for field type_name
 }
 
 func init() { file_nerv_v1_inbox_proto_init() }
@@ -1975,7 +2278,7 @@ func file_nerv_v1_inbox_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nerv_v1_inbox_proto_rawDesc), len(file_nerv_v1_inbox_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   17,
+			NumMessages:   21,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

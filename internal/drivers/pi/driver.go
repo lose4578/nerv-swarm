@@ -966,6 +966,40 @@ func (s *piSession) pumpEvents() {
 			}
 		case "agent_end", "turn_end":
 			s.closeTurnIfOpen(spi.TurnID(env.TurnID), mapPiCloseReason(env))
+		case "message_update", "text_delta", "assistant_delta":
+			if payload := shared.BoundSurfacePayload(item.Event.GetPayload()); len(payload) > 0 {
+				s.turnMu.Lock()
+				tid := s.currentTurnID
+				s.turnMu.Unlock()
+				s.emitFact(spi.DriverFact{
+					Offset:           spi.EventOffset(item.Event.GetOffset()),
+					Kind:             spi.FactSurfaceChunk,
+					InstanceID:       s.handle.InstanceID,
+					RunEpoch:         s.handle.RunEpoch,
+					ConnEpoch:        s.handle.ConnEpoch,
+					TurnID:           tid,
+					SurfaceChunkKind: "token_delta",
+					SurfacePayload:   payload,
+					ObservedAt:       time.Now(),
+				})
+			}
+		case "tool_execution_start", "tool_execution_update", "tool_execution_end":
+			if payload := shared.BoundSurfacePayload(item.Event.GetPayload()); len(payload) > 0 {
+				s.turnMu.Lock()
+				tid := s.currentTurnID
+				s.turnMu.Unlock()
+				s.emitFact(spi.DriverFact{
+					Offset:           spi.EventOffset(item.Event.GetOffset()),
+					Kind:             spi.FactSurfaceChunk,
+					InstanceID:       s.handle.InstanceID,
+					RunEpoch:         s.handle.RunEpoch,
+					ConnEpoch:        s.handle.ConnEpoch,
+					TurnID:           tid,
+					SurfaceChunkKind: "tool_diff",
+					SurfacePayload:   payload,
+					ObservedAt:       time.Now(),
+				})
+			}
 		}
 	}
 }

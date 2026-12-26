@@ -55,6 +55,8 @@ message CardDecidedEvent {
   uint64 pairing_epoch = 15;
   // 可选：指向 Home 权威流中该决定事件的完整锚点引用。
   EventRef authority_ref = 16;
+  // G-26：当回答 BLOCKED_KIND_QUESTION 卡片时透传自由文本答复内容。
+  string answer_text = 17;
 }
 
 // 节点执行回送终态上报事件（Node->Hub：APPLIED | STALE | EXPIRED | UNKNOWN）。

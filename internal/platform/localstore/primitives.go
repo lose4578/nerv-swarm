@@ -496,13 +496,24 @@ type ScopeStopCheck struct {
 
 // TriggerStop 原子递增 stop_epoch、置 desired_state="stopped" 并单调推进外锚（恢复期必推高外锚水位且保关闸，P0-01）。
 func (s *LocalStateDB) TriggerStop(ctx context.Context, scopeKey, reason string) (StopState, error) {
-	return s.TriggerStopAtomic(ctx, scopeKey, reason, "", nil)
+	st, _, err := s.TriggerStopAtEpochAtomic(ctx, scopeKey, reason, 0, "", nil)
+	return st, err
 }
 
 // TriggerStopAtomic 将 STOP 持久锁与业务模块控制回调放进同一个原子 SQLite 事务提交（P0-05）。
 func (s *LocalStateDB) TriggerStopAtomic(ctx context.Context, scopeKey, reason, moduleScope string, onStopTx func(tx *ScopedTx, stopState StopState) error) (StopState, error) {
+	st, _, err := s.TriggerStopAtEpochAtomic(ctx, scopeKey, reason, 0, moduleScope, onStopTx)
+	return st, err
+}
+
+// TriggerStopAtEpochAtomic 将 STOP 持久锁与业务模块控制回调放进同一个原子 SQLite 事务提交（P0-05 + S1-P1-02）：
+//   - 当 incomingEpoch > 0 且 incomingEpoch <= 当前作用域已知代次（恢复期同时取外锚 ScopeStopFloors 上限）时，
+//     判定为晚到或已被更新代次覆盖的旧 STOP，直接幂等忽略并返回 applied=false（绝不落锁、绝不升代、绝不触发 onStopTx）；
+//   - 当 incomingEpoch > 当前作用域代次时，按 incomingEpoch（恢复期不低于外锚全局水位+1）单调推进并落锁，返回 applied=true；
+//   - 当 incomingEpoch == 0（本机无代次急停）时，按 current+1（恢复期按外锚全局水位+1）单调推进并落锁，返回 applied=true。
+func (s *LocalStateDB) TriggerStopAtEpochAtomic(ctx context.Context, scopeKey, reason string, incomingEpoch uint64, moduleScope string, onStopTx func(tx *ScopedTx, stopState StopState) error) (StopState, bool, error) {
 	if onStopTx != nil && (moduleScope == "" || strings.HasPrefix(moduleScope, "_")) {
-		return StopState{}, fmt.Errorf("%w: invalid module scope %q for TriggerStopAtomic", ErrScopeViolation, moduleScope)
+		return StopState{}, false, fmt.Errorf("%w: invalid module scope %q for TriggerStopAtomic", ErrScopeViolation, moduleScope)
 	}
 
 	s.writeMu.Lock()
@@ -510,7 +521,7 @@ func (s *LocalStateDB) TriggerStopAtomic(ctx context.Context, scopeKey, reason, 
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return StopState{}, err
+		return StopState{}, false, err
 	}
 	committed := false
 	defer func() {
@@ -520,16 +531,19 @@ func (s *LocalStateDB) TriggerStopAtomic(ctx context.Context, scopeKey, reason, 
 	}()
 
 	var curEpoch uint64
+	var curDesiredState, curReason string
+	var curUpdatedAtNS int64
 	err = tx.QueryRowContext(ctx,
-		"SELECT stop_epoch FROM _localstore_stop_locks WHERE scope_key = ?",
+		"SELECT stop_epoch, desired_state, reason, updated_at FROM _localstore_stop_locks WHERE scope_key = ?",
 		scopeKey,
-	).Scan(&curEpoch)
+	).Scan(&curEpoch, &curDesiredState, &curReason, &curUpdatedAtNS)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return StopState{}, err
+		return StopState{}, false, err
 	}
 
-	nextEpoch := curEpoch + 1
+	scopeFloor := curEpoch
 	recoveryLocked := 0
+	var globalFloor uint64
 	// P0-01 根治：恢复期触发的紧急 STOP 绝不可仅按旧库局部 curEpoch 递增产生低代次；
 	// 必须基于可信外锚水位（max(curEpoch, meta.max_stop_epoch, anchor.MinStopEpoch)+1）分配代次，
 	// 并持久化 recovery_locked=1 防止对账时被历史 running 视图覆盖！
@@ -537,20 +551,54 @@ func (s *LocalStateDB) TriggerStopAtomic(ctx context.Context, scopeKey, reason, 
 		recoveryLocked = 1
 		var metaStop uint64
 		if err := tx.QueryRowContext(ctx, "SELECT max_stop_epoch FROM _localstore_meta WHERE id = 1").Scan(&metaStop); err != nil {
-			return StopState{}, err
+			return StopState{}, false, err
 		}
-		floor := curEpoch
-		if metaStop > floor {
-			floor = metaStop
+		globalFloor = curEpoch
+		if metaStop > globalFloor {
+			globalFloor = metaStop
 		}
 		if s.anchor != nil {
 			if anchored, ok, aerr := s.anchor.Load(ctx); aerr != nil {
-				return StopState{}, aerr
-			} else if ok && anchored.MinStopEpoch > floor {
-				floor = anchored.MinStopEpoch
+				return StopState{}, false, aerr
+			} else if ok {
+				if anchored.MinStopEpoch > globalFloor {
+					globalFloor = anchored.MinStopEpoch
+				}
+				if sf := anchored.ScopeStopFloors[scopeKey]; sf > scopeFloor {
+					scopeFloor = sf
+				}
 			}
 		}
-		nextEpoch = floor + 1
+	}
+
+	// S1-P1-02：晚到旧 STOP（incomingEpoch > 0 && incomingEpoch <= scopeFloor）严禁落锁或抬高代次，
+	// 避免漏投的 late@1 延迟到达时将已恢复的 running@2 重新停为 stopped@3 造成永久漂移！
+	if incomingEpoch > 0 && incomingEpoch <= scopeFloor {
+		curSt := StopState{
+			ScopeKey:     scopeKey,
+			StopEpoch:    curEpoch,
+			DesiredState: curDesiredState,
+			Reason:       curReason,
+		}
+		if scopeFloor > curSt.StopEpoch {
+			curSt.StopEpoch = scopeFloor
+		}
+		if curUpdatedAtNS > 0 {
+			curSt.UpdatedAt = time.Unix(0, curUpdatedAtNS)
+		}
+		return curSt, false, nil
+	}
+
+	var nextEpoch uint64
+	if recoveryLocked == 1 {
+		nextEpoch = globalFloor + 1
+		if incomingEpoch > nextEpoch {
+			nextEpoch = incomingEpoch
+		}
+	} else if incomingEpoch > 0 {
+		nextEpoch = incomingEpoch
+	} else {
+		nextEpoch = curEpoch + 1
 	}
 
 	now := time.Now()
@@ -566,7 +614,7 @@ ON CONFLICT(scope_key) DO UPDATE SET
 	updated_at = excluded.updated_at`,
 		scopeKey, nextEpoch, reason, recoveryLocked, now.UnixNano(),
 	); err != nil {
-		return StopState{}, err
+		return StopState{}, false, err
 	}
 
 	stopSt := StopState{
@@ -584,13 +632,13 @@ ON CONFLICT(scope_key) DO UPDATE SET
 			tableOwners: s.tableOwners,
 		}
 		if err := onStopTx(stx, stopSt); err != nil {
-			return StopState{}, err
+			return StopState{}, false, err
 		}
 	}
 
 	anchorSt, err := s.bumpMetaInTx(ctx, tx, true, nextEpoch, 0)
 	if err != nil {
-		return StopState{}, err
+		return StopState{}, false, err
 	}
 	// P0-02：将逐作用域停止下限与有效停锁状态持久写入外锚，消除旧锚缺表与同代不同备份对账分歧！
 	anchorSt.ScopeStopFloors = map[string]uint64{scopeKey: nextEpoch}
@@ -605,9 +653,9 @@ ON CONFLICT(scope_key) DO UPDATE SET
 	}
 	// P0-01 + P1-02：先落盘单调外锚再提交 DB，且恢复期强制推进新水位并维持 RecoveryPending=true。
 	if err := s.commitWithAnchorLocked(ctx, tx, &committed, anchorSt, true, false); err != nil {
-		return StopState{}, err
+		return StopState{}, false, err
 	}
-	return stopSt, nil
+	return stopSt, true, nil
 }
 
 // GetStopState 查询指定作用域的本地停止锁状态。

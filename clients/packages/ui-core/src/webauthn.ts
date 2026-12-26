@@ -24,7 +24,10 @@ export interface WebAuthnSignRequest {
   readonly enforceVerifiedHttpsOrigin?: boolean;
 }
 
-/** 构造绑定一次性 nonce 与规范 action_digest 的 32 字节 WebAuthn 挑战。 */
+/**
+ * S2-P1-03：构造与 Go internal/policy/presence/presence.go:80-84 PresenceSignPayload 逐字节一致的 WebAuthn 挑战：
+ * 原始拼接 action_digest (32B) || challenge_nonce (16B+)（标准 16B nonce 下精确为 48 字节，不再二次 SHA-256）。
+ */
 export async function buildWebAuthnChallenge(
   nonce: Uint8Array,
   actionDigest: Uint8Array,
@@ -32,11 +35,10 @@ export async function buildWebAuthnChallenge(
   if (nonce.length === 0 || actionDigest.length !== 32) {
     throw new Error("WebAuthn 挑战构造失败：nonce 不能为空且 action_digest 必须为 32 字节");
   }
-  const combined = new Uint8Array(nonce.length + actionDigest.length);
-  combined.set(nonce, 0);
-  combined.set(actionDigest, nonce.length);
-  const hash = await globalThis.crypto.subtle.digest("SHA-256", combined);
-  return new Uint8Array(hash);
+  const combined = new Uint8Array(new ArrayBuffer(actionDigest.length + nonce.length));
+  combined.set(actionDigest, 0);
+  combined.set(nonce, actionDigest.length);
+  return combined;
 }
 
 /**

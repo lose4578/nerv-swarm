@@ -8,6 +8,22 @@ import (
 	"github.com/nerv-project/nerv/pkg/spi"
 )
 
+// MaxSurfacePayloadBytes 限定单条 L2 FactSurfaceChunk 遥测载荷上限（64 KiB），避免大报文拖垮流扇出。
+const MaxSurfacePayloadBytes = 64 * 1024
+
+// BoundSurfacePayload 复制并按 MaxSurfacePayloadBytes 截断单条 L2 遥测片段载荷。
+func BoundSurfacePayload(raw []byte) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	if len(raw) > MaxSurfacePayloadBytes {
+		raw = raw[:MaxSurfacePayloadBytes]
+	}
+	out := make([]byte, len(raw))
+	copy(out, raw)
+	return out
+}
+
 // FactBroadcaster 为单个受管会话提供严格单调 EventOffset 与无损多订阅扇出：
 // 1. Emit 永不阻塞调用方（holder/SSE 读循环零反压）；
 // 2. 每个订阅者拥有独立游标泵，即使消费端短暂受阻导致通道缓冲满，也不会静默丢弃 FactProcExited/FactGap 或任何业务事实；

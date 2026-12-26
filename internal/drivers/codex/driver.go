@@ -620,14 +620,22 @@ func (d *Driver) ForwardPermissionReply(ctx context.Context, key *nervv1.OpKey, 
 	}
 
 	codexDecision := encodeCodexDecision(decision, pending.amendmentPayload)
+	resultMap := map[string]any{
+		"decision": codexDecision,
+	}
+	if decision.AnswerText != "" {
+		resultMap["answer"] = decision.AnswerText
+		if strings.Contains(strings.ToLower(pending.method), "elicitation") || decision.OptionID == "" {
+			resultMap["action"] = "accept"
+			resultMap["content"] = map[string]any{"answer": decision.AnswerText}
+		}
+	}
 	replyObj := struct {
 		ID     json.RawMessage `json:"id"`
 		Result map[string]any  `json:"result"`
 	}{
-		ID: pending.rawID,
-		Result: map[string]any{
-			"decision": codexDecision,
-		},
+		ID:     pending.rawID,
+		Result: resultMap,
 	}
 	raw, err := json.Marshal(replyObj)
 	if err != nil {

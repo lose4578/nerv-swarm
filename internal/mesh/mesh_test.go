@@ -1127,6 +1127,292 @@ func TestLeafNodeViaSocks5Proxy(t *testing.T) {
 	}
 }
 
+func TestLeafNodeHighRTTInterestReadiness(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	hub, err := NewTransport(Config{
+		Role:            RoleHub,
+		NodeID:          "hub-hirtt",
+		OwnerID:         "alice",
+		AuthorityID:     "hub_hirtt",
+		JetStreamDomain: "hub_hirtt",
+		StoreDir:        t.TempDir(),
+		LeafListenPort:  -1,
+	})
+	if err != nil {
+		t.Fatalf("创建 Hub 失败: %v", err)
+	}
+	if err := hub.Start(ctx); err != nil {
+		t.Fatalf("启动 Hub 失败: %v", err)
+	}
+	defer hub.Close(ctx)
+
+	// 注入双向 350ms 单程延迟（~700ms RTT，模拟 DERP(hkg) 跨海高延迟链路）
+	delayLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer delayLn.Close()
+	hubLeafAddr := "127.0.0.1:" + itoaPort(hub.LeafNodePort())
+	go func() {
+		for {
+			c, err := delayLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(cli net.Conn) {
+				defer cli.Close()
+				time.Sleep(350 * time.Millisecond)
+				up, err := net.DialTimeout("tcp", hubLeafAddr, 5*time.Second)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				pipeDelay := func(dst, src net.Conn) {
+					buf := make([]byte, 32*1024)
+					for {
+						n, rerr := src.Read(buf)
+						if n > 0 {
+							time.Sleep(150 * time.Millisecond)
+							if _, werr := dst.Write(buf[:n]); werr != nil {
+								return
+							}
+						}
+						if rerr != nil {
+							return
+						}
+					}
+				}
+				done := make(chan struct{}, 2)
+				go func() { pipeDelay(up, cli); done <- struct{}{} }()
+				go func() { pipeDelay(cli, up); done <- struct{}{} }()
+				<-done
+			}(c)
+		}
+	}()
+
+	leafURL := "nats-leaf://" + hub.cfg.SequencerUser + ":" + hub.cfg.SequencerPassword + "@" + delayLn.Addr().String()
+	node, err := NewTransport(Config{
+		Role:               RoleNode,
+		NodeID:             "node-tr-mac",
+		OwnerID:            "alice",
+		AuthorityID:        "node_tr_mac",
+		JetStreamDomain:    "leaf_tr_mac",
+		HubJetStreamDomain: "hub_hirtt",
+		HubAuthorityID:     "hub_hirtt",
+		StoreDir:           t.TempDir(),
+		LeafRemotes:        []LeafRemoteConfig{{URL: leafURL}},
+	})
+	if err != nil {
+		t.Fatalf("创建高 RTT Node 失败: %v", err)
+	}
+	if err := node.Start(ctx); err != nil {
+		t.Fatalf("高 RTT Node Start 失败: %v", err)
+	}
+	defer node.Close(ctx)
+
+	// Start 返回瞬间立刻调用 SubscribeControl（真实 StartNode -> rt.Start 路径），必须一次成功零超时
+	sub, err := node.ControlBus().SubscribeControl(ctx, "tr-mac-ctl", "nerv.ctl.node.node-tr-mac.>")
+	if err != nil {
+		t.Fatalf("高 RTT Start 返回后立即 SubscribeControl 失败: %v", err)
+	}
+	defer sub.Close()
+
+	sk := &nervv1.StreamKey{AuthorityId: "hub_hirtt", ScopeKind: nervv1.ScopeKind_SCOPE_KIND_SWARM, ScopeId: "sw-rt", HomeEpoch: 1}
+	if err := hub.ControlBus().PublishControl(ctx, "nerv.ctl.node.node-tr-mac.card_decided", makeEnvelope(sk, "op-hirtt-1", "ctl.card", "ok")); err != nil {
+		t.Fatalf("Hub PublishControl 失败: %v", err)
+	}
+	select {
+	case cm := <-sub.Events():
+		if cm.Envelope.GetOpId() != "op-hirtt-1" {
+			t.Fatalf("收到意外事件: %+v", cm)
+		}
+		if err := sub.Ack(ctx, cm); err != nil {
+			t.Fatalf("Ack 失败: %v", err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatalf("高 RTT 下等待控制事件超时")
+	}
+}
+
+func TestControlBusIdempotentSetupTransientRetry(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. 瞬态超时/无响应在前 2 次失败、第 3 次成功时应自动自愈
+	attempts := 0
+	val, err := retryIdempotentControlSetup(ctx, func(_ context.Context) (string, error) {
+		attempts++
+		if attempts == 1 {
+			return "", context.DeadlineExceeded
+		}
+		if attempts == 2 {
+			return "", nats.ErrNoResponders
+		}
+		return "ok", nil
+	})
+	if err != nil || val != "ok" || attempts != 3 {
+		t.Fatalf("期望瞬态错误在第 3 次自愈，实际 val=%q err=%v attempts=%d", val, err, attempts)
+	}
+
+	// 2. 非瞬态业务/权限错误必须立即在第 1 次返回，绝不盲重试
+	nonTransientAttempts := 0
+	wantErr := spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "permission denied")
+	_, err = retryIdempotentControlSetup(ctx, func(_ context.Context) (string, error) {
+		nonTransientAttempts++
+		return "", wantErr
+	})
+	if err != wantErr || nonTransientAttempts != 1 {
+		t.Fatalf("非瞬态错误必须 1 次即报错返回，实际 err=%v attempts=%d", err, nonTransientAttempts)
+	}
+
+	// 3. 父 ctx 已取消时立即停止重试
+	cCtx, cCancel := context.WithCancel(ctx)
+	cCancel()
+	canceledAttempts := 0
+	_, err = retryIdempotentControlSetup(cCtx, func(_ context.Context) (string, error) {
+		canceledAttempts++
+		return "", context.DeadlineExceeded
+	})
+	if err != context.Canceled || canceledAttempts != 0 {
+		t.Fatalf("父 ctx 已取消时不应发起调用，实际 err=%v attempts=%d", err, canceledAttempts)
+	}
+}
+
+func TestKVStoreConcurrentPerBucketEnsureAndWatch(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	tr := startStandaloneTransport(t, pub, priv)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	kv := tr.KVStore()
+
+	// 8 个不同桶并发冷启 Watch + Get + Put，验证 per-bucket 锁零互锁与 -race 安全
+	buckets := []string{"agents", "swarms", "proposals", "revocations", "stop_resumed", "cards", "nodes", "seen"}
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(buckets)*2)
+	for _, b := range buckets {
+		bucket := b
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			wch, err := kv.Watch(ctx, bucket, ">")
+			if err != nil {
+				errCh <- err
+				return
+			}
+			select {
+			case <-wch:
+			case <-time.After(3 * time.Second):
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			// 不存在的键应立即返 NOT_FOUND，不触发瞬态重试
+			if _, err := kv.Get(ctx, bucket, "missing_key"); spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+				errCh <- err
+				return
+			}
+			if _, err := kv.Put(ctx, bucket, "ready", []byte("1")); err != nil {
+				errCh <- err
+				return
+			}
+			e, err := kv.Get(ctx, bucket, "ready")
+			if err != nil || string(e.Value) != "1" {
+				errCh <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("并发多桶 KV 操作失败: %v", err)
+		}
+	}
+}
+
+// TestLeafNodeKVJetStreamTargetsHubSharedDomain 验证联网 LeafNode Worker 下
+// KVJetStream() 指向 Hub 共享域（可准确枚举 Hub KV 桶键），而 SequencerJetStream() 仍指向本地域（R20-P0-01）。
+func TestLeafNodeKVJetStreamTargetsHubSharedDomain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	hub, err := NewTransport(Config{
+		Role:            RoleHub,
+		NodeID:          "hub-kvjs",
+		OwnerID:         "alice",
+		AuthorityID:     "hub_kvjs",
+		JetStreamDomain: "hub_kvjs",
+		StoreDir:        t.TempDir(),
+		LeafListenPort:  -1,
+	})
+	if err != nil {
+		t.Fatalf("创建 Hub 失败: %v", err)
+	}
+	if err := hub.Start(ctx); err != nil {
+		t.Fatalf("启动 Hub 失败: %v", err)
+	}
+	defer hub.Close(ctx)
+
+	leafURL := "nats-leaf://" + hub.cfg.SequencerUser + ":" + hub.cfg.SequencerPassword + "@127.0.0.1:" + itoaPort(hub.LeafNodePort())
+	node, err := NewTransport(Config{
+		Role:               RoleNode,
+		NodeID:             "worker-kvjs",
+		OwnerID:            "alice",
+		AuthorityID:        "worker_kvjs",
+		JetStreamDomain:    "leaf_kvjs",
+		HubJetStreamDomain: "hub_kvjs",
+		HubAuthorityID:     "hub_kvjs",
+		StoreDir:           t.TempDir(),
+		LeafRemotes:        []LeafRemoteConfig{{URL: leafURL}},
+	})
+	if err != nil {
+		t.Fatalf("创建 Node 失败: %v", err)
+	}
+	if err := node.Start(ctx); err != nil {
+		t.Fatalf("启动 Node 失败: %v", err)
+	}
+	defer node.Close(ctx)
+
+	// Hub 侧在共享 KV 桶写入两条记录
+	if _, err := hub.KVStore().Put(ctx, "shared_enum", "peer.alpha", []byte("a")); err != nil {
+		t.Fatalf("Hub KV Put peer.alpha 失败: %v", err)
+	}
+	if _, err := hub.KVStore().Put(ctx, "shared_enum", "peer.beta", []byte("b")); err != nil {
+		t.Fatalf("Hub KV Put peer.beta 失败: %v", err)
+	}
+
+	// Worker 通过本地 SequencerJetStream() 查不到 Hub 共享桶
+	if _, err := node.SequencerJetStream().KeyValue(ctx, "shared_enum"); err == nil {
+		t.Fatalf("Worker 本地 SequencerJetStream() 不应命中 Hub 共享 KV 桶")
+	}
+
+	// Worker 通过 KVJetStream() 必须命中 Hub 共享域并完整枚举出全部键
+	if node.KVJetStream() == nil {
+		t.Fatalf("Worker KVJetStream() 不能为空")
+	}
+	kv, err := node.KVJetStream().KeyValue(ctx, "shared_enum")
+	if err != nil {
+		t.Fatalf("Worker KVJetStream().KeyValue(shared_enum) 失败: %v", err)
+	}
+	lister, err := kv.ListKeys(ctx)
+	if err != nil {
+		t.Fatalf("Worker KVJetStream ListKeys 失败: %v", err)
+	}
+	got := map[string]bool{}
+	for k := range lister.Keys() {
+		got[k] = true
+	}
+	if !got["peer.alpha"] || !got["peer.beta"] || len(got) != 2 {
+		t.Fatalf("期望经 KVJetStream() 枚举到 peer.alpha 与 peer.beta，实际: %v", got)
+	}
+
+	// Hub 侧 KVJetStream() 亦与本地共享域一致
+	if hub.KVJetStream() != hub.SequencerJetStream() {
+		t.Fatalf("Hub 侧 KVJetStream() 应与 SequencerJetStream() 指向同一域")
+	}
+}
+
 func itoaPort(p int) string {
 	if p == 0 {
 		return "0"

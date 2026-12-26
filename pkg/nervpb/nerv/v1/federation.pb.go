@@ -602,6 +602,8 @@ type ProposeResponse struct {
 	Result        *OpResult              `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"`
 	Proposal      *ProposalChange        `protobuf:"bytes,2,opt,name=proposal,proto3" json:"proposal,omitempty"`
 	OpenedCardIds []string               `protobuf:"bytes,3,rep,name=opened_card_ids,json=openedCardIds,proto3" json:"opened_card_ids,omitempty"`
+	// R2-P0-04：直接返回归属当前调用方本人的 sovereign_signoff card_id（无本人卡时为空，前端严禁误取 opened_card_ids[0]）。
+	MyCardId      string `protobuf:"bytes,4,opt,name=my_card_id,json=myCardId,proto3" json:"my_card_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -655,6 +657,13 @@ func (x *ProposeResponse) GetOpenedCardIds() []string {
 		return x.OpenedCardIds
 	}
 	return nil
+}
+
+func (x *ProposeResponse) GetMyCardId() string {
+	if x != nil {
+		return x.MyCardId
+	}
+	return ""
 }
 
 type SignProposalRequest struct {
@@ -1474,6 +1483,289 @@ func (x *GetRevocationStatusResponse) GetAppliedThrough() []*EventRef {
 	return nil
 }
 
+// G-06：多签治理提案列表查询（支持筛选待我签署项）。
+type ListProposalsRequest struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	States              []ProposalState        `protobuf:"varint,1,rep,packed,name=states,proto3,enum=nerv.v1.ProposalState" json:"states,omitempty"`
+	ResourceKind        GovernedResourceKind   `protobuf:"varint,2,opt,name=resource_kind,json=resourceKind,proto3,enum=nerv.v1.GovernedResourceKind" json:"resource_kind,omitempty"`
+	ResourceKey         string                 `protobuf:"bytes,3,opt,name=resource_key,json=resourceKey,proto3" json:"resource_key,omitempty"`
+	AwaitingMySignature bool                   `protobuf:"varint,4,opt,name=awaiting_my_signature,json=awaitingMySignature,proto3" json:"awaiting_my_signature,omitempty"`
+	MinEventRef         *EventRef              `protobuf:"bytes,5,opt,name=min_event_ref,json=minEventRef,proto3" json:"min_event_ref,omitempty"`
+	PageSize            uint32                 `protobuf:"varint,6,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	PageToken           string                 `protobuf:"bytes,7,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *ListProposalsRequest) Reset() {
+	*x = ListProposalsRequest{}
+	mi := &file_nerv_v1_federation_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListProposalsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListProposalsRequest) ProtoMessage() {}
+
+func (x *ListProposalsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_federation_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListProposalsRequest.ProtoReflect.Descriptor instead.
+func (*ListProposalsRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_federation_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *ListProposalsRequest) GetStates() []ProposalState {
+	if x != nil {
+		return x.States
+	}
+	return nil
+}
+
+func (x *ListProposalsRequest) GetResourceKind() GovernedResourceKind {
+	if x != nil {
+		return x.ResourceKind
+	}
+	return GovernedResourceKind_GOVERNED_RESOURCE_KIND_UNSPECIFIED
+}
+
+func (x *ListProposalsRequest) GetResourceKey() string {
+	if x != nil {
+		return x.ResourceKey
+	}
+	return ""
+}
+
+func (x *ListProposalsRequest) GetAwaitingMySignature() bool {
+	if x != nil {
+		return x.AwaitingMySignature
+	}
+	return false
+}
+
+func (x *ListProposalsRequest) GetMinEventRef() *EventRef {
+	if x != nil {
+		return x.MinEventRef
+	}
+	return nil
+}
+
+func (x *ListProposalsRequest) GetPageSize() uint32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *ListProposalsRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
+type ListProposalsResponse struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Proposals      []*ProposalChange      `protobuf:"bytes,1,rep,name=proposals,proto3" json:"proposals,omitempty"`
+	NextPageToken  string                 `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
+	AppliedThrough []*EventRef            `protobuf:"bytes,3,rep,name=applied_through,json=appliedThrough,proto3" json:"applied_through,omitempty"`
+	// G-27：change_id -> 当前查看者自己的 sovereign_signoff card_id。
+	MyCardIds     map[string]string `protobuf:"bytes,4,rep,name=my_card_ids,json=myCardIds,proto3" json:"my_card_ids,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListProposalsResponse) Reset() {
+	*x = ListProposalsResponse{}
+	mi := &file_nerv_v1_federation_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListProposalsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListProposalsResponse) ProtoMessage() {}
+
+func (x *ListProposalsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_federation_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListProposalsResponse.ProtoReflect.Descriptor instead.
+func (*ListProposalsResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_federation_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *ListProposalsResponse) GetProposals() []*ProposalChange {
+	if x != nil {
+		return x.Proposals
+	}
+	return nil
+}
+
+func (x *ListProposalsResponse) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
+}
+
+func (x *ListProposalsResponse) GetAppliedThrough() []*EventRef {
+	if x != nil {
+		return x.AppliedThrough
+	}
+	return nil
+}
+
+func (x *ListProposalsResponse) GetMyCardIds() map[string]string {
+	if x != nil {
+		return x.MyCardIds
+	}
+	return nil
+}
+
+// G-25：撤回未提交的多签提案。
+type WithdrawProposalRequest struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	OpKey            *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	ChangeId         string                 `protobuf:"bytes,2,opt,name=change_id,json=changeId,proto3" json:"change_id,omitempty"`
+	Reason           string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
+	RequiredFeatures []string               `protobuf:"bytes,4,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *WithdrawProposalRequest) Reset() {
+	*x = WithdrawProposalRequest{}
+	mi := &file_nerv_v1_federation_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WithdrawProposalRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WithdrawProposalRequest) ProtoMessage() {}
+
+func (x *WithdrawProposalRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_federation_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WithdrawProposalRequest.ProtoReflect.Descriptor instead.
+func (*WithdrawProposalRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_federation_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *WithdrawProposalRequest) GetOpKey() *OpKey {
+	if x != nil {
+		return x.OpKey
+	}
+	return nil
+}
+
+func (x *WithdrawProposalRequest) GetChangeId() string {
+	if x != nil {
+		return x.ChangeId
+	}
+	return ""
+}
+
+func (x *WithdrawProposalRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *WithdrawProposalRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
+}
+
+type WithdrawProposalResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Result        *OpResult              `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"`
+	Proposal      *ProposalChange        `protobuf:"bytes,2,opt,name=proposal,proto3" json:"proposal,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WithdrawProposalResponse) Reset() {
+	*x = WithdrawProposalResponse{}
+	mi := &file_nerv_v1_federation_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WithdrawProposalResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WithdrawProposalResponse) ProtoMessage() {}
+
+func (x *WithdrawProposalResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_federation_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WithdrawProposalResponse.ProtoReflect.Descriptor instead.
+func (*WithdrawProposalResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_federation_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *WithdrawProposalResponse) GetResult() *OpResult {
+	if x != nil {
+		return x.Result
+	}
+	return nil
+}
+
+func (x *WithdrawProposalResponse) GetProposal() *ProposalChange {
+	if x != nil {
+		return x.Proposal
+	}
+	return nil
+}
+
 var File_nerv_v1_federation_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_federation_proto_rawDesc = "" +
@@ -1531,11 +1823,13 @@ const file_nerv_v1_federation_proto_rawDesc = "" +
 	"typedDelta\x129\n" +
 	"\n" +
 	"expires_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12+\n" +
-	"\x11required_features\x18\a \x03(\tR\x10requiredFeatures\"\x99\x01\n" +
+	"\x11required_features\x18\a \x03(\tR\x10requiredFeatures\"\xb7\x01\n" +
 	"\x0fProposeResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x123\n" +
 	"\bproposal\x18\x02 \x01(\v2\x17.nerv.v1.ProposalChangeR\bproposal\x12&\n" +
-	"\x0fopened_card_ids\x18\x03 \x03(\tR\ropenedCardIds\"\xaf\x02\n" +
+	"\x0fopened_card_ids\x18\x03 \x03(\tR\ropenedCardIds\x12\x1c\n" +
+	"\n" +
+	"my_card_id\x18\x04 \x01(\tR\bmyCardId\"\xaf\x02\n" +
 	"\x13SignProposalRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1b\n" +
 	"\tchange_id\x18\x02 \x01(\tR\bchangeId\x12\x17\n" +
@@ -1592,7 +1886,32 @@ const file_nerv_v1_federation_proto_rawDesc = "" +
 	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\x8c\x01\n" +
 	"\x1bGetRevocationStatusResponse\x121\n" +
 	"\x06status\x18\x01 \x01(\v2\x19.nerv.v1.RevocationStatusR\x06status\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough*\xf0\x01\n" +
+	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xd4\x02\n" +
+	"\x14ListProposalsRequest\x12.\n" +
+	"\x06states\x18\x01 \x03(\x0e2\x16.nerv.v1.ProposalStateR\x06states\x12B\n" +
+	"\rresource_kind\x18\x02 \x01(\x0e2\x1d.nerv.v1.GovernedResourceKindR\fresourceKind\x12!\n" +
+	"\fresource_key\x18\x03 \x01(\tR\vresourceKey\x122\n" +
+	"\x15awaiting_my_signature\x18\x04 \x01(\bR\x13awaitingMySignature\x125\n" +
+	"\rmin_event_ref\x18\x05 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x1b\n" +
+	"\tpage_size\x18\x06 \x01(\rR\bpageSize\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\a \x01(\tR\tpageToken\"\xbf\x02\n" +
+	"\x15ListProposalsResponse\x125\n" +
+	"\tproposals\x18\x01 \x03(\v2\x17.nerv.v1.ProposalChangeR\tproposals\x12&\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12:\n" +
+	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\x12M\n" +
+	"\vmy_card_ids\x18\x04 \x03(\v2-.nerv.v1.ListProposalsResponse.MyCardIdsEntryR\tmyCardIds\x1a<\n" +
+	"\x0eMyCardIdsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa2\x01\n" +
+	"\x17WithdrawProposalRequest\x12%\n" +
+	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1b\n" +
+	"\tchange_id\x18\x02 \x01(\tR\bchangeId\x12\x16\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\x12+\n" +
+	"\x11required_features\x18\x04 \x03(\tR\x10requiredFeatures\"z\n" +
+	"\x18WithdrawProposalResponse\x12)\n" +
+	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x123\n" +
+	"\bproposal\x18\x02 \x01(\v2\x17.nerv.v1.ProposalChangeR\bproposal*\xf0\x01\n" +
 	"\x14GovernedResourceKind\x12&\n" +
 	"\"GOVERNED_RESOURCE_KIND_UNSPECIFIED\x10\x00\x12&\n" +
 	"\"GOVERNED_RESOURCE_KIND_SWARM_BRIEF\x10\x01\x12+\n" +
@@ -1604,7 +1923,7 @@ const file_nerv_v1_federation_proto_rawDesc = "" +
 	"\x17REVOCATION_PHASE_ACTIVE\x10\x01\x12\x1b\n" +
 	"\x17REVOCATION_PHASE_DENIED\x10\x02\x12$\n" +
 	" REVOCATION_PHASE_CLEANUP_PENDING\x10\x03\x12+\n" +
-	"'REVOCATION_PHASE_LOCAL_CLEANUP_VERIFIED\x10\x042\x96\x05\n" +
+	"'REVOCATION_PHASE_LOCAL_CLEANUP_VERIFIED\x10\x042\xbf\x06\n" +
 	"\x11FederationService\x12<\n" +
 	"\aPropose\x12\x17.nerv.v1.ProposeRequest\x1a\x18.nerv.v1.ProposeResponse\x12K\n" +
 	"\fSignProposal\x12\x1c.nerv.v1.SignProposalRequest\x1a\x1d.nerv.v1.SignProposalResponse\x12H\n" +
@@ -1614,7 +1933,9 @@ const file_nerv_v1_federation_proto_rawDesc = "" +
 	"\x0fListDelegations\x12\x1f.nerv.v1.ListDelegationsRequest\x1a .nerv.v1.ListDelegationsResponse\x12E\n" +
 	"\n" +
 	"RevokePeer\x12\x1a.nerv.v1.RevokePeerRequest\x1a\x1b.nerv.v1.RevokePeerResponse\x12`\n" +
-	"\x13GetRevocationStatus\x12#.nerv.v1.GetRevocationStatusRequest\x1a$.nerv.v1.GetRevocationStatusResponseB\x93\x01\n" +
+	"\x13GetRevocationStatus\x12#.nerv.v1.GetRevocationStatusRequest\x1a$.nerv.v1.GetRevocationStatusResponse\x12N\n" +
+	"\rListProposals\x12\x1d.nerv.v1.ListProposalsRequest\x1a\x1e.nerv.v1.ListProposalsResponse\x12W\n" +
+	"\x10WithdrawProposal\x12 .nerv.v1.WithdrawProposalRequest\x1a!.nerv.v1.WithdrawProposalResponseB\x93\x01\n" +
 	"\vcom.nerv.v1B\x0fFederationProtoP\x01Z6github.com/nerv-project/nerv/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\aNerv.V1\xca\x02\aNerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\bNerv::V1b\x06proto3"
 
 var (
@@ -1630,7 +1951,7 @@ func file_nerv_v1_federation_proto_rawDescGZIP() []byte {
 }
 
 var file_nerv_v1_federation_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_nerv_v1_federation_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
+var file_nerv_v1_federation_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
 var file_nerv_v1_federation_proto_goTypes = []any{
 	(GovernedResourceKind)(0),           // 0: nerv.v1.GovernedResourceKind
 	(RevocationPhase)(0),                // 1: nerv.v1.RevocationPhase
@@ -1653,72 +1974,90 @@ var file_nerv_v1_federation_proto_goTypes = []any{
 	(*RevokePeerResponse)(nil),          // 18: nerv.v1.RevokePeerResponse
 	(*GetRevocationStatusRequest)(nil),  // 19: nerv.v1.GetRevocationStatusRequest
 	(*GetRevocationStatusResponse)(nil), // 20: nerv.v1.GetRevocationStatusResponse
-	(ProposalState)(0),                  // 21: nerv.v1.ProposalState
-	(*timestamppb.Timestamp)(nil),       // 22: google.protobuf.Timestamp
-	(*EventRef)(nil),                    // 23: nerv.v1.EventRef
-	(*OpKey)(nil),                       // 24: nerv.v1.OpKey
-	(*OpResult)(nil),                    // 25: nerv.v1.OpResult
-	(*PresenceProof)(nil),               // 26: nerv.v1.PresenceProof
-	(*Delegation)(nil),                  // 27: nerv.v1.Delegation
+	(*ListProposalsRequest)(nil),        // 21: nerv.v1.ListProposalsRequest
+	(*ListProposalsResponse)(nil),       // 22: nerv.v1.ListProposalsResponse
+	(*WithdrawProposalRequest)(nil),     // 23: nerv.v1.WithdrawProposalRequest
+	(*WithdrawProposalResponse)(nil),    // 24: nerv.v1.WithdrawProposalResponse
+	nil,                                 // 25: nerv.v1.ListProposalsResponse.MyCardIdsEntry
+	(ProposalState)(0),                  // 26: nerv.v1.ProposalState
+	(*timestamppb.Timestamp)(nil),       // 27: google.protobuf.Timestamp
+	(*EventRef)(nil),                    // 28: nerv.v1.EventRef
+	(*OpKey)(nil),                       // 29: nerv.v1.OpKey
+	(*OpResult)(nil),                    // 30: nerv.v1.OpResult
+	(*PresenceProof)(nil),               // 31: nerv.v1.PresenceProof
+	(*Delegation)(nil),                  // 32: nerv.v1.Delegation
 }
 var file_nerv_v1_federation_proto_depIdxs = []int32{
 	0,  // 0: nerv.v1.ProposalChange.resource_kind:type_name -> nerv.v1.GovernedResourceKind
-	21, // 1: nerv.v1.ProposalChange.state:type_name -> nerv.v1.ProposalState
-	22, // 2: nerv.v1.ProposalChange.expires_at:type_name -> google.protobuf.Timestamp
-	22, // 3: nerv.v1.ProposalChange.created_at:type_name -> google.protobuf.Timestamp
-	22, // 4: nerv.v1.CleanupPointReceipt.reported_at:type_name -> google.protobuf.Timestamp
+	26, // 1: nerv.v1.ProposalChange.state:type_name -> nerv.v1.ProposalState
+	27, // 2: nerv.v1.ProposalChange.expires_at:type_name -> google.protobuf.Timestamp
+	27, // 3: nerv.v1.ProposalChange.created_at:type_name -> google.protobuf.Timestamp
+	27, // 4: nerv.v1.CleanupPointReceipt.reported_at:type_name -> google.protobuf.Timestamp
 	1,  // 5: nerv.v1.RevocationStatus.phase:type_name -> nerv.v1.RevocationPhase
-	23, // 6: nerv.v1.RevocationStatus.history_available_through:type_name -> nerv.v1.EventRef
+	28, // 6: nerv.v1.RevocationStatus.history_available_through:type_name -> nerv.v1.EventRef
 	3,  // 7: nerv.v1.RevocationStatus.cleanup_receipts:type_name -> nerv.v1.CleanupPointReceipt
-	22, // 8: nerv.v1.RevocationStatus.committed_at:type_name -> google.protobuf.Timestamp
-	24, // 9: nerv.v1.ProposeRequest.op_key:type_name -> nerv.v1.OpKey
+	27, // 8: nerv.v1.RevocationStatus.committed_at:type_name -> google.protobuf.Timestamp
+	29, // 9: nerv.v1.ProposeRequest.op_key:type_name -> nerv.v1.OpKey
 	0,  // 10: nerv.v1.ProposeRequest.resource_kind:type_name -> nerv.v1.GovernedResourceKind
-	22, // 11: nerv.v1.ProposeRequest.expires_at:type_name -> google.protobuf.Timestamp
-	25, // 12: nerv.v1.ProposeResponse.result:type_name -> nerv.v1.OpResult
+	27, // 11: nerv.v1.ProposeRequest.expires_at:type_name -> google.protobuf.Timestamp
+	30, // 12: nerv.v1.ProposeResponse.result:type_name -> nerv.v1.OpResult
 	2,  // 13: nerv.v1.ProposeResponse.proposal:type_name -> nerv.v1.ProposalChange
-	24, // 14: nerv.v1.SignProposalRequest.op_key:type_name -> nerv.v1.OpKey
-	26, // 15: nerv.v1.SignProposalRequest.presence_proof:type_name -> nerv.v1.PresenceProof
-	25, // 16: nerv.v1.SignProposalResponse.result:type_name -> nerv.v1.OpResult
+	29, // 14: nerv.v1.SignProposalRequest.op_key:type_name -> nerv.v1.OpKey
+	31, // 15: nerv.v1.SignProposalRequest.presence_proof:type_name -> nerv.v1.PresenceProof
+	30, // 16: nerv.v1.SignProposalResponse.result:type_name -> nerv.v1.OpResult
 	2,  // 17: nerv.v1.SignProposalResponse.proposal:type_name -> nerv.v1.ProposalChange
-	23, // 18: nerv.v1.GetProposalRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	28, // 18: nerv.v1.GetProposalRequest.min_event_ref:type_name -> nerv.v1.EventRef
 	2,  // 19: nerv.v1.GetProposalResponse.proposal:type_name -> nerv.v1.ProposalChange
-	23, // 20: nerv.v1.GetProposalResponse.applied_through:type_name -> nerv.v1.EventRef
-	24, // 21: nerv.v1.GrantDelegationRequest.op_key:type_name -> nerv.v1.OpKey
-	27, // 22: nerv.v1.GrantDelegationRequest.delegation:type_name -> nerv.v1.Delegation
-	25, // 23: nerv.v1.GrantDelegationResponse.result:type_name -> nerv.v1.OpResult
-	27, // 24: nerv.v1.GrantDelegationResponse.delegation:type_name -> nerv.v1.Delegation
-	24, // 25: nerv.v1.RevokeDelegationRequest.op_key:type_name -> nerv.v1.OpKey
-	25, // 26: nerv.v1.RevokeDelegationResponse.result:type_name -> nerv.v1.OpResult
-	23, // 27: nerv.v1.ListDelegationsRequest.min_event_ref:type_name -> nerv.v1.EventRef
-	27, // 28: nerv.v1.ListDelegationsResponse.delegations:type_name -> nerv.v1.Delegation
-	23, // 29: nerv.v1.ListDelegationsResponse.applied_through:type_name -> nerv.v1.EventRef
-	24, // 30: nerv.v1.RevokePeerRequest.op_key:type_name -> nerv.v1.OpKey
-	25, // 31: nerv.v1.RevokePeerResponse.result:type_name -> nerv.v1.OpResult
+	28, // 20: nerv.v1.GetProposalResponse.applied_through:type_name -> nerv.v1.EventRef
+	29, // 21: nerv.v1.GrantDelegationRequest.op_key:type_name -> nerv.v1.OpKey
+	32, // 22: nerv.v1.GrantDelegationRequest.delegation:type_name -> nerv.v1.Delegation
+	30, // 23: nerv.v1.GrantDelegationResponse.result:type_name -> nerv.v1.OpResult
+	32, // 24: nerv.v1.GrantDelegationResponse.delegation:type_name -> nerv.v1.Delegation
+	29, // 25: nerv.v1.RevokeDelegationRequest.op_key:type_name -> nerv.v1.OpKey
+	30, // 26: nerv.v1.RevokeDelegationResponse.result:type_name -> nerv.v1.OpResult
+	28, // 27: nerv.v1.ListDelegationsRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	32, // 28: nerv.v1.ListDelegationsResponse.delegations:type_name -> nerv.v1.Delegation
+	28, // 29: nerv.v1.ListDelegationsResponse.applied_through:type_name -> nerv.v1.EventRef
+	29, // 30: nerv.v1.RevokePeerRequest.op_key:type_name -> nerv.v1.OpKey
+	30, // 31: nerv.v1.RevokePeerResponse.result:type_name -> nerv.v1.OpResult
 	4,  // 32: nerv.v1.RevokePeerResponse.status:type_name -> nerv.v1.RevocationStatus
-	23, // 33: nerv.v1.GetRevocationStatusRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	28, // 33: nerv.v1.GetRevocationStatusRequest.min_event_ref:type_name -> nerv.v1.EventRef
 	4,  // 34: nerv.v1.GetRevocationStatusResponse.status:type_name -> nerv.v1.RevocationStatus
-	23, // 35: nerv.v1.GetRevocationStatusResponse.applied_through:type_name -> nerv.v1.EventRef
-	5,  // 36: nerv.v1.FederationService.Propose:input_type -> nerv.v1.ProposeRequest
-	7,  // 37: nerv.v1.FederationService.SignProposal:input_type -> nerv.v1.SignProposalRequest
-	9,  // 38: nerv.v1.FederationService.GetProposal:input_type -> nerv.v1.GetProposalRequest
-	11, // 39: nerv.v1.FederationService.GrantDelegation:input_type -> nerv.v1.GrantDelegationRequest
-	13, // 40: nerv.v1.FederationService.RevokeDelegation:input_type -> nerv.v1.RevokeDelegationRequest
-	15, // 41: nerv.v1.FederationService.ListDelegations:input_type -> nerv.v1.ListDelegationsRequest
-	17, // 42: nerv.v1.FederationService.RevokePeer:input_type -> nerv.v1.RevokePeerRequest
-	19, // 43: nerv.v1.FederationService.GetRevocationStatus:input_type -> nerv.v1.GetRevocationStatusRequest
-	6,  // 44: nerv.v1.FederationService.Propose:output_type -> nerv.v1.ProposeResponse
-	8,  // 45: nerv.v1.FederationService.SignProposal:output_type -> nerv.v1.SignProposalResponse
-	10, // 46: nerv.v1.FederationService.GetProposal:output_type -> nerv.v1.GetProposalResponse
-	12, // 47: nerv.v1.FederationService.GrantDelegation:output_type -> nerv.v1.GrantDelegationResponse
-	14, // 48: nerv.v1.FederationService.RevokeDelegation:output_type -> nerv.v1.RevokeDelegationResponse
-	16, // 49: nerv.v1.FederationService.ListDelegations:output_type -> nerv.v1.ListDelegationsResponse
-	18, // 50: nerv.v1.FederationService.RevokePeer:output_type -> nerv.v1.RevokePeerResponse
-	20, // 51: nerv.v1.FederationService.GetRevocationStatus:output_type -> nerv.v1.GetRevocationStatusResponse
-	44, // [44:52] is the sub-list for method output_type
-	36, // [36:44] is the sub-list for method input_type
-	36, // [36:36] is the sub-list for extension type_name
-	36, // [36:36] is the sub-list for extension extendee
-	0,  // [0:36] is the sub-list for field type_name
+	28, // 35: nerv.v1.GetRevocationStatusResponse.applied_through:type_name -> nerv.v1.EventRef
+	26, // 36: nerv.v1.ListProposalsRequest.states:type_name -> nerv.v1.ProposalState
+	0,  // 37: nerv.v1.ListProposalsRequest.resource_kind:type_name -> nerv.v1.GovernedResourceKind
+	28, // 38: nerv.v1.ListProposalsRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	2,  // 39: nerv.v1.ListProposalsResponse.proposals:type_name -> nerv.v1.ProposalChange
+	28, // 40: nerv.v1.ListProposalsResponse.applied_through:type_name -> nerv.v1.EventRef
+	25, // 41: nerv.v1.ListProposalsResponse.my_card_ids:type_name -> nerv.v1.ListProposalsResponse.MyCardIdsEntry
+	29, // 42: nerv.v1.WithdrawProposalRequest.op_key:type_name -> nerv.v1.OpKey
+	30, // 43: nerv.v1.WithdrawProposalResponse.result:type_name -> nerv.v1.OpResult
+	2,  // 44: nerv.v1.WithdrawProposalResponse.proposal:type_name -> nerv.v1.ProposalChange
+	5,  // 45: nerv.v1.FederationService.Propose:input_type -> nerv.v1.ProposeRequest
+	7,  // 46: nerv.v1.FederationService.SignProposal:input_type -> nerv.v1.SignProposalRequest
+	9,  // 47: nerv.v1.FederationService.GetProposal:input_type -> nerv.v1.GetProposalRequest
+	11, // 48: nerv.v1.FederationService.GrantDelegation:input_type -> nerv.v1.GrantDelegationRequest
+	13, // 49: nerv.v1.FederationService.RevokeDelegation:input_type -> nerv.v1.RevokeDelegationRequest
+	15, // 50: nerv.v1.FederationService.ListDelegations:input_type -> nerv.v1.ListDelegationsRequest
+	17, // 51: nerv.v1.FederationService.RevokePeer:input_type -> nerv.v1.RevokePeerRequest
+	19, // 52: nerv.v1.FederationService.GetRevocationStatus:input_type -> nerv.v1.GetRevocationStatusRequest
+	21, // 53: nerv.v1.FederationService.ListProposals:input_type -> nerv.v1.ListProposalsRequest
+	23, // 54: nerv.v1.FederationService.WithdrawProposal:input_type -> nerv.v1.WithdrawProposalRequest
+	6,  // 55: nerv.v1.FederationService.Propose:output_type -> nerv.v1.ProposeResponse
+	8,  // 56: nerv.v1.FederationService.SignProposal:output_type -> nerv.v1.SignProposalResponse
+	10, // 57: nerv.v1.FederationService.GetProposal:output_type -> nerv.v1.GetProposalResponse
+	12, // 58: nerv.v1.FederationService.GrantDelegation:output_type -> nerv.v1.GrantDelegationResponse
+	14, // 59: nerv.v1.FederationService.RevokeDelegation:output_type -> nerv.v1.RevokeDelegationResponse
+	16, // 60: nerv.v1.FederationService.ListDelegations:output_type -> nerv.v1.ListDelegationsResponse
+	18, // 61: nerv.v1.FederationService.RevokePeer:output_type -> nerv.v1.RevokePeerResponse
+	20, // 62: nerv.v1.FederationService.GetRevocationStatus:output_type -> nerv.v1.GetRevocationStatusResponse
+	22, // 63: nerv.v1.FederationService.ListProposals:output_type -> nerv.v1.ListProposalsResponse
+	24, // 64: nerv.v1.FederationService.WithdrawProposal:output_type -> nerv.v1.WithdrawProposalResponse
+	55, // [55:65] is the sub-list for method output_type
+	45, // [45:55] is the sub-list for method input_type
+	45, // [45:45] is the sub-list for extension type_name
+	45, // [45:45] is the sub-list for extension extendee
+	0,  // [0:45] is the sub-list for field type_name
 }
 
 func init() { file_nerv_v1_federation_proto_init() }
@@ -1735,7 +2074,7 @@ func file_nerv_v1_federation_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nerv_v1_federation_proto_rawDesc), len(file_nerv_v1_federation_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   19,
+			NumMessages:   24,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -97,8 +96,7 @@ func (p *ManagedProcess) Start() error {
 	if len(p.spec.Env) > 0 {
 		cmd.Env = append(os.Environ(), p.spec.Env...)
 	}
-	// 独立进程组，便于测试清理或模拟进程崩溃时彻底回收。
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureProcessGroup(cmd)
 	cmd.Stdout = &lockedBuffer{mu: &p.mu, buf: &p.stdout}
 	cmd.Stderr = &lockedBuffer{mu: &p.mu, buf: &p.stderr}
 
@@ -154,7 +152,7 @@ func (p *ManagedProcess) KillHard() error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	if err := cmd.Process.Signal(syscall.SIGKILL); err != nil && !errors.Is(err, os.ErrProcessDone) {
+	if err := killHardProcess(cmd.Process); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return err
 	}
 	if doneCh != nil {
@@ -175,13 +173,12 @@ func (p *ManagedProcess) Stop(grace time.Duration) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	pgid := cmd.Process.Pid
-	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	terminateProcessGroup(cmd.Process)
 	if doneCh != nil {
 		select {
 		case <-doneCh:
 		case <-time.After(grace):
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			forceKillProcessGroup(cmd.Process)
 			<-doneCh
 		}
 	}

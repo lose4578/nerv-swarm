@@ -118,6 +118,16 @@ func (f *FakePolicyEngine) VerifyPresence(card *nervv1.PendingConfirmationCard, 
 	return f.real.VerifyPresence(card, proof, now)
 }
 
+// ProofRegistry 暴露底层引擎绑定的可插拔能力证明注册表。
+func (f *FakePolicyEngine) ProofRegistry() *policy.ProofVerifierRegistry {
+	return f.real.ProofRegistry()
+}
+
+// VerifyCapabilityProof 按显式字符串 proof_kind 校验能力证明。
+func (f *FakePolicyEngine) VerifyCapabilityProof(snapshot *spi.PolicyStateSnapshot, intent *nervv1.CanonicalEnvelope, proofKind string, proofBytes []byte) error {
+	return f.real.VerifyCapabilityProof(snapshot, intent, proofKind, proofBytes)
+}
+
 // FakeProfileLoader 封装真实 ProfileLoader 并记录加载调用次数。
 type FakeProfileLoader struct {
 	mu        sync.Mutex

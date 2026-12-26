@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+package nerv.v1alpha1;
+
+import "nerv/v1/envelope.proto";
+import "nerv/v1/swarm.proto";
+
+// G-29：将尚在演进期的 Agent 出生计划展开与 Profile 查询收归 v1alpha1，避免过早冻结在 v1。
+message StartAgentRequest {
+  nerv.v1.OpKey op_key = 1;
+  string swarm_id = 2;
+  string node_id = 3;
+  string harness = 4;
+  string model = 5;
+  string role = 6;
+  repeated string role_flags = 7;
+  string profile_name = 8;
+  nerv.v1.PromptMode prompt_mode = 9;
+  nerv.v1.WorkspaceBinding workspace_binding = 10;
+  string name = 11;
+  string initial_task_body = 12;
+  repeated string ref_uris = 13;
+  repeated string required_features = 14;
+  // 与 ListProfiles 同口径的 profile_digest；非空且不匹配时服务端硬拒。
+  string expected_profile_digest = 15;
+}
+
+message StartAgentResponse {
+  nerv.v1.OpResult result = 1;
+  nerv.v1.Agent agent = 2;
+  // 若超出节点 Delegation 包络，返回待人类签字的 Card ID。
+  string pending_card_id = 3;
+  // 32 字节规范有效启动计划摘要（由服务端经 spi.EffectiveLaunchPlan 计算；返回 pending_card_id 时亦须填写）。
+  bytes effective_plan_digest = 4;
+}
+
+message RoleTemplate {
+  string role = 1;
+  repeated string role_flags = 2;
+  string harness = 3;
+  string model = 4;
+  string node_selector = 5;
+}
+
+message ProfileSummary {
+  string profile_name = 1;
+  string profile_digest = 2;
+  nerv.v1.PromptMode prompt_mode = 3;
+  repeated RoleTemplate roles = 4;
+  bool builtin = 5;
+}
+
+message ListProfilesRequest {}
+
+message ListProfilesResponse {
+  repeated ProfileSummary profiles = 1;
+}
+
+service AgentLifecycleService {
+  rpc StartAgent(StartAgentRequest) returns (StartAgentResponse);
+  rpc ListProfiles(ListProfilesRequest) returns (ListProfilesResponse);
+}

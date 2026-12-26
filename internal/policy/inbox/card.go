@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -29,6 +30,8 @@ const (
 	PayloadTypePrepareSignRequest = "nerv.v1.PrepareSignRequestRequest"
 	// PayloadTypeDecideCardRequest 人类提交卡片决定意图。
 	PayloadTypeDecideCardRequest = "nerv.v1.DecideCardRequest"
+	// PayloadTypeAnswerQuestionRequest G-26 人类自由文本回答原生提问卡意图（与签字类 DecideCard 物理隔离）。
+	PayloadTypeAnswerQuestionRequest = "nerv.v1.AnswerQuestionRequest"
 )
 
 // DeriveCardMaterial 基于确定性上下文派生唯一的 card_id、32 字节 nonce 与短码，保持 M2 纯函数 100% 可重放。
@@ -411,6 +414,81 @@ func DecideCard(cfg Config, verifier *presence.Verifier, snapshot *spi.PolicySta
 		PolicyRev:        boundPolicyRev,
 		PairingEpoch:     card.GetPairingEpoch(),
 		AuthorityRef:     cloneEventRef(env.GetRef()),
+	}
+	outEnv, err := WrapPolicyEvent(env, "ctl.card.decided", PayloadTypeCardDecidedEvent, decidedEv)
+	if err != nil {
+		return reject(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, err.Error())
+	}
+	return spi.DecideOutcome{Events: []*nervv1.CanonicalEnvelope{outEnv}}
+}
+
+// DecideAnswerQuestion 裁决 G-26 自由文本回答提问卡意图：
+// 服务端强制校验 kind == BLOCKED_KIND_QUESTION、人类主体、同 Owner 与 Single-Winner CAS，
+// 并产出携带 answer_text 的单条原子 CardDecidedEvent 透传至驱动回送链路。
+func DecideAnswerQuestion(snapshot *spi.PolicyStateSnapshot, env *nervv1.CanonicalEnvelope, now time.Time) spi.DecideOutcome {
+	var req nervv1.AnswerQuestionRequest
+	if err := proto.Unmarshal(env.GetPayload(), &req); err != nil {
+		return reject(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "解析 AnswerQuestionRequest 失败: "+err.Error())
+	}
+	if req.GetCardId() == "" || strings.TrimSpace(req.GetAnswerText()) == "" {
+		return reject(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "AnswerQuestionRequest 缺少 card_id 或非空 answer_text")
+	}
+	if req.GetOpKey() != nil {
+		if err := spi.ValidateOpKey(req.GetOpKey()); err != nil {
+			return reject(spi.ErrorCodeOf(err), err.Error())
+		}
+	}
+	if env.GetPrincipal().GetKind() != nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN {
+		return reject(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "仅物理人类主体（PRINCIPAL_KIND_HUMAN）可回答提问卡，禁止 Agent 代答")
+	}
+	if snapshot.Cards == nil {
+		return reject(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "提问卡不存在: "+req.GetCardId())
+	}
+	card, ok := snapshot.Cards[req.GetCardId()]
+	if !ok || card == nil {
+		return reject(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "提问卡不存在: "+req.GetCardId())
+	}
+	if card.GetKind() != nervv1.BlockedKind_BLOCKED_KIND_QUESTION {
+		return reject(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "AnswerQuestion 仅允许处理 BLOCKED_KIND_QUESTION 卡片，严禁用于审批/主权签字卡")
+	}
+	if env.GetPrincipal().GetOwnerId() != card.GetOwnerId() {
+		return reject(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "禁止跨 Owner 回答他人提问卡")
+	}
+	if card.GetState() != nervv1.CardState_CARD_STATE_OPEN {
+		return reject(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "提问卡已非 OPEN 状态（当前 "+card.GetState().String()+"）")
+	}
+	if req.GetExpectedCardRev() != card.GetCardRev() {
+		return reject(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, fmt.Sprintf("提问卡版本冲突：期望 rev=%d，当前 rev=%d", req.GetExpectedCardRev(), card.GetCardRev()))
+	}
+	if card.GetExpiresAt() != nil && now.After(card.GetExpiresAt().AsTime()) {
+		return reject(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "提问卡已过期，无法回答")
+	}
+
+	targetNodeID := ""
+	if card.GetRequestKey() != nil {
+		targetNodeID = card.GetRequestKey().GetNodeId()
+	}
+	boundPolicyRev := card.GetPolicyRev()
+	if boundPolicyRev == 0 {
+		boundPolicyRev = snapshot.PolicyRev
+	}
+	decidedEv := &nervv1.CardDecidedEvent{
+		CardId:           card.GetCardId(),
+		CardRev:          card.GetCardRev() + 1,
+		OwnerId:          card.GetOwnerId(),
+		TargetNodeId:     targetNodeID,
+		RequestKey:       cloneRequestKey(card.GetRequestKey()),
+		ActionDigest:     append([]byte(nil), card.GetActionDigest()...),
+		DecisionOptionId: "answer",
+		SignerSubjectId:  env.GetPrincipal().GetSubjectId(),
+		DecidedAt:        timestamppb.New(now),
+		ExpiresAt:        card.GetExpiresAt(),
+		OpenCardRev:      card.GetCardRev(),
+		ResourceRev:      card.GetResourceRev(),
+		PolicyRev:        boundPolicyRev,
+		PairingEpoch:     card.GetPairingEpoch(),
+		AuthorityRef:     cloneEventRef(env.GetRef()),
+		AnswerText:       req.GetAnswerText(),
 	}
 	outEnv, err := WrapPolicyEvent(env, "ctl.card.decided", PayloadTypeCardDecidedEvent, decidedEv)
 	if err != nil {

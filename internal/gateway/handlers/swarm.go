@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"connectrpc.com/connect"
 	"github.com/nerv-project/nerv/internal/gateway"
@@ -127,8 +128,33 @@ func (h *SwarmHandler) EmergencyStop(ctx context.Context, req *connect.Request[n
 	if err := spi.ValidateOpKey(req.Msg.GetOpKey()); err != nil {
 		return nil, gateway.ToConnectError(err)
 	}
-	if req.Msg.GetNodeId() == "" && req.Msg.GetSwarmId() == "" && req.Msg.GetAgentId() == "" {
-		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "EmergencyStop 至少需指定 node_id、swarm_id 或 agent_id 之一"))
+	// R4-P1-02 / R6-P1-05 / G-21：拦截纯空白目标、统一 TrimSpace 规范化目标 ID，并强验四类停止目标严格互斥（== 1）！
+	if (req.Msg.GetNodeId() != "" && strings.TrimSpace(req.Msg.GetNodeId()) == "") ||
+		(req.Msg.GetSwarmId() != "" && strings.TrimSpace(req.Msg.GetSwarmId()) == "") ||
+		(req.Msg.GetAgentId() != "" && strings.TrimSpace(req.Msg.GetAgentId()) == "") {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "EmergencyStop 的 node_id/swarm_id/agent_id 不可为空白字符串"))
+	}
+	req.Msg.NodeId = strings.TrimSpace(req.Msg.GetNodeId())
+	req.Msg.SwarmId = strings.TrimSpace(req.Msg.GetSwarmId())
+	req.Msg.AgentId = strings.TrimSpace(req.Msg.GetAgentId())
+	targetCount := 0
+	if req.Msg.GetAllOwnedNodes() {
+		targetCount++
+	}
+	if req.Msg.GetNodeId() != "" {
+		targetCount++
+	}
+	if req.Msg.GetSwarmId() != "" {
+		targetCount++
+	}
+	if req.Msg.GetAgentId() != "" {
+		targetCount++
+	}
+	if targetCount == 0 {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "EmergencyStop 至少需指定 node_id、swarm_id、agent_id 或 all_owned_nodes 之一"))
+	}
+	if targetCount > 1 {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "EmergencyStop 中 all_owned_nodes、node_id、swarm_id、agent_id 四类目标严格互斥，仅允许指定其中一项"))
 	}
 	resp, err := h.backend.EmergencyStop(ctx, req.Msg)
 	if err != nil {
@@ -178,6 +204,63 @@ func (h *SwarmHandler) NotifySelf(ctx context.Context, req *connect.Request[nerv
 		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "NotifySelf 必须提供 instance_id 与 run_epoch >= 1"))
 	}
 	resp, err := h.backend.NotifySelf(ctx, req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (h *SwarmHandler) ListAgents(ctx context.Context, req *connect.Request[nervv1.ListAgentsRequest]) (*connect.Response[nervv1.ListAgentsResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("SwarmBackend 未配置"))
+	}
+	resp, err := h.backend.ListAgents(ctx, viewerFromContext(ctx), req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (h *SwarmHandler) ListSwarms(ctx context.Context, req *connect.Request[nervv1.ListSwarmsRequest]) (*connect.Response[nervv1.ListSwarmsResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("SwarmBackend 未配置"))
+	}
+	resp, err := h.backend.ListSwarms(ctx, req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (h *SwarmHandler) ResumeAfterStop(ctx context.Context, req *connect.Request[nervv1.ResumeAfterStopRequest]) (*connect.Response[nervv1.ResumeAfterStopResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("SwarmBackend 未配置"))
+	}
+	if err := spi.ValidateOpKey(req.Msg.GetOpKey()); err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	if (req.Msg.GetNodeId() != "" && strings.TrimSpace(req.Msg.GetNodeId()) == "") ||
+		(req.Msg.GetSwarmId() != "" && strings.TrimSpace(req.Msg.GetSwarmId()) == "") ||
+		(req.Msg.GetAgentId() != "" && strings.TrimSpace(req.Msg.GetAgentId()) == "") {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "ResumeAfterStop 的 node_id/swarm_id/agent_id 不可为空白字符串"))
+	}
+	req.Msg.NodeId = strings.TrimSpace(req.Msg.GetNodeId())
+	req.Msg.SwarmId = strings.TrimSpace(req.Msg.GetSwarmId())
+	req.Msg.AgentId = strings.TrimSpace(req.Msg.GetAgentId())
+	resumeTargets := 0
+	if req.Msg.GetNodeId() != "" {
+		resumeTargets++
+	}
+	if req.Msg.GetSwarmId() != "" {
+		resumeTargets++
+	}
+	if req.Msg.GetAgentId() != "" {
+		resumeTargets++
+	}
+	if resumeTargets > 1 {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "ResumeAfterStop 中 node_id、swarm_id、agent_id 互斥，至多指定其中一项"))
+	}
+	resp, err := h.backend.ResumeAfterStop(ctx, req.Msg)
 	if err != nil {
 		return nil, gateway.ToConnectError(err)
 	}

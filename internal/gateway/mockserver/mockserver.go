@@ -216,14 +216,18 @@ func NewServer(cfg gateway.Config) (*server.Server, *Backend, *MemKV) {
 	b := NewBackend(cfg.AuthorityID, cfg.AuthorityName)
 	kv := NewMemKV()
 	srv := server.New(cfg, server.Deps{
-		KV:         kv,
-		Mesh:       b,
-		Swarm:      b,
-		Collab:     b,
-		Inbox:      b,
-		Diagnostic: b,
-		Federation: b,
-		Barriers:   b,
+		KV:              kv,
+		Mesh:            b,
+		Swarm:           b,
+		Collab:          b,
+		Inbox:           b,
+		Diagnostic:      b,
+		Federation:      b,
+		FederationAdmin: b,
+		Operator:        b,
+		HomePlacement:   b,
+		AgentLifecycle:  b,
+		Barriers:        b,
 	})
 	return srv, b, kv
 }

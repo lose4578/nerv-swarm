@@ -844,8 +844,10 @@ type Agent struct {
 	BlockedReason    string            `protobuf:"bytes,22,opt,name=blocked_reason,json=blockedReason,proto3" json:"blocked_reason,omitempty"`
 	StopEpoch        uint64            `protobuf:"varint,23,opt,name=stop_epoch,json=stopEpoch,proto3" json:"stop_epoch,omitempty"`
 	DisplayMeta      *AgentDisplayMeta `protobuf:"bytes,24,opt,name=display_meta,json=displayMeta,proto3" json:"display_meta,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// G-30：跨 Owner 视角裁剪敏感字段（如 blocked_reason/workspace_binding）时置 true。
+	Redacted      bool `protobuf:"varint,25,opt,name=redacted,proto3" json:"redacted,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Agent) Reset() {
@@ -1044,6 +1046,13 @@ func (x *Agent) GetDisplayMeta() *AgentDisplayMeta {
 		return x.DisplayMeta
 	}
 	return nil
+}
+
+func (x *Agent) GetRedacted() bool {
+	if x != nil {
+		return x.Redacted
+	}
+	return false
 }
 
 // 厂商无关确定性交接快照（handoff.json 规范结构；optional_notes 永远以 authority_class=peer 交付）。
@@ -1742,8 +1751,10 @@ type PromoteSessionRequest struct {
 	AdoptEndpoint    string   `protobuf:"bytes,6,opt,name=adopt_endpoint,json=adoptEndpoint,proto3" json:"adopt_endpoint,omitempty"`
 	NoDefaultPrompt  bool     `protobuf:"varint,7,opt,name=no_default_prompt,json=noDefaultPrompt,proto3" json:"no_default_prompt,omitempty"`
 	RequiredFeatures []string `protobuf:"bytes,8,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// 与 handoff 二选一；浏览器等客户端无法构造 HandoffSnapshot 时，由服务端从已登记 BRIDGED Agent 派生。
+	SourceAgentId string `protobuf:"bytes,9,opt,name=source_agent_id,json=sourceAgentId,proto3" json:"source_agent_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PromoteSessionRequest) Reset() {
@@ -1830,6 +1841,13 @@ func (x *PromoteSessionRequest) GetRequiredFeatures() []string {
 		return x.RequiredFeatures
 	}
 	return nil
+}
+
+func (x *PromoteSessionRequest) GetSourceAgentId() string {
+	if x != nil {
+		return x.SourceAgentId
+	}
+	return ""
 }
 
 type PromoteSessionResponse struct {
@@ -2203,8 +2221,12 @@ type StopTargetOutcome struct {
 	Phase              StopPhase              `protobuf:"varint,2,opt,name=phase,proto3,enum=nerv.v1.StopPhase" json:"phase,omitempty"`
 	RemainingChildPids []int32                `protobuf:"varint,3,rep,packed,name=remaining_child_pids,json=remainingChildPids,proto3" json:"remaining_child_pids,omitempty"`
 	Detail             string                 `protobuf:"bytes,4,opt,name=detail,proto3" json:"detail,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// 该目标实际持久化/分配的停止代次，供按目标精确恢复（S2-P0-01 / S1-P1-02）。
+	StopEpoch uint64 `protobuf:"varint,5,opt,name=stop_epoch,json=stopEpoch,proto3" json:"stop_epoch,omitempty"`
+	// 目标作用域类型："node" | "swarm" | "agent"。
+	TargetKind    string `protobuf:"bytes,6,opt,name=target_kind,json=targetKind,proto3" json:"target_kind,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StopTargetOutcome) Reset() {
@@ -2265,17 +2287,33 @@ func (x *StopTargetOutcome) GetDetail() string {
 	return ""
 }
 
+func (x *StopTargetOutcome) GetStopEpoch() uint64 {
+	if x != nil {
+		return x.StopEpoch
+	}
+	return 0
+}
+
+func (x *StopTargetOutcome) GetTargetKind() string {
+	if x != nil {
+		return x.TargetKind
+	}
+	return ""
+}
+
 type EmergencyStopRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	OpKey *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
-	// 支持按节点、Swarm 或单个 Agent 紧急刹车（至少填一项）。
+	// 支持按节点、Swarm、单个 Agent 或调用方名下全部自有节点紧急刹车（四者互斥且至少填一项）。
 	NodeId           string   `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
 	SwarmId          string   `protobuf:"bytes,3,opt,name=swarm_id,json=swarmId,proto3" json:"swarm_id,omitempty"`
 	AgentId          string   `protobuf:"bytes,4,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
 	Reason           string   `protobuf:"bytes,5,opt,name=reason,proto3" json:"reason,omitempty"`
 	RequiredFeatures []string `protobuf:"bytes,6,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// G-21：仅限“我的全部自有节点”范围扇出；与 node_id/swarm_id/agent_id 互斥。
+	AllOwnedNodes bool `protobuf:"varint,7,opt,name=all_owned_nodes,json=allOwnedNodes,proto3" json:"all_owned_nodes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *EmergencyStopRequest) Reset() {
@@ -2348,6 +2386,13 @@ func (x *EmergencyStopRequest) GetRequiredFeatures() []string {
 		return x.RequiredFeatures
 	}
 	return nil
+}
+
+func (x *EmergencyStopRequest) GetAllOwnedNodes() bool {
+	if x != nil {
+		return x.AllOwnedNodes
+	}
+	return false
 }
 
 type EmergencyStopResponse struct {
@@ -2795,6 +2840,449 @@ func (x *NotifySelfResponse) GetResult() *OpResult {
 	return nil
 }
 
+// G-01：跨 Swarm/Node 的 Agent 列表查询（跨 Owner 时网关过滤敏感字段）。
+type ListAgentsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SwarmId       string                 `protobuf:"bytes,1,opt,name=swarm_id,json=swarmId,proto3" json:"swarm_id,omitempty"`
+	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Role          string                 `protobuf:"bytes,3,opt,name=role,proto3" json:"role,omitempty"`
+	RuntimeStates []RuntimeState         `protobuf:"varint,4,rep,packed,name=runtime_states,json=runtimeStates,proto3,enum=nerv.v1.RuntimeState" json:"runtime_states,omitempty"`
+	OwnerId       string                 `protobuf:"bytes,5,opt,name=owner_id,json=ownerId,proto3" json:"owner_id,omitempty"`
+	MinEventRef   *EventRef              `protobuf:"bytes,6,opt,name=min_event_ref,json=minEventRef,proto3" json:"min_event_ref,omitempty"`
+	PageSize      uint32                 `protobuf:"varint,7,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	PageToken     string                 `protobuf:"bytes,8,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListAgentsRequest) Reset() {
+	*x = ListAgentsRequest{}
+	mi := &file_nerv_v1_swarm_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListAgentsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListAgentsRequest) ProtoMessage() {}
+
+func (x *ListAgentsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_swarm_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListAgentsRequest.ProtoReflect.Descriptor instead.
+func (*ListAgentsRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_swarm_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *ListAgentsRequest) GetSwarmId() string {
+	if x != nil {
+		return x.SwarmId
+	}
+	return ""
+}
+
+func (x *ListAgentsRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *ListAgentsRequest) GetRole() string {
+	if x != nil {
+		return x.Role
+	}
+	return ""
+}
+
+func (x *ListAgentsRequest) GetRuntimeStates() []RuntimeState {
+	if x != nil {
+		return x.RuntimeStates
+	}
+	return nil
+}
+
+func (x *ListAgentsRequest) GetOwnerId() string {
+	if x != nil {
+		return x.OwnerId
+	}
+	return ""
+}
+
+func (x *ListAgentsRequest) GetMinEventRef() *EventRef {
+	if x != nil {
+		return x.MinEventRef
+	}
+	return nil
+}
+
+func (x *ListAgentsRequest) GetPageSize() uint32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *ListAgentsRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
+type ListAgentsResponse struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Agents         []*Agent               `protobuf:"bytes,1,rep,name=agents,proto3" json:"agents,omitempty"`
+	NextPageToken  string                 `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
+	AppliedThrough []*EventRef            `protobuf:"bytes,3,rep,name=applied_through,json=appliedThrough,proto3" json:"applied_through,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ListAgentsResponse) Reset() {
+	*x = ListAgentsResponse{}
+	mi := &file_nerv_v1_swarm_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListAgentsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListAgentsResponse) ProtoMessage() {}
+
+func (x *ListAgentsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_swarm_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListAgentsResponse.ProtoReflect.Descriptor instead.
+func (*ListAgentsResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_swarm_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *ListAgentsResponse) GetAgents() []*Agent {
+	if x != nil {
+		return x.Agents
+	}
+	return nil
+}
+
+func (x *ListAgentsResponse) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
+}
+
+func (x *ListAgentsResponse) GetAppliedThrough() []*EventRef {
+	if x != nil {
+		return x.AppliedThrough
+	}
+	return nil
+}
+
+// G-03：Swarm 完整列表查询（含 brief 标题、trust_mode 与状态）。
+type ListSwarmsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ProjectId     string                 `protobuf:"bytes,1,opt,name=project_id,json=projectId,proto3" json:"project_id,omitempty"`
+	MinEventRef   *EventRef              `protobuf:"bytes,2,opt,name=min_event_ref,json=minEventRef,proto3" json:"min_event_ref,omitempty"`
+	PageSize      uint32                 `protobuf:"varint,3,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	PageToken     string                 `protobuf:"bytes,4,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSwarmsRequest) Reset() {
+	*x = ListSwarmsRequest{}
+	mi := &file_nerv_v1_swarm_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSwarmsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSwarmsRequest) ProtoMessage() {}
+
+func (x *ListSwarmsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_swarm_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSwarmsRequest.ProtoReflect.Descriptor instead.
+func (*ListSwarmsRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_swarm_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *ListSwarmsRequest) GetProjectId() string {
+	if x != nil {
+		return x.ProjectId
+	}
+	return ""
+}
+
+func (x *ListSwarmsRequest) GetMinEventRef() *EventRef {
+	if x != nil {
+		return x.MinEventRef
+	}
+	return nil
+}
+
+func (x *ListSwarmsRequest) GetPageSize() uint32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *ListSwarmsRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
+type ListSwarmsResponse struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Swarms         []*Swarm               `protobuf:"bytes,1,rep,name=swarms,proto3" json:"swarms,omitempty"`
+	NextPageToken  string                 `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
+	AppliedThrough []*EventRef            `protobuf:"bytes,3,rep,name=applied_through,json=appliedThrough,proto3" json:"applied_through,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ListSwarmsResponse) Reset() {
+	*x = ListSwarmsResponse{}
+	mi := &file_nerv_v1_swarm_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSwarmsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSwarmsResponse) ProtoMessage() {}
+
+func (x *ListSwarmsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_swarm_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSwarmsResponse.ProtoReflect.Descriptor instead.
+func (*ListSwarmsResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_swarm_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *ListSwarmsResponse) GetSwarms() []*Swarm {
+	if x != nil {
+		return x.Swarms
+	}
+	return nil
+}
+
+func (x *ListSwarmsResponse) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
+}
+
+func (x *ListSwarmsResponse) GetAppliedThrough() []*EventRef {
+	if x != nil {
+		return x.AppliedThrough
+	}
+	return nil
+}
+
+// G-12：急停后显式授权解除停止锁（对齐 Doc 03：停止后恢复运行必须另行显式授权）。
+type ResumeAfterStopRequest struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	OpKey             *OpKey                 `protobuf:"bytes,1,opt,name=op_key,json=opKey,proto3" json:"op_key,omitempty"`
+	NodeId            string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	SwarmId           string                 `protobuf:"bytes,3,opt,name=swarm_id,json=swarmId,proto3" json:"swarm_id,omitempty"`
+	AgentId           string                 `protobuf:"bytes,4,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
+	ExpectedStopEpoch uint64                 `protobuf:"varint,5,opt,name=expected_stop_epoch,json=expectedStopEpoch,proto3" json:"expected_stop_epoch,omitempty"`
+	Reason            string                 `protobuf:"bytes,6,opt,name=reason,proto3" json:"reason,omitempty"`
+	RequiredFeatures  []string               `protobuf:"bytes,7,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *ResumeAfterStopRequest) Reset() {
+	*x = ResumeAfterStopRequest{}
+	mi := &file_nerv_v1_swarm_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumeAfterStopRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumeAfterStopRequest) ProtoMessage() {}
+
+func (x *ResumeAfterStopRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_swarm_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumeAfterStopRequest.ProtoReflect.Descriptor instead.
+func (*ResumeAfterStopRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_swarm_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *ResumeAfterStopRequest) GetOpKey() *OpKey {
+	if x != nil {
+		return x.OpKey
+	}
+	return nil
+}
+
+func (x *ResumeAfterStopRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *ResumeAfterStopRequest) GetSwarmId() string {
+	if x != nil {
+		return x.SwarmId
+	}
+	return ""
+}
+
+func (x *ResumeAfterStopRequest) GetAgentId() string {
+	if x != nil {
+		return x.AgentId
+	}
+	return ""
+}
+
+func (x *ResumeAfterStopRequest) GetExpectedStopEpoch() uint64 {
+	if x != nil {
+		return x.ExpectedStopEpoch
+	}
+	return 0
+}
+
+func (x *ResumeAfterStopRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *ResumeAfterStopRequest) GetRequiredFeatures() []string {
+	if x != nil {
+		return x.RequiredFeatures
+	}
+	return nil
+}
+
+type ResumeAfterStopResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Result        *OpResult              `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"`
+	OverallPhase  StopPhase              `protobuf:"varint,2,opt,name=overall_phase,json=overallPhase,proto3,enum=nerv.v1.StopPhase" json:"overall_phase,omitempty"`
+	PendingCardId string                 `protobuf:"bytes,3,opt,name=pending_card_id,json=pendingCardId,proto3" json:"pending_card_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResumeAfterStopResponse) Reset() {
+	*x = ResumeAfterStopResponse{}
+	mi := &file_nerv_v1_swarm_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumeAfterStopResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumeAfterStopResponse) ProtoMessage() {}
+
+func (x *ResumeAfterStopResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_swarm_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumeAfterStopResponse.ProtoReflect.Descriptor instead.
+func (*ResumeAfterStopResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_swarm_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *ResumeAfterStopResponse) GetResult() *OpResult {
+	if x != nil {
+		return x.Result
+	}
+	return nil
+}
+
+func (x *ResumeAfterStopResponse) GetOverallPhase() StopPhase {
+	if x != nil {
+		return x.OverallPhase
+	}
+	return StopPhase_STOP_PHASE_UNSPECIFIED
+}
+
+func (x *ResumeAfterStopResponse) GetPendingCardId() string {
+	if x != nil {
+		return x.PendingCardId
+	}
+	return ""
+}
+
 var File_nerv_v1_swarm_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_swarm_proto_rawDesc = "" +
@@ -2846,7 +3334,7 @@ const file_nerv_v1_swarm_proto_rawDesc = "" +
 	"\x06tokens\x18\x04 \x03(\v2%.nerv.v1.AgentDisplayMeta.TokensEntryR\x06tokens\x1a9\n" +
 	"\vTokensEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb7\a\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd3\a\n" +
 	"\x05Agent\x12\x19\n" +
 	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\x19\n" +
 	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12\x12\n" +
@@ -2877,7 +3365,8 @@ const file_nerv_v1_swarm_proto_rawDesc = "" +
 	"\x0eblocked_reason\x18\x16 \x01(\tR\rblockedReason\x12\x1d\n" +
 	"\n" +
 	"stop_epoch\x18\x17 \x01(\x04R\tstopEpoch\x12<\n" +
-	"\fdisplay_meta\x18\x18 \x01(\v2\x19.nerv.v1.AgentDisplayMetaR\vdisplayMeta\"\x8e\a\n" +
+	"\fdisplay_meta\x18\x18 \x01(\v2\x19.nerv.v1.AgentDisplayMetaR\vdisplayMeta\x12\x1a\n" +
+	"\bredacted\x18\x19 \x01(\bR\bredacted\"\x8e\a\n" +
 	"\x0fHandoffSnapshot\x12%\n" +
 	"\x0eschema_version\x18\x01 \x01(\tR\rschemaVersion\x12\x1d\n" +
 	"\n" +
@@ -2945,7 +3434,7 @@ const file_nerv_v1_swarm_proto_rawDesc = "" +
 	"\x12StartSwarmResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12$\n" +
 	"\x05swarm\x18\x02 \x01(\v2\x0e.nerv.v1.SwarmR\x05swarm\x12&\n" +
-	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\"\xca\x02\n" +
+	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\"\xf2\x02\n" +
 	"\x15PromoteSessionRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1d\n" +
 	"\n" +
@@ -2955,7 +3444,8 @@ const file_nerv_v1_swarm_proto_rawDesc = "" +
 	"\x05adopt\x18\x05 \x01(\bR\x05adopt\x12%\n" +
 	"\x0eadopt_endpoint\x18\x06 \x01(\tR\radoptEndpoint\x12*\n" +
 	"\x11no_default_prompt\x18\a \x01(\bR\x0fnoDefaultPrompt\x12+\n" +
-	"\x11required_features\x18\b \x03(\tR\x10requiredFeatures\"\x98\x02\n" +
+	"\x11required_features\x18\b \x03(\tR\x10requiredFeatures\x12&\n" +
+	"\x0fsource_agent_id\x18\t \x01(\tR\rsourceAgentId\"\x98\x02\n" +
 	"\x16PromoteSessionResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12$\n" +
 	"\x05swarm\x18\x02 \x01(\v2\x0e.nerv.v1.SwarmR\x05swarm\x120\n" +
@@ -2984,19 +3474,24 @@ const file_nerv_v1_swarm_proto_rawDesc = "" +
 	"\x06reason\x18\x04 \x01(\tR\x06reason\x12+\n" +
 	"\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"?\n" +
 	"\x12CancelTurnResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"\xa4\x01\n" +
+	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"\xe4\x01\n" +
 	"\x11StopTargetOutcome\x12\x1b\n" +
 	"\ttarget_id\x18\x01 \x01(\tR\btargetId\x12(\n" +
 	"\x05phase\x18\x02 \x01(\x0e2\x12.nerv.v1.StopPhaseR\x05phase\x120\n" +
 	"\x14remaining_child_pids\x18\x03 \x03(\x05R\x12remainingChildPids\x12\x16\n" +
-	"\x06detail\x18\x04 \x01(\tR\x06detail\"\xd1\x01\n" +
+	"\x06detail\x18\x04 \x01(\tR\x06detail\x12\x1d\n" +
+	"\n" +
+	"stop_epoch\x18\x05 \x01(\x04R\tstopEpoch\x12\x1f\n" +
+	"\vtarget_kind\x18\x06 \x01(\tR\n" +
+	"targetKind\"\xf9\x01\n" +
 	"\x14EmergencyStopRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x19\n" +
 	"\bswarm_id\x18\x03 \x01(\tR\aswarmId\x12\x19\n" +
 	"\bagent_id\x18\x04 \x01(\tR\aagentId\x12\x16\n" +
 	"\x06reason\x18\x05 \x01(\tR\x06reason\x12+\n" +
-	"\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\"\xd0\x01\n" +
+	"\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\x12&\n" +
+	"\x0fall_owned_nodes\x18\a \x01(\bR\rallOwnedNodes\"\xd0\x01\n" +
 	"\x15EmergencyStopResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x127\n" +
 	"\roverall_phase\x18\x02 \x01(\x0e2\x12.nerv.v1.StopPhaseR\foverallPhase\x12\x1d\n" +
@@ -3030,7 +3525,44 @@ const file_nerv_v1_swarm_proto_rawDesc = "" +
 	"\x04note\x18\x04 \x01(\tR\x04note\x12+\n" +
 	"\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"?\n" +
 	"\x12NotifySelfResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result*\x83\x01\n" +
+	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"\xa7\x02\n" +
+	"\x11ListAgentsRequest\x12\x19\n" +
+	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x12\x17\n" +
+	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x12\n" +
+	"\x04role\x18\x03 \x01(\tR\x04role\x12<\n" +
+	"\x0eruntime_states\x18\x04 \x03(\x0e2\x15.nerv.v1.RuntimeStateR\rruntimeStates\x12\x19\n" +
+	"\bowner_id\x18\x05 \x01(\tR\aownerId\x125\n" +
+	"\rmin_event_ref\x18\x06 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x1b\n" +
+	"\tpage_size\x18\a \x01(\rR\bpageSize\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\b \x01(\tR\tpageToken\"\xa0\x01\n" +
+	"\x12ListAgentsResponse\x12&\n" +
+	"\x06agents\x18\x01 \x03(\v2\x0e.nerv.v1.AgentR\x06agents\x12&\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12:\n" +
+	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xa5\x01\n" +
+	"\x11ListSwarmsRequest\x12\x1d\n" +
+	"\n" +
+	"project_id\x18\x01 \x01(\tR\tprojectId\x125\n" +
+	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x1b\n" +
+	"\tpage_size\x18\x03 \x01(\rR\bpageSize\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\x04 \x01(\tR\tpageToken\"\xa0\x01\n" +
+	"\x12ListSwarmsResponse\x12&\n" +
+	"\x06swarms\x18\x01 \x03(\v2\x0e.nerv.v1.SwarmR\x06swarms\x12&\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12:\n" +
+	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x83\x02\n" +
+	"\x16ResumeAfterStopRequest\x12%\n" +
+	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x17\n" +
+	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x19\n" +
+	"\bswarm_id\x18\x03 \x01(\tR\aswarmId\x12\x19\n" +
+	"\bagent_id\x18\x04 \x01(\tR\aagentId\x12.\n" +
+	"\x13expected_stop_epoch\x18\x05 \x01(\x04R\x11expectedStopEpoch\x12\x16\n" +
+	"\x06reason\x18\x06 \x01(\tR\x06reason\x12+\n" +
+	"\x11required_features\x18\a \x03(\tR\x10requiredFeatures\"\xa5\x01\n" +
+	"\x17ResumeAfterStopResponse\x12)\n" +
+	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x127\n" +
+	"\roverall_phase\x18\x02 \x01(\x0e2\x12.nerv.v1.StopPhaseR\foverallPhase\x12&\n" +
+	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId*\x83\x01\n" +
 	"\rOwnershipMode\x12\x1e\n" +
 	"\x1aOWNERSHIP_MODE_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16OWNERSHIP_MODE_SPAWNED\x10\x01\x12\x1a\n" +
@@ -3075,7 +3607,7 @@ const file_nerv_v1_swarm_proto_rawDesc = "" +
 	"\x18MCP_ENDPOINT_ROLE_WORKER\x10\x01\x12#\n" +
 	"\x1fMCP_ENDPOINT_ROLE_WORKER_SEARCH\x10\x02\x12\x1e\n" +
 	"\x1aMCP_ENDPOINT_ROLE_GARDENER\x10\x03\x12 \n" +
-	"\x1cMCP_ENDPOINT_ROLE_GATEKEEPER\x10\x042\x9f\x06\n" +
+	"\x1cMCP_ENDPOINT_ROLE_GATEKEEPER\x10\x042\x83\b\n" +
 	"\fSwarmService\x12N\n" +
 	"\rCreateProject\x12\x1d.nerv.v1.CreateProjectRequest\x1a\x1e.nerv.v1.CreateProjectResponse\x12K\n" +
 	"\fListProjects\x12\x1c.nerv.v1.ListProjectsRequest\x1a\x1d.nerv.v1.ListProjectsResponse\x12E\n" +
@@ -3089,7 +3621,12 @@ const file_nerv_v1_swarm_proto_rawDesc = "" +
 	"\x0fGetMeshOverview\x12\x1f.nerv.v1.GetMeshOverviewRequest\x1a .nerv.v1.GetMeshOverviewResponse\x12W\n" +
 	"\x10GetSwarmSnapshot\x12 .nerv.v1.GetSwarmSnapshotRequest\x1a!.nerv.v1.GetSwarmSnapshotResponse\x12E\n" +
 	"\n" +
-	"NotifySelf\x12\x1a.nerv.v1.NotifySelfRequest\x1a\x1b.nerv.v1.NotifySelfResponseB\x8e\x01\n" +
+	"NotifySelf\x12\x1a.nerv.v1.NotifySelfRequest\x1a\x1b.nerv.v1.NotifySelfResponse\x12E\n" +
+	"\n" +
+	"ListAgents\x12\x1a.nerv.v1.ListAgentsRequest\x1a\x1b.nerv.v1.ListAgentsResponse\x12E\n" +
+	"\n" +
+	"ListSwarms\x12\x1a.nerv.v1.ListSwarmsRequest\x1a\x1b.nerv.v1.ListSwarmsResponse\x12T\n" +
+	"\x0fResumeAfterStop\x12\x1f.nerv.v1.ResumeAfterStopRequest\x1a .nerv.v1.ResumeAfterStopResponseB\x8e\x01\n" +
 	"\vcom.nerv.v1B\n" +
 	"SwarmProtoP\x01Z6github.com/nerv-project/nerv/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\aNerv.V1\xca\x02\aNerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\bNerv::V1b\x06proto3"
 
@@ -3106,7 +3643,7 @@ func file_nerv_v1_swarm_proto_rawDescGZIP() []byte {
 }
 
 var file_nerv_v1_swarm_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
-var file_nerv_v1_swarm_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
+var file_nerv_v1_swarm_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
 var file_nerv_v1_swarm_proto_goTypes = []any{
 	(OwnershipMode)(0),               // 0: nerv.v1.OwnershipMode
 	(TrustTier)(0),                   // 1: nerv.v1.TrustTier
@@ -3143,101 +3680,123 @@ var file_nerv_v1_swarm_proto_goTypes = []any{
 	(*GetSwarmSnapshotResponse)(nil), // 32: nerv.v1.GetSwarmSnapshotResponse
 	(*NotifySelfRequest)(nil),        // 33: nerv.v1.NotifySelfRequest
 	(*NotifySelfResponse)(nil),       // 34: nerv.v1.NotifySelfResponse
-	nil,                              // 35: nerv.v1.AgentDisplayMeta.TokensEntry
-	nil,                              // 36: nerv.v1.HandoffSnapshot.AcknowledgedCoverageEntry
-	(*timestamppb.Timestamp)(nil),    // 37: google.protobuf.Timestamp
-	(*EventRef)(nil),                 // 38: nerv.v1.EventRef
-	(*StreamKey)(nil),                // 39: nerv.v1.StreamKey
-	(TrustMode)(0),                   // 40: nerv.v1.TrustMode
-	(*WorkspaceBinding)(nil),         // 41: nerv.v1.WorkspaceBinding
-	(RuntimeState)(0),                // 42: nerv.v1.RuntimeState
-	(BlockedKind)(0),                 // 43: nerv.v1.BlockedKind
-	(*OpKey)(nil),                    // 44: nerv.v1.OpKey
-	(*OpResult)(nil),                 // 45: nerv.v1.OpResult
+	(*ListAgentsRequest)(nil),        // 35: nerv.v1.ListAgentsRequest
+	(*ListAgentsResponse)(nil),       // 36: nerv.v1.ListAgentsResponse
+	(*ListSwarmsRequest)(nil),        // 37: nerv.v1.ListSwarmsRequest
+	(*ListSwarmsResponse)(nil),       // 38: nerv.v1.ListSwarmsResponse
+	(*ResumeAfterStopRequest)(nil),   // 39: nerv.v1.ResumeAfterStopRequest
+	(*ResumeAfterStopResponse)(nil),  // 40: nerv.v1.ResumeAfterStopResponse
+	nil,                              // 41: nerv.v1.AgentDisplayMeta.TokensEntry
+	nil,                              // 42: nerv.v1.HandoffSnapshot.AcknowledgedCoverageEntry
+	(*timestamppb.Timestamp)(nil),    // 43: google.protobuf.Timestamp
+	(*EventRef)(nil),                 // 44: nerv.v1.EventRef
+	(*StreamKey)(nil),                // 45: nerv.v1.StreamKey
+	(TrustMode)(0),                   // 46: nerv.v1.TrustMode
+	(*WorkspaceBinding)(nil),         // 47: nerv.v1.WorkspaceBinding
+	(RuntimeState)(0),                // 48: nerv.v1.RuntimeState
+	(BlockedKind)(0),                 // 49: nerv.v1.BlockedKind
+	(*OpKey)(nil),                    // 50: nerv.v1.OpKey
+	(*OpResult)(nil),                 // 51: nerv.v1.OpResult
 }
 var file_nerv_v1_swarm_proto_depIdxs = []int32{
-	37, // 0: nerv.v1.Project.created_at:type_name -> google.protobuf.Timestamp
-	38, // 1: nerv.v1.SwarmBrief.committed_ref:type_name -> nerv.v1.EventRef
-	37, // 2: nerv.v1.SwarmBrief.updated_at:type_name -> google.protobuf.Timestamp
-	39, // 3: nerv.v1.Swarm.home_stream:type_name -> nerv.v1.StreamKey
+	43, // 0: nerv.v1.Project.created_at:type_name -> google.protobuf.Timestamp
+	44, // 1: nerv.v1.SwarmBrief.committed_ref:type_name -> nerv.v1.EventRef
+	43, // 2: nerv.v1.SwarmBrief.updated_at:type_name -> google.protobuf.Timestamp
+	45, // 3: nerv.v1.Swarm.home_stream:type_name -> nerv.v1.StreamKey
 	8,  // 4: nerv.v1.Swarm.brief:type_name -> nerv.v1.SwarmBrief
-	40, // 5: nerv.v1.Swarm.trust_mode:type_name -> nerv.v1.TrustMode
-	37, // 6: nerv.v1.Swarm.created_at:type_name -> google.protobuf.Timestamp
-	35, // 7: nerv.v1.AgentDisplayMeta.tokens:type_name -> nerv.v1.AgentDisplayMeta.TokensEntry
+	46, // 5: nerv.v1.Swarm.trust_mode:type_name -> nerv.v1.TrustMode
+	43, // 6: nerv.v1.Swarm.created_at:type_name -> google.protobuf.Timestamp
+	41, // 7: nerv.v1.AgentDisplayMeta.tokens:type_name -> nerv.v1.AgentDisplayMeta.TokensEntry
 	0,  // 8: nerv.v1.Agent.ownership:type_name -> nerv.v1.OwnershipMode
 	1,  // 9: nerv.v1.Agent.trust_tier:type_name -> nerv.v1.TrustTier
 	6,  // 10: nerv.v1.Agent.mcp_role:type_name -> nerv.v1.McpEndpointRole
 	2,  // 11: nerv.v1.Agent.prompt_mode:type_name -> nerv.v1.PromptMode
-	41, // 12: nerv.v1.Agent.workspace_binding:type_name -> nerv.v1.WorkspaceBinding
-	42, // 13: nerv.v1.Agent.runtime_state:type_name -> nerv.v1.RuntimeState
+	47, // 12: nerv.v1.Agent.workspace_binding:type_name -> nerv.v1.WorkspaceBinding
+	48, // 13: nerv.v1.Agent.runtime_state:type_name -> nerv.v1.RuntimeState
 	3,  // 14: nerv.v1.Agent.quiesce_state:type_name -> nerv.v1.QuiesceState
-	43, // 15: nerv.v1.Agent.blocked_kind:type_name -> nerv.v1.BlockedKind
+	49, // 15: nerv.v1.Agent.blocked_kind:type_name -> nerv.v1.BlockedKind
 	10, // 16: nerv.v1.Agent.display_meta:type_name -> nerv.v1.AgentDisplayMeta
-	37, // 17: nerv.v1.HandoffSnapshot.created_at:type_name -> google.protobuf.Timestamp
+	43, // 17: nerv.v1.HandoffSnapshot.created_at:type_name -> google.protobuf.Timestamp
 	2,  // 18: nerv.v1.HandoffSnapshot.prompt_mode:type_name -> nerv.v1.PromptMode
 	1,  // 19: nerv.v1.HandoffSnapshot.trust_tier:type_name -> nerv.v1.TrustTier
-	41, // 20: nerv.v1.HandoffSnapshot.workspace_binding:type_name -> nerv.v1.WorkspaceBinding
-	36, // 21: nerv.v1.HandoffSnapshot.acknowledged_coverage:type_name -> nerv.v1.HandoffSnapshot.AcknowledgedCoverageEntry
-	44, // 22: nerv.v1.CreateProjectRequest.op_key:type_name -> nerv.v1.OpKey
-	45, // 23: nerv.v1.CreateProjectResponse.result:type_name -> nerv.v1.OpResult
+	47, // 20: nerv.v1.HandoffSnapshot.workspace_binding:type_name -> nerv.v1.WorkspaceBinding
+	42, // 21: nerv.v1.HandoffSnapshot.acknowledged_coverage:type_name -> nerv.v1.HandoffSnapshot.AcknowledgedCoverageEntry
+	50, // 22: nerv.v1.CreateProjectRequest.op_key:type_name -> nerv.v1.OpKey
+	51, // 23: nerv.v1.CreateProjectResponse.result:type_name -> nerv.v1.OpResult
 	7,  // 24: nerv.v1.CreateProjectResponse.project:type_name -> nerv.v1.Project
-	38, // 25: nerv.v1.ListProjectsRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	44, // 25: nerv.v1.ListProjectsRequest.min_event_ref:type_name -> nerv.v1.EventRef
 	7,  // 26: nerv.v1.ListProjectsResponse.projects:type_name -> nerv.v1.Project
-	38, // 27: nerv.v1.ListProjectsResponse.applied_through:type_name -> nerv.v1.EventRef
-	44, // 28: nerv.v1.StartSwarmRequest.op_key:type_name -> nerv.v1.OpKey
-	45, // 29: nerv.v1.StartSwarmResponse.result:type_name -> nerv.v1.OpResult
+	44, // 27: nerv.v1.ListProjectsResponse.applied_through:type_name -> nerv.v1.EventRef
+	50, // 28: nerv.v1.StartSwarmRequest.op_key:type_name -> nerv.v1.OpKey
+	51, // 29: nerv.v1.StartSwarmResponse.result:type_name -> nerv.v1.OpResult
 	9,  // 30: nerv.v1.StartSwarmResponse.swarm:type_name -> nerv.v1.Swarm
-	44, // 31: nerv.v1.PromoteSessionRequest.op_key:type_name -> nerv.v1.OpKey
+	50, // 31: nerv.v1.PromoteSessionRequest.op_key:type_name -> nerv.v1.OpKey
 	12, // 32: nerv.v1.PromoteSessionRequest.handoff:type_name -> nerv.v1.HandoffSnapshot
-	45, // 33: nerv.v1.PromoteSessionResponse.result:type_name -> nerv.v1.OpResult
+	51, // 33: nerv.v1.PromoteSessionResponse.result:type_name -> nerv.v1.OpResult
 	9,  // 34: nerv.v1.PromoteSessionResponse.swarm:type_name -> nerv.v1.Swarm
 	11, // 35: nerv.v1.PromoteSessionResponse.coordinator:type_name -> nerv.v1.Agent
-	44, // 36: nerv.v1.ControlAgentRequest.op_key:type_name -> nerv.v1.OpKey
+	50, // 36: nerv.v1.ControlAgentRequest.op_key:type_name -> nerv.v1.OpKey
 	5,  // 37: nerv.v1.ControlAgentRequest.action:type_name -> nerv.v1.AgentControlAction
 	12, // 38: nerv.v1.ControlAgentRequest.handoff:type_name -> nerv.v1.HandoffSnapshot
-	45, // 39: nerv.v1.ControlAgentResponse.result:type_name -> nerv.v1.OpResult
+	51, // 39: nerv.v1.ControlAgentResponse.result:type_name -> nerv.v1.OpResult
 	11, // 40: nerv.v1.ControlAgentResponse.agent:type_name -> nerv.v1.Agent
-	44, // 41: nerv.v1.CancelTurnRequest.op_key:type_name -> nerv.v1.OpKey
-	45, // 42: nerv.v1.CancelTurnResponse.result:type_name -> nerv.v1.OpResult
+	50, // 41: nerv.v1.CancelTurnRequest.op_key:type_name -> nerv.v1.OpKey
+	51, // 42: nerv.v1.CancelTurnResponse.result:type_name -> nerv.v1.OpResult
 	4,  // 43: nerv.v1.StopTargetOutcome.phase:type_name -> nerv.v1.StopPhase
-	44, // 44: nerv.v1.EmergencyStopRequest.op_key:type_name -> nerv.v1.OpKey
-	45, // 45: nerv.v1.EmergencyStopResponse.result:type_name -> nerv.v1.OpResult
+	50, // 44: nerv.v1.EmergencyStopRequest.op_key:type_name -> nerv.v1.OpKey
+	51, // 45: nerv.v1.EmergencyStopResponse.result:type_name -> nerv.v1.OpResult
 	4,  // 46: nerv.v1.EmergencyStopResponse.overall_phase:type_name -> nerv.v1.StopPhase
 	26, // 47: nerv.v1.EmergencyStopResponse.targets:type_name -> nerv.v1.StopTargetOutcome
-	38, // 48: nerv.v1.GetMeshOverviewRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	44, // 48: nerv.v1.GetMeshOverviewRequest.min_event_ref:type_name -> nerv.v1.EventRef
 	13, // 49: nerv.v1.GetMeshOverviewResponse.swarms:type_name -> nerv.v1.SwarmSummary
-	38, // 50: nerv.v1.GetMeshOverviewResponse.applied_through:type_name -> nerv.v1.EventRef
-	38, // 51: nerv.v1.GetSwarmSnapshotRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	44, // 50: nerv.v1.GetMeshOverviewResponse.applied_through:type_name -> nerv.v1.EventRef
+	44, // 51: nerv.v1.GetSwarmSnapshotRequest.min_event_ref:type_name -> nerv.v1.EventRef
 	9,  // 52: nerv.v1.GetSwarmSnapshotResponse.swarm:type_name -> nerv.v1.Swarm
 	11, // 53: nerv.v1.GetSwarmSnapshotResponse.agents:type_name -> nerv.v1.Agent
-	38, // 54: nerv.v1.GetSwarmSnapshotResponse.applied_through:type_name -> nerv.v1.EventRef
-	44, // 55: nerv.v1.NotifySelfRequest.op_key:type_name -> nerv.v1.OpKey
-	45, // 56: nerv.v1.NotifySelfResponse.result:type_name -> nerv.v1.OpResult
-	14, // 57: nerv.v1.SwarmService.CreateProject:input_type -> nerv.v1.CreateProjectRequest
-	16, // 58: nerv.v1.SwarmService.ListProjects:input_type -> nerv.v1.ListProjectsRequest
-	18, // 59: nerv.v1.SwarmService.StartSwarm:input_type -> nerv.v1.StartSwarmRequest
-	20, // 60: nerv.v1.SwarmService.PromoteSession:input_type -> nerv.v1.PromoteSessionRequest
-	22, // 61: nerv.v1.SwarmService.ControlAgent:input_type -> nerv.v1.ControlAgentRequest
-	24, // 62: nerv.v1.SwarmService.CancelTurn:input_type -> nerv.v1.CancelTurnRequest
-	27, // 63: nerv.v1.SwarmService.EmergencyStop:input_type -> nerv.v1.EmergencyStopRequest
-	29, // 64: nerv.v1.SwarmService.GetMeshOverview:input_type -> nerv.v1.GetMeshOverviewRequest
-	31, // 65: nerv.v1.SwarmService.GetSwarmSnapshot:input_type -> nerv.v1.GetSwarmSnapshotRequest
-	33, // 66: nerv.v1.SwarmService.NotifySelf:input_type -> nerv.v1.NotifySelfRequest
-	15, // 67: nerv.v1.SwarmService.CreateProject:output_type -> nerv.v1.CreateProjectResponse
-	17, // 68: nerv.v1.SwarmService.ListProjects:output_type -> nerv.v1.ListProjectsResponse
-	19, // 69: nerv.v1.SwarmService.StartSwarm:output_type -> nerv.v1.StartSwarmResponse
-	21, // 70: nerv.v1.SwarmService.PromoteSession:output_type -> nerv.v1.PromoteSessionResponse
-	23, // 71: nerv.v1.SwarmService.ControlAgent:output_type -> nerv.v1.ControlAgentResponse
-	25, // 72: nerv.v1.SwarmService.CancelTurn:output_type -> nerv.v1.CancelTurnResponse
-	28, // 73: nerv.v1.SwarmService.EmergencyStop:output_type -> nerv.v1.EmergencyStopResponse
-	30, // 74: nerv.v1.SwarmService.GetMeshOverview:output_type -> nerv.v1.GetMeshOverviewResponse
-	32, // 75: nerv.v1.SwarmService.GetSwarmSnapshot:output_type -> nerv.v1.GetSwarmSnapshotResponse
-	34, // 76: nerv.v1.SwarmService.NotifySelf:output_type -> nerv.v1.NotifySelfResponse
-	67, // [67:77] is the sub-list for method output_type
-	57, // [57:67] is the sub-list for method input_type
-	57, // [57:57] is the sub-list for extension type_name
-	57, // [57:57] is the sub-list for extension extendee
-	0,  // [0:57] is the sub-list for field type_name
+	44, // 54: nerv.v1.GetSwarmSnapshotResponse.applied_through:type_name -> nerv.v1.EventRef
+	50, // 55: nerv.v1.NotifySelfRequest.op_key:type_name -> nerv.v1.OpKey
+	51, // 56: nerv.v1.NotifySelfResponse.result:type_name -> nerv.v1.OpResult
+	48, // 57: nerv.v1.ListAgentsRequest.runtime_states:type_name -> nerv.v1.RuntimeState
+	44, // 58: nerv.v1.ListAgentsRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	11, // 59: nerv.v1.ListAgentsResponse.agents:type_name -> nerv.v1.Agent
+	44, // 60: nerv.v1.ListAgentsResponse.applied_through:type_name -> nerv.v1.EventRef
+	44, // 61: nerv.v1.ListSwarmsRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	9,  // 62: nerv.v1.ListSwarmsResponse.swarms:type_name -> nerv.v1.Swarm
+	44, // 63: nerv.v1.ListSwarmsResponse.applied_through:type_name -> nerv.v1.EventRef
+	50, // 64: nerv.v1.ResumeAfterStopRequest.op_key:type_name -> nerv.v1.OpKey
+	51, // 65: nerv.v1.ResumeAfterStopResponse.result:type_name -> nerv.v1.OpResult
+	4,  // 66: nerv.v1.ResumeAfterStopResponse.overall_phase:type_name -> nerv.v1.StopPhase
+	14, // 67: nerv.v1.SwarmService.CreateProject:input_type -> nerv.v1.CreateProjectRequest
+	16, // 68: nerv.v1.SwarmService.ListProjects:input_type -> nerv.v1.ListProjectsRequest
+	18, // 69: nerv.v1.SwarmService.StartSwarm:input_type -> nerv.v1.StartSwarmRequest
+	20, // 70: nerv.v1.SwarmService.PromoteSession:input_type -> nerv.v1.PromoteSessionRequest
+	22, // 71: nerv.v1.SwarmService.ControlAgent:input_type -> nerv.v1.ControlAgentRequest
+	24, // 72: nerv.v1.SwarmService.CancelTurn:input_type -> nerv.v1.CancelTurnRequest
+	27, // 73: nerv.v1.SwarmService.EmergencyStop:input_type -> nerv.v1.EmergencyStopRequest
+	29, // 74: nerv.v1.SwarmService.GetMeshOverview:input_type -> nerv.v1.GetMeshOverviewRequest
+	31, // 75: nerv.v1.SwarmService.GetSwarmSnapshot:input_type -> nerv.v1.GetSwarmSnapshotRequest
+	33, // 76: nerv.v1.SwarmService.NotifySelf:input_type -> nerv.v1.NotifySelfRequest
+	35, // 77: nerv.v1.SwarmService.ListAgents:input_type -> nerv.v1.ListAgentsRequest
+	37, // 78: nerv.v1.SwarmService.ListSwarms:input_type -> nerv.v1.ListSwarmsRequest
+	39, // 79: nerv.v1.SwarmService.ResumeAfterStop:input_type -> nerv.v1.ResumeAfterStopRequest
+	15, // 80: nerv.v1.SwarmService.CreateProject:output_type -> nerv.v1.CreateProjectResponse
+	17, // 81: nerv.v1.SwarmService.ListProjects:output_type -> nerv.v1.ListProjectsResponse
+	19, // 82: nerv.v1.SwarmService.StartSwarm:output_type -> nerv.v1.StartSwarmResponse
+	21, // 83: nerv.v1.SwarmService.PromoteSession:output_type -> nerv.v1.PromoteSessionResponse
+	23, // 84: nerv.v1.SwarmService.ControlAgent:output_type -> nerv.v1.ControlAgentResponse
+	25, // 85: nerv.v1.SwarmService.CancelTurn:output_type -> nerv.v1.CancelTurnResponse
+	28, // 86: nerv.v1.SwarmService.EmergencyStop:output_type -> nerv.v1.EmergencyStopResponse
+	30, // 87: nerv.v1.SwarmService.GetMeshOverview:output_type -> nerv.v1.GetMeshOverviewResponse
+	32, // 88: nerv.v1.SwarmService.GetSwarmSnapshot:output_type -> nerv.v1.GetSwarmSnapshotResponse
+	34, // 89: nerv.v1.SwarmService.NotifySelf:output_type -> nerv.v1.NotifySelfResponse
+	36, // 90: nerv.v1.SwarmService.ListAgents:output_type -> nerv.v1.ListAgentsResponse
+	38, // 91: nerv.v1.SwarmService.ListSwarms:output_type -> nerv.v1.ListSwarmsResponse
+	40, // 92: nerv.v1.SwarmService.ResumeAfterStop:output_type -> nerv.v1.ResumeAfterStopResponse
+	80, // [80:93] is the sub-list for method output_type
+	67, // [67:80] is the sub-list for method input_type
+	67, // [67:67] is the sub-list for extension type_name
+	67, // [67:67] is the sub-list for extension extendee
+	0,  // [0:67] is the sub-list for field type_name
 }
 
 func init() { file_nerv_v1_swarm_proto_init() }
@@ -3254,7 +3813,7 @@ func file_nerv_v1_swarm_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nerv_v1_swarm_proto_rawDesc), len(file_nerv_v1_swarm_proto_rawDesc)),
 			NumEnums:      7,
-			NumMessages:   30,
+			NumMessages:   36,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

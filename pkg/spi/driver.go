@@ -126,9 +126,10 @@ const (
 
 // PermissionDecision 表示经 M2 裁决后下发给原生 Harness 的权限答复。
 type PermissionDecision struct {
-	OptionID string
-	Scope    nervv1.PermissionOptionScope
-	Reason   string
+	OptionID   string
+	Scope      nervv1.PermissionOptionScope
+	Reason     string
+	AnswerText string
 }
 
 // PendingNativeRequest 表示底层 Harness 当前挂起的原生权限或提问请求。
@@ -155,6 +156,8 @@ const (
 	FactForeignInputDetected DriverFactKind = "ForeignInputDetected"
 	FactProcessGroupStatus   DriverFactKind = "ProcessGroupStatus"
 	FactGap                  DriverFactKind = "Gap"
+	// FactSurfaceChunk 承载 Wave 2 L2 按需实时详细流块（token_delta | tool_diff | pty_viewport），仅用于遥测展示绝不驱动状态机。
+	FactSurfaceChunk DriverFactKind = "SurfaceChunk"
 )
 
 // DriverFact 表示 M5 通过 StreamEvents 向上发射的单条客观事实。
@@ -170,9 +173,11 @@ type DriverFact struct {
 	ExitCode       int
 	SignalName     string
 	Quiesce        nervv1.QuiesceState
-	LiveChildPIDs  []int32
-	Gap            *holderv1.GapNotice
-	ObservedAt     time.Time
+	LiveChildPIDs    []int32
+	Gap              *holderv1.GapNotice
+	SurfaceChunkKind string
+	SurfacePayload   []byte
+	ObservedAt       time.Time
 }
 
 // DriverFactsStream 表示非阻塞客观事实事件流（读循环严禁阻塞等待人类审批或下游消费）。

@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nerv-project/nerv/internal/collab"
@@ -30,6 +33,7 @@ import (
 	"github.com/nerv-project/nerv/internal/policy"
 	"github.com/nerv-project/nerv/internal/runtime"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 	"google.golang.org/protobuf/proto"
 )
@@ -46,12 +50,14 @@ type NodeInstance struct {
 	Gateway     *gwserver.Server
 	LocalDB     *localstore.LocalStateDB
 	ProjDB      *localstore.ProjectionDB
-	ListenURL   string
-	MCPURL      string
+	ListenURL    string
+	TCBListenURL string
+	MCPURL       string
 	mcpServer   *http.Server
 	bcastSub    spi.ControlSubscription
 	deliverySub spi.ControlSubscription
 	unsubCancel func() error
+	unsubResume func() error
 	bgCancel    context.CancelFunc
 	backend     *appBackend
 }
@@ -189,9 +195,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 
 	pe := policy.NewEngine(policy.Config{
 		SupportedFeatures: supportedFeaturesMap(gwserver.DefaultSupportedFeatures),
-		Presence: policy.PresenceConfig{
-			EnrolledDevices: enrolledDevices,
-		},
+		Presence:          buildPresenceConfig(cfg, enrolledDevices),
 	})
 	pl := policy.NewProfileLoader()
 
@@ -228,15 +232,16 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 
 	var rt *runtime.Runtime
 	rt, err = runtime.New(runtime.Config{
-		NodeID:          cfg.NodeID,
-		AuthorityID:     cfg.AuthorityID,
-		Store:           localDB,
-		Drivers:         drivers,
-		ControlBus:      tr.ControlBus(),
-		Collab:          ce,
-		RefResolver:     ce,
-		Workspace:       ce,
-		AutoStreamFacts: true,
+		NodeID:                 cfg.NodeID,
+		AuthorityID:            cfg.AuthorityID,
+		Store:                  localDB,
+		Drivers:                drivers,
+		ControlBus:             tr.ControlBus(),
+		Collab:                 ce,
+		RefResolver:            ce,
+		Workspace:              ce,
+		AutoStreamFacts:        true,
+		EnableOperatorEndpoint: cfg.EnableOperatorMCP,
 		// P1-12：接入真实权威 KV 版本快照（三者均 >= 1，绝不返回 0 绕过漂移校验；KV 异常时返回 ^uint64(0) fail-closed）。
 		VersionProvider: func(vCtx context.Context, agentID string) (resourceRev, policyRev, pairingEpoch uint64) {
 			return resolveAuthoritativeVersions(vCtx, tr.KVStore(), cfg.NodeID, cfg.OwnerID, agentID)
@@ -260,7 +265,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 			}
 			resRev, polRev, pairEpoch := resolveAuthoritativeVersions(aCtx, tr.KVStore(), cfg.NodeID, cfg.OwnerID, agentID)
 			if resRev == failClosed || polRev == failClosed || pairEpoch == failClosed {
-				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "派发前权威版本复核 fail-closed")
+				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "派发前权威版本复核暂不可用（fail-closed）")
 			}
 			if ev.GetPairingEpoch() > 0 && pairEpoch > ev.GetPairingEpoch() {
 				if rt != nil && rt.Runner != nil {
@@ -299,6 +304,8 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
+	// R21-P0-03：后绑定 backend 指针，确保广播 STOP、远程解停与恢复水位监听均即时同步本机 L1 streamHub 权威态！
+	var backendRef atomic.Pointer[appBackend]
 
 	// NEW-P0-01：Node 订阅持久化广播停止主题（nerv.ctl.broadcast.emergency_stop），
 	// 确保 Hub 仅指定 Swarm/Agent 发起 EmergencyStop 时本节点 100% 收到并落盘 STOP 锁，且按 OpKey 去重！
@@ -322,9 +329,56 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 					return
 				}
 				if msg.Envelope != nil && msg.Envelope.GetPayloadType() == payloadTypeEmergencyStop {
-					// P1-14 + NEW-P0-01：直接交由 Supervisor.HandleControlEnvelope 一步完成 required_features 强校验与持久化 OpKey 去重。
-					if err := rt.Supervisor.HandleControlEnvelope(bgCtx, msg.Envelope); err == nil ||
-						spi.ErrorCodeOf(err) == nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_REQUIRED_FEATURE {
+					// S2-P0-01：广播停止（DeliverAllPolicy）消费前先核验该作用域是否已由 Hub 恢复至 >= ev.StopEpoch，
+					// 彻底杜绝后加入或重连节点重复落盘历史已恢复的旧 STOP 锁；并登记持锁节点供 Hub ResumeAfterStop 覆盖全员！
+					var stopEv nervv1.EmergencyStopIssuedEvent
+					var bcastScope string
+					if proto.Unmarshal(msg.Envelope.GetPayload(), &stopEv) == nil {
+						bcastScope = stopScopeKey(stopEv.GetTargetNodeId(), stopEv.GetTargetSwarmId(), stopEv.GetTargetAgentId(), "")
+					}
+					if bcastScope != "" && stopEv.GetStopEpoch() > 0 && tr.KVStore() != nil {
+						resumedEpoch, rErr := readStopResumedEpoch(bgCtx, tr.KVStore(), bcastScope)
+						if rErr != nil {
+							// 瞬时 KV 读错不 Ack，交由 JetStream 重投
+							continue
+						}
+						if resumedEpoch >= stopEv.GetStopEpoch() {
+							_ = bcastSub.Ack(bgCtx, msg)
+							continue
+						}
+					}
+					// P1-14 + NEW-P0-01 + R18-P0-03：先强校验 required_features；针对本节点或广播 STOP 直接调用
+					// Supervisor.HandleEmergencyStopWithOpKey 获取精确 OverallPhase（尤其保留桥接 Agent 的 PARTIAL）并持久落盘！
+					if fErr := spi.CheckRequiredFeatures(msg.Envelope.GetRequiredFeatures(), defaultSupportedFeatureSet()); fErr != nil {
+						if spi.ErrorCodeOf(fErr) == nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_REQUIRED_FEATURE {
+							_ = bcastSub.Ack(bgCtx, msg)
+						}
+						continue
+					}
+					if stopEv.GetTargetNodeId() != "" && stopEv.GetTargetNodeId() != cfg.NodeID {
+						_ = bcastSub.Ack(bgCtx, msg)
+						continue
+					}
+					stopResp, err := rt.Supervisor.HandleEmergencyStopWithOpKey(bgCtx, msg.Envelope.GetOpKey(), &stopEv)
+					if err == nil || spi.ErrorCodeOf(err) == nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_REQUIRED_FEATURE {
+						if err == nil && bcastScope != "" && stopEv.GetStopEpoch() > 0 && tr.KVStore() != nil {
+							if stopResp != nil {
+								if b := backendRef.Load(); b != nil {
+									b.publishStopScopeSummary(bcastScope, stopResp.GetOverallPhase(), stopEv.GetStopEpoch())
+								}
+							}
+							if pErr := recordStopLockHolderEpoch(bgCtx, tr.KVStore(), bcastScope, cfg.NodeID, stopEv.GetStopEpoch()); pErr != nil {
+								continue
+							}
+							// 若落锁瞬间 Hub 已完成恢复写入 stop_resumed_epoch，立即自清本地锁与持锁登记
+							if resumedAfter, rErr := readStopResumedEpoch(bgCtx, tr.KVStore(), bcastScope); rErr == nil && resumedAfter >= stopEv.GetStopEpoch() {
+								_ = rt.Runner.ClearStopScope(bgCtx, bcastScope, stopEv.GetStopEpoch())
+								deleteStopLockHolderIfLeq(bgCtx, tr.KVStore(), bcastScope, cfg.NodeID, resumedAfter)
+								if b := backendRef.Load(); b != nil {
+									b.publishStopScopeSummary(bcastScope, nervv1.StopPhase_STOP_PHASE_RUNNING, stopEv.GetStopEpoch())
+								}
+							}
+						}
 						_ = bcastSub.Ack(bgCtx, msg)
 					}
 				}
@@ -365,6 +419,70 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		return nil, fmt.Errorf("注册节点 CancelTurn 入口失败: %w", err)
 	}
 
+	// S1-P1-02：注册 Node 侧跨进程 ResumeAfterStop 受理入口，供 Hub 真实路由至持锁节点执行 CAS ClearStopScope。
+	resumeSubj := fmt.Sprintf("nerv.%s.ingress.resume_stop.%s", cfg.AuthorityID, cfg.NodeID)
+	unsubResume, err := tr.ConcreteControlBus().RegisterIngressHandler(resumeSubj, func(hCtx context.Context, in *nervv1.SignedIntent) (*nervv1.OpResult, error) {
+		if err := spi.CheckRequiredFeatures(in.GetRequiredFeatures(), defaultSupportedFeatureSet()); err != nil {
+			return nil, err
+		}
+		var env nervv1.CanonicalEnvelope
+		if err := proto.Unmarshal(in.GetRawEnvelopeBytes(), &env); err != nil {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "解析 ResumeAfterStop 信封失败: %v", err)
+		}
+		if err := spi.CheckRequiredFeatures(env.GetRequiredFeatures(), defaultSupportedFeatureSet()); err != nil {
+			return nil, err
+		}
+		var resumeReq nervv1.ResumeAfterStopRequest
+		if err := proto.Unmarshal(env.GetPayload(), &resumeReq); err != nil {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "解析 ResumeAfterStopRequest 失败: %v", err)
+		}
+		if err := spi.CheckRequiredFeatures(resumeReq.GetRequiredFeatures(), defaultSupportedFeatureSet()); err != nil {
+			return nil, err
+		}
+		var scopeKey string
+		switch {
+		case strings.TrimSpace(resumeReq.GetAgentId()) != "":
+			scopeKey = "agent:" + strings.TrimSpace(resumeReq.GetAgentId())
+		case strings.TrimSpace(resumeReq.GetSwarmId()) != "":
+			scopeKey = "swarm:" + strings.TrimSpace(resumeReq.GetSwarmId())
+		case strings.TrimSpace(resumeReq.GetNodeId()) != "":
+			scopeKey = "node:" + strings.TrimSpace(resumeReq.GetNodeId())
+		default:
+			scopeKey = "node:" + cfg.NodeID
+		}
+		if err := rt.Runner.ClearStopScope(hCtx, scopeKey, resumeReq.GetExpectedStopEpoch()); err != nil {
+			if errors.Is(err, localstore.ErrRevisionConflict) {
+				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH,
+					"节点 %s STOP 锁代次不匹配 (scope=%s, expected=%d)", cfg.NodeID, scopeKey, resumeReq.GetExpectedStopEpoch())
+			}
+			return nil, err
+		}
+		if tr.KVStore() != nil {
+			deleteStopLockHolderIfLeq(hCtx, tr.KVStore(), scopeKey, cfg.NodeID, resumeReq.GetExpectedStopEpoch())
+			if strings.HasPrefix(scopeKey, "node:") && resumeReq.GetExpectedStopEpoch() > 0 {
+				_ = recordStopResumedEpochKV(hCtx, tr.KVStore(), scopeKey, resumeReq.GetExpectedStopEpoch())
+			}
+		}
+		if b := backendRef.Load(); b != nil {
+			b.publishStopScopeSummary(scopeKey, nervv1.StopPhase_STOP_PHASE_RUNNING, resumeReq.GetExpectedStopEpoch())
+		}
+		return &nervv1.OpResult{
+			Key:    proto.Clone(resumeReq.GetOpKey()).(*nervv1.OpKey),
+			Status: nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED,
+			Reason: "stop_cleared:" + scopeKey,
+		}, nil
+	})
+	if err != nil {
+		bgCancel()
+		_ = unsubCancel()
+		_ = bcastSub.Close()
+		_ = rt.Close()
+		_ = projDB.Close()
+		_ = localDB.Close()
+		_ = tr.Close(ctx)
+		return nil, fmt.Errorf("注册节点 ResumeAfterStop 入口失败: %w", err)
+	}
+
 	// NEW-P1-02：生产级权威流 -> Runner.EnqueueEventWithMeta 自动投递泵（Standalone 与双进程 Hub+Node 通用，零测试轮询器）。
 	deliverySub, err := tr.ControlBus().SubscribeControl(
 		ctx,
@@ -384,8 +502,12 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 	go runNodeScopeDeliveryPump(bgCtx, deliverySub, rt)
 	go runNodeAgentPlacementSync(bgCtx, cfg, tr, rt)
 	go runNodeAuthorityVersionWatch(bgCtx, cfg, tr.KVStore(), rt)
+	go watchStopResumedEpochs(bgCtx, cfg, tr.KVStore(), localDB, rt, &backendRef)
 
 	backend := newAppBackend(cfg, tr, pe, pl, ce, rt)
+	backendRef.Store(backend)
+	// B-06：将全驱动族实时 L2 SurfaceChunk/Gap 回调零事务接通至 SurfaceDetailService 扇出中枢。
+	rt.SetOnSurfaceDetailChunk(backend.EmitSurfaceDetailChunk)
 
 	// NEW-P0-03：Standalone 角色在开放服务前同样执行全部已有权威流恢复，防重启同 OpKey 重复写入。
 	if role == RoleStandalone {
@@ -404,6 +526,16 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 	}
 	backend.markReady()
 
+	var defPrincipal *nervv1.Principal
+	if cfg.LocalTrustOnly || cfg.TrustIdentityHeaders {
+		defPrincipal = &nervv1.Principal{
+			Issuer:    cfg.AuthorityID,
+			SubjectId: cfg.OwnerID,
+			Kind:      nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN,
+			OwnerId:   cfg.OwnerID,
+			NodeId:    cfg.NodeID,
+		}
+	}
 	gw := gwserver.New(gateway.Config{
 		AuthorityID:          cfg.AuthorityID,
 		AuthorityName:        cfg.AuthorityName,
@@ -412,23 +544,36 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		AllowUDSNativeReply:  cfg.AllowUDSNativeReply,
 		WebDistDir:           cfg.WebDistDir,
 		TCBDistDir:           cfg.TCBDistDir,
+		TCBOrigin:            cfg.TCBOrigin,
+		ConsoleOrigin:        cfg.ConsoleOrigin,
+		AllowedHosts:         cfg.AllowedHosts,
+		AllowedOrigins:       cfg.AllowedOrigins,
 	}, gwserver.Deps{
-		KV:         tr.KVStore(),
-		Mesh:       backend,
-		Swarm:      backend,
-		Collab:     backend,
-		Inbox:      backend,
-		Diagnostic: backend,
-		Federation: backend,
-		Draft:      backend,
+		KV:               tr.KVStore(),
+		Mesh:             backend,
+		Swarm:            backend,
+		Collab:           backend,
+		Inbox:            backend,
+		Diagnostic:       backend,
+		Federation:       backend,
+		Draft:            backend,
+		GlobalForum:      backend,
+		SurfaceDetail:    backend,
+		FederationAdmin:  backend,
+		Operator:         backend,
+		HomePlacement:    backend,
+		AgentLifecycle:   backend,
+		ScopeReplayer:    backend,
+		DefaultPrincipal: defPrincipal,
 	})
-	backend.setStreamHub(gw.StreamHub())
+	backend.setLocalStateDB(localDB)
 
 	// Standalone 角色同时在本进程承接 Hub 控制循环（card.open / card.result）。
 	if role == RoleStandalone {
 		if err := backend.StartHubControlLoop(ctx); err != nil {
 			bgCancel()
 			_ = deliverySub.Close()
+			_ = unsubResume()
 			_ = unsubCancel()
 			_ = bcastSub.Close()
 			_ = rt.Close()
@@ -437,7 +582,10 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 			_ = tr.Close(ctx)
 			return nil, err
 		}
+	} else {
+		backend.replayPendingControlStops(ctx, true)
 	}
+	backend.setStreamHub(gw.StreamHub())
 
 	// 启动本地静态 MCP 7/8/10/13 端点池。
 	mcpAddr := cfg.MCPListenAddr
@@ -480,6 +628,27 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 	go func() {
 		_ = gw.Serve(ctx, ln)
 	}()
+	var tcbListenURL string
+	if cfg.TCBListenAddr != "" {
+		tcbLn, tErr := net.Listen("tcp", cfg.TCBListenAddr)
+		if tErr != nil {
+			_ = ln.Close()
+			_ = mcpSrv.Close()
+			bgCancel()
+			_ = deliverySub.Close()
+			_ = unsubCancel()
+			_ = bcastSub.Close()
+			_ = rt.Close()
+			_ = projDB.Close()
+			_ = localDB.Close()
+			_ = tr.Close(ctx)
+			return nil, fmt.Errorf("独立 TCB 监听 %s 失败: %w", cfg.TCBListenAddr, tErr)
+		}
+		tcbListenURL = "http://" + tcbLn.Addr().String()
+		go func() {
+			_ = gw.ServeTCB(ctx, tcbLn)
+		}()
+	}
 	if cfg.UDSPath != "" {
 		go func() {
 			_ = gw.ListenAndServeUDS(ctx, cfg.UDSPath)
@@ -487,25 +656,34 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 	}
 
 	return &NodeInstance{
-		Role:        role,
-		Config:      cfg,
-		Transport:   tr,
-		Policy:      pe,
-		Collab:      ce,
-		Runtime:     rt,
-		Drivers:     drivers,
-		Gateway:     gw,
-		LocalDB:     localDB,
-		ProjDB:      projDB,
-		ListenURL:   "http://" + ln.Addr().String(),
-		MCPURL:      "http://" + mcpLn.Addr().String(),
+		Role:         role,
+		Config:       cfg,
+		Transport:    tr,
+		Policy:       pe,
+		Collab:       ce,
+		Runtime:      rt,
+		Drivers:      drivers,
+		Gateway:      gw,
+		LocalDB:      localDB,
+		ProjDB:       projDB,
+		ListenURL:    "http://" + ln.Addr().String(),
+		TCBListenURL: tcbListenURL,
+		MCPURL:       "http://" + mcpLn.Addr().String(),
 		mcpServer:   mcpSrv,
 		bcastSub:    bcastSub,
-		deliverySub: deliverySub,
-		unsubCancel: unsubCancel,
-		bgCancel:    bgCancel,
+		deliverySub:  deliverySub,
+		unsubCancel:  unsubCancel,
+		unsubResume:  unsubResume,
+		bgCancel:     bgCancel,
 		backend:     backend,
 	}, nil
+}
+
+// EmitSurfaceDetailChunk 向同 Owner 的 L2 SurfaceDetail 订阅者推送详细流块。
+func (n *NodeInstance) EmitSurfaceDetailChunk(ownerID string, chunk *nervv1alpha1.SurfaceDetailChunk) {
+	if n != nil && n.backend != nil {
+		n.backend.EmitSurfaceDetailChunk(ownerID, chunk)
+	}
 }
 
 // Close 有序关闭 Node / Standalone 全部组件。
@@ -523,6 +701,9 @@ func (n *NodeInstance) Close(ctx context.Context) error {
 	if n.unsubCancel != nil {
 		_ = n.unsubCancel()
 	}
+	if n.unsubResume != nil {
+		_ = n.unsubResume()
+	}
 	if n.deliverySub != nil {
 		_ = n.deliverySub.Close()
 	}
@@ -536,7 +717,8 @@ func (n *NodeInstance) Close(ctx context.Context) error {
 }
 
 // resolveAuthoritativeVersions 从权威 KVStore 读取实时的 (resourceRev, policyRev, pairingEpoch)。
-// 三者基线均 >= 1（绝不返 0 跳过防漂移核验）；若 KV 发生传输异常则返回 ^uint64(0) 强制 fail-closed。
+// 三者基线均 >= 1（绝不返 0 跳过防漂移核验）；同波次只读查询并发执行（将跨广域网 6 RTT 减半为 3 RTT），
+// 同时 100% 保留 P1-12 前后双读原子一致性复核；若 KV 发生传输异常则返回 ^uint64(0) 强制 fail-closed。
 func resolveAuthoritativeVersions(ctx context.Context, kv spi.KVStore, nodeID, ownerID, agentID string) (uint64, uint64, uint64) {
 	const failClosed = ^uint64(0)
 	if kv == nil {
@@ -562,50 +744,89 @@ func resolveAuthoritativeVersions(ctx context.Context, kv spi.KVStore, nodeID, o
 		return base, true
 	}
 
-	resRev := uint64(1)
+	// 波次 1（并发 1 RTT）：前置读取 resource_rev + policy_rev
+	var (
+		resRev       uint64 = 1
+		resOK        bool   = true
+		polRevBefore uint64
+		polBeforeOK  bool
+		wg1          sync.WaitGroup
+	)
+	wg1.Add(1)
+	go func() {
+		defer wg1.Done()
+		polRevBefore, polBeforeOK = readRev(kvBucketPolicyMeta, "policy_rev", 1)
+	}()
 	if agentID != "" {
-		v, ok := readRev(kvBucketAgents, agentID, 1)
-		if !ok {
-			return failClosed, failClosed, failClosed
-		}
-		resRev = v
+		wg1.Add(1)
+		go func() {
+			defer wg1.Done()
+			resRev, resOK = readRev(kvBucketAgents, agentID, 1)
+		}()
 	}
-	polRevBefore, ok := readRev(kvBucketPolicyMeta, "policy_rev", 1)
-	if !ok {
+	wg1.Wait()
+	if !resOK || !polBeforeOK {
 		return failClosed, failClosed, failClosed
 	}
-	pairEpoch := uint64(1)
+
+	// 波次 2（并发 1 RTT）：读取 node pairing_epoch + owner revocation auth_epoch
+	var (
+		nodeEpoch uint64 = 1
+		nodeOK    bool   = true
+		revEpoch  uint64 = 1
+		revOK     bool   = true
+		wg2       sync.WaitGroup
+	)
 	if nodeID != "" {
-		v, ok := readRev(kvBucketNodes, nodeID, 1)
-		if !ok {
-			return failClosed, failClosed, failClosed
-		}
-		pairEpoch = v
+		wg2.Add(1)
+		go func() {
+			defer wg2.Done()
+			nodeEpoch, nodeOK = readRev(kvBucketNodes, nodeID, 1)
+		}()
 	}
 	if ownerID != "" {
-		if entry, err := kv.Get(ctx, kvBucketRevocations, ownerID); err == nil {
-			var rev nervv1.RevocationStatus
-			if proto.Unmarshal(entry.Value, &rev) == nil && rev.GetAuthEpoch() > pairEpoch {
-				pairEpoch = rev.GetAuthEpoch()
+		wg2.Add(1)
+		go func() {
+			defer wg2.Done()
+			if entry, err := kv.Get(ctx, kvBucketRevocations, ownerID); err == nil {
+				if rev, uErr := decodeRevocationRecord(entry.Value); uErr == nil && rev.GetAuthEpoch() > revEpoch {
+					revEpoch = rev.GetAuthEpoch()
+				}
+			} else if spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+				revOK = false
 			}
-		} else if spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
-			return failClosed, failClosed, failClosed
-		}
+		}()
 	}
-	// P1-12 原子一致性复核：读取 nerv_nodes / nerv_revocations 之后立即回检 policy_rev 与 resource_rev，
-	// 若读取窗口内部发生并发策略升版（如第 4 读期间 policy_rev 1->2），立刻检出最新值或 fail-closed 杜绝漂移放行！
-	polRevAfter, ok := readRev(kvBucketPolicyMeta, "policy_rev", 1)
-	if !ok {
+	wg2.Wait()
+	if !nodeOK || !revOK {
 		return failClosed, failClosed, failClosed
 	}
-	if polRevAfter != polRevBefore {
-		return failClosed, failClosed, failClosed
-	}
+	pairEpoch := max(nodeEpoch, revEpoch)
+
+	// 波次 3（并发 1 RTT，P1-12 原子一致性复核）：读取 nerv_nodes / nerv_revocations 之后立即回检 policy_rev 与 resource_rev，
+	// 若读取窗口内部发生并发策略升版（如期间 policy_rev 1->2），立刻检出不一致并 fail-closed 杜绝漂移放行！
+	var (
+		polRevAfter uint64
+		polAfterOK  bool
+		resRevAfter uint64 = resRev
+		resAfterOK  bool   = true
+		wg3         sync.WaitGroup
+	)
+	wg3.Add(1)
+	go func() {
+		defer wg3.Done()
+		polRevAfter, polAfterOK = readRev(kvBucketPolicyMeta, "policy_rev", 1)
+	}()
 	if agentID != "" {
-		resRevAfter, ok := readRev(kvBucketAgents, agentID, 1)
-		if !ok || resRevAfter != resRev {
-			return failClosed, failClosed, failClosed
-		}
+		wg3.Add(1)
+		go func() {
+			defer wg3.Done()
+			resRevAfter, resAfterOK = readRev(kvBucketAgents, agentID, 1)
+		}()
+	}
+	wg3.Wait()
+	if !polAfterOK || polRevAfter != polRevBefore || !resAfterOK || resRevAfter != resRev {
+		return failClosed, failClosed, failClosed
 	}
 	return resRev, polRevAfter, pairEpoch
 }
@@ -698,8 +919,7 @@ func runNodeAuthorityVersionWatch(ctx context.Context, cfg CommonFlags, kv spi.K
 
 	if cfg.OwnerID != "" {
 		onRevEntry := func(entry spi.KVEntry) {
-			var rev nervv1.RevocationStatus
-			if proto.Unmarshal(entry.Value, &rev) == nil && rev.GetAuthEpoch() > 0 {
+			if rev, uErr := decodeRevocationRecord(entry.Value); uErr == nil && rev.GetAuthEpoch() > 0 {
 				rt.Runner.ObserveAuthorityVersions("", 0, 0, rev.GetAuthEpoch())
 			}
 		}
@@ -1014,4 +1234,80 @@ func sanitizeNATSDomain(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// watchStopResumedEpochs（S2-P0-01 / R21-P0-03）：监听 Hub 持久化的 stop_resumed_epoch.<scopeKey> 恢复水位，
+// 若本节点本地仍持有 <= resumedEpoch 的停止锁（如入群竞态消费了历史广播 STOP），立即自动解停、清理持锁与过期阶段并同步推送本机 L1 RUNNING！
+func watchStopResumedEpochs(ctx context.Context, cfg CommonFlags, kv spi.KVStore, localDB *localstore.LocalStateDB, rt *runtime.Runtime, backendRef *atomic.Pointer[appBackend]) {
+	if kv == nil || localDB == nil || rt == nil || rt.Runner == nil {
+		return
+	}
+	const prefix = "stop_resumed_epoch."
+	handleEntry := func(entry spi.KVEntry) {
+		if !strings.HasPrefix(entry.Key, prefix) || len(entry.Value) != 8 {
+			return
+		}
+		rawScope, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(entry.Key, prefix))
+		if err != nil || len(rawScope) == 0 {
+			return
+		}
+		scopeKey := string(rawScope)
+		resumedEpoch := binary.BigEndian.Uint64(entry.Value)
+		if resumedEpoch == 0 {
+			return
+		}
+		st, found, err := localDB.GetStopState(ctx, scopeKey)
+		if err == nil && found && st.DesiredState == "stopped" && st.StopEpoch > 0 && st.StopEpoch <= resumedEpoch {
+			_ = rt.Runner.ClearStopScope(ctx, scopeKey, st.StopEpoch)
+			deleteStopLockHolderIfLeq(ctx, kv, scopeKey, cfg.NodeID, resumedEpoch)
+			if backendRef != nil {
+				if b := backendRef.Load(); b != nil {
+					b.publishStopScopeSummary(scopeKey, nervv1.StopPhase_STOP_PHASE_RUNNING, st.StopEpoch)
+				}
+			}
+		} else if backendRef != nil {
+			if b := backendRef.Load(); b != nil {
+				b.publishStopScopeSummary(scopeKey, nervv1.StopPhase_STOP_PHASE_RUNNING, resumedEpoch)
+			}
+		}
+	}
+	backoff := 100 * time.Millisecond
+	for ctx.Err() == nil {
+		ch, err := kv.Watch(ctx, kvBucketPolicyMeta, "stop_resumed_epoch.*")
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+		backoff = 100 * time.Millisecond
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-ch:
+				if !ok {
+					goto reconnect
+				}
+				if ev.Deleted {
+					continue
+				}
+				handleEntry(ev.Entry)
+			}
+		}
+	reconnect:
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < time.Second {
+			backoff *= 2
+		}
+	}
 }

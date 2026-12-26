@@ -229,7 +229,37 @@ func (s *codexSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFram
 			}
 			s.stateMu.Unlock()
 		}
+
+	case "item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta":
+		s.emitSurfaceChunk(frame.GetOffset(), "token_delta", env.Params)
+
+	case "item/fileChange/outputDelta", "turn/diff/updated", "item/plan/delta":
+		s.emitSurfaceChunk(frame.GetOffset(), "tool_diff", env.Params)
+
+	case "item/commandExecution/outputDelta", "item/commandExecution/terminalInteraction":
+		s.emitSurfaceChunk(frame.GetOffset(), "pty_viewport", env.Params)
 	}
+}
+
+func (s *codexSession) emitSurfaceChunk(frameOffset uint64, chunkKind string, raw []byte) {
+	payload := shared.BoundSurfacePayload(raw)
+	if len(payload) == 0 {
+		return
+	}
+	s.stateMu.Lock()
+	turnID := s.activeTurnID
+	s.stateMu.Unlock()
+	s.emitFact(spi.DriverFact{
+		Offset:           s.nextOffset(frameOffset),
+		Kind:             spi.FactSurfaceChunk,
+		InstanceID:       s.instanceID,
+		RunEpoch:         s.runEpoch,
+		ConnEpoch:        s.connEpoch,
+		TurnID:           turnID,
+		SurfaceChunkKind: chunkKind,
+		SurfacePayload:   payload,
+		ObservedAt:       time.Now(),
+	})
 }
 
 func (s *codexSession) handleApprovalRequest(frameOffset uint64, rawPayload []byte, env rpcEnvelope) {

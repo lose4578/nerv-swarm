@@ -166,8 +166,10 @@ func (a *App) runSwarm(ctx context.Context, g *GlobalConfig, args []string) erro
 	switch args[0] {
 	case "start":
 		return a.runSwarmStart(ctx, g, args[1:])
+	case "list":
+		return a.runSwarmList(ctx, g, args[1:])
 	default:
-		return NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("未知 swarm 子命令: %s", args[0]), "支持: nervctl swarm start", "")
+		return NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("未知 swarm 子命令: %s", args[0]), "支持: nervctl swarm start | list", "")
 	}
 }
 
@@ -524,8 +526,10 @@ func (a *App) runRoom(ctx context.Context, g *GlobalConfig, args []string) error
 	switch args[0] {
 	case "start":
 		return a.runRoomStart(ctx, g, args[1:])
+	case "list":
+		return a.runRoomList(ctx, g, args[1:])
 	default:
-		return NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("未知 room 子命令: %s", args[0]), "支持: nervctl room start", "")
+		return NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("未知 room 子命令: %s", args[0]), "支持: nervctl room start | list", "")
 	}
 }
 

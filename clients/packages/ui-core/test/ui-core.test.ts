@@ -6,10 +6,13 @@ import {
   AgentExplanationSchema,
   BlindRoundPhase,
   BlockedKind,
+  CardState,
   computeActionDigest,
   EventRefSchema,
   GetMeshOverviewResponseSchema,
   InboxItemSchema,
+  ListInboxResponseSchema,
+  MeshSummaryEventSchema,
   MissedEventsSchema,
   PendingConfirmationCardSchema,
   PresenceTier,
@@ -25,10 +28,12 @@ import {
   SwarmSummarySchema,
 } from "@nerv/sdk-ts";
 import {
+  applyInboxList,
   applyInboxUpdate,
   applyMarkSeen,
   applyMeshOverview,
   applyMissedEvents,
+  applySummaryEvent,
   buildAgentHealthView,
   buildRoomViewModel,
   buildSessionOnlyPresenceProof,
@@ -39,6 +44,10 @@ import {
   formatBlockedKindLabel,
   formatStopPhase,
   isCrossOwnerSovereignAction,
+  isStopStateControlBadge,
+  isStopStateSyncCompleteBadge,
+  parseStopStateSummaryBadge,
+  parseStopStateSyncCompleteSeq,
   requestWebAuthnPresenceProof,
   sortInboxItems,
   verifyCardActionDigest,
@@ -137,7 +146,7 @@ test("TCB 安全红线：LOCAL_TRUST_ONLY 检测、跨 Owner 禁 SESSION_ONLY �
   assert.equal(await verifyCardActionDigest(localCard, encoder.encode("node=evil")), false);
 });
 
-test("WebAuthn VERIFIED 适配：强制公信 HTTPS 源与 userVerification=required", async () => {
+test("WebAuthn VERIFIED 适配：强制公信 HTTPS 源、48 字节挑战与 userVerification=required", async () => {
   const card = await makeCard({ requiredPresence: PresenceTier.VERIFIED });
 
   // 非公信源直接报错拒绝
@@ -148,13 +157,22 @@ test("WebAuthn VERIFIED 适配：强制公信 HTTPS 源与 userVerification=requ
     }),
   );
 
-  // 注入模拟 navigator.credentials.get 验证挑战与 UV=required
+  // 注入模拟 navigator.credentials.get 验证 48B 原始挑战（action_digest || nonce）与 UV=required
+  const nonce16 = new Uint8Array(16).fill(0x22);
+  const card48 = create(PendingConfirmationCardSchema, {
+    ...card,
+    nonce: nonce16,
+  });
   let capturedUv = "";
   let capturedRpId = "";
+  let capturedChallenge: Uint8Array | undefined;
   const mockCredentials = {
     async get(options?: CredentialRequestOptions): Promise<Credential | null> {
       capturedUv = options?.publicKey?.userVerification ?? "";
       capturedRpId = options?.publicKey?.rpId ?? "";
+      if (options?.publicKey?.challenge) {
+        capturedChallenge = new Uint8Array(options.publicKey.challenge as ArrayBuffer);
+      }
       return {
         id: "cred-1",
         type: "public-key",
@@ -168,18 +186,22 @@ test("WebAuthn VERIFIED 适配：强制公信 HTTPS 源与 userVerification=requ
   };
 
   const proof = await requestWebAuthnPresenceProof({
-    card,
+    card: card48,
     origin: "https://hub.example.ts.net",
     credentials: mockCredentials,
   });
   assert.equal(capturedUv, "required");
   assert.equal(capturedRpId, "hub.example.ts.net");
+  assert.ok(capturedChallenge, "必须传入 WebAuthn challenge");
+  assert.equal(capturedChallenge.length, 48, "标准 16B nonce 下 WebAuthn 挑战必须为 48 字节 (32B digest || 16B nonce)");
+  assert.deepEqual(capturedChallenge.slice(0, 32), card48.actionDigest);
+  assert.deepEqual(capturedChallenge.slice(32), nonce16);
   assert.equal(proof.tier, PresenceTier.VERIFIED);
   assert.equal(proof.webauthnOrigin, "https://hub.example.ts.net");
   assert.equal(proof.webauthnSignature.length, 3);
 });
 
-test("L1 看板、MissedEvents 分作用域屏障重同步、Room 与 Agent 健康模型", () => {
+test("L1 看板、stop_state 控制信号零污染、MissedEvents 重同步、Room 与 Agent 健康模型", () => {
   let state = createInitialDashboardState();
   const sk = create(StreamKeySchema, {
     authorityId: "hub-a",
@@ -209,10 +231,69 @@ test("L1 看板、MissedEvents 分作用域屏障重同步、Room 与 Agent 健�
   assert.equal(state.localTrustOnly, true);
   assert.equal(state.scopeBarriers["board://hub-a/sw-1/1"]?.seq, 10n);
 
-  // Inbox 优先级排序与 seen 态独立更新
-  state = applyInboxUpdate(
+  // stop_state:* 与 stop_state:SYNC_COMPLETE 均严禁污染 Swarm 卡片徽标与计数
+  state = applySummaryEvent(
     state,
-    create(InboxItemSchema, { itemId: "q-1", kind: BlockedKind.QUESTION, seen: false }),
+    create(MeshSummaryEventSchema, {
+      swarmId: "sw-1",
+      statusBadge: "stop_state:STOPPED:node:worker-a:2",
+      inboxCounts: { sovereign_signoff: 99 },
+    }),
+  );
+  state = applySummaryEvent(
+    state,
+    create(MeshSummaryEventSchema, {
+      swarmId: "sw-1",
+      statusBadge: "stop_state:SYNC_COMPLETE:global:7",
+      inboxCounts: { sovereign_signoff: 88 },
+    }),
+  );
+  assert.equal(state.swarms[0]?.statusBadge, "working");
+  assert.equal(state.swarms[0]?.pendingSovereignCards, 1);
+
+  assert.deepEqual(parseStopStateSummaryBadge("stop_state:STOPPED:node:worker-a:2"), {
+    phase: StopPhase.STOPPED,
+    scopeKind: "node",
+    targetId: "worker-a",
+    stopEpoch: 2n,
+    rawScopeKey: "node:worker-a",
+  });
+  assert.deepEqual(parseStopStateSummaryBadge("stop_state:PARTIAL:node:worker-a:2"), {
+    phase: StopPhase.PARTIAL,
+    scopeKind: "node",
+    targetId: "worker-a",
+    stopEpoch: 2n,
+    rawScopeKey: "node:worker-a",
+  });
+  assert.deepEqual(parseStopStateSummaryBadge("stop_state:RUNNING:swarm:sw-1:1"), {
+    phase: StopPhase.RUNNING,
+    scopeKind: "swarm",
+    targetId: "sw-1",
+    stopEpoch: 1n,
+    rawScopeKey: "swarm:sw-1",
+  });
+  assert.deepEqual(parseStopStateSummaryBadge("stop_state:STOP_REQUESTED:global:3"), {
+    phase: StopPhase.STOP_REQUESTED,
+    scopeKind: "global",
+    targetId: "",
+    stopEpoch: 3n,
+    rawScopeKey: "global",
+  });
+  assert.equal(parseStopStateSummaryBadge("working"), null);
+  assert.equal(isStopStateSyncCompleteBadge("stop_state:SYNC_COMPLETE:global:42"), true);
+  assert.equal(parseStopStateSyncCompleteSeq("stop_state:SYNC_COMPLETE:global:42"), 42n);
+  assert.equal(isStopStateControlBadge("stop_state:SYNC_COMPLETE:global:42"), true);
+  assert.equal(parseStopStateSummaryBadge("stop_state:SYNC_COMPLETE:global:42"), null);
+
+  // Inbox 优先级排序、快照替换与 seen 态独立更新
+  state = applyInboxList(
+    state,
+    create(ListInboxResponseSchema, {
+      items: [
+        create(InboxItemSchema, { itemId: "q-1", kind: BlockedKind.QUESTION, seen: false }),
+      ],
+      pendingCardsTotal: 0,
+    }),
   );
   state = applyInboxUpdate(
     state,
@@ -225,7 +306,7 @@ test("L1 看板、MissedEvents 分作用域屏障重同步、Room 与 Agent 健�
   state = applyMarkSeen(state, "q-1", true);
   assert.equal(state.inboxItems.find((i) => i.itemId === "q-1")?.seen, true);
 
-  // MissedEvents 分作用域屏障触发重同步
+  // MissedEvents 触发重同步，随后新快照直接清除 needsResync
   state = applyMissedEvents(
     state,
     create(MissedEventsSchema, {
@@ -236,6 +317,16 @@ test("L1 看板、MissedEvents 分作用域屏障重同步、Room 与 Agent 健�
   );
   assert.equal(state.needsResync, true);
   assert.equal(state.scopeBarriers["board://hub-a/sw-1/1"]?.seq, 25n);
+
+  state = applyMeshOverview(
+    state,
+    create(GetMeshOverviewResponseSchema, {
+      swarms: [create(SwarmSummarySchema, { swarmId: "sw-1", statusBadge: "recovered" })],
+      appliedThrough: [create(EventRefSchema, { streamKey: sk, seq: 25n })],
+    }),
+  );
+  assert.equal(state.needsResync, false);
+  assert.equal(state.swarms[0]?.statusBadge, "recovered");
 
   // Room free_floor / blind_round 视图
   const blindRoom = buildRoomViewModel(
@@ -274,4 +365,264 @@ test("L1 看板、MissedEvents 分作用域屏障重同步、Room 与 Agent 健�
   assert.equal(health.blockedLabel, "运行时阻塞 (turn_state_unknown)");
   assert.equal(formatBlockedKindLabel(BlockedKind.LOOP_INTERLOCK), "回路联锁 (loop_interlock)");
   assert.equal(formatStopPhase(StopPhase.PARTIAL), "PARTIAL（含 Bridged 协作会话）");
+});
+
+test("RFC-0003 semantics 全枚举覆盖（含全部 34 个 ErrorCode）与人类回路色隔离", async () => {
+  const {
+    BLOCKED_KIND_SEMANTICS,
+    describeAgentState,
+    describeErrorCode,
+    ERROR_CODE_MESSAGES,
+    isHumanActionBlocked,
+  } = await import("../src/semantics");
+  const { ErrorCode } = await import("@nerv/sdk-ts");
+
+  for (const val of Object.values(ErrorCode)) {
+    if (typeof val === "number") {
+      assert.ok(ERROR_CODE_MESSAGES[val as ErrorCode], `缺少 ErrorCode=${val} 映射`);
+      assert.ok(describeErrorCode(val as ErrorCode).length > 0);
+    }
+  }
+
+  assert.equal(BLOCKED_KIND_SEMANTICS[BlockedKind.SOVEREIGN_SIGNOFF].tone, "signal");
+  assert.equal(BLOCKED_KIND_SEMANTICS[BlockedKind.PERMISSION].tone, "signal");
+  assert.equal(BLOCKED_KIND_SEMANTICS[BlockedKind.BUDGET_CAP].tone, "warn");
+  assert.equal(BLOCKED_KIND_SEMANTICS[BlockedKind.LOOP_INTERLOCK].tone, "warn");
+  assert.equal(isHumanActionBlocked(BlockedKind.SOVEREIGN_SIGNOFF), true);
+  assert.equal(isHumanActionBlocked(BlockedKind.LOOP_INTERLOCK), false);
+  assert.equal(
+    describeAgentState(RuntimeState.BLOCKED, BlockedKind.PERMISSION).tone,
+    "signal",
+  );
+});
+
+test("RFC-0003 format / op 三态账本 / markdown XSS 阻断 / DM v2 / console store 归约", async () => {
+  const {
+    buildCliEquivalent,
+    formatDigestGroups,
+    formatId,
+    formatUsd,
+  } = await import("../src/format");
+  const {
+    createOpKey,
+    evidenceStepIndex,
+    generateOpId,
+    isDeterministicRpcRejection,
+    normalizeOpTargetScope,
+    OpLedger,
+    stableScopeFromURI,
+    unknownBackoffMs,
+    validateStableTargetScope,
+  } = await import("../src/op");
+  const { parseSafeMarkdown, splitHighlightSegments } = await import("../src/markdown");
+  const {
+    applyCapabilities,
+    computePulseTone,
+    createInitialConsoleState,
+    createStore,
+    isOwnedByPrincipal,
+    mergeBoardMessages,
+    pushPulseSample,
+  } = await import("../src/store");
+  const {
+    BoardMessageSchema,
+    EvidenceLevel,
+    GetCapabilitiesResponseSchema,
+    OpResultSchema,
+    OutcomeStatus,
+    PrincipalSchema,
+    ReceiptSchema,
+  } = await import("@nerv/sdk-ts");
+
+  assert.equal(formatId("ag_7f3c991100e21a"), "ag_7f3…e21a");
+  assert.equal(formatDigestGroups("0123456789abcdef"), "01234567 89abcdef");
+  assert.equal(formatUsd(undefined), "—");
+  assert.equal(formatUsd(12_480_000n), "$12.48");
+  assert.equal(
+    buildCliEquivalent("agent spawn", { swarm: "sw-1", node: "cs8000d", adopt: true }),
+    "nervctl agent spawn --swarm sw-1 --node cs8000d --adopt",
+  );
+
+  // OpLedger 幂等、三态与确定性拒绝
+  const ledger = new OpLedger();
+  const opKey = createOpKey({ issuer: "hub", subjectId: "alice", targetScope: "sw-1", opId: generateOpId() });
+  ledger.begin(opKey, "发帖");
+  assert.equal(ledger.begin(opKey, "重复点击").lifecycle, "sending");
+  const settled = ledger.settle(
+    opKey.opId,
+    create(OpResultSchema, {
+      status: OutcomeStatus.ACCEPTED,
+      receipt: create(ReceiptSchema, { evidenceLevel: EvidenceLevel.DELIVERED }),
+    }),
+  );
+  assert.equal(settled?.lifecycle, "accepted");
+  assert.equal(evidenceStepIndex(EvidenceLevel.DELIVERED), 3);
+  assert.equal(unknownBackoffMs(0), 1000);
+  assert.equal(unknownBackoffMs(10), 30_000);
+
+  const unimplErr = Object.assign(new Error("unimplemented"), { code: 12 });
+  const unavailErr = Object.assign(new Error("unavailable"), { code: 14 });
+  assert.equal(isDeterministicRpcRejection(unimplErr), true);
+  assert.equal(isDeterministicRpcRejection(unavailErr), false);
+  assert.equal(isDeterministicRpcRejection(new TypeError("fetch failed")), false);
+  const opKeyRej = createOpKey({ issuer: "hub", subjectId: "alice", targetScope: "ag-1" });
+  ledger.begin(opKeyRej, "Respawn");
+  const rejRec = ledger.markDeterministicRejection(opKeyRej.opId, unimplErr);
+  assert.equal(rejRec?.lifecycle, "rejected");
+  assert.equal(rejRec?.lookupAttempts, 0);
+
+  // 安全 Markdown AST：阻断 javascript: 协议，放行 https:// 与 board://
+  const md = parseSafeMarkdown(
+    "## 标题\n[恶意](javascript:alert(1)) [合法](https://example.com) board://hub-a/sw-1/1/9\n```diff\n+added\n-removed\n```",
+  );
+  assert.equal(md[0]?.kind, "heading");
+  const para = md[1];
+  assert.equal(para?.kind, "paragraph");
+  if (para?.kind === "paragraph") {
+    assert.equal(
+      para.inlines.some((i) => i.kind === "link" && i.href.startsWith("javascript:")),
+      false,
+    );
+    assert.equal(
+      para.inlines.some((i) => i.kind === "link" && i.href === "https://example.com"),
+      true,
+    );
+    assert.equal(
+      para.inlines.some((i) => i.kind === "link" && i.isNervRef && i.href === "board://hub-a/sw-1/1/9"),
+      true,
+    );
+  }
+  assert.equal(md[2]?.kind === "code" && md[2].isDiff, true);
+  assert.deepEqual(splitHighlightSegments("中文检索测试", "检索"), [
+    { text: "中文", hit: false },
+    { text: "检索", hit: true },
+    { text: "测试", hit: false },
+  ]);
+
+  // Console Store & 跨 Owner 判定
+  const store = createStore(createInitialConsoleState("dark"));
+  assert.equal(store.get().stopPhase, StopPhase.RUNNING);
+  assert.equal(computePulseTone(store.get()), "neutral");
+  assert.equal(computePulseTone({ ...store.get(), stopPhase: StopPhase.PARTIAL }), "danger");
+  const me = create(PrincipalSchema, { ownerId: "owner-alice" });
+  assert.equal(isOwnedByPrincipal("owner-alice", me), true);
+  assert.equal(isOwnedByPrincipal("owner-bob", me), false);
+  assert.equal(pushPulseSample(store.get().pulseBins, 4).at(-1), 4);
+
+  // GetCapabilities 返回空 tcb_origin 时必须清除旧权威
+  let cs = applyCapabilities(
+    createInitialConsoleState("dark"),
+    create(GetCapabilitiesResponseSchema, { authorityId: "hub-a", tcbOrigin: "https://tcb.example" }),
+  );
+  assert.equal(cs.tcbOrigin, "https://tcb.example");
+  cs = applyCapabilities(
+    cs,
+    create(GetCapabilitiesResponseSchema, { authorityId: "hub-a", tcbOrigin: "" }),
+  );
+  assert.equal(cs.tcbOrigin, "");
+
+  const m1 = create(BoardMessageSchema, {
+    eventUri: "board://hub-a/sw-1/1/10",
+    ref: create(EventRefSchema, {
+      streamKey: create(StreamKeySchema, {
+        authorityId: "hub-a",
+        scopeKind: ScopeKind.SWARM,
+        scopeId: "sw-1",
+        homeEpoch: 1n,
+      }),
+      seq: 10n,
+    }),
+    body: "十",
+  });
+  const m2 = create(BoardMessageSchema, {
+    eventUri: "board://hub-a/sw-1/1/2",
+    ref: create(EventRefSchema, { streamKey: m1.ref?.streamKey, seq: 2n }),
+    body: "二",
+  });
+  const merged = mergeBoardMessages([m1], [m2, m1]);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0]?.ref?.seq, 2n);
+  assert.equal(merged[1]?.ref?.seq, 10n);
+
+  // 单源 nervctl 等价命令注册表校验
+  const {
+    cliAgentAction,
+    cliInboxAnswer,
+    cliStopCommand,
+    cliStopCommandsForNodes,
+    NERVCTL_NAV_COMMANDS,
+  } = await import("../src/cli-equivalents");
+  assert.equal(NERVCTL_NAV_COMMANDS.proposals, "nervctl proposal list");
+  assert.equal(NERVCTL_NAV_COMMANDS.peers, "nervctl peer list");
+  assert.equal(NERVCTL_NAV_COMMANDS.operations, "nervctl operation list");
+  assert.equal(cliStopCommand({ swarm: "sw-1" }), "nervctl stop --swarm sw-1");
+  assert.equal(
+    cliStopCommandsForNodes(["node-a", "node-b"]),
+    "nervctl stop --node node-a && nervctl stop --node node-b",
+  );
+  assert.equal(cliAgentAction("explain", "ag-1"), "nervctl agent explain ag-1");
+  assert.equal(cliInboxAnswer("card-1", "是"), "nervctl inbox answer card-1 --answer 是");
+
+  // applyInboxUpdate 同步维护 pendingCardsTotal
+  let d = createInitialDashboardState();
+  d = applyInboxUpdate(
+    d,
+    create(InboxItemSchema, {
+      itemId: "it-card-1",
+      kind: BlockedKind.SOVEREIGN_SIGNOFF,
+      card: create(PendingConfirmationCardSchema, {
+        cardId: "card-new-1",
+        state: CardState.OPEN,
+      }),
+    }),
+  );
+  assert.equal(d.pendingCardsTotal, 1);
+  d = applyInboxUpdate(
+    d,
+    create(InboxItemSchema, {
+      itemId: "it-card-1",
+      kind: BlockedKind.SOVEREIGN_SIGNOFF,
+      card: create(PendingConfirmationCardSchema, {
+        cardId: "card-new-1",
+        state: CardState.APPLIED,
+      }),
+    }),
+  );
+  assert.equal(d.pendingCardsTotal, 0);
+
+  // DM v2 可逆无歧义编码 Go↔TS 黄金向量校验
+  const { decodeDmChannel, encodeDmChannel, peerFromDmChannel } = await import("../src/dm");
+  const dmGolden = "dm.v2.68756d616e3a616c6963655f31_68756d616e3a626f62";
+  assert.equal(encodeDmChannel("human:alice_1", "human:bob"), dmGolden);
+  assert.equal(encodeDmChannel("human:bob", "human:alice_1"), dmGolden);
+  assert.deepEqual(decodeDmChannel(dmGolden), ["human:alice_1", "human:bob"]);
+  assert.equal(peerFromDmChannel(dmGolden, "human:alice_1"), "human:bob");
+  assert.equal(decodeDmChannel("dm.v2.68756d616e3a626f62_68756d616e3a616c6963655f31"), null);
+  assert.equal(decodeDmChannel("dm.v2.ABCD_1234"), null);
+  assert.equal(decodeDmChannel("dm.human:alice_1_human:bob"), null);
+
+  // 稳定 OpKey.target_scope 与 Go pkg/spi/types.go StableScopeFromURI 逐字节对齐
+  assert.equal(stableScopeFromURI("board://hub-a/sw1/1"), "hub-a/swarm/sw1");
+  assert.equal(stableScopeFromURI("room://hub-a/rm1/2"), "hub-a/room/rm1");
+  assert.equal(stableScopeFromURI("forum://hub-a/project.core/3"), "hub-a/forum_project/core");
+  assert.equal(stableScopeFromURI("forum://hub-a/global/1"), "hub-a/forum_global/global");
+  assert.equal(
+    createOpKey({ issuer: "hub-a", subjectId: "alice", targetScope: "board://hub-a/sw1/1" }).targetScope,
+    "hub-a/swarm/sw1",
+  );
+  assert.equal(normalizeOpTargetScope("room://hub-a/rm-1/1"), "hub-a/room/rm-1");
+  assert.throws(() => validateStableTargetScope("board://hub-a/sw1/1"));
+  assert.throws(() => validateStableTargetScope("hub-a/../escape"));
+  assert.throws(() => validateStableTargetScope("hub-a/sw1?x=1"));
+
+  // 设备签字命令对齐 nervctl device sign（含空格自动引号）
+  const { buildDeviceBoundSignCommand } = await import("../src/tcb");
+  assert.equal(
+    buildDeviceBoundSignCommand({ cardId: "card_A", authorityName: "Hub", authorityId: "hub-1" }),
+    "nervctl device sign --authority Hub --card card_A",
+  );
+  assert.equal(
+    buildDeviceBoundSignCommand({ cardId: "card-1", authorityName: "Alice Hub", authorityId: "hub-1" }),
+    'nervctl device sign --authority "Alice Hub" --card card-1',
+  );
 });

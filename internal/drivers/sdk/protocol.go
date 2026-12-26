@@ -24,6 +24,7 @@ type DownMsg struct {
 	OptionID        string `json:"option_id,omitempty"`
 	Scope           string `json:"scope,omitempty"`
 	Reason          string `json:"reason,omitempty"`
+	AnswerText      string `json:"answer_text,omitempty"`
 }
 
 // WirePermissionOption 描述 Worker 发起原生权限回调时的结构化选项。
@@ -42,11 +43,14 @@ type UpMsg struct {
 	CloseReason     string                 `json:"close_reason,omitempty"`
 	Output          string                 `json:"output,omitempty"`
 	NativeRequestID string                 `json:"native_request_id,omitempty"`
+	RequestKind     string                 `json:"request_kind,omitempty"`
 	Summary         string                 `json:"summary,omitempty"`
 	RawPayload      string                 `json:"raw_payload,omitempty"`
 	Options         []WirePermissionOption `json:"options,omitempty"`
 	Accepted        bool                   `json:"accepted,omitempty"`
 	Reason          string                 `json:"reason,omitempty"`
+	ChunkKind       string                 `json:"chunk_kind,omitempty"`
+	ChunkPayload    string                 `json:"chunk_payload,omitempty"`
 }
 
 func mapWireScope(s string) (nervv1.PermissionOptionScope, bool) {

@@ -1003,6 +1003,14 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 		ScopeId:     roomID,
 		HomeEpoch:   1,
 	}
+	if strings.Contains(roomID, "://") {
+		parsed, pErr := spi.ParseScopeRef(roomID)
+		if pErr != nil || parsed.StreamKey == nil || parsed.StreamKey.GetScopeKind() != nervv1.ScopeKind_SCOPE_KIND_ROOM {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法会议室 scope_ref: %q", roomID)
+		}
+		sk = parsed.StreamKey
+		roomID = sk.GetScopeId()
+	}
 	switch args.Action {
 	case "create":
 		cfg := &nervv1.ScopeConfig{
@@ -1065,6 +1073,24 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 			return nil, err
 		}
 		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.RoomRoundRevealedEvent", payloadBytes)
+
+	case "void_round":
+		// B-09：void_round 仅作废当前盲评轮次（phase -> VOIDED），严禁提交 RoomArchivedEvent 归档整个会议室；
+		// 经 ControlRoomRequest 路由至 M3 定序器强制校验 MODERATOR 角色与活动轮次。
+		roomRef, err := spi.FormatScopeRef(sk)
+		if err != nil {
+			return nil, err
+		}
+		payloadBytes, err := proto.Marshal(&nervv1.ControlRoomRequest{
+			RoomScopeRef: roomRef,
+			Action:       nervv1.RoomControlAction_ROOM_CONTROL_ACTION_VOID_ROUND,
+			Round:        args.Rounds,
+			SummaryBody:  args.SummaryBody,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.ControlRoomRequest", payloadBytes)
 
 	case "promote_to_forum":
 		targetRef, err := p.normalizeForumScopeRef(args.TargetForum)

@@ -4,7 +4,10 @@ package streaming
 
 import (
 	"context"
+	"fmt"
 	"maps"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,6 +15,7 @@ import (
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	"github.com/nerv-project/nerv/pkg/spi"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -29,6 +33,7 @@ type BarrierProvider interface {
 // SummarySub 表示一条 L1 WatchMeshSummary 订阅句柄。
 type SummarySub struct {
 	ID      string
+	OwnerID string
 	ch      chan *nervv1.WatchMeshSummaryResponse
 	hub     *Hub
 	mu      sync.Mutex
@@ -50,15 +55,16 @@ func (s *SummarySub) Close() {
 
 // ScopeSub 表示一条按作用域过滤的 TailScope 订阅句柄。
 type ScopeSub struct {
-	ID       string
-	ScopeRef string
+	ID          string
+	OwnerID     string
+	ScopeRef    string
 	ChannelName string
-	ch       chan *nervv1.TailScopeResponse
-	hub      *Hub
-	mu       sync.Mutex
-	closed   bool
-	missed   bool
-	done     chan struct{}
+	ch          chan *nervv1.TailScopeResponse
+	hub         *Hub
+	mu          sync.Mutex
+	closed      bool
+	missed      bool
+	done        chan struct{}
 }
 
 // Channel 返回供 ConnectRPC ServerStream 消费的有序帧通道。
@@ -73,13 +79,15 @@ func (s *ScopeSub) Close() {
 
 // Hub 是 M6 网关内存态无持久化事件扇出中枢（零本地存储）。
 type Hub struct {
-	mu          sync.RWMutex
-	bufferSize  int
-	barriers    map[string]*nervv1.EventRef
-	controlRevs map[string]uint64
-	provider    BarrierProvider
-	summarySubs map[string]*SummarySub
-	scopeSubs   map[string]*ScopeSub
+	mu            sync.RWMutex
+	bufferSize    int
+	barriers      map[string]*nervv1.EventRef
+	controlRevs   map[string]uint64
+	stopSummaries map[string]*nervv1.MeshSummaryEvent // 按 scopeKey 缓存最新 stop_state 控制事件，供 L1 重连补发
+	stopSyncSeq   uint64                              // 单调递增的停机回放结束屏障序号（stop_state:SYNC_COMPLETE:global:<seq>）
+	provider      BarrierProvider
+	summarySubs   map[string]*SummarySub
+	scopeSubs     map[string]*ScopeSub
 }
 
 // NewHub 创建有界扇出流中枢。
@@ -88,12 +96,13 @@ func NewHub(bufferSize int, provider BarrierProvider) *Hub {
 		bufferSize = DefaultBufferSize
 	}
 	return &Hub{
-		bufferSize:  bufferSize,
-		barriers:    make(map[string]*nervv1.EventRef),
-		controlRevs: make(map[string]uint64),
-		provider:    provider,
-		summarySubs: make(map[string]*SummarySub),
-		scopeSubs:   make(map[string]*ScopeSub),
+		bufferSize:    bufferSize,
+		barriers:      make(map[string]*nervv1.EventRef),
+		controlRevs:   make(map[string]uint64),
+		stopSummaries: make(map[string]*nervv1.MeshSummaryEvent),
+		provider:      provider,
+		summarySubs:   make(map[string]*SummarySub),
+		scopeSubs:     make(map[string]*ScopeSub),
 	}
 }
 
@@ -107,7 +116,11 @@ func (h *Hub) RecordBarrier(ref *nervv1.EventRef) {
 		return
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.recordBarrierKeyLocked(key, ref)
+	h.mu.Unlock()
+}
+
+func (h *Hub) recordBarrierKeyLocked(key string, ref *nervv1.EventRef) {
 	prev := h.barriers[key]
 	if prev == nil || ref.GetSeq() >= prev.GetSeq() {
 		h.barriers[key] = proto.Clone(ref).(*nervv1.EventRef)
@@ -116,17 +129,64 @@ func (h *Hub) RecordBarrier(ref *nervv1.EventRef) {
 
 // SetControlRev 更新控制面版本号（如 card_rev / membership_rev / node_state_epoch）。
 func (h *Hub) SetControlRev(name string, rev uint64) {
-	if name == "" {
-		return
+	_ = h.AdvanceControlRev(name, rev)
+}
+
+// AdvanceControlRev 仅当 rev 严格大于既有控制版本号时更新并返回 true（R10-P1-03：区分首次撤权生效与幂等重放）。
+func (h *Hub) AdvanceControlRev(name string, rev uint64) bool {
+	if name == "" || rev == 0 {
+		return false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if rev > h.controlRevs[name] {
 		h.controlRevs[name] = rev
+		return true
 	}
+	return false
 }
 
-func (h *Hub) snapshotBarriers(ctx context.Context, filterScope string) ([]*nervv1.EventRef, map[string]uint64) {
+// SnapshotBarriers 返回当前所有已记录的分作用域 EventRef 屏障副本（R10-P1-02：供 GetMeshOverview 与 WatchMeshSummary 对齐屏障域）。
+func (h *Hub) SnapshotBarriers(ctx context.Context) []*nervv1.EventRef {
+	refs, _ := h.snapshotBarriers(ctx, "")
+	return refs
+}
+
+func parseStopStateBadge(badge string) (scopeKey string, epoch uint64, phaseOrder int, ok bool) {
+	if !strings.HasPrefix(badge, "stop_state:") {
+		return "", 0, 0, false
+	}
+	rest := strings.TrimPrefix(badge, "stop_state:")
+	firstColon := strings.IndexByte(rest, ':')
+	lastColon := strings.LastIndexByte(rest, ':')
+	if firstColon <= 0 || lastColon <= firstColon+1 || lastColon >= len(rest)-1 {
+		return "", 0, 0, false
+	}
+	phaseStr := rest[:firstColon]
+	scopeKey = rest[firstColon+1 : lastColon]
+	var ep uint64
+	for _, ch := range rest[lastColon+1:] {
+		if ch < '0' || ch > '9' {
+			return "", 0, 0, false
+		}
+		ep = ep*10 + uint64(ch-'0')
+	}
+	switch phaseStr {
+	case "STOP_REQUESTED":
+		phaseOrder = 1
+	case "PARTIAL":
+		phaseOrder = 2
+	case "STOPPED":
+		phaseOrder = 3
+	case "RUNNING":
+		phaseOrder = 4
+	default:
+		return "", 0, 0, false
+	}
+	return scopeKey, ep, phaseOrder, true
+}
+
+func (h *Hub) fetchProviderBarriers(ctx context.Context, filterScope string) ([]*nervv1.EventRef, map[string]uint64) {
 	var refs []*nervv1.EventRef
 	revs := make(map[string]uint64)
 
@@ -145,9 +205,10 @@ func (h *Hub) snapshotBarriers(ctx context.Context, filterScope string) ([]*nerv
 		}
 		maps.Copy(revs, pRevs)
 	}
+	return refs, revs
+}
 
-	h.mu.RLock()
-	defer h.mu.RUnlock()
+func (h *Hub) mergeBarriersLocked(refs []*nervv1.EventRef, revs map[string]uint64, filterScope string) ([]*nervv1.EventRef, map[string]uint64) {
 	seen := make(map[string]int, len(refs))
 	for i, r := range refs {
 		if s, err := spi.FormatScopeRef(r.GetStreamKey()); err == nil {
@@ -174,20 +235,53 @@ func (h *Hub) snapshotBarriers(ctx context.Context, filterScope string) ([]*nerv
 	return refs, revs
 }
 
+func (h *Hub) snapshotBarriers(ctx context.Context, filterScope string) ([]*nervv1.EventRef, map[string]uint64) {
+	refs, revs := h.fetchProviderBarriers(ctx, filterScope)
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.mergeBarriersLocked(refs, revs, filterScope)
+}
+
 // SubscribeSummary 创建 L1 WatchMeshSummary 订阅并立即注入首帧 initial_barriers。
 func (h *Hub) SubscribeSummary(ctx context.Context, bufSize int) *SummarySub {
+	return h.SubscribeSummaryForOwner(ctx, "", bufSize)
+}
+
+// SubscribeSummaryForOwner 创建带 Owner 隔离标识的 L1 WatchMeshSummary 订阅（S-03：InboxUpdate 仅推同 Owner）。
+func (h *Hub) SubscribeSummaryForOwner(ctx context.Context, ownerID string, bufSize int) *SummarySub {
+	return h.SubscribeSummaryAfterBarriers(ctx, ownerID, nil, bufSize)
+}
+
+// SubscribeSummaryAfterBarriers 创建带 after_barriers 滞后检测的 L1 WatchMeshSummary 订阅。
+// 发送顺序：initial_barriers -> 缓存的最新 stop_state:* -> stop_state:SYNC_COMPLETE:global:<seq> -> 可选滞后 MissedEvents。
+func (h *Hub) SubscribeSummaryAfterBarriers(ctx context.Context, ownerID string, afterBarriers []*nervv1.EventRef, bufSize int) *SummarySub {
 	if bufSize <= 0 {
 		bufSize = h.bufferSize
 	}
 	id := "sub_" + uuid.NewString()
-	// 额外预留 2 槽给 initial_barriers 与终结 MissedEvents 帧。
-	sub := &SummarySub{
-		ID:   id,
-		ch:   make(chan *nervv1.WatchMeshSummaryResponse, bufSize+2),
-		hub:  h,
-		done: make(chan struct{}),
+	pRefs, pRevs := h.fetchProviderBarriers(ctx, "")
+
+	h.mu.Lock()
+	refs, revs := h.mergeBarriersLocked(pRefs, pRevs, "")
+
+	stopKeys := make([]string, 0, len(h.stopSummaries))
+	for k := range h.stopSummaries {
+		stopKeys = append(stopKeys, k)
 	}
-	refs, revs := h.snapshotBarriers(ctx, "")
+	slices.Sort(stopKeys)
+	initialStops := make([]*nervv1.MeshSummaryEvent, 0, len(stopKeys))
+	for _, k := range stopKeys {
+		initialStops = append(initialStops, proto.Clone(h.stopSummaries[k]).(*nervv1.MeshSummaryEvent))
+	}
+
+	// 预留槽位给 initial_barriers、缓存的 stop_state:*、SYNC_COMPLETE、可选滞后 MissedEvents 与终结 MissedEvents。
+	sub := &SummarySub{
+		ID:      id,
+		OwnerID: ownerID,
+		ch:      make(chan *nervv1.WatchMeshSummaryResponse, bufSize+len(initialStops)+4),
+		hub:     h,
+		done:    make(chan struct{}),
+	}
 	sub.ch <- &nervv1.WatchMeshSummaryResponse{
 		SubscriptionId: id,
 		Frame: &nervv1.WatchMeshSummaryResponse_InitialBarriers{
@@ -199,8 +293,61 @@ func (h *Hub) SubscribeSummary(ctx context.Context, bufSize int) *SummarySub {
 			},
 		},
 	}
+	for _, stEv := range initialStops {
+		sub.ch <- &nervv1.WatchMeshSummaryResponse{
+			SubscriptionId: id,
+			Frame: &nervv1.WatchMeshSummaryResponse_Summary{
+				Summary: stEv,
+			},
+		}
+	}
+	h.stopSyncSeq++
+	syncSeq := h.stopSyncSeq
+	sub.ch <- &nervv1.WatchMeshSummaryResponse{
+		SubscriptionId: id,
+		Frame: &nervv1.WatchMeshSummaryResponse_Summary{
+			Summary: &nervv1.MeshSummaryEvent{
+				StatusBadge: fmt.Sprintf("stop_state:SYNC_COMPLETE:global:%d", syncSeq),
+				EmittedAt:   timestamppb.Now(),
+			},
+		},
+	}
 
-	h.mu.Lock()
+	// 检查客户端声明的 after_barriers 是否落后于当前权威屏障。
+	if len(afterBarriers) > 0 && len(refs) > 0 {
+		curByScope := make(map[string]uint64, len(refs))
+		for _, r := range refs {
+			if sr, err := spi.FormatScopeRef(r.GetStreamKey()); err == nil {
+				curByScope[sr] = r.GetSeq()
+			}
+		}
+		lagging := false
+		for _, ab := range afterBarriers {
+			if ab == nil || ab.GetStreamKey() == nil {
+				continue
+			}
+			if sr, err := spi.FormatScopeRef(ab.GetStreamKey()); err == nil {
+				if curSeq, ok := curByScope[sr]; ok && ab.GetSeq() < curSeq {
+					lagging = true
+					break
+				}
+			}
+		}
+		if lagging {
+			sub.ch <- &nervv1.WatchMeshSummaryResponse{
+				SubscriptionId: id,
+				Frame: &nervv1.WatchMeshSummaryResponse_Missed{
+					Missed: &nervv1.MissedEvents{
+						SubscriptionId: id,
+						ScopeBarriers:  refs,
+						ControlRevs:    revs,
+						Reason:         "after_barriers_lagging",
+					},
+				},
+			}
+		}
+	}
+
 	h.summarySubs[id] = sub
 	h.mu.Unlock()
 	return sub
@@ -208,12 +355,18 @@ func (h *Hub) SubscribeSummary(ctx context.Context, bufSize int) *SummarySub {
 
 // SubscribeScope 创建按作用域过滤的 TailScope 订阅并立即注入首帧 initial_barriers。
 func (h *Hub) SubscribeScope(ctx context.Context, scopeRef, channel string, bufSize int) *ScopeSub {
+	return h.SubscribeScopeForOwner(ctx, "", scopeRef, channel, bufSize)
+}
+
+// SubscribeScopeForOwner 创建带 Owner 标识的 TailScope 订阅（用于 G-08 本 Owner 私有 draft_state 帧隔离推送）。
+func (h *Hub) SubscribeScopeForOwner(ctx context.Context, ownerID, scopeRef, channel string, bufSize int) *ScopeSub {
 	if bufSize <= 0 {
 		bufSize = h.bufferSize
 	}
 	id := "scope_" + uuid.NewString()
 	sub := &ScopeSub{
 		ID:          id,
+		OwnerID:     ownerID,
 		ScopeRef:    scopeRef,
 		ChannelName: channel,
 		ch:          make(chan *nervv1.TailScopeResponse, bufSize+2),
@@ -240,54 +393,104 @@ func (h *Hub) SubscribeScope(ctx context.Context, scopeRef, channel string, bufS
 }
 
 // PublishSummary 向所有 L1 订阅者扇出轻量元数据事件；慢消费者溢窗即发 MissedEvents 并关闭该流。
+// R11-P0-01 C：在同一 h.mu.Lock() 临界区内原子完成“屏障/停机权威态更新 + 订阅者非阻塞入队”，
+// 与 SubscribeSummaryAfterBarriers 构成严格全序，数学上杜绝重连建流漏发并发 stop_state 帧！
 func (h *Hub) PublishSummary(ev *nervv1.MeshSummaryEvent) {
 	if ev == nil {
 		return
 	}
-	if ev.GetBarrier() != nil {
-		h.RecordBarrier(ev.GetBarrier())
+	var barrierKey string
+	if ref := ev.GetBarrier(); ref != nil && ref.GetStreamKey() != nil {
+		if key, err := spi.FormatScopeRef(ref.GetStreamKey()); err == nil {
+			barrierKey = key
+		}
 	}
-	h.mu.RLock()
-	subs := make([]*SummarySub, 0, len(h.summarySubs))
-	for _, s := range h.summarySubs {
-		subs = append(subs, s)
-	}
-	h.mu.RUnlock()
+	scopeKey, ep, order, isStopState := parseStopStateBadge(ev.GetStatusBadge())
 
-	for _, s := range subs {
+	var overflowSubs []*SummarySub
+	h.mu.Lock()
+	if barrierKey != "" {
+		h.recordBarrierKeyLocked(barrierKey, ev.GetBarrier())
+	}
+	if isStopState {
+		prev := h.stopSummaries[scopeKey]
+		shouldStore := true
+		if prev != nil {
+			if _, prevEp, prevOrd, pOk := parseStopStateBadge(prev.GetStatusBadge()); pOk {
+				if ep < prevEp || (ep == prevEp && order < prevOrd) {
+					shouldStore = false
+				}
+			}
+		}
+		if !shouldStore {
+			h.mu.Unlock()
+			return
+		}
+		h.stopSummaries[scopeKey] = proto.Clone(ev).(*nervv1.MeshSummaryEvent)
+	}
+	for _, s := range h.summarySubs {
 		frame := &nervv1.WatchMeshSummaryResponse{
 			SubscriptionId: s.ID,
 			Frame: &nervv1.WatchMeshSummaryResponse_Summary{
 				Summary: proto.Clone(ev).(*nervv1.MeshSummaryEvent),
 			},
 		}
-		h.deliverSummary(s, frame)
+		s.mu.Lock()
+		if !s.closed && !s.missed {
+			if len(s.ch) >= cap(s.ch)-1 {
+				overflowSubs = append(overflowSubs, s)
+			} else {
+				s.ch <- frame
+			}
+		}
+		s.mu.Unlock()
+	}
+	h.mu.Unlock()
+
+	for _, s := range overflowSubs {
+		h.failSummaryWithMissed(s, "slow_consumer_overflow")
 	}
 }
 
-// PublishInboxUpdate 向所有 L1 订阅者扇出 Attention Inbox 变更事件。
+// PublishInboxUpdate 向归属同一 Owner 的 L1 订阅者扇出 Attention Inbox 变更事件（S-03 严格防跨 Owner 整卡广播）。
 func (h *Hub) PublishInboxUpdate(item *nervv1.InboxItem) {
 	if item == nil {
 		return
 	}
-	if item.GetCard() != nil && item.GetCard().GetCardRev() > 0 {
-		h.SetControlRev("card_rev", item.GetCard().GetCardRev())
-	}
-	h.mu.RLock()
-	subs := make([]*SummarySub, 0, len(h.summarySubs))
-	for _, s := range h.summarySubs {
-		subs = append(subs, s)
-	}
-	h.mu.RUnlock()
+	targetOwner := ""
+	var overflowSubs []*SummarySub
 
-	for _, s := range subs {
+	h.mu.Lock()
+	if card := item.GetCard(); card != nil {
+		if card.GetCardRev() > h.controlRevs["card_rev"] {
+			h.controlRevs["card_rev"] = card.GetCardRev()
+		}
+		targetOwner = card.GetOwnerId()
+	}
+	for _, s := range h.summarySubs {
+		if targetOwner != "" && s.OwnerID != "" && s.OwnerID != targetOwner {
+			continue
+		}
 		frame := &nervv1.WatchMeshSummaryResponse{
 			SubscriptionId: s.ID,
 			Frame: &nervv1.WatchMeshSummaryResponse_InboxUpdate{
 				InboxUpdate: proto.Clone(item).(*nervv1.InboxItem),
 			},
 		}
-		h.deliverSummary(s, frame)
+		s.mu.Lock()
+		if !s.closed && !s.missed {
+			if len(s.ch) >= cap(s.ch)-1 {
+				overflowSubs = append(overflowSubs, s)
+			} else {
+				s.ch <- frame
+			}
+		}
+		s.mu.Unlock()
+	}
+	h.mu.Unlock()
+
+	for _, s := range overflowSubs {
+		h.failSummaryWithMissed(s, "slow_consumer_overflow")
 	}
 }
 
@@ -319,11 +522,16 @@ func (h *Hub) PublishScopeMessage(msg *nervv1.BoardMessage) {
 	}
 }
 
-// PublishRoomState 向匹配 scopeRef 的 TailScope 订阅者扇出房间状态头更新。
+// PublishRoomState 向匹配 scopeRef 的 TailScope 订阅者扇出房间状态头更新（B-08：广播前剥离单人私有视角字段防跨人泄露）。
 func (h *Hub) PublishRoomState(scopeRef string, header *nervv1.RoomStateHeader) {
 	if scopeRef == "" || header == nil {
 		return
 	}
+	publicHeader := proto.Clone(header).(*nervv1.RoomStateHeader)
+	publicHeader.MyRole = nervv1.RoomRole_ROOM_ROLE_UNSPECIFIED
+	publicHeader.MyCommitRef = ""
+	publicHeader.AllowedActions = nil
+
 	h.mu.RLock()
 	subs := make([]*ScopeSub, 0, len(h.scopeSubs))
 	for _, s := range h.scopeSubs {
@@ -337,7 +545,60 @@ func (h *Hub) PublishRoomState(scopeRef string, header *nervv1.RoomStateHeader) 
 		frame := &nervv1.TailScopeResponse{
 			SubscriptionId: s.ID,
 			Frame: &nervv1.TailScopeResponse_RoomState{
-				RoomState: proto.Clone(header).(*nervv1.RoomStateHeader),
+				RoomState: proto.Clone(publicHeader).(*nervv1.RoomStateHeader),
+			},
+		}
+		h.deliverScope(s, frame)
+	}
+}
+
+// PublishAgentPresence 向匹配 scopeRef 的 TailScope 订阅者扇出 Agent 实时状态变化帧（G-08）。
+func (h *Hub) PublishAgentPresence(scopeRef string, presence *nervv1.AgentPresence) {
+	if scopeRef == "" || presence == nil {
+		return
+	}
+	if presence.GetBarrier() != nil {
+		h.RecordBarrier(presence.GetBarrier())
+	}
+	h.mu.RLock()
+	subs := make([]*ScopeSub, 0, len(h.scopeSubs))
+	for _, s := range h.scopeSubs {
+		if s.ScopeRef == scopeRef {
+			subs = append(subs, s)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, s := range subs {
+		frame := &nervv1.TailScopeResponse{
+			SubscriptionId: s.ID,
+			Frame: &nervv1.TailScopeResponse_AgentPresence{
+				AgentPresence: proto.Clone(presence).(*nervv1.AgentPresence),
+			},
+		}
+		h.deliverScope(s, frame)
+	}
+}
+
+// PublishDraftState 向匹配 scopeRef 且严格归属同一 ownerID 的 TailScope 订阅者扇出 draft_wait 倒计时帧（G-08）。
+func (h *Hub) PublishDraftState(scopeRef, ownerID string, state *nervv1.DraftState) {
+	if scopeRef == "" || ownerID == "" || state == nil {
+		return
+	}
+	h.mu.RLock()
+	subs := make([]*ScopeSub, 0, len(h.scopeSubs))
+	for _, s := range h.scopeSubs {
+		if s.ScopeRef == scopeRef && s.OwnerID == ownerID {
+			subs = append(subs, s)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, s := range subs {
+		frame := &nervv1.TailScopeResponse{
+			SubscriptionId: s.ID,
+			Frame: &nervv1.TailScopeResponse_DraftState{
+				DraftState: proto.Clone(state).(*nervv1.DraftState),
 			},
 		}
 		h.deliverScope(s, frame)

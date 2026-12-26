@@ -218,6 +218,35 @@ message MarkSeenResponse {
   OpResult result = 3;
 }
 
+// G-18：批量标记 Attention Inbox 条目已读/未读（仍通过单 OpKey 幂等保护）。
+message MarkSeenBatchRequest {
+  string client_id = 1;
+  repeated string item_ids = 2;
+  bool seen = 3;
+  OpKey op_key = 4;
+  repeated string required_features = 5;
+}
+
+message MarkSeenBatchResponse {
+  uint32 updated_count = 1;
+  OpResult result = 2;
+}
+
+// G-26：自由文本回答原生提问卡（服务端强制 kind == BLOCKED_KIND_QUESTION，与签字类 DecideCard 物理隔离）。
+message AnswerQuestionRequest {
+  OpKey op_key = 1;
+  string card_id = 2;
+  uint64 expected_card_rev = 3;
+  string answer_text = 4;
+  repeated string required_features = 5;
+}
+
+message AnswerQuestionResponse {
+  OpResult result = 1;
+  CardState card_state = 2;
+  uint64 new_card_rev = 3;
+}
+
 // 归口 M2 领域权威的 Attention Inbox 与人类物理签字无状态投递门面（M6 零存储）。
 service InboxService {
   rpc ListInbox(ListInboxRequest) returns (ListInboxResponse);
@@ -226,4 +255,6 @@ service InboxService {
   rpc DecideCard(DecideCardRequest) returns (DecideCardResponse);
   rpc GetNativePayload(GetNativePayloadRequest) returns (GetNativePayloadResponse);
   rpc MarkSeen(MarkSeenRequest) returns (MarkSeenResponse);
+  rpc MarkSeenBatch(MarkSeenBatchRequest) returns (MarkSeenBatchResponse);
+  rpc AnswerQuestion(AnswerQuestionRequest) returns (AnswerQuestionResponse);
 }

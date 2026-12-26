@@ -25,12 +25,13 @@ import (
 )
 
 const (
-	PayloadTypeProposeRequest         = "nerv.v1.ProposeRequest"
-	PayloadTypeSignProposalRequest    = "nerv.v1.SignProposalRequest"
-	PayloadTypeProposalCreatedEvent   = "nerv.v1.ProposalCreatedEvent"
-	PayloadTypeProposalSignedEvent    = "nerv.v1.ProposalSignedEvent"
-	PayloadTypeProposalCommittedEvent = "nerv.v1.ProposalCommittedEvent"
-	PayloadTypeProposalClosedEvent    = "nerv.v1.ProposalClosedEvent"
+	PayloadTypeProposeRequest          = "nerv.v1.ProposeRequest"
+	PayloadTypeSignProposalRequest     = "nerv.v1.SignProposalRequest"
+	PayloadTypeWithdrawProposalRequest = "nerv.v1.WithdrawProposalRequest"
+	PayloadTypeProposalCreatedEvent    = "nerv.v1.ProposalCreatedEvent"
+	PayloadTypeProposalSignedEvent     = "nerv.v1.ProposalSignedEvent"
+	PayloadTypeProposalCommittedEvent  = "nerv.v1.ProposalCommittedEvent"
+	PayloadTypeProposalClosedEvent     = "nerv.v1.ProposalClosedEvent"
 )
 
 // GovernanceRule 定义某受治理资源的法定签字人集合与 K-of-N 阈值。
@@ -176,7 +177,8 @@ func DecidePropose(
 	}
 	// 仅相关主权签字方或权威主权者可发起受治理资源提案，防止无关第三者滥发提案
 	proposerOwner := env.GetPrincipal().GetOwnerId()
-	if proposerOwner != cfg.AuthorityOwnerID && !slices.Contains(signers, proposerOwner) {
+	isAuthority := cfg.AuthorityOwnerID != "" && proposerOwner == cfg.AuthorityOwnerID
+	if !isAuthority && !slices.Contains(signers, proposerOwner) {
 		return reject(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "非受治理资源签字方无权发起提案")
 	}
 
@@ -398,6 +400,153 @@ func DecideSignProposal(
 	return spi.DecideOutcome{Events: []*nervv1.CanonicalEnvelope{signedEnv}}
 }
 
+// cardMatchesProposal 通过重算 action_digest 密码学验证卡片是否确系为指定提案与签字人签发的 sovereign_signoff 卡。
+func cardMatchesProposal(authorityID string, prop *nervv1.ProposalChange, card *nervv1.PendingConfirmationCard) bool {
+	if prop == nil || card == nil || card.GetKind() != nervv1.BlockedKind_BLOCKED_KIND_SOVEREIGN_SIGNOFF ||
+		card.GetExpiresAt() == nil || len(card.GetNonce()) == 0 {
+		return false
+	}
+	_, actionType := proposalSovereignClass(prop.GetResourceKind())
+	params := buildSignerCardParams(
+		prop.GetChangeId(),
+		prop.GetChangeDigest(),
+		card.GetOwnerId(),
+		authorityID,
+		prop.GetBaseRev(),
+		prop.GetGovernanceRev(),
+		prop.GetSignerSetRev(),
+		prop.GetApprovalRuleDigest(),
+	)
+	expectedDigest, err := spi.ComputeActionDigest(
+		actionType,
+		params,
+		prop.GetBaseRev(),
+		card.GetPolicyRev(),
+		card.GetNonce(),
+		card.GetExpiresAt().AsTime().UnixNano(),
+	)
+	return err == nil && subtle.ConstantTimeCompare(card.GetActionDigest(), expectedDigest) == 1
+}
+
+// FindProposalForCard 按密码学 action_digest 绑定查找指定 sovereign_signoff 卡片对应的多签提案（零伪造，按字典序确定性匹配）。
+func FindProposalForCard(snapshot *spi.PolicyStateSnapshot, card *nervv1.PendingConfirmationCard) (*nervv1.ProposalChange, bool) {
+	if snapshot == nil || card == nil || len(snapshot.Proposals) == 0 {
+		return nil, false
+	}
+	for _, cid := range sortedProposalIDs(snapshot.Proposals) {
+		prop := snapshot.Proposals[cid]
+		if cardMatchesProposal(snapshot.AuthorityID, prop, card) {
+			return prop, true
+		}
+	}
+	return nil, false
+}
+
+// SignerCardIDForProposal 查找指定提案下归属某签字人的 sovereign_signoff 卡片 ID（供 G-27 my_card_ids 投影使用）。
+func SignerCardIDForProposal(snapshot *spi.PolicyStateSnapshot, changeID, signerOwner string) (string, bool) {
+	if snapshot == nil || snapshot.Proposals == nil || snapshot.Cards == nil || changeID == "" || signerOwner == "" {
+		return "", false
+	}
+	prop := snapshot.Proposals[changeID]
+	if prop == nil {
+		return "", false
+	}
+	cardIDs := make([]string, 0, len(snapshot.Cards))
+	for id := range snapshot.Cards {
+		cardIDs = append(cardIDs, id)
+	}
+	slices.Sort(cardIDs)
+	for _, id := range cardIDs {
+		card := snapshot.Cards[id]
+		if card != nil && card.GetOwnerId() == signerOwner && cardMatchesProposal(snapshot.AuthorityID, prop, card) {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// DecideSignProposalFromCard 实现 B-13 提案签署闭环：当人类在 TCB 经 DecideCard 批准归属某提案的 sovereign_signoff 卡时，
+// 核验 action_digest 逐字节一致并原子转为单票记签或 READY->COMMITTED，同时将提案卡推进至 APPLIED。
+func DecideSignProposalFromCard(
+	cfg Config,
+	verifier *presence.Verifier,
+	snapshot *spi.PolicyStateSnapshot,
+	env *nervv1.CanonicalEnvelope,
+	prop *nervv1.ProposalChange,
+	req *nervv1.DecideCardRequest,
+	now time.Time,
+) spi.DecideOutcome {
+	if prop == nil || req == nil {
+		return reject(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "提案或 DecideCardRequest 不能为空")
+	}
+	if req.GetDecisionOptionId() == "" {
+		return reject(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "DecideCardRequest 缺少 decision_option_id")
+	}
+	card := snapshot.Cards[req.GetCardId()]
+	if card == nil {
+		return reject(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "签字卡片不存在: "+req.GetCardId())
+	}
+	if len(req.GetActionDigest()) != sha256.Size || subtle.ConstantTimeCompare(req.GetActionDigest(), card.GetActionDigest()) != 1 {
+		return reject(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "提交的 action_digest 与提案签字卡摘要不匹配")
+	}
+	signReq := &nervv1.SignProposalRequest{
+		OpKey:            req.GetOpKey(),
+		ChangeId:         prop.GetChangeId(),
+		CardId:           req.GetCardId(),
+		ExpectedCardRev:  req.GetExpectedCardRev(),
+		ChangeDigest:     append([]byte(nil), prop.GetChangeDigest()...),
+		PresenceProof:    req.GetPresenceProof(),
+		RequiredFeatures: req.GetRequiredFeatures(),
+	}
+	signEnv, err := inbox.WrapPolicyEvent(env, env.GetSubjectSubpath(), PayloadTypeSignProposalRequest, signReq)
+	if err != nil {
+		return reject(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, err.Error())
+	}
+	return DecideSignProposal(cfg, verifier, snapshot, signEnv, now)
+}
+
+// DecideWithdrawProposal 裁决 G-25 撤回未提交提案意图（PROPOSED -> WITHDRAWN，同原子关闭剩余 OPEN 签字卡）。
+func DecideWithdrawProposal(cfg Config, snapshot *spi.PolicyStateSnapshot, env *nervv1.CanonicalEnvelope, _ time.Time) spi.DecideOutcome {
+	var req nervv1.WithdrawProposalRequest
+	if err := proto.Unmarshal(env.GetPayload(), &req); err != nil {
+		return reject(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "解析 WithdrawProposalRequest 失败: "+err.Error())
+	}
+	if req.GetChangeId() == "" {
+		return reject(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "WithdrawProposalRequest 缺少 change_id")
+	}
+	if req.GetOpKey() != nil {
+		if err := spi.ValidateOpKey(req.GetOpKey()); err != nil {
+			return reject(spi.ErrorCodeOf(err), err.Error())
+		}
+	}
+	if env.GetPrincipal().GetKind() != nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN {
+		return reject(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "仅人类主权者可撤回多签提案")
+	}
+	if snapshot.Proposals == nil {
+		return reject(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "提案不存在: "+req.GetChangeId())
+	}
+	prop, ok := snapshot.Proposals[req.GetChangeId()]
+	if !ok || prop == nil {
+		return reject(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "提案不存在: "+req.GetChangeId())
+	}
+	if prop.GetState() != nervv1.ProposalState_PROPOSAL_STATE_PROPOSED {
+		return reject(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "仅 PROPOSED 状态提案可撤回（当前 "+prop.GetState().String()+"）")
+	}
+	if !CanWithdrawProposal(cfg, prop, env.GetPrincipal()) {
+		return reject(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "非提案签字方或权威主权者无权撤回提案")
+	}
+	closedEv := &nervv1.ProposalClosedEvent{
+		ChangeId:   prop.GetChangeId(),
+		FinalState: nervv1.ProposalState_PROPOSAL_STATE_WITHDRAWN,
+		Reason:     req.GetReason(),
+	}
+	outEnv, err := inbox.WrapPolicyEvent(env, "ctl.proposal.closed", PayloadTypeProposalClosedEvent, closedEv)
+	if err != nil {
+		return reject(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, err.Error())
+	}
+	return spi.DecideOutcome{Events: []*nervv1.CanonicalEnvelope{outEnv}}
+}
+
 // ApplyProposalCreated 折叠 ProposalCreatedEvent 并确定性原子展开每位主权签字人的 sovereign_signoff 卡片。
 func ApplyProposalCreated(next *spi.PolicyStateSnapshot, decidedEnv *nervv1.CanonicalEnvelope, ev *nervv1.ProposalCreatedEvent, verifier *presence.Verifier) error {
 	if ev.GetChangeId() == "" {
@@ -481,14 +630,19 @@ func ApplyProposalCreated(next *spi.PolicyStateSnapshot, decidedEnv *nervv1.Cano
 			Nonce:            nonce,
 			RequiredPresence: tier,
 			LocalTrustOnly:   next.LocalTrustOnly || tier == nervv1.PresenceTier_PRESENCE_TIER_SESSION_ONLY,
-			RequiredSigners:  append([]string(nil), signers...),
-			ExpiresAt:        ev.GetExpiresAt(),
+			RenderedParams:   buildProposalRenderedParams(ev, kind, signers),
+			Options: []*nervv1.PermissionOption{
+				{OptionId: "approve", Label: "同意签署提案", Scope: nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_ONCE, RequiresSovereignSignoff: true},
+				{OptionId: "deny", Label: "拒绝提案", Scope: nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_DENY},
+			},
+			RequiredSigners: append([]string(nil), signers...),
+			ExpiresAt:       ev.GetExpiresAt(),
 		}
 	}
 	return nil
 }
 
-// ApplyProposalSigned 折叠单票签收事件（严格按主体去重，并同步将对应签字卡推进至 DECIDED）。
+// ApplyProposalSigned 折叠单票签收事件（严格按主体去重，并同步将对应提案签字卡推进至 APPLIED）。
 func ApplyProposalSigned(next *spi.PolicyStateSnapshot, ev *nervv1.ProposalSignedEvent) error {
 	if next.Proposals == nil {
 		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "提案不存在: %s", ev.GetChangeId())
@@ -502,7 +656,8 @@ func ApplyProposalSigned(next *spi.PolicyStateSnapshot, ev *nervv1.ProposalSigne
 	}
 	if ev.GetCardId() != "" && next.Cards != nil {
 		if card, exists := next.Cards[ev.GetCardId()]; exists && card != nil && card.GetState() == nervv1.CardState_CARD_STATE_OPEN {
-			card.State = nervv1.CardState_CARD_STATE_DECIDED
+			// B-13：多签提案卡为 Hub 原生治理卡，无远端节点派发环节，记签落盘即生效 APPLIED。
+			card.State = nervv1.CardState_CARD_STATE_APPLIED
 			if ev.GetCardRev() > card.CardRev {
 				card.CardRev = ev.GetCardRev()
 			} else {
@@ -514,9 +669,9 @@ func ApplyProposalSigned(next *spi.PolicyStateSnapshot, ev *nervv1.ProposalSigne
 }
 
 // ApplyProposalCommitted 折叠原子提交事件：
-// 1) 记录全部签字人并将对应签字卡转 DECIDED；
+// 1) 记录全部签字人并将对应签字卡推进至 APPLIED（未签卡转 SUPERSEDED）；
 // 2) 推进对应受治理资源版本（GovernancePolicy 同步推进 governance_rev 与 signer_set_rev）；
-// 3) 原子关闭同资源竞争提案为 CONFLICT（指向胜者），并在治理规则变更时将绑定旧代的其余在途提案标记为 STALE。
+// 3) 原子关闭同资源竞争提案为 CONFLICT（指向胜者），并在治理规则变更时将绑定旧代的其余在途提案标记为 STALE，同时清理其 OPEN 卡片。
 func ApplyProposalCommitted(next *spi.PolicyStateSnapshot, ev *nervv1.ProposalCommittedEvent) error {
 	if next.Proposals == nil {
 		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "提案不存在: %s", ev.GetChangeId())
@@ -532,21 +687,15 @@ func ApplyProposalCommitted(next *spi.PolicyStateSnapshot, ev *nervv1.ProposalCo
 	}
 	prop.State = nervv1.ProposalState_PROPOSAL_STATE_COMMITTED
 
-	// 将本提案关联的 OPEN 签字卡推进为 DECIDED（已签人）或 SUPERSEDED（未签人）
-	_, actionType := proposalSovereignClass(prop.GetResourceKind())
+	// 将本提案关联的未终结签字卡推进为 APPLIED（已签人）或 SUPERSEDED（未签人）
 	if next.Cards != nil {
 		for _, card := range next.Cards {
-			if card == nil || card.GetState() != nervv1.CardState_CARD_STATE_OPEN || card.GetKind() != nervv1.BlockedKind_BLOCKED_KIND_SOVEREIGN_SIGNOFF || card.GetExpiresAt() == nil || len(card.GetNonce()) == 0 {
+			if card == nil || (card.GetState() != nervv1.CardState_CARD_STATE_OPEN && card.GetState() != nervv1.CardState_CARD_STATE_DECIDED) {
 				continue
 			}
-			params := buildSignerCardParams(
-				prop.GetChangeId(), prop.GetChangeDigest(), card.GetOwnerId(), next.AuthorityID,
-				prop.GetBaseRev(), prop.GetGovernanceRev(), prop.GetSignerSetRev(), prop.GetApprovalRuleDigest(),
-			)
-			expectedDigest, err := spi.ComputeActionDigest(actionType, params, prop.GetBaseRev(), card.GetPolicyRev(), card.GetNonce(), card.GetExpiresAt().AsTime().UnixNano())
-			if err == nil && subtle.ConstantTimeCompare(card.GetActionDigest(), expectedDigest) == 1 {
+			if cardMatchesProposal(next.AuthorityID, prop, card) {
 				if slices.Contains(prop.SignedBy, card.GetOwnerId()) {
-					card.State = nervv1.CardState_CARD_STATE_DECIDED
+					card.State = nervv1.CardState_CARD_STATE_APPLIED
 				} else {
 					card.State = nervv1.CardState_CARD_STATE_SUPERSEDED
 				}
@@ -594,7 +743,7 @@ func ApplyProposalCommitted(next *spi.PolicyStateSnapshot, ev *nervv1.ProposalCo
 		}
 	}
 
-	// 同原子关闭竞争提案（CONFLICT）或旧治理代次提案（STALE）
+	// 同原子关闭竞争提案（CONFLICT）或旧治理代次提案（STALE），并同步关闭其剩余 OPEN 签字卡
 	for _, oid := range sortedProposalIDs(next.Proposals) {
 		if oid == prop.GetChangeId() {
 			continue
@@ -606,15 +755,17 @@ func ApplyProposalCommitted(next *spi.PolicyStateSnapshot, ev *nervv1.ProposalCo
 		if other.GetResourceKey() == prop.GetResourceKey() && other.GetBaseRev() == prop.GetBaseRev() {
 			other.State = nervv1.ProposalState_PROPOSAL_STATE_CONFLICT
 			other.WinnerChangeId = prop.GetChangeId()
+			closeOpenCardsForProposal(next, other, nervv1.CardState_CARD_STATE_SUPERSEDED)
 		} else if kind == nervv1.GovernedResourceKind_GOVERNED_RESOURCE_KIND_GOVERNANCE_POLICY {
 			other.State = nervv1.ProposalState_PROPOSAL_STATE_STALE
 			other.WinnerChangeId = prop.GetChangeId()
+			closeOpenCardsForProposal(next, other, nervv1.CardState_CARD_STATE_SUPERSEDED)
 		}
 	}
 	return nil
 }
 
-// ApplyProposalClosed 折叠非提交终态（EXPIRED / WITHDRAWN / STALE / CONFLICT）。
+// ApplyProposalClosed 折叠非提交终态（EXPIRED / WITHDRAWN / STALE / CONFLICT），并同原子关闭该提案剩余 OPEN 签字卡。
 func ApplyProposalClosed(next *spi.PolicyStateSnapshot, ev *nervv1.ProposalClosedEvent) error {
 	if next.Proposals == nil {
 		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "提案不存在: %s", ev.GetChangeId())
@@ -625,7 +776,78 @@ func ApplyProposalClosed(next *spi.PolicyStateSnapshot, ev *nervv1.ProposalClose
 	}
 	prop.State = ev.GetFinalState()
 	prop.WinnerChangeId = ev.GetWinnerChangeId()
+	cardFinal := nervv1.CardState_CARD_STATE_SUPERSEDED
+	switch ev.GetFinalState() {
+	case nervv1.ProposalState_PROPOSAL_STATE_WITHDRAWN:
+		cardFinal = nervv1.CardState_CARD_STATE_CANCELLED
+	case nervv1.ProposalState_PROPOSAL_STATE_EXPIRED:
+		cardFinal = nervv1.CardState_CARD_STATE_EXPIRED
+	}
+	closeOpenCardsForProposal(next, prop, cardFinal)
 	return nil
+}
+
+func closeOpenCardsForProposal(next *spi.PolicyStateSnapshot, prop *nervv1.ProposalChange, finalState nervv1.CardState) {
+	if next == nil || next.Cards == nil || prop == nil {
+		return
+	}
+	for _, card := range next.Cards {
+		if card == nil || card.GetState() != nervv1.CardState_CARD_STATE_OPEN {
+			continue
+		}
+		if cardMatchesProposal(next.AuthorityID, prop, card) {
+			card.State = finalState
+			card.CardRev++
+		}
+	}
+}
+
+// ResolveRuleForProposal 导出统一治理规则与签字人集合解析器（供 S2-P1-02 全仓共享单一真源，严禁旁路手拼）。
+func ResolveRuleForProposal(
+	cfg Config,
+	snapshot *spi.PolicyStateSnapshot,
+	kind nervv1.GovernedResourceKind,
+	resourceKey string,
+	typedDelta []byte,
+	proposerOwner string,
+) (GovernanceRule, bool, error) {
+	return resolveRuleForProposal(cfg, snapshot, kind, resourceKey, typedDelta, proposerOwner)
+}
+
+// QuorumMet 导出统一多签法定票数校验器（治理规则提案强制同时满足旧规则与新规则中更严一方）。
+func QuorumMet(cfg Config, snapshot *spi.PolicyStateSnapshot, prop *nervv1.ProposalChange, signedBy []string) bool {
+	return quorumMet(cfg, snapshot, prop, signedBy)
+}
+
+// CanWithdrawProposal 统一校验撤回多签提案的主体资格（权威主权者或任一法定签字人）。
+func CanWithdrawProposal(cfg Config, prop *nervv1.ProposalChange, principal *nervv1.Principal) bool {
+	if prop == nil || principal == nil {
+		return false
+	}
+	ownerID := strings.TrimSpace(principal.GetOwnerId())
+	subID := strings.TrimSpace(principal.GetSubjectId())
+	if cfg.AuthorityOwnerID != "" && ownerID == cfg.AuthorityOwnerID {
+		return true
+	}
+	if ownerID != "" && slices.Contains(prop.GetRequiredSigners(), ownerID) {
+		return true
+	}
+	if subID != "" && slices.Contains(prop.GetRequiredSigners(), subID) {
+		return true
+	}
+	return false
+}
+
+func buildProposalRenderedParams(ev *nervv1.ProposalCreatedEvent, kind nervv1.GovernedResourceKind, signers []string) []*nervv1.RenderedParamLine {
+	return []*nervv1.RenderedParamLine{
+		{Label: "change_id", NewValue: ev.GetChangeId(), Critical: true},
+		{Label: "resource_kind", NewValue: kind.String(), Critical: true},
+		{Label: "resource_key", NewValue: ev.GetResourceKey(), Critical: true},
+		{Label: "base_rev", OldValue: fmt.Sprintf("%d", ev.GetBaseRev()), NewValue: fmt.Sprintf("%d", ev.GetBaseRev()+1)},
+		{Label: "governance_rev", NewValue: fmt.Sprintf("%d", ev.GetGovernanceRev())},
+		{Label: "signer_set_rev", NewValue: fmt.Sprintf("%d", ev.GetSignerSetRev())},
+		{Label: "required_signers", NewValue: strings.Join(signers, ", "), Critical: true},
+	}
 }
 
 func resolveRuleForProposal(
@@ -723,7 +945,11 @@ func quorumMet(cfg Config, snapshot *spi.PolicyStateSnapshot, prop *nervv1.Propo
 		}
 		oldRule, ok := lookupConfiguredRule(cfg, kind, rawKey)
 		if !ok {
-			oldRule = GovernanceRule{RequiredSigners: prop.GetRequiredSigners(), Threshold: len(prop.GetRequiredSigners())}
+			if cfg.AuthorityOwnerID != "" {
+				oldRule = GovernanceRule{RequiredSigners: []string{cfg.AuthorityOwnerID}, Threshold: 1}
+			} else {
+				oldRule = GovernanceRule{RequiredSigners: prop.GetRequiredSigners(), Threshold: len(prop.GetRequiredSigners())}
+			}
 		}
 		return countMatches(uniqueSigned, oldRule.RequiredSigners) >= oldRule.EffectiveThreshold() &&
 			countMatches(uniqueSigned, newRule.RequiredSigners) >= newRule.EffectiveThreshold()

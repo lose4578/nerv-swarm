@@ -2,12 +2,17 @@ package spi
 
 import (
 	"context"
+	"encoding/hex"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 )
+
+// DMChannelV2Prefix 为 S2-P1-09 全栈统一可逆无歧义私信频道前缀：dm.v2.<hex(min(a,b))>_<hex(max(a,b))>。
+const DMChannelV2Prefix = "dm.v2."
 
 // CollabEngine 是 M3（collab-engine）单写定序、4 宫格通信空间与投影查询门面。
 // 端口分类：submit（所有写入经 Home 单写定序）+ inproc（本地 projection.db 只读查询）。
@@ -142,4 +147,70 @@ func AllocateFanoutBudget(explicitMentions []string, remainingBudget uint32) (gr
 		}
 	}
 	return granted, suppressed, rem
+}
+
+// FormatDMPairID 按 S2-P1-09 规范将私信双方主体编码为顺序无关、可逆且无歧义的配对标识：
+// 先按原始 UTF-8 字典序排序（a <= b），再各自转小写 hex 并以 "_" 连接（严格避开主体中的 "_"/"."/":" 等分隔符）。
+func FormatDMPairID(a, b string) (string, error) {
+	if a == "" || b == "" {
+		return "", NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "私信双方主体不能为空")
+	}
+	if a > b {
+		a, b = b, a
+	}
+	return hex.EncodeToString([]byte(a)) + "_" + hex.EncodeToString([]byte(b)), nil
+}
+
+// ParseDMPairID 严格反向解码 S2-P1-09 规范配对标识，校验恰好一段 "_"、两侧均为非空偶数长小写 hex、合法 UTF-8 且满足 p1 <= p2。
+func ParseDMPairID(pairID string) (string, string, error) {
+	leftHex, rightHex, ok := strings.Cut(pairID, "_")
+	if !ok || leftHex == "" || rightHex == "" || strings.Contains(rightHex, "_") {
+		return "", "", NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 DM 配对标识格式: %q", pairID)
+	}
+	p1, err := decodeStrictLowerHexUTF8(leftHex)
+	if err != nil {
+		return "", "", NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 DM 配对标识左段: %v", err)
+	}
+	p2, err := decodeStrictLowerHexUTF8(rightHex)
+	if err != nil {
+		return "", "", NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 DM 配对标识右段: %v", err)
+	}
+	if p1 > p2 {
+		return "", "", NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 DM 配对标识：未按字典序规范排序 (%q > %q)", p1, p2)
+	}
+	return p1, p2, nil
+}
+
+// FormatDMChannel 生成全栈统一私信频道名 dm.v2.<hex(min(a,b))>_<hex(max(a,b))>。
+func FormatDMChannel(a, b string) (string, error) {
+	pairID, err := FormatDMPairID(a, b)
+	if err != nil {
+		return "", err
+	}
+	return DMChannelV2Prefix + pairID, nil
+}
+
+// ParseDMChannel 解析并校验全栈统一私信频道名 dm.v2.<hex(min(a,b))>_<hex(max(a,b))>，还原原始双方主体 (p1 <= p2)。
+func ParseDMChannel(channel string) (string, string, error) {
+	if !strings.HasPrefix(channel, DMChannelV2Prefix) {
+		return "", "", NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 DM 频道前缀（要求 %q）: %q", DMChannelV2Prefix, channel)
+	}
+	return ParseDMPairID(strings.TrimPrefix(channel, DMChannelV2Prefix))
+}
+
+func decodeStrictLowerHexUTF8(s string) (string, error) {
+	if len(s) == 0 || len(s)%2 != 0 {
+		return "", NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "hex 长度必须为非空偶数")
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return "", NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "仅允许小写十六进制字符")
+		}
+	}
+	raw, err := hex.DecodeString(s)
+	if err != nil || len(raw) == 0 || !utf8.Valid(raw) {
+		return "", NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "无效 UTF-8 主体字节")
+	}
+	return string(raw), nil
 }

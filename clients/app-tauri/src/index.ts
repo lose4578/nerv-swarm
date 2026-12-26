@@ -1,11 +1,12 @@
-// 独立桌面端（Tauri）TypeScript 桥接层：
+// 独立桌面端（Tauri v2）TypeScript 桥接层：
 // 1. DEVICE_BOUND 本地硬件/钥匙串 Ed25519 密钥管理（对 action_digest || nonce 签字）；
 // 2. 独立 TCB 确认窗口控制器（严守零偏好、零展示元数据、跨 Owner 禁 SESSION_ONLY 红线）；
-// 3. L1 控制台与 Emergency STOP 桌面桥接。
+// 3. L1 控制台、Emergency STOP 与 Tauri 原生 IPC 桥接。
 
 import { create } from "@bufbuild/protobuf";
 import { TimestampSchema } from "@bufbuild/protobuf/wkt";
 import {
+  bytesToHex,
   createNervClients,
   createTcbInboxClient,
   OpKeySchema,
@@ -25,6 +26,39 @@ import {
   type DashboardState,
   type TcbCardView,
 } from "@nerv/ui-core";
+import {
+  base64ToBytes,
+  bytesToBase64,
+  isTauriRuntime,
+  tauriCommands,
+} from "./tauri-ipc";
+
+export {
+  base64ToBytes,
+  bytesToBase64,
+  invokeTauri,
+  isTauriRuntime,
+  listenEndpointChanged,
+  listenTrayAction,
+  tauriCommands,
+  type DaemonProbeResult,
+  type DesktopStatus,
+  type DeviceBoundProofDto,
+  type EmergencyStopReceipt,
+  type EmergencyStopTarget,
+  type EndpointStatus,
+  type EnrolledDeviceInfo,
+} from "./tauri-ipc";
+export {
+  buildEmergencyStopRequest,
+  DesktopSessionController,
+  resolveTrayStopTarget,
+  type AuthoritativeEndpoint,
+  type ClientFactory,
+  type DesktopSessionCallbacks,
+  type SwitchEndpointHooks,
+} from "./session";
+export { renderDesktopTcbCard, type DesktopTcbSignCallbacks } from "./tcb-app";
 
 export interface EnrolledDeviceKey {
   readonly deviceId: string;
@@ -47,7 +81,7 @@ export function buildDeviceSignPayload(
   return out;
 }
 
-/** 基于 WebCrypto Ed25519 的本地设备密钥管理器（供 Tauri 钥匙串桥接）。 */
+/** 基于 WebCrypto Ed25519 的本地设备密钥管理器（供 Tauri 钥匙串桥接与无头测试）。 */
 export class DeviceBoundKeyManager {
   private readonly keys = new Map<string, EnrolledDeviceKey>();
 
@@ -132,8 +166,30 @@ export class TauriTcbWindowController {
     card: PendingConfirmationCard;
     optionId: string;
     opId: string;
+    useNativeKeychain?: boolean;
   }): Promise<DecideCardResponse> {
-    const proof = await this.keyManager.signCard(params.deviceId, params.card);
+    let proof: PresenceProof;
+    if (params.useNativeKeychain && isTauriRuntime()) {
+      const dto = await tauriCommands.signCardDeviceBound({
+        deviceId: params.deviceId,
+        actionDigest: bytesToHex(params.card.actionDigest),
+        nonceBase64: bytesToBase64(params.card.nonce),
+      });
+      proof = create(PresenceProofSchema, {
+        tier: PresenceTier.DEVICE_BOUND,
+        challengeNonce: base64ToBytes(dto.challengeNonce),
+        actionDigest: base64ToBytes(dto.actionDigest),
+        deviceId: dto.deviceId,
+        deviceSignature: base64ToBytes(dto.deviceSignature),
+        signedAt: create(TimestampSchema, {
+          seconds: BigInt(dto.signedAtSeconds),
+          nanos: dto.signedAtNanos,
+        }),
+      });
+    } else {
+      proof = await this.keyManager.signCard(params.deviceId, params.card);
+    }
+
     return this.inbox.decideCard({
       opKey: create(OpKeySchema, {
         issuer: params.card.authorityId,

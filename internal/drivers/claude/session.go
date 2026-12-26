@@ -206,6 +206,28 @@ func (s *claudeSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFra
 	case "control_request":
 		s.handleControlRequest(frame.GetOffset(), raw, sf)
 
+	case "assistant", "stream_event":
+		chunkKind := "token_delta"
+		if strings.Contains(string(raw), `"tool_use"`) || strings.Contains(string(raw), `"tool_result"`) {
+			chunkKind = "tool_diff"
+		}
+		if payload := shared.BoundSurfacePayload(raw); len(payload) > 0 {
+			s.stateMu.Lock()
+			turnID := s.activeTurnID
+			s.stateMu.Unlock()
+			s.emitFact(spi.DriverFact{
+				Offset:           s.nextOffset(frame.GetOffset()),
+				Kind:             spi.FactSurfaceChunk,
+				InstanceID:       s.instanceID,
+				RunEpoch:         s.runEpoch,
+				ConnEpoch:        s.connEpoch,
+				TurnID:           turnID,
+				SurfaceChunkKind: chunkKind,
+				SurfacePayload:   payload,
+				ObservedAt:       time.Now(),
+			})
+		}
+
 	case "result":
 		// 若尚未收到 system/init 且直接收到错误 result（如 --resume 传非法 session_id），立即解除 init 等待
 		if sf.IsError && sf.Subtype == "error_during_execution" {

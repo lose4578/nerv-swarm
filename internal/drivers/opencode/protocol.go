@@ -498,7 +498,11 @@ func mapOpenCodeErrorToCloseReason(errObj *openCodeErrObj) nervv1.TurnCloseReaso
 
 // normalizePermissionReply 校验并映射人类决策到 opencode 结构化枚举 (once | always | reject)。
 func normalizePermissionReply(decision spi.PermissionDecision) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(decision.OptionID)) {
+	opt := strings.ToLower(strings.TrimSpace(decision.OptionID))
+	if opt == "" && decision.AnswerText != "" {
+		return "once", nil
+	}
+	switch opt {
 	case "once", "allow_once":
 		if decision.Scope != nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_UNSPECIFIED &&
 			decision.Scope != nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_ONCE {

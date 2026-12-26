@@ -469,7 +469,7 @@ func roomCtlTool() ToolSpec {
 		Name:        "room_ctl",
 		Description: "创建与主持 free_floor / blind_round 私密会议室，并将结论毕业至论坛。",
 		Properties: []ToolProperty{
-			{Name: "action", Type: "string", Description: "会议室控制动作。", Enum: []string{"close", "create", "invite", "open_round", "promote_to_forum", "reveal_round"}},
+			{Name: "action", Type: "string", Description: "会议室控制动作。", Enum: []string{"close", "create", "invite", "open_round", "promote_to_forum", "reveal_round", "void_round"}},
 			{Name: "deadline", Type: "string", Description: "盲评开轮 RFC3339 截止时间。"},
 			{Name: "included_refs", Type: "array", Description: "毕业外发包含的规范事件 URI 列表。", ItemType: "string"},
 			{Name: "participants", Type: "array", Description: "参会者稳定 ID 列表。", ItemType: "string"},

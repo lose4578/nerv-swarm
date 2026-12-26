@@ -562,14 +562,19 @@ func TestChaosT6_SwarmPark7Cutpoints4ExtensionsCursorFidelityAndDraftWait(t *tes
 		if fiDrv.count() != beforeDraft {
 			t.Fatalf("t=0 同 Owner 草稿活跃期间应暂缓普通投递")
 		}
-		// t=20s、t=40s、t=59s 多标签续租绝不重置 60s 硬上限
+		// 在 B-03 10s 心跳租约内（每 8s 交替心跳直至 t=59s）多标签频繁续租绝不重置 60s 硬上限
 		for _, step := range []struct {
 			delta  time.Duration
 			client string
 		}{
-			{20 * time.Second, "alice-tab-1"},
-			{20 * time.Second, "alice-tab-2"},
-			{19 * time.Second, "alice-tab-3"},
+			{8 * time.Second, "alice-tab-1"},
+			{8 * time.Second, "alice-tab-2"},
+			{8 * time.Second, "alice-tab-3"},
+			{8 * time.Second, "alice-tab-1"},
+			{8 * time.Second, "alice-tab-2"},
+			{8 * time.Second, "alice-tab-3"},
+			{8 * time.Second, "alice-tab-1"},
+			{3 * time.Second, "alice-tab-2"},
 		} {
 			advance(step.delta)
 			_, _ = rt2.Runner.UpdateDraftForOwner(ctx, "owner-alice", &nervv1.UpdateDraftRequest{
@@ -1470,10 +1475,9 @@ func TestChaosT9_BlankMachineUpRedTeamSameUIDAndRepoTomlInjection(t *testing.T) 
 			t.Fatal("同 UID Agent 自我提权签发 Delegation 必须拒收")
 		}
 
-		// 真实 Hub：测试 SSH Device-Code nervctl sign-request 严禁含任何 URL + 物理不重叠独立 TCBDistDir /tcb/confirm 严格 CSP 与零偏好隔离
-		webDist := filepath.Join(repoRoot(t), "clients", "web-console", "dist")
-		tcbDist := filepath.Join(t.TempDir(), "tcb-isolated")
-		copyDirRecursive(t, filepath.Join(webDist, "tcb"), tcbDist)
+		// 真实 Hub：测试 SSH Device-Code nervctl sign-request 严禁含任何 URL + 物理同级不重叠 dist/console 与 dist/tcb 的严格 CSP 与零偏好隔离
+		webDist := filepath.Join(repoRoot(t), "clients", "web-console", "dist", "console")
+		tcbDist := filepath.Join(repoRoot(t), "clients", "web-console", "dist", "tcb")
 		hub, err := app.StartHub(ctx, app.CommonFlags{
 			DataDir: t.TempDir(), ListenAddr: "127.0.0.1:0", NATSAddr: "127.0.0.1:0", LeafListenAddr: "127.0.0.1:0",
 			AuthorityID: "hub-t9-tcb", AuthorityName: "Alice Trusted Hub", NodeID: "hub-tcb", OwnerID: "owner-alice",

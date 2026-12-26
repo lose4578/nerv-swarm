@@ -6,6 +6,7 @@ import "google/protobuf/timestamp.proto";
 import "nerv/v1/collab.proto";
 import "nerv/v1/envelope.proto";
 import "nerv/v1/inbox.proto";
+import "nerv/v1/swarm.proto";
 
 // 诚实过载/切焦/权限收窄失效帧（彻底删除标量 current_applied_seq，采用分作用域 EventRef 屏障向量）。
 message MissedEvents {
@@ -36,6 +37,8 @@ message DraftState {
   string client_id = 4;
   bool active = 5;
   uint32 hard_cap_remaining_ms = 6;
+  // G-23：仅当确有待件因人类草稿被暂缓时为 true（UI 仅在 deferring=true 时显示倒计时）。
+  bool deferring = 7;
 }
 
 message WatchMeshSummaryRequest {
@@ -61,6 +64,18 @@ message TailScopeRequest {
   uint32 max_buffer_items = 4;
 }
 
+// G-08：作用域内受管 Agent 实时运行在场状态帧（随 TailScope 下发）。
+message AgentPresence {
+  string agent_id = 1;
+  RuntimeState runtime_state = 2;
+  bool turn_open = 3;
+  QuiesceState quiesce_state = 4;
+  BlockedKind blocked_kind = 5;
+  string owner_id = 6;
+  EventRef barrier = 7;
+  google.protobuf.Timestamp emitted_at = 8;
+}
+
 message TailScopeResponse {
   string subscription_id = 1;
   oneof frame {
@@ -68,6 +83,8 @@ message TailScopeResponse {
     BoardMessage message = 3;
     RoomStateHeader room_state = 4;
     MissedEvents missed = 5;
+    AgentPresence agent_presence = 6;
+    DraftState draft_state = 7;
   }
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "@nerv/app-tauri",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "main": "./src/index.ts",
@@ -10,7 +10,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit",
+    "build": "tsc --noEmit && node scripts/build.mjs",
     "test": "node --experimental-transform-types --import ../../sdk/ts/test/ts-loader.mjs --test test/*.test.ts"
   },
   "dependencies": {

@@ -45,11 +45,19 @@ type fakeSession struct {
 	activeTurnID spi.TurnID
 	turnOpen     bool
 
-	mu           sync.Mutex
-	pendingPerms map[string]spi.PendingNativeRequest
-	facts        []spi.DriverFact
-	subs         map[*fakeFactStream]struct{}
-	turnCancelCh map[spi.TurnID]chan struct{}
+	mu            sync.Mutex
+	pendingPerms  map[string]spi.PendingNativeRequest
+	permDecisions []RecordedPermissionReply
+	facts         []spi.DriverFact
+	subs          map[*fakeFactStream]struct{}
+	turnCancelCh  map[spi.TurnID]chan struct{}
+}
+
+// RecordedPermissionReply 记录 FakeDriver 收到的原生权限/自由文本提问应答，供测试断言 AnswerText 透传。
+type RecordedPermissionReply struct {
+	InstanceID      string
+	NativeRequestID string
+	Decision        spi.PermissionDecision
 }
 
 type fakeFactStream struct {
@@ -571,7 +579,7 @@ func (d *FakeDriver) ListPending(_ context.Context, h spi.Handle) ([]spi.Pending
 
 // 13. ForwardPermissionReply
 func (d *FakeDriver) ForwardPermissionReply(_ context.Context, key *nervv1.OpKey, reqKey *nervv1.RequestKey, decision spi.PermissionDecision) (*nervv1.OpResult, error) {
-	opTag := fmt.Sprintf("perm:%s:%s:%d", reqKey.GetInstanceId(), reqKey.GetNativeRequestId(), reqKey.GetCardRev())
+	opTag := fmt.Sprintf("perm:%s:%s:%d:%s:%s", reqKey.GetInstanceId(), reqKey.GetNativeRequestId(), reqKey.GetCardRev(), decision.OptionID, decision.AnswerText)
 	if prev, found, err := d.checkOrRecord(key, opTag); err != nil {
 		return nil, err
 	} else if found {
@@ -606,14 +614,59 @@ func (d *FakeDriver) ForwardPermissionReply(_ context.Context, key *nervv1.OpKey
 		return res, nil
 	}
 	delete(sess.pendingPerms, reqKey.GetNativeRequestId())
+	sess.permDecisions = append(sess.permDecisions, RecordedPermissionReply{
+		InstanceID:      reqKey.GetInstanceId(),
+		NativeRequestID: reqKey.GetNativeRequestId(),
+		Decision:        decision,
+	})
 	sess.mu.Unlock()
 
+	effectRef := "APPLIED:" + decision.OptionID
+	if decision.AnswerText != "" {
+		effectRef = "APPLIED_ANSWER:" + decision.AnswerText
+	}
 	res := accepted(key, nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED, &nervv1.EffectEvidence{
 		EvidenceLevel: nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED,
-		EffectRef:     "APPLIED:" + decision.OptionID,
+		EffectRef:     effectRef,
 	})
 	d.saveOp(key, opTag, res)
 	return res, nil
+}
+
+// RecordedPermissionReplies 返回指定实例收到的全部权限/提问自由文本应答记录。
+func (d *FakeDriver) RecordedPermissionReplies(instanceID string) []RecordedPermissionReply {
+	sess, err := d.getSession(instanceID)
+	if err != nil {
+		return nil
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	out := make([]RecordedPermissionReply, len(sess.permDecisions))
+	copy(out, sess.permDecisions)
+	return out
+}
+
+// EmitSurfaceChunk 向指定实例的事实流发射有界 L2 FactSurfaceChunk（token_delta | tool_diff | pty_viewport）。
+func (d *FakeDriver) EmitSurfaceChunk(instanceID string, turnID spi.TurnID, kind string, payload []byte) error {
+	sess, err := d.getSession(instanceID)
+	if err != nil {
+		return err
+	}
+	if len(payload) > 64*1024 {
+		payload = payload[:64*1024]
+	}
+	cp := append([]byte(nil), payload...)
+	sess.emit(spi.DriverFact{
+		Kind:             spi.FactSurfaceChunk,
+		InstanceID:       sess.handle.InstanceID,
+		RunEpoch:         sess.handle.RunEpoch,
+		ConnEpoch:        sess.handle.ConnEpoch,
+		TurnID:           turnID,
+		SurfaceChunkKind: kind,
+		SurfacePayload:   cp,
+		ObservedAt:       time.Now(),
+	})
+	return nil
 }
 
 // 14. Quiesce

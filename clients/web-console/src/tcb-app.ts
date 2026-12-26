@@ -19,7 +19,7 @@ import {
   formatPresenceTier,
   requestWebAuthnPresenceProof,
   type TcbCardView,
-} from "@nerv/ui-core";
+} from "@nerv/ui-core/tcb";
 import { clearChildren, el } from "./dom";
 
 function randomOpId(): string {
@@ -146,11 +146,53 @@ export function renderTcbCardSection(
     );
   }
 
-  let selectedOptionId = view.options[0]?.optionId ?? "approve";
-  if (view.options.length > 0) {
+  // §7.4 安全加固：存在多选项时绝不预选第一项，强制人类显式勾选决策选项
+  const requiresExplicitSelection = view.options.length > 0;
+  let selectedOptionId = requiresExplicitSelection ? "" : "approve";
+
+  const actions = el("div", { class: "action-bar" });
+  const webauthnBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn btn-primary",
+      "data-tcb-action": "verified-webauthn",
+      disabled: view.localTrustOnly || requiresExplicitSelection ? true : undefined,
+    },
+    view.localTrustOnly
+      ? "WebAuthn VERIFIED 不可用（需公信 HTTPS 源）"
+      : "使用 WebAuthn (VERIFIED) 物理签字",
+  ) as HTMLButtonElement;
+
+  let sessionBtn: HTMLButtonElement | undefined;
+  // 红线：跨 Owner 动作永久不渲染 SESSION_ONLY 按钮
+  if (view.allowSessionOnly && !view.crossOwner) {
+    sessionBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "btn btn-warn",
+        "data-tcb-action": "session-only",
+        disabled: requiresExplicitSelection ? true : undefined,
+      },
+      "仅会话确认 (SESSION_ONLY · LOCAL_TRUST_ONLY)",
+    ) as HTMLButtonElement;
+    sessionBtn.addEventListener("click", () => {
+      if (!selectedOptionId) return;
+      void callbacks.onSignSessionOnly(selectedOptionId);
+    });
+  }
+
+  webauthnBtn.addEventListener("click", () => {
+    if (!selectedOptionId) return;
+    void callbacks.onSignVerified(selectedOptionId);
+  });
+
+  if (requiresExplicitSelection) {
     const select = el(
       "select",
-      { id: "tcb-option-select", class: "input" },
+      { id: "tcb-option-select", class: "input", "data-tcb-option-select": "true" },
+      el("option", { value: "", selected: true, disabled: true }, "— 请明确选择决策选项 —"),
       ...view.options.map((opt) =>
         el(
           "option",
@@ -163,52 +205,22 @@ export function renderTcbCardSection(
     ) as HTMLSelectElement;
     select.addEventListener("change", () => {
       selectedOptionId = select.value;
+      const missing = selectedOptionId === "";
+      webauthnBtn.disabled = view.localTrustOnly || missing;
+      if (sessionBtn) sessionBtn.disabled = missing;
     });
     cardBody.appendChild(
       el(
         "div",
         { class: "form-row" },
-        el("label", { for: "tcb-option-select" }, "结构化决策选项"),
+        el("label", { for: "tcb-option-select" }, "结构化决策选项（必选）"),
         select,
       ),
     );
   }
 
-  const actions = el("div", { class: "action-bar" });
-
-  const webauthnBtn = el(
-    "button",
-    {
-      type: "button",
-      class: "btn btn-primary",
-      "data-tcb-action": "verified-webauthn",
-      disabled: view.localTrustOnly ? true : undefined,
-    },
-    view.localTrustOnly
-      ? "WebAuthn VERIFIED 不可用（需公信 HTTPS 源）"
-      : "使用 WebAuthn (VERIFIED) 物理签字",
-  );
-  webauthnBtn.addEventListener("click", () => {
-    void callbacks.onSignVerified(selectedOptionId);
-  });
   actions.appendChild(webauthnBtn);
-
-  // 红线：跨 Owner 动作永久不渲染 SESSION_ONLY 按钮
-  if (view.allowSessionOnly && !view.crossOwner) {
-    const sessionBtn = el(
-      "button",
-      {
-        type: "button",
-        class: "btn btn-warn",
-        "data-tcb-action": "session-only",
-      },
-      "仅会话确认 (SESSION_ONLY · LOCAL_TRUST_ONLY)",
-    );
-    sessionBtn.addEventListener("click", () => {
-      void callbacks.onSignSessionOnly(selectedOptionId);
-    });
-    actions.appendChild(sessionBtn);
-  }
+  if (sessionBtn) actions.appendChild(sessionBtn);
 
   cardBody.appendChild(actions);
 
@@ -224,6 +236,12 @@ export function renderTcbCardSection(
 
   container.appendChild(cardBody);
   return view;
+}
+
+/** S2-P1-04：/tcb/confirm URL 严格白名单仅读取 card_id（绝不透传 short_code 或其他参数）。 */
+export function readTcbCardIdFromSearch(search: string): string {
+  const params = new URLSearchParams(search);
+  return (params.get("card_id") ?? "").trim();
 }
 
 function mountTcbApp(): void {
@@ -359,12 +377,11 @@ function mountTcbApp(): void {
     ),
   );
 
-  // 仅读取 card_id / short_code 定位参数；严禁从 URL 读取任何权威地址或展示元数据
-  const params = new URLSearchParams(window.location.search);
-  const initialQuery = params.get("short_code") ?? params.get("card_id") ?? "";
-  if (initialQuery) {
-    codeInput.value = initialQuery;
-    void loadCard(initialQuery);
+  // S2-P1-04：URL 严格仅读 card_id；严禁从 URL 读取 short_code、权威地址或展示元数据（short_code 仅限人工键入）
+  const initialCardId = readTcbCardIdFromSearch(window.location.search);
+  if (initialCardId) {
+    codeInput.value = initialCardId;
+    void loadCard(initialCardId);
   }
 }
 

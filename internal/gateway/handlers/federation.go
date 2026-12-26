@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"connectrpc.com/connect"
 	"github.com/nerv-project/nerv/internal/gateway"
@@ -46,6 +47,12 @@ func (h *FederationHandler) SignProposal(ctx context.Context, req *connect.Reque
 	if h.backend == nil {
 		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("FederationBackend 未配置"))
 	}
+	if ac, ok := gateway.AuthFromContext(ctx); ok && !ac.ViaTCBListener && (ac.BrowserOrigin != "" || ac.SecFetchSite != "") {
+		return nil, gateway.ToConnectError(spi.NewError(
+			nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED,
+			"S-05 安全阻断：主监听器拒绝浏览器来源调用 SignProposal，请通过独立 TCB origin 完成签字",
+		))
+	}
 	if err := spi.ValidateOpKey(req.Msg.GetOpKey()); err != nil {
 		return nil, gateway.ToConnectError(err)
 	}
@@ -67,6 +74,34 @@ func (h *FederationHandler) GetProposal(ctx context.Context, req *connect.Reques
 		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "change_id 不能为空"))
 	}
 	resp, err := h.backend.GetProposal(ctx, req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (h *FederationHandler) ListProposals(ctx context.Context, req *connect.Request[nervv1.ListProposalsRequest]) (*connect.Response[nervv1.ListProposalsResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("FederationBackend 未配置"))
+	}
+	resp, err := h.backend.ListProposals(ctx, viewerFromContext(ctx), req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (h *FederationHandler) WithdrawProposal(ctx context.Context, req *connect.Request[nervv1.WithdrawProposalRequest]) (*connect.Response[nervv1.WithdrawProposalResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("FederationBackend 未配置"))
+	}
+	if err := spi.ValidateOpKey(req.Msg.GetOpKey()); err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	if req.Msg.GetChangeId() == "" {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "change_id 不能为空"))
+	}
+	resp, err := h.backend.WithdrawProposal(ctx, req.Msg)
 	if err != nil {
 		return nil, gateway.ToConnectError(err)
 	}
@@ -129,19 +164,26 @@ func (h *FederationHandler) RevokePeer(ctx context.Context, req *connect.Request
 	if err := spi.ValidateOpKey(req.Msg.GetOpKey()); err != nil {
 		return nil, gateway.ToConnectError(err)
 	}
-	if req.Msg.GetPeerOwnerId() == "" {
-		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "peer_owner_id 不能为空"))
+	peerID := strings.TrimSpace(req.Msg.GetPeerOwnerId())
+	if peerID == "" || peerID == "_index" {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "peer_owner_id 不能为空或保留标识 _index"))
 	}
 	resp, err := h.backend.RevokePeer(ctx, req.Msg)
 	if err != nil {
 		return nil, gateway.ToConnectError(err)
 	}
-	// 撤权生效立即使在途流订阅失效，驱动客户端执行分作用域 EventRef 屏障重同步。
-	if h.hub != nil {
-		if resp.GetStatus() != nil && resp.GetStatus().GetAuthEpoch() > 0 {
-			h.hub.SetControlRev("auth_epoch:"+req.Msg.GetPeerOwnerId(), resp.GetStatus().GetAuthEpoch())
+	// R11-P1-04：若后端自身在 kvBucketRevocations 真实提交点执行流失效（appBackend 覆盖前台与后台 reconcile，且重启后重放 PUBLISHED 零误触），
+	// 处理器层不再重复触发；仅对未内建流失效的轻量桩后端（如 mockserver）保留兼容推进。
+	type peerRevokeStreamNotifier interface {
+		HandlesPeerRevokeStreamInvalidation() bool
+	}
+	if n, ok := h.backend.(peerRevokeStreamNotifier); !ok || !n.HandlesPeerRevokeStreamInvalidation() {
+		if h.hub != nil {
+			epoch := resp.GetStatus().GetAuthEpoch()
+			if epoch == 0 || h.hub.AdvanceControlRev("auth_epoch:"+req.Msg.GetPeerOwnerId(), epoch) {
+				h.hub.InvalidateAll("peer_revoked")
+			}
 		}
-		h.hub.InvalidateAll("peer_revoked")
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -150,8 +192,9 @@ func (h *FederationHandler) GetRevocationStatus(ctx context.Context, req *connec
 	if h.backend == nil {
 		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("FederationBackend 未配置"))
 	}
-	if req.Msg.GetPeerOwnerId() == "" {
-		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "peer_owner_id 不能为空"))
+	peerID := strings.TrimSpace(req.Msg.GetPeerOwnerId())
+	if peerID == "" || peerID == "_index" {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "peer_owner_id 不能为空或保留标识 _index"))
 	}
 	resp, err := h.backend.GetRevocationStatus(ctx, req.Msg)
 	if err != nil {

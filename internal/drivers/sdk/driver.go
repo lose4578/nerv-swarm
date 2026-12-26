@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -94,6 +96,11 @@ type Driver struct {
 	mu          sync.RWMutex
 	sessions    map[string]*sdkSession
 	holderPaths map[string]string
+}
+
+// RunCLI 是单二进制多角色 `nervd sdk-worker` 的参考 Worker 子命令入口。
+func RunCLI(ctx context.Context, _ []string) error {
+	return RunWorkerProcess(ctx, DefaultReferenceHandler())
 }
 
 // New 创建 SDK 参考驱动实例。
@@ -184,7 +191,25 @@ func (d *Driver) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 		args = append(args, spec.HolderSpec.GetArgs()...)
 	}
 	if bin == "" {
-		return spi.Handle{}, nil, errors.New("sdk.Driver.Spawn 未指定 Worker 二进制（请通过 SpawnSpec.Binary 或 WithDefaultCommand 设置）")
+		if envBin := strings.TrimSpace(os.Getenv("NERV_SDK_WORKER_BINARY")); envBin != "" {
+			bin = envBin
+			if envArgs := strings.TrimSpace(os.Getenv("NERV_SDK_WORKER_ARGS")); envArgs != "" {
+				args = strings.Fields(envArgs)
+			}
+		}
+	}
+	if bin == "" && d.holderBinary != "" {
+		bin = d.holderBinary
+		args = []string{"sdk-worker"}
+	}
+	if bin == "" {
+		if nervdPath, lookErr := exec.LookPath("nervd"); lookErr == nil && nervdPath != "" {
+			bin = nervdPath
+			args = []string{"sdk-worker"}
+		}
+	}
+	if bin == "" {
+		return spi.Handle{}, nil, errors.New("sdk.Driver.Spawn 未指定 Worker 二进制（请通过 SpawnSpec.Binary、WithDefaultCommand、NERV_SDK_WORKER_BINARY 或 nervd sdk-worker 配置）")
 	}
 
 	envMap := make(map[string]string)
@@ -688,6 +713,7 @@ func (d *Driver) ForwardPermissionReply(ctx context.Context, key *nervv1.OpKey, 
 		OptionID:        decision.OptionID,
 		Scope:           decision.Scope.String(),
 		Reason:          decision.Reason,
+		AnswerText:      decision.AnswerText,
 	})
 	if err != nil {
 		return nil, err
@@ -919,7 +945,7 @@ func (s *sdkSession) pumpEvents(ownerID, nodeID string) {
 				CloseReason: mapWireCloseReason(msg.CloseReason),
 				ObservedAt:  time.Now(),
 			})
-		case "permission_request":
+		case "permission_request", "question_request":
 			opts := make([]*nervv1.PermissionOption, 0, len(msg.Options))
 			for _, o := range msg.Options {
 				sc, sov := mapWireScope(o.Scope)
@@ -947,9 +973,13 @@ func (s *sdkSession) pumpEvents(ownerID, nodeID string) {
 				OptionsDigest:     optsDigest,
 				CardRev:           1,
 			}
+			blockedKind := nervv1.BlockedKind_BLOCKED_KIND_PERMISSION
+			if msg.Type == "question_request" || strings.EqualFold(msg.RequestKind, "question") {
+				blockedKind = nervv1.BlockedKind_BLOCKED_KIND_QUESTION
+			}
 			pending := spi.PendingNativeRequest{
 				RequestKey: rk,
-				Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+				Kind:       blockedKind,
 				Summary:    msg.Summary,
 				RawPayload: rawPayload,
 				Options:    opts,
@@ -992,6 +1022,20 @@ func (s *sdkSession) pumpEvents(ownerID, nodeID string) {
 				ConnEpoch:  s.handle.ConnEpoch,
 				ObservedAt: time.Now(),
 			})
+		case "surface_chunk":
+			if msg.ChunkKind != "" && len(msg.ChunkPayload) > 0 {
+				s.emitFact(spi.DriverFact{
+					Offset:           spi.EventOffset(item.Event.GetOffset()),
+					Kind:             spi.FactSurfaceChunk,
+					InstanceID:       s.handle.InstanceID,
+					RunEpoch:         s.handle.RunEpoch,
+					ConnEpoch:        s.handle.ConnEpoch,
+					TurnID:           spi.TurnID(msg.TurnID),
+					SurfaceChunkKind: msg.ChunkKind,
+					SurfacePayload:   shared.BoundSurfacePayload([]byte(msg.ChunkPayload)),
+					ObservedAt:       time.Now(),
+				})
+			}
 		}
 	}
 }

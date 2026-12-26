@@ -711,14 +711,18 @@ func (e *Engine) ForwardPermissionReply(ctx context.Context, key *nervv1.OpKey, 
 	delete(sess.pendingPerms, reqKey.GetNativeRequestId())
 	sess.permMu.Unlock()
 
+	outcomeMap := map[string]any{
+		"outcome":  "selected",
+		"optionId": decision.OptionID,
+	}
+	if decision.AnswerText != "" {
+		outcomeMap["answer"] = decision.AnswerText
+	}
 	reply := map[string]any{
 		"jsonrpc": "2.0",
 		"id":      entry.rpcID,
 		"result": map[string]any{
-			"outcome": map[string]any{
-				"outcome":  "selected",
-				"optionId": decision.OptionID,
-			},
+			"outcome": outcomeMap,
 		},
 	}
 	raw, err := json.Marshal(reply)
@@ -951,6 +955,12 @@ func (s *acpSession) pumpEvents(ownerID, nodeID string) {
 			continue
 		}
 
+		// 1b. 服务端推送的流式更新通知：session/update -> L2 FactSurfaceChunk 遥测块
+		if env.Method == "session/update" {
+			s.handleSessionUpdate(item.Event.GetOffset(), env.Params)
+			continue
+		}
+
 		// 2. JSON-RPC 响应（匹配待答 RPC 请求）
 		if env.Method == "" && len(env.ID) > 0 {
 			idStr := normalizeJSONRPCID(env.ID)
@@ -966,6 +976,44 @@ func (s *acpSession) pumpEvents(ownerID, nodeID string) {
 			}
 		}
 	}
+}
+
+func (s *acpSession) handleSessionUpdate(offset uint64, params json.RawMessage) {
+	payload := shared.BoundSurfacePayload(params)
+	if len(payload) == 0 {
+		return
+	}
+	var p struct {
+		Update struct {
+			SessionUpdate string `json:"sessionUpdate"`
+		} `json:"update"`
+	}
+	_ = json.Unmarshal(params, &p)
+	chunkKind := "token_delta"
+	switch p.Update.SessionUpdate {
+	case "tool_call", "tool_call_update":
+		chunkKind = "tool_diff"
+	case "terminal_output":
+		chunkKind = "pty_viewport"
+	case "agent_message_chunk", "agent_thought_chunk", "":
+		chunkKind = "token_delta"
+	default:
+		chunkKind = "token_delta"
+	}
+	s.turnMu.Lock()
+	turnID := s.currentTurnID
+	s.turnMu.Unlock()
+	s.emitFact(spi.DriverFact{
+		Offset:           spi.EventOffset(offset),
+		Kind:             spi.FactSurfaceChunk,
+		InstanceID:       s.handle.InstanceID,
+		RunEpoch:         s.handle.RunEpoch,
+		ConnEpoch:        s.handle.ConnEpoch,
+		TurnID:           turnID,
+		SurfaceChunkKind: chunkKind,
+		SurfacePayload:   payload,
+		ObservedAt:       time.Now(),
+	})
 }
 
 func (s *acpSession) handlePermissionRequest(ownerID, nodeID string, offset uint64, env rpcEnvelope, rawPayload []byte) {

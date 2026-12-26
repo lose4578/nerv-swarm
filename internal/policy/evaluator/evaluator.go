@@ -24,19 +24,24 @@ type Config struct {
 	AuthorityOwnerID  string
 	SupportedFeatures map[string]bool
 	Presence          presence.Config
-	Inbox             inbox.Config
-	Proposal          proposal.Config
-	Revoke            revoke.Config
-	DLP               *dlp.Scanner
+	// ProofVerifiers 可选可插拔能力证明注册表（按 proof_kind 分派；为空时自动初始化默认注册表，内置 nerv.attenuated_cap.v1 并对未知类型 fail-closed）。
+	ProofVerifiers *presence.ProofVerifierRegistry
+	// CapRootKeys 可选权威能力根签名公钥表（仅在 ProofVerifiers 为空时用于构建默认内置 nerv.attenuated_cap.v1 校验器）。
+	CapRootKeys map[string]presence.RootCapKey
+	Inbox       inbox.Config
+	Proposal    proposal.Config
+	Revoke      revoke.Config
+	DLP         *dlp.Scanner
 	// Clock 注入纯函数时钟（为空时默认 time.Now().UTC()）。
 	Clock func() time.Time
 }
 
 // Engine 实现零存储、并发安全、纯确定性的 spi.PolicyEngine。
 type Engine struct {
-	cfg      Config
-	verifier *presence.Verifier
-	scanner  *dlp.Scanner
+	cfg           Config
+	verifier      *presence.Verifier
+	proofRegistry *presence.ProofVerifierRegistry
+	scanner       *dlp.Scanner
 }
 
 // New 创建零存储 M2 纯策略状态机引擎。
@@ -56,11 +61,32 @@ func New(cfg Config) *Engine {
 	if sc == nil {
 		sc = dlp.NewScanner()
 	}
-	return &Engine{
-		cfg:      cfg,
-		verifier: presence.NewVerifier(cfg.Presence),
-		scanner:  sc,
+	reg := cfg.ProofVerifiers
+	if reg == nil {
+		reg = presence.NewProofVerifierRegistry(cfg.CapRootKeys)
 	}
+	return &Engine{
+		cfg:           cfg,
+		verifier:      presence.NewVerifier(cfg.Presence),
+		proofRegistry: reg,
+		scanner:       sc,
+	}
+}
+
+// ProofRegistry 返回当前策略引擎绑定的可插拔能力证明校验器注册表。
+func (e *Engine) ProofRegistry() *presence.ProofVerifierRegistry {
+	return e.proofRegistry
+}
+
+// VerifyCapabilityProof 按显式字符串 proof_kind 校验能力证明（供跨模块或自定义 proof_kind 扩展点调用）。
+func (e *Engine) VerifyCapabilityProof(snapshot *spi.PolicyStateSnapshot, intent *nervv1.CanonicalEnvelope, proofKind string, proofBytes []byte) error {
+	return e.proofRegistry.Verify(proofKind, presence.ProofVerifyRequest{
+		Snapshot:   snapshot,
+		Envelope:   intent,
+		ProofKind:  proofKind,
+		ProofBytes: proofBytes,
+		Now:        e.now(),
+	})
 }
 
 func (e *Engine) now() time.Time {
@@ -100,6 +126,20 @@ func (e *Engine) Evaluate(snapshot *spi.PolicyStateSnapshot, intent *nervv1.Cano
 	// 4. Emergency STOP 停止锁校验（急停与撤权本身例外）
 	if dec := revoke.CheckStopActive(snapshot, intent); !dec.Allowed {
 		return dec
+	}
+
+	// 4.5 Wave 3 能力证明扩展点（proof_kind / proof_bytes）：空保持既有路径零回归；非空则经注册表强验签，未知类型或验签失败一律 fail-closed
+	if err := e.proofRegistry.VerifyEnvelope(snapshot, intent, e.now()); err != nil {
+		code := spi.ErrorCodeOf(err)
+		if code == nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED {
+			code = nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED
+		}
+		return spi.PolicyDecision{
+			Allowed:      false,
+			ErrorCode:    code,
+			Reason:       err.Error(),
+			MatchedRules: []string{"proof.verify_failed"},
+		}
 	}
 
 	// 5. 节点与 Agent 工具边界校验（独立隔离 envoy 禁调 gatekeeper 工具）
@@ -244,26 +284,48 @@ func (e *Engine) Decide(snapshot *spi.PolicyStateSnapshot, intent *nervv1.Canoni
 	if dec := revoke.CheckStopActive(snapshot, intent); !dec.Allowed {
 		return spi.DecideOutcome{Rejected: true, ErrorCode: dec.ErrorCode, Reason: dec.Reason}
 	}
+	// Wave 3 能力证明扩展点（proof_kind / proof_bytes）：空零回归；非空强验签，未知类型或验签失败一律 fail-closed
+	if err := e.proofRegistry.VerifyEnvelope(snapshot, intent, e.now()); err != nil {
+		code := spi.ErrorCodeOf(err)
+		if code == nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED {
+			code = nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED
+		}
+		return spi.DecideOutcome{Rejected: true, ErrorCode: code, Reason: err.Error()}
+	}
 
 	now := e.now()
 	switch intent.GetPayloadType() {
-	// 1. 审批卡状态机（card.opened -> card.decided -> card.result / card.closed）
+	// 1. 审批卡与自由文本提问卡状态机（card.opened -> card.decided -> card.result / card.closed）
 	case inbox.PayloadTypePrepareSignRequest:
 		return inbox.DecidePrepareSignRequest(e.cfg.Inbox, e.verifier, snapshot, intent, now)
 	case inbox.PayloadTypeCardOpenedEvent:
 		return inbox.DecideOpenCard(e.cfg.Inbox, e.verifier, snapshot, intent, now)
 	case inbox.PayloadTypeDecideCardRequest:
+		// B-13 提案签署闭环：若 TCB 提交 DecideCard 的对象为某多签提案的 sovereign_signoff 卡且非拒绝，
+		// 原子转为提案记签（并在达法定票数时同原子 READY->COMMITTED，同时将提案卡推进至 APPLIED）。
+		var req nervv1.DecideCardRequest
+		if proto.Unmarshal(intent.GetPayload(), &req) == nil && snapshot.Cards != nil {
+			if card := snapshot.Cards[req.GetCardId()]; card != nil && card.GetKind() == nervv1.BlockedKind_BLOCKED_KIND_SOVEREIGN_SIGNOFF {
+				if prop, ok := proposal.FindProposalForCard(snapshot, card); ok && !inbox.OptionIsDeny(nil, req.GetDecisionOptionId()) {
+					return proposal.DecideSignProposalFromCard(e.cfg.Proposal, e.verifier, snapshot, intent, prop, &req, now)
+				}
+			}
+		}
 		return inbox.DecideCard(e.cfg.Inbox, e.verifier, snapshot, intent, now)
+	case inbox.PayloadTypeAnswerQuestionRequest:
+		return inbox.DecideAnswerQuestion(snapshot, intent, now)
 	case inbox.PayloadTypeCardResultReportedEvent:
 		return inbox.DecideCardResult(snapshot, intent, now)
 	case inbox.PayloadTypeCardClosedEvent:
 		return inbox.DecideCardClosed(snapshot, intent)
 
-	// 2. 4 类受治理资源统一多签状态机（绑独立 signer_set_rev，READY 原子自动提交）
+	// 2. 4 类受治理资源统一多签状态机（绑独立 signer_set_rev，READY 原子自动提交，支持 G-25 撤回）
 	case proposal.PayloadTypeProposeRequest:
 		return proposal.DecidePropose(e.cfg.Proposal, e.cfg.Inbox, e.verifier, snapshot, intent, now)
 	case proposal.PayloadTypeSignProposalRequest:
 		return proposal.DecideSignProposal(e.cfg.Proposal, e.verifier, snapshot, intent, now)
+	case proposal.PayloadTypeWithdrawProposalRequest:
+		return proposal.DecideWithdrawProposal(e.cfg.Proposal, snapshot, intent, now)
 
 	// 3. 节点级 Delegation（禁自我提权、禁 temporary）
 	case revoke.PayloadTypeGrantDelegationRequest:
@@ -596,6 +658,11 @@ func extractPayloadRequiredFeatures(env *nervv1.CanonicalEnvelope) []string {
 		if proto.Unmarshal(env.GetPayload(), &r) == nil {
 			return r.GetRequiredFeatures()
 		}
+	case inbox.PayloadTypeAnswerQuestionRequest:
+		var r nervv1.AnswerQuestionRequest
+		if proto.Unmarshal(env.GetPayload(), &r) == nil {
+			return r.GetRequiredFeatures()
+		}
 	case proposal.PayloadTypeProposeRequest:
 		var r nervv1.ProposeRequest
 		if proto.Unmarshal(env.GetPayload(), &r) == nil {
@@ -603,6 +670,11 @@ func extractPayloadRequiredFeatures(env *nervv1.CanonicalEnvelope) []string {
 		}
 	case proposal.PayloadTypeSignProposalRequest:
 		var r nervv1.SignProposalRequest
+		if proto.Unmarshal(env.GetPayload(), &r) == nil {
+			return r.GetRequiredFeatures()
+		}
+	case proposal.PayloadTypeWithdrawProposalRequest:
+		var r nervv1.WithdrawProposalRequest
 		if proto.Unmarshal(env.GetPayload(), &r) == nil {
 			return r.GetRequiredFeatures()
 		}

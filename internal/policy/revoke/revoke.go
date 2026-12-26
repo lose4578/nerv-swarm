@@ -271,8 +271,12 @@ func DecideEmergencyStop(cfg Config, snapshot *spi.PolicyStateSnapshot, env *ner
 	if err := proto.Unmarshal(env.GetPayload(), &req); err != nil {
 		return reject(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "解析 EmergencyStopRequest 失败: "+err.Error())
 	}
-	if req.GetNodeId() == "" && req.GetSwarmId() == "" && req.GetAgentId() == "" {
-		return reject(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "EmergencyStopRequest 必须至少指定 node_id / swarm_id / agent_id 之一")
+	hasSpecific := req.GetNodeId() != "" || req.GetSwarmId() != "" || req.GetAgentId() != ""
+	if req.GetAllOwnedNodes() && hasSpecific {
+		return reject(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "EmergencyStopRequest 中 all_owned_nodes 与 node_id / swarm_id / agent_id 互斥")
+	}
+	if !req.GetAllOwnedNodes() && !hasSpecific {
+		return reject(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "EmergencyStopRequest 必须至少指定 node_id / swarm_id / agent_id / all_owned_nodes 之一")
 	}
 	if req.GetOpKey() != nil {
 		if err := spi.ValidateOpKey(req.GetOpKey()); err != nil {

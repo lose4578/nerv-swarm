@@ -126,6 +126,7 @@ func PermissionReplyDigest(op string, reqKey *nervv1.RequestKey, decision spi.Pe
 		[]byte(decision.OptionID),
 		[]byte(decision.Scope.String()),
 		[]byte(decision.Reason),
+		[]byte(decision.AnswerText),
 	)
 }
 

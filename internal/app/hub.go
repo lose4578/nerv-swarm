@@ -6,8 +6,10 @@ import (
 	"crypto/rand"
 	"fmt"
 	"net"
+	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/nerv-project/nerv/internal/collab"
 	"github.com/nerv-project/nerv/internal/gateway"
@@ -16,23 +18,27 @@ import (
 	"github.com/nerv-project/nerv/internal/platform/localstore"
 	"github.com/nerv-project/nerv/internal/policy"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 	"google.golang.org/protobuf/proto"
 )
 
 // HubInstance 持有运行中的 Hub 角色全部组件句柄（严格只含 M1 + M2 + M3 + M6，严禁 M4/M5）。
 type HubInstance struct {
-	Config    CommonFlags
-	Transport *mesh.Transport
-	Policy    *policy.Engine
-	Collab    *collab.Engine
-	Gateway   *gwserver.Server
-	LocalDB   *localstore.LocalStateDB
-	ProjDB    *localstore.ProjectionDB
-	ListenURL string
-	LeafPort  int
-	LeafURL   string
-	backend   *appBackend
+	Config            CommonFlags
+	Transport         *mesh.Transport
+	Policy            *policy.Engine
+	Collab            *collab.Engine
+	Gateway           *gwserver.Server
+	LocalDB           *localstore.LocalStateDB
+	ProjDB            *localstore.ProjectionDB
+	ListenURL         string
+	TCBListenURL      string
+	FederationMTLSURL string
+	LeafPort          int
+	LeafURL           string
+	fedMTLSServer     *http.Server
+	backend           *appBackend
 }
 
 // StartHub 启动 Hub 角色组合根（仅挂载 M1 + M2 + M3 + M6，绝不挂载 M4/M5）。
@@ -119,9 +125,7 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 
 	pe := policy.NewEngine(policy.Config{
 		SupportedFeatures: supportedFeaturesMap(gwserver.DefaultSupportedFeatures),
-		Presence: policy.PresenceConfig{
-			EnrolledDevices: enrolledDevices,
-		},
+		Presence:          buildPresenceConfig(cfg, enrolledDevices),
 	})
 	pl := policy.NewProfileLoader()
 
@@ -179,6 +183,16 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		return nil, fmt.Errorf("注册 Hub ingress 处理器失败: %w", err)
 	}
 
+	var defPrincipal *nervv1.Principal
+	if cfg.LocalTrustOnly || cfg.TrustIdentityHeaders {
+		defPrincipal = &nervv1.Principal{
+			Issuer:    cfg.AuthorityID,
+			SubjectId: cfg.OwnerID,
+			Kind:      nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN,
+			OwnerId:   cfg.OwnerID,
+			NodeId:    cfg.NodeID,
+		}
+	}
 	gw := gwserver.New(gateway.Config{
 		AuthorityID:          cfg.AuthorityID,
 		AuthorityName:        cfg.AuthorityName,
@@ -187,26 +201,56 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		AllowUDSNativeReply:  cfg.AllowUDSNativeReply,
 		WebDistDir:           cfg.WebDistDir,
 		TCBDistDir:           cfg.TCBDistDir,
+		TCBOrigin:            cfg.TCBOrigin,
+		ConsoleOrigin:        cfg.ConsoleOrigin,
+		AllowedHosts:         cfg.AllowedHosts,
+		AllowedOrigins:       cfg.AllowedOrigins,
 	}, gwserver.Deps{
-		KV:         tr.KVStore(),
-		Mesh:       backend,
-		Swarm:      backend,
-		Collab:     backend,
-		Inbox:      backend,
-		Diagnostic: backend,
-		Federation: backend,
+		KV:               tr.KVStore(),
+		Mesh:             backend,
+		Swarm:            backend,
+		Collab:           backend,
+		Inbox:            backend,
+		Diagnostic:       backend,
+		Federation:       backend,
+		GlobalForum:      backend,
+		SurfaceDetail:    backend,
+		FederationAdmin:  backend,
+		Operator:         backend,
+		HomePlacement:    backend,
+		AgentLifecycle:   backend,
+		ScopeReplayer:    backend,
+		DefaultPrincipal: defPrincipal,
 	})
-	backend.setStreamHub(gw.StreamHub())
-
 	if err := backend.StartHubControlLoop(ctx); err != nil {
 		_ = projDB.Close()
 		_ = localDB.Close()
 		_ = tr.Close(ctx)
 		return nil, err
 	}
+	backend.setStreamHub(gw.StreamHub())
+
+	var fedMTLSURL string
+	var fedMTLSSrv *http.Server
+	if cfg.FederationMTLSListenAddr != "" || cfg.FederationMTLSServerTLS != nil || cfg.FederationMTLSCertFile != "" {
+		u, srv, fErr := startFederationMTLSServer(ctx, cfg, backend)
+		if fErr != nil {
+			backend.stopControlLoops()
+			_ = projDB.Close()
+			_ = localDB.Close()
+			_ = tr.Close(ctx)
+			return nil, fErr
+		}
+		fedMTLSURL = u
+		fedMTLSSrv = srv
+	}
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
+		if fedMTLSSrv != nil {
+			_ = fedMTLSSrv.Close()
+		}
+		backend.stopControlLoops()
 		_ = projDB.Close()
 		_ = localDB.Close()
 		_ = tr.Close(ctx)
@@ -216,6 +260,25 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 	go func() {
 		_ = gw.Serve(ctx, ln)
 	}()
+	var tcbListenURL string
+	if cfg.TCBListenAddr != "" {
+		tcbLn, tErr := net.Listen("tcp", cfg.TCBListenAddr)
+		if tErr != nil {
+			_ = ln.Close()
+			if fedMTLSSrv != nil {
+				_ = fedMTLSSrv.Close()
+			}
+			backend.stopControlLoops()
+			_ = projDB.Close()
+			_ = localDB.Close()
+			_ = tr.Close(ctx)
+			return nil, fmt.Errorf("Hub 独立 TCB 监听 %s 失败: %w", cfg.TCBListenAddr, tErr)
+		}
+		tcbListenURL = "http://" + tcbLn.Addr().String()
+		go func() {
+			_ = gw.ServeTCB(ctx, tcbLn)
+		}()
+	}
 	if cfg.UDSPath != "" {
 		go func() {
 			_ = gw.ListenAndServeUDS(ctx, cfg.UDSPath)
@@ -223,24 +286,37 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 	}
 
 	return &HubInstance{
-		Config:    cfg,
-		Transport: tr,
-		Policy:    pe,
-		Collab:    ce,
-		Gateway:   gw,
-		LocalDB:   localDB,
-		ProjDB:    projDB,
-		ListenURL: "http://" + ln.Addr().String(),
-		LeafPort:  tr.LeafNodePort(),
-		LeafURL:   fmt.Sprintf("nats-leaf://%s:%s@%s:%d", seqUser, seqPass, leafHost, tr.LeafNodePort()),
-		backend:   backend,
+		Config:            cfg,
+		Transport:         tr,
+		Policy:            pe,
+		Collab:            ce,
+		Gateway:           gw,
+		LocalDB:           localDB,
+		ProjDB:            projDB,
+		ListenURL:         "http://" + ln.Addr().String(),
+		TCBListenURL:      tcbListenURL,
+		FederationMTLSURL: fedMTLSURL,
+		LeafPort:          tr.LeafNodePort(),
+		LeafURL:           fmt.Sprintf("nats-leaf://%s:%s@%s:%d", seqUser, seqPass, leafHost, tr.LeafNodePort()),
+		fedMTLSServer:     fedMTLSSrv,
+		backend:           backend,
 	}, nil
+}
+
+// EmitSurfaceDetailChunk 向同 Owner 的 L2 SurfaceDetail 订阅者推送详细流块。
+func (h *HubInstance) EmitSurfaceDetailChunk(ownerID string, chunk *nervv1alpha1.SurfaceDetailChunk) {
+	if h != nil && h.backend != nil {
+		h.backend.EmitSurfaceDetailChunk(ownerID, chunk)
+	}
 }
 
 // Close 有序释放 Hub 全部资源。
 func (h *HubInstance) Close(ctx context.Context) error {
 	if h.backend != nil {
 		h.backend.stopControlLoops()
+	}
+	if h.fedMTLSServer != nil {
+		_ = h.fedMTLSServer.Shutdown(ctx)
 	}
 	_ = h.Gateway.Shutdown(ctx)
 	_ = h.ProjDB.Close()
@@ -260,6 +336,33 @@ func RunHubArgs(ctx context.Context, args []string) error {
 	}
 	<-ctx.Done()
 	return inst.Close(context.Background())
+}
+
+func buildPresenceConfig(cfg CommonFlags, enrolledDevices map[string]policy.EnrolledDevice) policy.PresenceConfig {
+	webAuthnOrigins := append([]string(nil), cfg.AllowedWebAuthnOrigins...)
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.TCBOrigin)), "https://") {
+		webAuthnOrigins = append(webAuthnOrigins, strings.TrimSpace(cfg.TCBOrigin))
+	}
+	validator := cfg.SessionValidator
+	if validator == nil {
+		localTrust := cfg.LocalTrustOnly
+		validator = func(ownerID, sessionTokenID string) bool {
+			if !localTrust {
+				// 生产非 LOCAL_TRUST_ONLY 且未注入外部 SessionValidator 时 fail-closed 拒绝所有未校验会话令牌。
+				return false
+			}
+			tok := strings.TrimSpace(sessionTokenID)
+			return len(tok) >= 4 && !strings.ContainsAny(tok, " \t\r\n\x00")
+		}
+	}
+	return policy.PresenceConfig{
+		AllowSessionOnly:       cfg.LocalTrustOnly,
+		AllowedWebAuthnOrigins: webAuthnOrigins,
+		ExpectedRPID:           cfg.WebAuthnRPID,
+		WebAuthnCredentials:    cfg.WebAuthnCredentials,
+		EnrolledDevices:        enrolledDevices,
+		SessionValidator:       validator,
+	}
 }
 
 func supportedFeaturesMap(feats []string) map[string]bool {

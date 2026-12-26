@@ -115,9 +115,13 @@ type Clients struct {
 	Stream       nervv1connect.StreamServiceClient
 	Mesh         nervv1connect.MeshServiceClient
 	Surface      nervv1alpha1connect.SurfaceDetailServiceClient
-	Preference   nervv1alpha1connect.PreferenceServiceClient
-	GlobalForum  nervv1alpha1connect.GlobalForumServiceClient
-	FedMTLS      nervv1alpha1connect.FederationMtlsServiceClient
+	Preference    nervv1alpha1connect.PreferenceServiceClient
+	GlobalForum   nervv1alpha1connect.GlobalForumServiceClient
+	FedMTLS       nervv1alpha1connect.FederationMtlsServiceClient
+	FedAdmin      nervv1alpha1connect.FederationAdminServiceClient
+	Operator       nervv1alpha1connect.OperatorServiceClient
+	HomePlacement  nervv1alpha1connect.HomePlacementServiceClient
+	AgentLifecycle nervv1alpha1connect.AgentLifecycleServiceClient
 }
 
 // NewClients 创建支持 http://、https:// 与 unix:///path.sock UDS 传输的 ConnectRPC 客户端集合。
@@ -147,9 +151,13 @@ func NewClients(g GlobalConfig, baseHTTP *http.Client) (*Clients, error) {
 		Stream:      nervv1connect.NewStreamServiceClient(httpClient, baseURL, opts...),
 		Mesh:        nervv1connect.NewMeshServiceClient(httpClient, baseURL, opts...),
 		Surface:     nervv1alpha1connect.NewSurfaceDetailServiceClient(httpClient, baseURL, opts...),
-		Preference:  nervv1alpha1connect.NewPreferenceServiceClient(httpClient, baseURL, opts...),
-		GlobalForum: nervv1alpha1connect.NewGlobalForumServiceClient(httpClient, baseURL, opts...),
-		FedMTLS:     nervv1alpha1connect.NewFederationMtlsServiceClient(httpClient, baseURL, opts...),
+		Preference:    nervv1alpha1connect.NewPreferenceServiceClient(httpClient, baseURL, opts...),
+		GlobalForum:   nervv1alpha1connect.NewGlobalForumServiceClient(httpClient, baseURL, opts...),
+		FedMTLS:       nervv1alpha1connect.NewFederationMtlsServiceClient(httpClient, baseURL, opts...),
+		FedAdmin:      nervv1alpha1connect.NewFederationAdminServiceClient(httpClient, baseURL, opts...),
+		Operator:       nervv1alpha1connect.NewOperatorServiceClient(httpClient, baseURL, opts...),
+		HomePlacement:  nervv1alpha1connect.NewHomePlacementServiceClient(httpClient, baseURL, opts...),
+		AgentLifecycle: nervv1alpha1connect.NewAgentLifecycleServiceClient(httpClient, baseURL, opts...),
 	}, nil
 }
 

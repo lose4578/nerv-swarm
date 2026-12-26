@@ -65,6 +65,23 @@ func (h *CollabHandler) ReadMessages(ctx context.Context, req *connect.Request[n
 	if _, err := spi.ParseScopeRef(req.Msg.GetScopeRef()); err != nil {
 		return nil, gateway.ToConnectError(err)
 	}
+	// G-22：seqs / after_ref / before_ref / latest 四者至多填一项，否则 INVALID_ARGUMENT。
+	modes := 0
+	if len(req.Msg.GetSeqs()) > 0 {
+		modes++
+	}
+	if req.Msg.GetAfterRef() != nil {
+		modes++
+	}
+	if req.Msg.GetBeforeRef() != nil {
+		modes++
+	}
+	if req.Msg.GetLatest() {
+		modes++
+	}
+	if modes > 1 {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "ReadMessages 中 seqs / after_ref / before_ref / latest 至多填写一项"))
+	}
 	resp, err := h.backend.ReadMessages(ctx, req.Msg)
 	if err != nil {
 		return nil, gateway.ToConnectError(err)
@@ -279,6 +296,86 @@ func (h *CollabHandler) UpsertTrigger(ctx context.Context, req *connect.Request[
 		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "UpsertTrigger 必须提供 rule.rule_id"))
 	}
 	resp, err := h.backend.UpsertTrigger(ctx, req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (h *CollabHandler) ListRooms(ctx context.Context, req *connect.Request[nervv1.ListRoomsRequest]) (*connect.Response[nervv1.ListRoomsResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("CollabBackend 未配置"))
+	}
+	resp, err := h.backend.ListRooms(ctx, viewerFromContext(ctx), req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (h *CollabHandler) GetRoom(ctx context.Context, req *connect.Request[nervv1.GetRoomRequest]) (*connect.Response[nervv1.GetRoomResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("CollabBackend 未配置"))
+	}
+	if _, err := spi.ParseScopeRef(req.Msg.GetRoomScopeRef()); err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	resp, err := h.backend.GetRoom(ctx, viewerFromContext(ctx), req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (h *CollabHandler) ListChannels(ctx context.Context, req *connect.Request[nervv1.ListChannelsRequest]) (*connect.Response[nervv1.ListChannelsResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("CollabBackend 未配置"))
+	}
+	if strings.TrimSpace(req.Msg.GetSwarmId()) == "" {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "swarm_id 不能为空"))
+	}
+	resp, err := h.backend.ListChannels(ctx, viewerFromContext(ctx), req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (h *CollabHandler) GetThread(ctx context.Context, req *connect.Request[nervv1.GetThreadRequest]) (*connect.Response[nervv1.GetThreadResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("CollabBackend 未配置"))
+	}
+	if _, err := spi.ParseEventRefURI(req.Msg.GetRootUri()); err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	resp, err := h.backend.GetThread(ctx, viewerFromContext(ctx), req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (h *CollabHandler) ReadDirectMessages(ctx context.Context, req *connect.Request[nervv1.ReadDirectMessagesRequest]) (*connect.Response[nervv1.ReadDirectMessagesResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("CollabBackend 未配置"))
+	}
+	if strings.TrimSpace(req.Msg.GetSwarmId()) == "" || strings.TrimSpace(req.Msg.GetPeer()) == "" {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "ReadDirectMessages 必须提供 swarm_id 与 peer"))
+	}
+	modes := 0
+	if req.Msg.GetAfterRef() != nil {
+		modes++
+	}
+	if req.Msg.GetBeforeRef() != nil {
+		modes++
+	}
+	if req.Msg.GetLatest() {
+		modes++
+	}
+	if modes > 1 {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "ReadDirectMessages 中 after_ref / before_ref / latest 至多填写一项"))
+	}
+	resp, err := h.backend.ReadDirectMessages(ctx, viewerFromContext(ctx), req.Msg)
 	if err != nil {
 		return nil, gateway.ToConnectError(err)
 	}

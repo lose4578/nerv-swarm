@@ -75,5 +75,6 @@ func RunCLI(ctx context.Context, args []string) error {
 		}
 	}()
 	srv.Wait()
+	cleanupSelfKeepalive()
 	return nil
 }

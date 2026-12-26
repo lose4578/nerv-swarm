@@ -143,6 +143,41 @@ message GetCapabilitiesResponse {
   repeated string supported_features = 2;
   repeated string services = 3;
   bool local_trust_only = 4;
+  // G-07：whoami 身份与权威元信息，供客户端判定跨 Owner 隔离与待签归属。
+  Principal principal = 5;
+  string authority_id = 6;
+  string authority_name = 7;
+  // G-28：物理隔离的 TCB 独立 Origin（为空时不展示网页签字入口）。
+  string tcb_origin = 8;
+}
+
+// G-10：节点 × Harness 实测能力矩阵查询。
+message NodeCapabilityEvidence {
+  string node_id = 1;
+  CapabilityEvidence evidence = 2;
+}
+
+message ListCapabilityEvidenceRequest {
+  string node_id = 1;
+  string binary = 2;
+}
+
+message ListCapabilityEvidenceResponse {
+  repeated NodeCapabilityEvidence items = 1;
+}
+
+// G-14：同范围鉴权下的操作回执列表查询（仅返回调用方 issuer/subject 归属记录）。
+message ListOperationsRequest {
+  string target_scope = 1;
+  repeated OutcomeStatus statuses = 2;
+  google.protobuf.Timestamp since = 3;
+  uint32 page_size = 4;
+  string page_token = 5;
+}
+
+message ListOperationsResponse {
+  repeated OpResult results = 1;
+  string next_page_token = 2;
 }
 
 // 统一查账（LookupOperation）、白盒诊断、分桶缓存遥测与能力协商服务。
@@ -151,4 +186,6 @@ service DiagnosticService {
   rpc ExplainAgent(ExplainAgentRequest) returns (ExplainAgentResponse);
   rpc GetCacheMetrics(GetCacheMetricsRequest) returns (GetCacheMetricsResponse);
   rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse);
+  rpc ListCapabilityEvidence(ListCapabilityEvidenceRequest) returns (ListCapabilityEvidenceResponse);
+  rpc ListOperations(ListOperationsRequest) returns (ListOperationsResponse);
 }

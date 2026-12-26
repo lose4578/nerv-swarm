@@ -12,6 +12,7 @@ import (
 	"github.com/nerv-project/nerv/internal/platform/localstore"
 	"github.com/nerv-project/nerv/internal/runtime/interlock"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 )
 
@@ -460,10 +461,10 @@ func TestDraftWait60sHardCapAndControlBypass(t *testing.T) {
 
 	// 1. 异 Owner(bob) 打字绝不阻塞 Owner(alice) 的 Agent。
 	_, _ = runner.UpdateDraftForOwner(ctx, "bob", &nervv1.UpdateDraftRequest{ClientId: "bob-web", TargetAgentId: "w-draft", Active: true})
-	// 开启同 Owner(alice) 打字草稿租约。
+	// G-23 / B-03：开启同 Owner(alice) 打字草稿租约但尚未阻塞任何待件时，active=true、deferring=false、remaining=0！
 	st, err := runner.UpdateDraft(ctx, &nervv1.UpdateDraftRequest{ClientId: "alice-cli", TargetAgentId: "w-draft", Active: true})
-	if err != nil || !st.GetActive() || st.GetHardCapRemainingMs() != 60000 {
-		t.Fatalf("开启 draft_wait 应返回 active=true 且 60000ms，实际 %+v err=%v", st, err)
+	if err != nil || !st.GetActive() || st.GetDeferring() || st.GetHardCapRemainingMs() != 0 {
+		t.Fatalf("未阻塞待件前开启 draft_wait 应返回 active=true, deferring=false, remaining=0，实际 %+v err=%v", st, err)
 	}
 
 	// 首个普通待件被挡（t=0s 启动 60s 非续期计时器）。
@@ -474,15 +475,26 @@ func TestDraftWait60sHardCapAndControlBypass(t *testing.T) {
 		t.Fatalf("同 Owner draft_wait 激活期应暂缓普通投递，实际 SubmitTurn=%d", drv.submitCalls)
 	}
 
-	// t=35s：第二个标签页并发心跳绝不重置 60s 硬上限计时器！
-	advance(35 * time.Second)
+	// 保持 alice-cli 在 10s 心跳租约内持续心跳至 t=35s，验证第二个标签页并发心跳绝不重置 60s 硬上限计时器且 deferring=true！
+	for step := 0; step < 4; step++ {
+		advance(8 * time.Second)
+		hb, _ := runner.UpdateDraft(ctx, &nervv1.UpdateDraftRequest{ClientId: "alice-cli", TargetAgentId: "w-draft", Active: true})
+		if !hb.GetDeferring() {
+			t.Fatalf("待件已暂缓时心跳应返回 deferring=true，实际 %+v", hb)
+		}
+	}
+	advance(3 * time.Second) // 累计 t=35s
 	st2, _ := runner.UpdateDraft(ctx, &nervv1.UpdateDraftRequest{ClientId: "alice-web-tab2", TargetAgentId: "w-draft", Active: true})
-	if st2.GetHardCapRemainingMs() > 26000 || st2.GetHardCapRemainingMs() < 24000 {
-		t.Fatalf("多端并发心跳绝不可重置 60s 计时器，期望剩余约 25000ms，实际 %dms", st2.GetHardCapRemainingMs())
+	if !st2.GetDeferring() || st2.GetHardCapRemainingMs() > 26000 || st2.GetHardCapRemainingMs() < 24000 {
+		t.Fatalf("多端并发心跳绝不可重置 60s 计时器，期望 deferring=true 且剩余约 25000ms，实际 %+v", st2)
 	}
 
-	// 推进至 t=60s：到达绝对硬上限后自动释放一次调度。
-	advance(25 * time.Second)
+	// 维持活跃心跳推进至 t=60s：到达绝对硬上限后自动释放一次调度。
+	for step := 0; step < 3; step++ {
+		advance(8 * time.Second)
+		_, _ = runner.UpdateDraft(ctx, &nervv1.UpdateDraftRequest{ClientId: "alice-web-tab2", TargetAgentId: "w-draft", Active: true})
+	}
+	advance(1 * time.Second) // 累计 t=60s
 	if err := runner.FlushExpiredDrafts(ctx); err != nil {
 		t.Fatalf("FlushExpiredDrafts 失败: %v", err)
 	}
@@ -490,9 +502,50 @@ func TestDraftWait60sHardCapAndControlBypass(t *testing.T) {
 		t.Fatalf("60s 硬上限到时必须自动释放并执行 SubmitTurn，实际 %d 次", drv.submitCalls)
 	}
 
-	// 验证控制帧（如 control_cron / control_blind_reveal）永远绕过 draft_wait！
+	// 验证 B-03 10s 单客户端心跳租约兜底：客户端静默失联超过 10s（未发 active=false）自动过期并释放被暂缓待件！
 	_ = runner.HandleDriverFact(ctx, "w-draft", spi.DriverFact{Offset: 1, Kind: spi.FactTurnOpened, TurnID: "t1"})
 	_ = runner.HandleDriverFact(ctx, "w-draft", spi.DriverFact{Offset: 2, Kind: spi.FactTurnClosed, TurnID: "t1", CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED})
+	_, _ = runner.UpdateDraft(ctx, &nervv1.UpdateDraftRequest{ClientId: "ghost-tab", TargetAgentId: "w-draft", Active: true})
+	if err := runner.EnqueueEvent(ctx, "w-draft", makeBoardFrame(2, "alice", "lease-release-msg")); err != nil {
+		t.Fatalf("EnqueueEvent(#2) 失败: %v", err)
+	}
+	if drv.submitCalls != 1 {
+		t.Fatalf("租约有效期内应暂缓投递，实际 %d", drv.submitCalls)
+	}
+	advance(11 * time.Second)
+	if err := runner.FlushExpiredDrafts(ctx); err != nil {
+		t.Fatalf("FlushExpiredDrafts(lease) 失败: %v", err)
+	}
+	if drv.submitCalls != 2 {
+		t.Fatalf("B-03 违背：客户端静默超 10s 心跳租约必须自动释放暂缓待件，实际 SubmitTurn=%d", drv.submitCalls)
+	}
+
+	// 验证 #242 回归：客户端在略超 10s 心跳租约边界时发 Update(Active: true) 绝不可重置 60s 硬上限导致旧暂缓待件被无限延后；
+	// 必须先释放并投递旧暂缓待件，再开启新的活跃草稿！
+	_ = runner.HandleDriverFact(ctx, "w-draft", spi.DriverFact{Offset: 3, Kind: spi.FactTurnOpened, TurnID: "t2"})
+	_ = runner.HandleDriverFact(ctx, "w-draft", spi.DriverFact{Offset: 4, Kind: spi.FactTurnClosed, TurnID: "t2", CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED})
+	_, _ = runner.UpdateDraft(ctx, &nervv1.UpdateDraftRequest{ClientId: "slow-tab", TargetAgentId: "w-draft", Active: true})
+	if err := runner.EnqueueEvent(ctx, "w-draft", makeBoardFrame(3, "alice", "must-not-starve")); err != nil {
+		t.Fatalf("EnqueueEvent(#3) 失败: %v", err)
+	}
+	if drv.submitCalls != 2 {
+		t.Fatalf("初始暂缓期不应派发，实际 %d", drv.submitCalls)
+	}
+	advance(11 * time.Second)
+	lateSt, err := runner.UpdateDraft(ctx, &nervv1.UpdateDraftRequest{ClientId: "slow-tab", TargetAgentId: "w-draft", Active: true})
+	if err != nil {
+		t.Fatalf("超时边界心跳失败: %v", err)
+	}
+	if drv.submitCalls != 3 {
+		t.Fatalf("#242 违背：超过 10s 租约边界续活草稿前必须先放行旧暂缓待件，实际 SubmitTurn=%d", drv.submitCalls)
+	}
+	if !lateSt.GetActive() || lateSt.GetDeferring() || lateSt.GetHardCapRemainingMs() != 0 {
+		t.Fatalf("旧待件已释放后新建的草稿态应为 active=true, deferring=false, remaining=0，实际 %+v", lateSt)
+	}
+
+	// 验证控制帧（如 control_cron / control_blind_reveal）永远绕过 draft_wait！
+	_ = runner.HandleDriverFact(ctx, "w-draft", spi.DriverFact{Offset: 5, Kind: spi.FactTurnOpened, TurnID: "t3"})
+	_ = runner.HandleDriverFact(ctx, "w-draft", spi.DriverFact{Offset: 6, Kind: spi.FactTurnClosed, TurnID: "t3", CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED})
 	_, _ = runner.UpdateDraft(ctx, &nervv1.UpdateDraftRequest{ClientId: "alice-cli", TargetAgentId: "w-draft", Active: true})
 	ctrlFrame := &nervv1.DeliveryFrame{
 		FrameVersion:   "v1",
@@ -506,7 +559,7 @@ func TestDraftWait60sHardCapAndControlBypass(t *testing.T) {
 	if err := runner.EnqueueEvent(ctx, "w-draft", ctrlFrame); err != nil {
 		t.Fatalf("控制帧入箱失败: %v", err)
 	}
-	if drv.submitCalls != 2 {
+	if drv.submitCalls != 4 {
 		t.Fatalf("控制帧必须绕过 draft_wait 立即派发，实际 SubmitTurn=%d", drv.submitCalls)
 	}
 }
@@ -1775,4 +1828,399 @@ func TestRound7AuditRegressions_P0_05_SingleActiveInstanceAndCrossKindCacheGuard
 	if slowDrv.cmdStarted.Load() != 1 {
 		t.Fatalf("并发双启动仅允许 1 路触发真实起发，实际 cmdStarted=%d", slowDrv.cmdStarted.Load())
 	}
+}
+
+func TestB06_FactSurfaceChunkAndGapForwardToCallbackWithoutMutatingState(t *testing.T) {
+	ctx := context.Background()
+	baseDrv := newMockDriver("sdk")
+	drv := &streamingMockDriver{mockDriver: baseDrv}
+
+	dir := t.TempDir()
+	db, err := localstore.OpenLocalState(ctx, localstore.LocalStateConfig{
+		Path:       filepath.Join(dir, "local-state.db"),
+		Anchor:     localstore.NewFileAnchor(filepath.Join(dir, "anchor.json")),
+		Migrations: Migrations(),
+	})
+	if err != nil {
+		t.Fatalf("OpenLocalState 失败: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	type receivedChunk struct {
+		ownerID string
+		chunk   *nervv1alpha1.SurfaceDetailChunk
+	}
+	chunksCh := make(chan receivedChunk, 8)
+	runner, err := NewRunner(Config{
+		NodeID:          "node-1",
+		AuthorityID:     "hub-alice",
+		Store:           db,
+		Drivers:         &mockRegistry{drivers: map[string]spi.HarnessDriver{"sdk": drv}},
+		AutoStreamFacts: true,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner 失败: %v", err)
+	}
+	defer runner.Close()
+	// 验证构造后延迟 SetOnSurfaceDetailChunk 接线同样生效（匹配 internal/app 先建 Runtime 后建 backend 的顺序）。
+	runner.SetOnSurfaceDetailChunk(func(ownerID string, chunk *nervv1alpha1.SurfaceDetailChunk) {
+		chunksCh <- receivedChunk{ownerID: ownerID, chunk: chunk}
+	})
+
+	_, _, err = runner.StartAgent(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "alice", TargetScope: "agent:w-l2", OpId: "start-l2",
+	}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{
+			AgentId: "w-l2", SwarmId: "sw-l2", OwnerId: "owner_alice", NodeId: "node-1",
+			Harness: "sdk", InstanceId: "inst-l2", RunEpoch: 1,
+			Ownership:  nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED,
+			PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE,
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartAgent 失败: %v", err)
+	}
+	drv.mu.Lock()
+	if len(drv.streams) != 1 {
+		drv.mu.Unlock()
+		t.Fatalf("预期启动 1 条事实流泵，实际 %d", len(drv.streams))
+	}
+	stream := drv.streams[0]
+	drv.mu.Unlock()
+
+	// 1. 经受管事实流泵推入 token_delta / tool_diff / pty_viewport，必须完整透传给回调且绝不改动状态机或 LastDriverOffset！
+	stream.ch <- spi.DriverFact{
+		Offset:           10,
+		Kind:             spi.FactSurfaceChunk,
+		InstanceID:       "inst-l2",
+		SurfaceChunkKind: "token_delta",
+		SurfacePayload:   []byte("hello world"),
+	}
+	stream.ch <- spi.DriverFact{
+		Offset:           11,
+		Kind:             spi.FactSurfaceChunk,
+		InstanceID:       "inst-l2",
+		SurfaceChunkKind: "tool_diff",
+		SurfacePayload:   []byte("+added line"),
+	}
+	stream.ch <- spi.DriverFact{
+		Offset:           12,
+		Kind:             spi.FactSurfaceChunk,
+		InstanceID:       "inst-l2",
+		SurfaceChunkKind: "pty_viewport",
+		SurfacePayload:   []byte("ok\r\n"),
+	}
+
+	wantKinds := []string{"token_delta", "tool_diff", "pty_viewport"}
+	wantPayloads := []string{"hello world", "+added line", "ok\r\n"}
+	for i := 0; i < 3; i++ {
+		select {
+		case got := <-chunksCh:
+			if got.ownerID != "owner_alice" || got.chunk.GetAgentId() != "w-l2" ||
+				got.chunk.GetScopeRef() != "board://hub-alice/sw-l2/1" ||
+				got.chunk.GetChunkKind() != wantKinds[i] ||
+				string(got.chunk.GetPayload()) != wantPayloads[i] ||
+				got.chunk.GetTransientGap() {
+				t.Fatalf("L2 SurfaceChunk #%d 字段不符: owner=%q chunk=%+v", i, got.ownerID, got.chunk)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("等待 L2 SurfaceChunk #%d 超时", i)
+		}
+	}
+	rec, err := runner.GetAgent(ctx, "w-l2")
+	if err != nil {
+		t.Fatalf("GetAgent 失败: %v", err)
+	}
+	if rec.LastDriverOffset != 0 || rec.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_WAITING {
+		t.Fatalf("B-06 违背：FactSurfaceChunk 严禁改动状态机或推进 LastDriverOffset，实际 offset=%d state=%v", rec.LastDriverOffset, rec.Agent.GetRuntimeState())
+	}
+
+	// 2. FactGap 除将状态机切至 BLOCKED(turn_state_unknown) 外，还须向 L2 发射 transient_gap=true 通知！
+	if err := runner.HandleDriverFact(ctx, "w-l2", spi.DriverFact{
+		Offset: 20, Kind: spi.FactGap, InstanceID: "inst-l2",
+	}); err != nil {
+		t.Fatalf("HandleDriverFact(FactGap) 失败: %v", err)
+	}
+	select {
+	case got := <-chunksCh:
+		if got.ownerID != "owner_alice" || !got.chunk.GetTransientGap() || got.chunk.GetChunkKind() != "transient_gap" {
+			t.Fatalf("FactGap 应发射 transient_gap=true，实际 %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("等待 FactGap transient_gap 回调超时")
+	}
+}
+
+func TestDraftWait_OverlappingScopesStaggeredRenewalsEnforce60sHardCap(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	drv := newMockDriver("codex")
+	runner, _ := openTestRunner(t, drv, nowFn)
+
+	for _, id := range []string{"w-draft", "w-draft-2"} {
+		if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+			Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:sw-1", OpId: "start-" + id,
+		}, spi.AgentStartSpec{
+			Agent: &nervv1.Agent{
+				AgentId: id, SwarmId: "sw-1", OwnerId: "alice", Harness: "codex",
+				PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE,
+			},
+		}); err != nil {
+			t.Fatalf("StartAgent(%s) 失败: %v", id, err)
+		}
+	}
+
+	const scopeRef = "board://hub-alice/sw-1/1"
+
+	// 场景 1（#242-1 精确复现）：两个重叠草稿作用域（scope 级 + agent 级）交错续租至 t=60s，
+	// 同一最早受阻待件必须在 t=60s 由 TryDispatchPending 直接放行，绝不可被拖延至 90s/120s/131s！
+	stScope, err := runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{
+		ClientId:       "tab-scope",
+		TargetScopeRef: scopeRef,
+		Active:         true,
+	})
+	if err != nil || !stScope.GetActive() || stScope.GetDeferring() || stScope.GetHardCapRemainingMs() != 0 {
+		t.Fatalf("初始 scope 草稿态应为 active=true, deferring=false, rem=0，实际 %+v err=%v", stScope, err)
+	}
+	if err := runner.EnqueueEvent(ctx, "w-draft", makeBoardFrame(1, "alice", "msg-1-must-dispatch-at-60s")); err != nil {
+		t.Fatalf("EnqueueEvent(#1) 失败: %v", err)
+	}
+	if drv.submitCalls != 0 {
+		t.Fatalf("t=0s 应暂缓派发，实际 submitCalls=%d", drv.submitCalls)
+	}
+
+	// t=0..50s：tab-scope 每 8s 续租；t=50s 时重叠的 tab-agent 加入续租，且 tab-scope 在 t=55s 停止并在 t=56s 重启。
+	for step := 1; step <= 6; step++ {
+		advance(8 * time.Second) // 8, 16, 24, 32, 40, 48
+		hb, err := runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{
+			ClientId:       "tab-scope",
+			TargetScopeRef: scopeRef,
+			Active:         true,
+		})
+		if err != nil || !hb.GetDeferring() {
+			t.Fatalf("t=%ds tab-scope 应返回 deferring=true，实际 %+v err=%v", step*8, hb, err)
+		}
+	}
+	advance(2 * time.Second) // t=50s
+	stAgent, err := runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{
+		ClientId:      "tab-agent",
+		TargetAgentId: "w-draft",
+		Active:        true,
+	})
+	if err != nil || !stAgent.GetDeferring() || stAgent.GetHardCapRemainingMs() > 10000 || stAgent.GetHardCapRemainingMs() < 9500 {
+		t.Fatalf("#242-1 违背：t=50s 新加入的重叠 agent 租约必须共享最早受阻待件的剩余时间（约 10000ms），实际 %+v err=%v", stAgent, err)
+	}
+
+	// t=55s 主动释放 tab-scope（此时 tab-agent 仍活跃，待件继续受限于原 t0+60s）；t=56s 重启 tab-scope 制造交错续租。
+	advance(5 * time.Second) // t=55s
+	_, _ = runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{
+		ClientId:       "tab-scope",
+		TargetScopeRef: scopeRef,
+		Active:         false,
+	})
+	if drv.submitCalls != 0 {
+		t.Fatalf("t=55s 仍有活跃重叠 tab-agent，不应提前派发，实际 submitCalls=%d", drv.submitCalls)
+	}
+	advance(1 * time.Second) // t=56s
+	hbScope56, _ := runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{
+		ClientId:       "tab-scope",
+		TargetScopeRef: scopeRef,
+		Active:         true,
+	})
+	if !hbScope56.GetDeferring() || hbScope56.GetHardCapRemainingMs() > 4000 {
+		t.Fatalf("t=56s 重启的重叠 scope 租约绝不可重置硬上限，期望剩余 <=4000ms，实际 %+v", hbScope56)
+	}
+	advance(3 * time.Second) // t=59s
+	_, _ = runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{
+		ClientId:      "tab-agent",
+		TargetAgentId: "w-draft",
+		Active:        true,
+	})
+	if err := runner.TryDispatchPending(ctx, "w-draft"); err != nil {
+		t.Fatalf("TryDispatchPending(t=59s) 失败: %v", err)
+	}
+	if drv.submitCalls != 0 {
+		t.Fatalf("t=59s 未满 60s 不应派发，实际 submitCalls=%d", drv.submitCalls)
+	}
+
+	// t=60s：此时 tab-scope（t=56s 心跳）与 tab-agent（t=59s 心跳）双双处于 10s 租约活跃期！
+	// 直接调用 TryDispatchPending 必须突破所有重叠活跃租约立即派发！
+	advance(1 * time.Second) // t=60s
+	if err := runner.TryDispatchPending(ctx, "w-draft"); err != nil {
+		t.Fatalf("TryDispatchPending(t=60s) 失败: %v", err)
+	}
+	if drv.submitCalls != 1 {
+		t.Fatalf("#242-1 违背：双重叠作用域交错续租下，t=60s 必须强制派发最早受阻待件，实际 submitCalls=%d", drv.submitCalls)
+	}
+
+	// 场景 2：在 t=60s 边界通过重叠客户端的 Update(Active=true) 回调重入触发自动释放并立即派发，绝不误重置 60s 硬顶！
+	_ = runner.HandleDriverFact(ctx, "w-draft", spi.DriverFact{Offset: 1, Kind: spi.FactTurnOpened, TurnID: "t1"})
+	_ = runner.HandleDriverFact(ctx, "w-draft", spi.DriverFact{Offset: 2, Kind: spi.FactTurnClosed, TurnID: "t1", CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED})
+	_, _ = runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{ClientId: "tab-scope", TargetScopeRef: scopeRef, Active: true})
+	if err := runner.EnqueueEvent(ctx, "w-draft", makeBoardFrame(2, "alice", "msg-2-reentry-at-60s")); err != nil {
+		t.Fatalf("EnqueueEvent(#2) 失败: %v", err)
+	}
+	if drv.submitCalls != 1 {
+		t.Fatalf("msg-2 初始应被暂缓，实际 submitCalls=%d", drv.submitCalls)
+	}
+	for i := 0; i < 7; i++ {
+		advance(8 * time.Second) // +56s
+		if i%2 == 0 {
+			_, _ = runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{ClientId: "tab-agent", TargetAgentId: "w-draft", Active: true})
+		} else {
+			_, _ = runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{ClientId: "tab-scope", TargetScopeRef: scopeRef, Active: true})
+		}
+	}
+	advance(4 * time.Second) // 满 60s
+	// 在满 60s 瞬间由 tab-agent 发心跳：必须先经回调重入派发 msg-2，再返回 deferring=false, remaining=0！
+	stReentry, err := runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{ClientId: "tab-agent", TargetAgentId: "w-draft", Active: true})
+	if err != nil {
+		t.Fatalf("UpdateDraft(t=60s 重入) 失败: %v", err)
+	}
+	if drv.submitCalls != 2 {
+		t.Fatalf("#242-1 回调重入违背：t=60s 重叠心跳必须先放行 msg-2，实际 submitCalls=%d", drv.submitCalls)
+	}
+	if !stReentry.GetActive() || stReentry.GetDeferring() || stReentry.GetHardCapRemainingMs() != 0 {
+		t.Fatalf("msg-2 已放行后的草稿态应为 active=true, deferring=false, rem=0，实际 %+v", stReentry)
+	}
+
+	// 场景 3：到达 60s 时目标 Agent 正处于 turn_open=true，即便之后继续交错心跳，待回合关闭后也必须立刻派发该旧待件！
+	_ = runner.HandleDriverFact(ctx, "w-draft", spi.DriverFact{Offset: 3, Kind: spi.FactTurnOpened, TurnID: "t2"})
+	_ = runner.HandleDriverFact(ctx, "w-draft", spi.DriverFact{Offset: 4, Kind: spi.FactTurnClosed, TurnID: "t2", CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED})
+	_, _ = runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{ClientId: "tab-scope", TargetScopeRef: scopeRef, Active: true})
+	if err := runner.EnqueueEvent(ctx, "w-draft", makeBoardFrame(3, "alice", "msg-3-busy-at-60s")); err != nil {
+		t.Fatalf("EnqueueEvent(#3) 失败: %v", err)
+	}
+	// 模拟回合在等待期间因外部事实短暂打开（turn_open=true），到达 60s 时无法立刻 SubmitTurn。
+	_ = runner.HandleDriverFact(ctx, "w-draft", spi.DriverFact{Offset: 5, Kind: spi.FactTurnOpened, TurnID: "t-busy"})
+	advance(60 * time.Second)
+	// 60s 后持续由另一重叠客户端续租，绝不可清掉 msg-3 的 hardCapExpired 标记！
+	_, _ = runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{ClientId: "tab-agent", TargetAgentId: "w-draft", Active: true})
+	advance(5 * time.Second)
+	_, _ = runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{ClientId: "tab-scope", TargetScopeRef: scopeRef, Active: true})
+	if drv.submitCalls != 2 {
+		t.Fatalf("turn_open=true 期间不应派发，实际 submitCalls=%d", drv.submitCalls)
+	}
+	// 回合关闭后应无视活跃重叠草稿立即派发已超 60s 硬顶的 msg-3！
+	if err := runner.HandleDriverFact(ctx, "w-draft", spi.DriverFact{Offset: 6, Kind: spi.FactTurnClosed, TurnID: "t-busy", CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED}); err != nil {
+		t.Fatalf("FactTurnClosed 失败: %v", err)
+	}
+	if drv.submitCalls != 3 {
+		t.Fatalf("#242-1 违背：已满 60s 硬顶的 msg-3 在回合关闭后必须立即派发，实际 submitCalls=%d", drv.submitCalls)
+	}
+
+	// 场景 4：纯 scope 级草稿同时暂缓同作用域内两个 Agent（w-draft 与 w-draft-2），主动 Active=false 必须唤醒全部受阻 Agent！
+	_ = runner.HandleDriverFact(ctx, "w-draft", spi.DriverFact{Offset: 7, Kind: spi.FactTurnOpened, TurnID: "t3"})
+	_ = runner.HandleDriverFact(ctx, "w-draft", spi.DriverFact{Offset: 8, Kind: spi.FactTurnClosed, TurnID: "t3", CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED})
+	// 先清空残留 tab-agent/tab-scope
+	_, _ = runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{ClientId: "tab-agent", TargetAgentId: "w-draft", Active: false})
+	_, _ = runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{ClientId: "tab-scope", TargetScopeRef: scopeRef, Active: false})
+	_, _ = runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{ClientId: "scope-only", TargetScopeRef: scopeRef, Active: true})
+	if err := runner.EnqueueEvent(ctx, "w-draft", makeBoardFrame(4, "alice", "msg-4-a")); err != nil {
+		t.Fatalf("EnqueueEvent(w-draft) 失败: %v", err)
+	}
+	if err := runner.EnqueueEvent(ctx, "w-draft-2", makeBoardFrame(5, "alice", "msg-5-b")); err != nil {
+		t.Fatalf("EnqueueEvent(w-draft-2) 失败: %v", err)
+	}
+	if drv.submitCalls != 3 {
+		t.Fatalf("scope 级草稿应同时暂缓两个 Agent，实际 submitCalls=%d", drv.submitCalls)
+	}
+	_, _ = runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{ClientId: "scope-only", TargetScopeRef: scopeRef, Active: false})
+	if drv.submitCalls != 5 {
+		t.Fatalf("清空纯 scope 级草稿后必须唤醒同作用域全部受阻 Agent，期望 submitCalls=5，实际 %d", drv.submitCalls)
+	}
+}
+
+func TestDraftWaitAutoTimerRelease_OverlappingScopes(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := localstore.OpenLocalState(ctx, localstore.LocalStateConfig{
+		Path:       filepath.Join(dir, "local-state.db"),
+		Anchor:     localstore.NewFileAnchor(filepath.Join(dir, "anchor.json")),
+		Migrations: Migrations(),
+	})
+	if err != nil {
+		t.Fatalf("打开库失败: %v", err)
+	}
+	defer db.Close()
+
+	drv := newMockDriver("codex")
+	runner, err := NewRunner(Config{
+		NodeID:           "node-1",
+		AuthorityID:      "hub-alice",
+		Store:            db,
+		Drivers:          &mockRegistry{drivers: map[string]spi.HarnessDriver{"codex": drv}},
+		DraftWaitHardCap: 60 * time.Millisecond,
+		DraftClientLease: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner 失败: %v", err)
+	}
+	defer runner.Close()
+
+	if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:sw-1", OpId: "st-overlap",
+	}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{AgentId: "w-overlap", SwarmId: "sw-1", OwnerId: "alice", Harness: "codex", PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE},
+	}); err != nil {
+		t.Fatalf("StartAgent 失败: %v", err)
+	}
+
+	const scopeRef = "board://hub-alice/sw-1/1"
+	_, _ = runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{ClientId: "c-scope", TargetScopeRef: scopeRef, Active: true})
+	if err := runner.EnqueueEvent(ctx, "w-overlap", makeBoardFrame(1, "alice", "overlap-real-timer")); err != nil {
+		t.Fatalf("EnqueueEvent 失败: %v", err)
+	}
+
+	// 启动并发协程交错续租两个重叠作用域（每 10ms 刷新一次），验证真实计时器在 60ms 硬上限必强制派发且零竞态！
+	stopBeat := make(chan struct{})
+	var beatWG sync.WaitGroup
+	beatWG.Add(1)
+	go func() {
+		defer beatWG.Done()
+		tk := time.NewTicker(10 * time.Millisecond)
+		defer tk.Stop()
+		i := 0
+		for {
+			select {
+			case <-stopBeat:
+				return
+			case <-tk.C:
+				if i%2 == 0 {
+					_, _ = runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{ClientId: "c-agent", TargetAgentId: "w-overlap", Active: true})
+				} else {
+					_, _ = runner.UpdateDraftForOwner(ctx, "alice", &nervv1.UpdateDraftRequest{ClientId: "c-scope", TargetScopeRef: scopeRef, Active: true})
+				}
+				i++
+			}
+		}
+	}()
+	defer func() {
+		close(stopBeat)
+		beatWG.Wait()
+	}()
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		drv.mu.Lock()
+		got := drv.submitCalls
+		drv.mu.Unlock()
+		if got == 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("#242-1 违背：真实时钟下双重叠作用域持续交错续租时，硬上限计时器到期必须强制触发 SubmitTurn")
 }

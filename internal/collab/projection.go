@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -53,11 +54,17 @@ func (e *Engine) projectEnvelope(ctx context.Context, ev *nervv1.CanonicalEnvelo
 			if err := proto.Unmarshal(ev.GetPayload(), dm); err != nil {
 				return err
 			}
+			pairID := dm.GetPairId()
+			if ev.GetFrom() != "" && ev.GetTo() != "" {
+				if canonPair, pErr := spi.FormatDMPairID(ev.GetFrom(), ev.GetTo()); pErr == nil {
+					pairID = canonPair
+				}
+			}
 			if _, err := tx.Exec(ctx, `
 INSERT OR REPLACE INTO collab_dm_messages
 	(stream_key, seq, pair_id, sender, to_addr, body, created_at_ns)
 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				skID, ev.GetRef().GetSeq(), dm.GetPairId(), ev.GetFrom(), ev.GetTo(), dm.GetBody(), nowNs,
+				skID, ev.GetRef().GetSeq(), pairID, ev.GetFrom(), ev.GetTo(), dm.GetBody(), nowNs,
 			); err != nil {
 				return err
 			}
@@ -331,6 +338,21 @@ func (e *Engine) ReadMessages(ctx context.Context, req *nervv1.ReadMessagesReque
 		limit = 100
 	}
 
+	// G-22：seqs / after_ref / before_ref / latest 四者至多填一项。
+	hasSeqs := len(req.GetSeqs()) > 0
+	hasAfter := req.GetAfterRef() != nil && req.GetAfterRef().GetSeq() > 0
+	hasBefore := req.GetBeforeRef() != nil && req.GetBeforeRef().GetSeq() > 0
+	hasLatest := req.GetLatest()
+	selectorCount := 0
+	for _, set := range []bool{hasSeqs, hasAfter, hasBefore, hasLatest} {
+		if set {
+			selectorCount++
+		}
+	}
+	if selectorCount > 1 {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "ReadMessages 中 seqs / after_ref / before_ref / latest 四者至多填一项")
+	}
+
 	var args []any
 	var conds []string
 	conds = append(conds, "stream_key = ?")
@@ -340,11 +362,20 @@ func (e *Engine) ReadMessages(ctx context.Context, req *nervv1.ReadMessagesReque
 		conds = append(conds, "channel = ?")
 		args = append(args, req.GetChannel())
 	}
-	if req.GetAfterRef() != nil && req.GetAfterRef().GetSeq() > 0 {
+	orderDir := "ASC"
+	if hasAfter {
 		conds = append(conds, "seq > ?")
 		args = append(args, req.GetAfterRef().GetSeq())
 	}
-	if len(req.GetSeqs()) > 0 {
+	if hasBefore {
+		conds = append(conds, "seq < ?")
+		args = append(args, req.GetBeforeRef().GetSeq())
+		orderDir = "DESC"
+	}
+	if hasLatest {
+		orderDir = "DESC"
+	}
+	if hasSeqs {
 		placeholders := make([]string, len(req.GetSeqs()))
 		for i, s := range req.GetSeqs() {
 			placeholders[i] = "?"
@@ -358,8 +389,8 @@ SELECT seq, event_digest, scope_ref, event_uri, channel, sender, issuer, subject
        intent, title, body, explicit_mentions_json, resolved_mentions_json, parents_json, basis_json, ref_uris_json, round, created_at_ns
 FROM collab_messages
 WHERE %s
-ORDER BY seq ASC
-LIMIT ?`, strings.Join(conds, " AND "))
+ORDER BY seq %s
+LIMIT ?`, strings.Join(conds, " AND "), orderDir)
 	args = append(args, limit)
 
 	rows, err := e.cfg.Projection.Query(ctx, query, args...)
@@ -379,6 +410,9 @@ LIMIT ?`, strings.Join(conds, " AND "))
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if orderDir == "DESC" {
+		slices.Reverse(msgs)
+	}
 
 	at, err := e.AppliedThrough(ctx, parsed.StreamKey)
 	if err != nil {
@@ -393,6 +427,133 @@ LIMIT ?`, strings.Join(conds, " AND "))
 		resp.RoomState = e.loadRoomStateHeader(ctx, req.GetScopeRef())
 	}
 	return resp, nil
+}
+
+// ReadDirectMessages 实现 G-24 群内双人私信读取：仅从隔离的 collab_dm_messages 表查询，
+// 强制以调用方身份派生 pair_id，确保调用方恒为 DM 双方之一，绝不泄露他人私信。
+func (e *Engine) ReadDirectMessages(ctx context.Context, viewer *nervv1.Principal, req *nervv1.ReadDirectMessagesRequest) (*nervv1.ReadDirectMessagesResponse, error) {
+	if req == nil || strings.TrimSpace(req.GetSwarmId()) == "" || strings.TrimSpace(req.GetPeer()) == "" {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "ReadDirectMessages 必须提供 swarm_id 与 peer")
+	}
+	if viewer == nil || strings.TrimSpace(viewer.GetSubjectId()) == "" {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "ReadDirectMessages 必须提供已认证调用方主体")
+	}
+	if err := e.checkMinBarrier(ctx, req.GetMinEventRef()); err != nil {
+		return nil, err
+	}
+
+	hasAfter := req.GetAfterRef() != nil && req.GetAfterRef().GetSeq() > 0
+	hasBefore := req.GetBeforeRef() != nil && req.GetBeforeRef().GetSeq() > 0
+	hasLatest := req.GetLatest()
+	selectorCount := 0
+	for _, set := range []bool{hasAfter, hasBefore, hasLatest} {
+		if set {
+			selectorCount++
+		}
+	}
+	if selectorCount > 1 {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "ReadDirectMessages 中 after_ref / before_ref / latest 三者至多填一项")
+	}
+
+	sk := &nervv1.StreamKey{
+		AuthorityId: e.cfg.AuthorityID,
+		ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_SWARM,
+		ScopeId:     req.GetSwarmId(),
+		HomeEpoch:   1,
+	}
+	scopeRef, err := spi.FormatScopeRef(sk)
+	if err != nil {
+		return nil, err
+	}
+	skID := streamKeyID(sk)
+
+	self := viewer.GetSubjectId()
+	peer := req.GetPeer()
+	pairID, err := spi.FormatDMPairID(self, peer)
+	if err != nil {
+		return nil, err
+	}
+	dmChannel, err := spi.FormatDMChannel(self, peer)
+	if err != nil {
+		return nil, err
+	}
+
+	limit := int(req.GetLimit())
+	if limit <= 0 {
+		limit = 100
+	}
+
+	// S2-P1-09：以规范 pair_id 与精确双方 (sender, to_addr) 严格过滤，免疫含 "_"/"."/":"/Unicode 的合法主体。
+	conds := []string{"stream_key = ?", "(pair_id = ? OR (sender = ? AND to_addr = ?) OR (sender = ? AND to_addr = ?))", "(sender = ? OR to_addr = ?)"}
+	args := []any{skID, pairID, self, peer, peer, self, self, self}
+	orderDir := "ASC"
+	if hasAfter {
+		conds = append(conds, "seq > ?")
+		args = append(args, req.GetAfterRef().GetSeq())
+	}
+	if hasBefore {
+		conds = append(conds, "seq < ?")
+		args = append(args, req.GetBeforeRef().GetSeq())
+		orderDir = "DESC"
+	}
+	if hasLatest {
+		orderDir = "DESC"
+	}
+
+	query := fmt.Sprintf(`
+SELECT seq, sender, to_addr, body, created_at_ns
+FROM collab_dm_messages
+WHERE %s
+ORDER BY seq %s
+LIMIT ?`, strings.Join(conds, " AND "), orderDir)
+	args = append(args, limit)
+
+	rows, err := e.cfg.Projection.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var msgs []*nervv1.BoardMessage
+	for rows.Next() {
+		var seq uint64
+		var sender, toAddr, body string
+		var ts int64
+		if err := rows.Scan(&seq, &sender, &toAddr, &body, &ts); err != nil {
+			return nil, err
+		}
+		ref := &nervv1.EventRef{
+			StreamKey: proto.Clone(sk).(*nervv1.StreamKey),
+			Seq:       seq,
+		}
+		evURI, _ := spi.FormatEventRefURI(ref)
+		msgs = append(msgs, &nervv1.BoardMessage{
+			Ref:              ref,
+			ScopeRef:         scopeRef,
+			EventUri:         evURI,
+			Channel:          dmChannel,
+			From:             sender,
+			Intent:           nervv1.IntentKind_INTENT_KIND_MESSAGE,
+			Body:             body,
+			ExplicitMentions: []string{toAddr},
+			CreatedAt:        timestamppb.New(time.Unix(0, ts)),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if orderDir == "DESC" {
+		slices.Reverse(msgs)
+	}
+
+	at, err := e.AppliedThrough(ctx, sk)
+	if err != nil {
+		return nil, err
+	}
+	return &nervv1.ReadDirectMessagesResponse{
+		Messages:       msgs,
+		AppliedThrough: []*nervv1.EventRef{at},
+	}, nil
 }
 
 func (e *Engine) loadRoomStateHeader(ctx context.Context, scopeRef string) *nervv1.RoomStateHeader {
@@ -414,7 +575,146 @@ FROM collab_rooms WHERE scope_ref = ?`, scopeRef,
 	if dlNs > 0 {
 		hdr.Deadline = timestamppb.New(time.Unix(0, dlNs))
 	}
+	// 用 M3 权威内存折叠态补全当前轮次的法定人数、策略与投票人数（严禁被过时 KV 覆盖）。
+	e.seqMu.Lock()
+	if rr, ok := e.rooms[scopeRef]; ok && rr != nil {
+		if rr.activeRound != nil && rr.activeRound.spec != nil && rr.activeRound.spec.GetRound() == uint32(activeRound) {
+			hdr.MinQuorum = rr.activeRound.spec.GetMinQuorum()
+			hdr.VoterCount = uint32(len(rr.activeRound.voters))
+			hdr.PhaseRev = rr.activeRound.spec.GetPhaseRev()
+			hdr.OnShortfall = rr.activeRound.spec.GetOnShortfall()
+			hdr.EarlyReveal = rr.activeRound.spec.GetEarlyReveal()
+		} else if rr.config != nil {
+			var vc uint32
+			for _, p := range rr.config.GetParticipants() {
+				if p.GetRole() == nervv1.RoomRole_ROOM_ROLE_VOTER || p.GetRole() == nervv1.RoomRole_ROOM_ROLE_MODERATOR {
+					vc++
+				}
+			}
+			hdr.VoterCount = vc
+		}
+	}
+	e.seqMu.Unlock()
 	return hdr
+}
+
+// RoomStateForViewer 基于 M3 权威投影与内存折叠态计算面向指定观看者的个人视角 RoomStateHeader（供 S1-P1-03 / B-08 / S2-P1-11）。
+// 返回值依次为：完整 RoomStateHeader、房间是否已归档关闭、以及错误。
+func (e *Engine) RoomStateForViewer(ctx context.Context, scopeRef string, viewer *nervv1.Principal) (*nervv1.RoomStateHeader, bool, error) {
+	if scopeRef == "" {
+		return nil, false, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "room scope_ref 不能为空")
+	}
+	var rhythm, archivedInt, activeRound, phase, committed int
+	var dlNs int64
+	err := e.cfg.Projection.QueryRow(ctx, `
+SELECT rhythm, archived, active_round, round_phase, committed_count, deadline_ns
+FROM collab_rooms WHERE scope_ref = ?`, scopeRef,
+	).Scan(&rhythm, &archivedInt, &activeRound, &phase, &committed, &dlNs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "会议室不存在: %s", scopeRef)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	archived := archivedInt != 0
+	hdr := &nervv1.RoomStateHeader{
+		Rhythm:         nervv1.RoomRhythm(rhythm),
+		Round:          uint32(activeRound),
+		Phase:          nervv1.BlindRoundPhase(phase),
+		CommittedCount: uint32(committed),
+	}
+	if dlNs > 0 {
+		hdr.Deadline = timestamppb.New(time.Unix(0, dlNs))
+	}
+
+	e.seqMu.Lock()
+	defer e.seqMu.Unlock()
+	rr, ok := e.rooms[scopeRef]
+	if !ok || rr == nil {
+		return hdr, archived, nil
+	}
+	if rr.archived {
+		archived = true
+	}
+	if rr.activeRound != nil && rr.activeRound.spec != nil && rr.activeRound.spec.GetRound() == uint32(activeRound) {
+		hdr.MinQuorum = rr.activeRound.spec.GetMinQuorum()
+		hdr.VoterCount = uint32(len(rr.activeRound.voters))
+		hdr.PhaseRev = rr.activeRound.spec.GetPhaseRev()
+		hdr.OnShortfall = rr.activeRound.spec.GetOnShortfall()
+		hdr.EarlyReveal = rr.activeRound.spec.GetEarlyReveal()
+	} else if rr.config != nil {
+		var vc uint32
+		for _, p := range rr.config.GetParticipants() {
+			if p.GetRole() == nervv1.RoomRole_ROOM_ROLE_VOTER || p.GetRole() == nervv1.RoomRole_ROOM_ROLE_MODERATOR {
+				vc++
+			}
+		}
+		hdr.VoterCount = vc
+	}
+
+	if viewer == nil {
+		return hdr, archived, nil
+	}
+	var matchedPID string
+	var matchedRole nervv1.RoomRole
+	if p, exists := rr.participants[viewer.GetSubjectId()]; exists && p != nil {
+		matchedPID = p.GetParticipantId()
+		matchedRole = p.GetRole()
+	} else if viewer.GetOwnerId() != "" {
+		for pid, p := range rr.participants {
+			if p != nil && p.GetPrincipal() != nil && p.GetPrincipal().GetOwnerId() == viewer.GetOwnerId() {
+				matchedPID = pid
+				matchedRole = p.GetRole()
+				break
+			}
+		}
+	}
+	if matchedPID == "" {
+		return hdr, archived, nil
+	}
+	hdr.MyRole = matchedRole
+	if rr.activeRound != nil {
+		if rec, hasCommit := rr.activeRound.commits[matchedPID]; hasCommit && rec != nil && rec.commitRef != nil {
+			if uri, uErr := spi.FormatEventRefURI(rec.commitRef); uErr == nil {
+				hdr.MyCommitRef = uri
+			}
+		}
+	}
+	if archived {
+		return hdr, true, nil
+	}
+	var actions []string
+	if hdr.GetRhythm() == nervv1.RoomRhythm_ROOM_RHYTHM_BLIND_ROUND {
+		switch hdr.GetPhase() {
+		case nervv1.BlindRoundPhase_BLIND_ROUND_PHASE_COMMITTING:
+			if rr.activeRound != nil && rr.activeRound.voters[matchedPID] && hdr.GetMyCommitRef() == "" {
+				actions = append(actions, "commit_entry")
+			}
+			if matchedRole == nervv1.RoomRole_ROOM_ROLE_MODERATOR {
+				if hdr.GetEarlyReveal() == nervv1.EarlyRevealPolicy_EARLY_REVEAL_POLICY_MODERATOR_AFTER_OWN_COMMIT &&
+					(rr.activeRound == nil || !rr.activeRound.voters[matchedPID] || hdr.GetMyCommitRef() != "") &&
+					hdr.GetCommittedCount() >= hdr.GetMinQuorum() {
+					actions = append(actions, "reveal")
+				}
+				actions = append(actions, "void_round")
+			}
+		case nervv1.BlindRoundPhase_BLIND_ROUND_PHASE_REVEALED:
+			if matchedRole == nervv1.RoomRole_ROOM_ROLE_MODERATOR {
+				actions = append(actions, "open_round", "promote_to_board", "promote_to_forum", "close")
+			}
+		default:
+			if matchedRole == nervv1.RoomRole_ROOM_ROLE_MODERATOR {
+				actions = append(actions, "open_round", "close")
+			}
+		}
+	} else {
+		actions = append(actions, "post_message")
+		if matchedRole == nervv1.RoomRole_ROOM_ROLE_MODERATOR {
+			actions = append(actions, "promote_to_board", "promote_to_forum", "close")
+		}
+	}
+	hdr.AllowedActions = actions
+	return hdr, false, nil
 }
 
 // SearchForum 基于 SQLite CJK FTS5 trigram 检索论坛历史（绝不泄漏未揭晓盲稿或群内 DM）。

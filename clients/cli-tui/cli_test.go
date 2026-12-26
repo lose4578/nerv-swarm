@@ -27,6 +27,11 @@ import (
 
 // stubGateway 是轻量内存 ConnectRPC 测试桩，用于记录客户端请求并验证协议行为。
 type stubGateway struct {
+	nervv1connect.UnimplementedSwarmServiceHandler
+	nervv1connect.UnimplementedCollabServiceHandler
+	nervv1connect.UnimplementedInboxServiceHandler
+	nervv1connect.UnimplementedFederationServiceHandler
+	nervv1connect.UnimplementedDiagnosticServiceHandler
 	mu sync.Mutex
 
 	lastHeaders http.Header

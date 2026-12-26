@@ -1,6 +1,4 @@
-# Build-generated SDK outputs during Wave 0-1 (tracked starting at Gate W1)
-sdk/go/
-sdk/ts/src/gen/
+# Gate W1+ tracks generated SDK outputs (sdk/go/ and sdk/ts/src/gen/) for buf breaking / zero-drift verification.
 # Never commit raw unredacted probe traces or local DBs
 *.db
 *.db-wal
@@ -9,6 +7,7 @@ sdk/ts/src/gen/
 # Build artifacts & local caches
 /bin/
 dist/
+dist-tcb/
 node_modules/
 .pnpm-store/
 coverage.out

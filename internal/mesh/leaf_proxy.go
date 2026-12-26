@@ -79,7 +79,7 @@ func (b *leafProxyBridge) handleConn(localConn net.Conn) {
 		_ = localConn.Close()
 	}()
 
-	dialCtx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
+	dialCtx, cancel := context.WithTimeout(b.ctx, 20*time.Second)
 	remoteConn, err := b.dialCtx(dialCtx, "tcp", b.targetAddr)
 	cancel()
 	if err != nil {

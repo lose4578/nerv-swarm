@@ -18,6 +18,10 @@ func (a *App) runAgent(ctx context.Context, g *GlobalConfig, args []string) erro
 		return NewCLIError(ExitInvalidArgument, "invalid_argument", "agent 缺少子命令", "支持: explain | cancel | steer | kill | respawn", "")
 	}
 	switch args[0] {
+	case "list":
+		return a.runAgentList(ctx, g, args[1:])
+	case "spawn":
+		return a.runAgentSpawn(ctx, g, args[1:])
 	case "explain":
 		return a.runAgentExplain(ctx, g, args[1:])
 	case "cancel":
@@ -323,10 +327,16 @@ func (a *App) runPromote(ctx context.Context, g *GlobalConfig, args []string) er
 	})
 }
 
-// runOperation 实现 `nervctl operation get <op_id|op_ref>` -> DiagnosticService.LookupOperation。
+// runOperation 实现 `nervctl operation get|list` -> DiagnosticService.LookupOperation / ListOperations。
 func (a *App) runOperation(ctx context.Context, g *GlobalConfig, args []string) error {
-	if len(args) == 0 || args[0] != "get" {
-		return NewCLIError(ExitInvalidArgument, "invalid_argument", "operation 仅支持 get 子命令", "用法: nervctl operation get <op_id> --target-scope <scope>", "")
+	if len(args) == 0 {
+		return NewCLIError(ExitInvalidArgument, "invalid_argument", "operation 缺少子命令", "支持: get | list", "")
+	}
+	if args[0] == "list" {
+		return a.runOperationList(ctx, g, args[1:])
+	}
+	if args[0] != "get" {
+		return NewCLIError(ExitInvalidArgument, "invalid_argument", "operation 仅支持 get | list 子命令", "用法: nervctl operation get <op_id> 或 nervctl operation list", "")
 	}
 	fs := newFlagSet("operation get")
 	bindGlobalFlags(fs, g, true)

@@ -6,6 +6,7 @@ package app
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nerv-project/nerv/internal/drivers/sdk"
 	"github.com/nerv-project/nerv/internal/policy"
 )
 
@@ -28,6 +30,7 @@ const (
 	RoleStandalone Role = "standalone"
 	RoleHolder     Role = "holder"
 	RoleConnect    Role = "connect"
+	RoleSDKWorker  Role = "sdk-worker"
 )
 
 // CommonFlags 汇总多角色共用的基础运行参数。
@@ -51,22 +54,39 @@ type CommonFlags struct {
 	OwnerID              string
 	WebDistDir           string
 	TCBDistDir           string
-	AllowUDSNativeReply  bool
-	LocalTrustOnly       bool
-	TrustIdentityHeaders bool
-	RequireExisting      bool
+	AllowUDSNativeReply        bool
+	LocalTrustOnly             bool
+	TrustIdentityHeaders       bool
+	RequireExisting            bool
+	EnableOperatorMCP          bool
+	TCBListenAddr              string
+	TCBOrigin                  string
+	ConsoleOrigin              string
+	AllowedHosts               []string
+	AllowedOrigins             []string
+	AllowedWebAuthnOrigins     []string
+	WebAuthnRPID               string
+	WebAuthnCredentials        map[string][]policy.WebAuthnCredential
+	SessionValidator           func(ownerID, sessionTokenID string) bool
+	FederationMTLSListenAddr   string
+	FederationMTLSCertFile     string
+	FederationMTLSKeyFile      string
+	FederationMTLSClientCAFile string
+	FederationMTLSServerTLS    *tls.Config
 }
 
-// Run 按首个子命令分派 nervd 多角色入口（hub | node | standalone | holder | connect）。
+// Run 按首个子命令分派 nervd 多角色入口（hub | node | standalone | holder | connect | sdk-worker）。
 func Run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("请指定运行角色：nervd <hub|node|standalone|holder|connect> [flags]")
+		return fmt.Errorf("请指定运行角色：nervd <hub|node|standalone|holder|connect|sdk-worker> [flags]")
 	}
 	role := Role(args[0])
 	rest := args[1:]
 	switch role {
 	case RoleHolder:
 		return RunHolder(rest)
+	case RoleSDKWorker:
+		return sdk.RunCLI(ctx, rest)
 	case RoleHub:
 		return RunHubArgs(ctx, rest)
 	case RoleNode:
@@ -76,7 +96,7 @@ func Run(ctx context.Context, args []string) error {
 	case RoleConnect:
 		return RunConnectArgs(ctx, rest)
 	default:
-		return fmt.Errorf("不支持的 nervd 角色 %q（可选：hub | node | standalone | holder | connect）", args[0])
+		return fmt.Errorf("不支持的 nervd 角色 %q（可选：hub | node | standalone | holder | connect | sdk-worker）", args[0])
 	}
 }
 
@@ -128,9 +148,43 @@ func parseRoleFlags(role Role, args []string) (CommonFlags, error) {
 	fs.BoolVar(&cfg.LocalTrustOnly, "local-trust-only", role == RoleStandalone, "显式标记 LOCAL_TRUST_ONLY（standalone 默认 true）")
 	fs.BoolVar(&cfg.TrustIdentityHeaders, "trust-identity-headers", false, "显式信任北向 X-Nerv-* 身份头（跨机非本地信任模式默认 false 保持 fail-closed）")
 	fs.BoolVar(&cfg.RequireExisting, "require-existing", false, "强制要求已有 local-state.db 与外锚存在（防双失归零，P1-01）")
+	fs.BoolVar(&cfg.EnableOperatorMCP, "enable-operator-mcp", false, "Wave 2 开关：显式启用 /mcp/v1/operator 运维端点（默认 false 保持 Wave 1 Golden 4 端点纯净）")
+	var allowedHostsRaw, allowedOriginsRaw, webauthnOriginsRaw string
+	fs.StringVar(&cfg.TCBListenAddr, "tcb-listen", "", "S-04：独立 TCB origin 监听地址（如 127.0.0.1:7421，零 CORS，仅提供签字最小面）")
+	fs.StringVar(&cfg.TCBOrigin, "tcb-origin", "", "S-04：对外公开的独立 TCB origin（如 https://tcb.example.com 或 http://127.0.0.1:7421）")
+	fs.StringVar(&cfg.ConsoleOrigin, "console-origin", "", "S-04：主控台公开 origin（供 TCB 监听器根路径重定向）")
+	fs.StringVar(&allowedHostsRaw, "allowed-hosts", "", "S-01：逗号分隔的显式 Host 白名单（与 --allowed-origins 独立双重校验）")
+	fs.StringVar(&allowedOriginsRaw, "allowed-origins", "", "S-01：逗号分隔的显式 CORS Origin 白名单（严禁反射任意外部 Origin）")
+	fs.StringVar(&webauthnOriginsRaw, "webauthn-origins", "", "S-06：逗号分隔的公信 HTTPS WebAuthn Origin 白名单")
+	fs.StringVar(&cfg.WebAuthnRPID, "webauthn-rp-id", "", "S-06：WebAuthn RP ID（留空时从合法 HTTPS origin 主机名提取）")
+	fs.StringVar(&cfg.FederationMTLSListenAddr, "federation-mtls-listen", "", "Wave 3 跨 Operator mTLS 应用网关监听地址（仅 hub，如 0.0.0.0:7443）")
+	fs.StringVar(&cfg.FederationMTLSCertFile, "federation-mtls-cert", "", "Wave 3 mTLS 服务端证书 PEM 文件路径（仅 hub）")
+	fs.StringVar(&cfg.FederationMTLSKeyFile, "federation-mtls-key", "", "Wave 3 mTLS 服务端私钥 PEM 文件路径（仅 hub）")
+	fs.StringVar(&cfg.FederationMTLSClientCAFile, "federation-mtls-client-ca", "", "Wave 3 mTLS 对端 Operator 客户端 Root CA PEM 文件路径（仅 hub）")
 
 	if err := fs.Parse(args); err != nil {
 		return CommonFlags{}, err
+	}
+	if strings.TrimSpace(allowedHostsRaw) != "" {
+		for _, h := range strings.Split(allowedHostsRaw, ",") {
+			if s := strings.TrimSpace(h); s != "" {
+				cfg.AllowedHosts = append(cfg.AllowedHosts, s)
+			}
+		}
+	}
+	if strings.TrimSpace(allowedOriginsRaw) != "" {
+		for _, o := range strings.Split(allowedOriginsRaw, ",") {
+			if s := strings.TrimSpace(o); s != "" {
+				cfg.AllowedOrigins = append(cfg.AllowedOrigins, s)
+			}
+		}
+	}
+	if strings.TrimSpace(webauthnOriginsRaw) != "" {
+		for _, o := range strings.Split(webauthnOriginsRaw, ",") {
+			if s := strings.TrimSpace(o); s != "" {
+				cfg.AllowedWebAuthnOrigins = append(cfg.AllowedWebAuthnOrigins, s)
+			}
+		}
 	}
 
 	explicitFlags := make(map[string]bool)

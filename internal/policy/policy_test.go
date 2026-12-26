@@ -573,12 +573,12 @@ func TestMultiSigProposalsAndSignerSetRevStability(t *testing.T) {
 		PresenceProof:   makeDeviceProof("dev-alice", alicePriv, aliceCardA.GetActionDigest(), aliceCardA.GetNonce(), now),
 	}
 	outSign1 := eng.Decide(snap, makeEnvelope("hub-alice", "owner-alice", "human-alice", nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, "op-sign-a1", proposal.PayloadTypeSignProposalRequest, mustMarshal(t, signAlice)))
-	if outSign1.Rejected || len(outSign1.Events) != 1 { // P1-15 单事件原子 ProposalSignedEvent（同步将卡片置 DECIDED）
+	if outSign1.Rejected || len(outSign1.Events) != 1 { // P1-15 单事件原子 ProposalSignedEvent（同步将提案卡推进至 APPLIED）
 		t.Fatalf("Alice 投第一票应单事件原子成功且不因 membership_rev 变动失效: %+v", outSign1)
 	}
 	snap = applyAll(snap, outSign1.Events)
-	if snap.Cards[aliceCardA.GetCardId()].GetState() != nervv1.CardState_CARD_STATE_DECIDED {
-		t.Fatalf("ProposalSigned 折叠后 Alice 签字卡应同步置 DECIDED，实际 %v", snap.Cards[aliceCardA.GetCardId()].GetState())
+	if snap.Cards[aliceCardA.GetCardId()].GetState() != nervv1.CardState_CARD_STATE_APPLIED {
+		t.Fatalf("ProposalSigned 折叠后 Alice 提案签字卡应同步推进至 APPLIED，实际 %v", snap.Cards[aliceCardA.GetCardId()].GetState())
 	}
 
 	// Alice 试图重复投第二票必须被拒（按主权者严格去重）
@@ -1375,5 +1375,885 @@ func TestRedTeamBypassHardening(t *testing.T) {
 	_ = proto.Unmarshal(denyOut.Events[0].GetPayload(), &denyEv)
 	if denyEv.GetVerifiedPresence() != nervv1.PresenceTier_PRESENCE_TIER_UNSPECIFIED {
 		t.Fatalf("未通过验签的证明绝不得写入 VerifiedPresence，实际: %v", denyEv.GetVerifiedPresence())
+	}
+}
+
+// TestWave3ProofVerifierRegistryAndAttenuatedCapChain 覆盖 Wave 3 可插拔 ProofVerifier 注册表、
+// 内置 nerv.attenuated_cap.v1 多跳 Ed25519 衰减链、作用域不可放宽、过期/篡改/重放/撤权拦截、
+// 未知 proof_kind 严格 fail-closed 及并发 -race 安全。
+func TestWave3ProofVerifierRegistryAndAttenuatedCapChain(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.RWMutex
+	curNow := now
+	getNow := func() time.Time {
+		clockMu.RLock()
+		defer clockMu.RUnlock()
+		return curNow
+	}
+	setNow := func(ts time.Time) {
+		clockMu.Lock()
+		curNow = ts
+		clockMu.Unlock()
+	}
+
+	rootPub, rootPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("生成根密钥失败: %v", err)
+	}
+	revokedPub, revokedPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hop1Pub, hop1Priv, _ := ed25519.GenerateKey(rand.Reader)
+	hop2Pub, hop2Priv, _ := ed25519.GenerateKey(rand.Reader)
+	hop3Pub, hop3Priv, _ := ed25519.GenerateKey(rand.Reader)
+
+	eng := policy.NewEngine(policy.Config{
+		AuthorityOwnerID: "owner-alice",
+		CapRootKeys: map[string]policy.RootCapKey{
+			"root-k1": {KeyID: "root-k1", AuthorityID: "hub-alice", PublicKey: rootPub},
+			"root-revoked": {
+				KeyID:       "root-revoked",
+				AuthorityID: "hub-alice",
+				PublicKey:   revokedPub,
+				Revoked:     true,
+			},
+		},
+		Clock: getNow,
+	})
+
+	snap := &spi.PolicyStateSnapshot{
+		AuthorityID:    "hub-alice",
+		PolicyRev:      1,
+		PeerAuthEpochs: map[string]uint64{"owner-alice": 2},
+	}
+
+	newBaseEnv := func(opID, scopeID, payloadType string, payload []byte) *nervv1.CanonicalEnvelope {
+		env := makeEnvelope("hub-alice", "owner-alice", "agent-1", nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT, opID, payloadType, payload)
+		env.TargetStream.ScopeId = scopeID
+		env.AuthEpoch = 2
+		return env
+	}
+
+	// 1. 空 proof_kind + 空 proof_bytes 保持既有路径零回归
+	plainEnv := newBaseEnv("op-plain", "sw-1", "nerv.v1.MessagePostedEvent", []byte("plain"))
+	if dec := eng.Evaluate(snap, plainEnv); !dec.Allowed {
+		t.Fatalf("空 proof_kind/proof_bytes 必须零回归放行，实际: %+v", dec)
+	}
+	if out := eng.Decide(snap, plainEnv); out.Rejected || len(out.Events) != 1 {
+		t.Fatalf("空 proof_kind/proof_bytes Decide 必须零回归放行，实际: %+v", out)
+	}
+
+	// 2. 合法 3 跳 Ed25519 衰减链（Hop 0 Root -> Hop 1 离线衰减 -> Hop 2 离线衰减 -> 操作绑定）
+	tok0, err := policy.IssueAttenuatedCap("root-k1", rootPriv, policy.CapScope{
+		AuthorityID:         "hub-alice",
+		OwnerID:             "owner-alice",
+		MinAuthEpoch:        1,
+		AllowedStreams:      []string{"swarm:*", "room:*"},
+		AllowedPayloadTypes: []string{"*"},
+		ExpiresAtUnixNs:     now.Add(30 * time.Minute).UnixNano(),
+	}, hop1Pub)
+	if err != nil {
+		t.Fatalf("签发根能力令牌失败: %v", err)
+	}
+	tok1, err := policy.AttenuateCap(tok0, hop1Priv, policy.CapScope{
+		AuthorityID:         "hub-alice",
+		OwnerID:             "owner-alice",
+		MinAuthEpoch:        2,
+		AllowedStreams:      []string{"swarm:sw-1"},
+		AllowedPayloadTypes: []string{"nerv.v1.MessagePostedEvent", "nerv.v1.TaskUpdatedEvent"},
+		AllowedSubjects:     []string{"agent-1", "agent-2"},
+		ExpiresAtUnixNs:     now.Add(15 * time.Minute).UnixNano(),
+	}, hop2Pub)
+	if err != nil {
+		t.Fatalf("第 1 跳离线衰减失败: %v", err)
+	}
+	tok2, err := policy.AttenuateCap(tok1, hop2Priv, policy.CapScope{
+		AuthorityID:         "hub-alice",
+		OwnerID:             "owner-alice",
+		MinAuthEpoch:        2,
+		AllowedStreams:      []string{"swarm:sw-1"},
+		AllowedPayloadTypes: []string{"nerv.v1.MessagePostedEvent"},
+		AllowedSubjects:     []string{"agent-1"},
+		AllowedOpID:         "op-cap-valid",
+		ExpiresAtUnixNs:     now.Add(10 * time.Minute).UnixNano(),
+	}, hop3Pub)
+	if err != nil {
+		t.Fatalf("第 2 跳离线衰减失败: %v", err)
+	}
+
+	validEnv := newBaseEnv("op-cap-valid", "sw-1", "nerv.v1.MessagePostedEvent", []byte("attenuated-ok"))
+	proofBytes, err := policy.BindAttenuatedCapToEnvelope(tok2, hop3Priv, validEnv)
+	if err != nil {
+		t.Fatalf("绑定多跳衰减令牌失败: %v", err)
+	}
+
+	// 2a. 经枚举 PROOF_KIND_BISCUIT_V3 接入 Evaluate 与 Decide 均放行
+	envWithEnum := proto.Clone(validEnv).(*nervv1.CanonicalEnvelope)
+	envWithEnum.ProofKind = nervv1.ProofKind_PROOF_KIND_BISCUIT_V3
+	envWithEnum.ProofBytes = proofBytes
+	if dec := eng.Evaluate(snap, envWithEnum); !dec.Allowed {
+		t.Fatalf("合法 3 跳衰减链（PROOF_KIND_BISCUIT_V3）Evaluate 必须放行，实际: %+v", dec)
+	}
+	if out := eng.Decide(snap, envWithEnum); out.Rejected || len(out.Events) != 1 {
+		t.Fatalf("合法 3 跳衰减链（PROOF_KIND_BISCUIT_V3）Decide 必须放行，实际: %+v", out)
+	}
+
+	// 2b. 经 UNSPECIFIED + 自描述 JSON proof_kind="nerv.attenuated_cap.v1" 均放行
+	envSelfDesc := proto.Clone(validEnv).(*nervv1.CanonicalEnvelope)
+	envSelfDesc.ProofKind = nervv1.ProofKind_PROOF_KIND_UNSPECIFIED
+	envSelfDesc.ProofBytes = proofBytes
+	if dec := eng.Evaluate(snap, envSelfDesc); !dec.Allowed {
+		t.Fatalf("合法 3 跳衰减链（自描述 proof_kind）Evaluate 必须放行，实际: %+v", dec)
+	}
+	if err := eng.VerifyCapabilityProof(snap, validEnv, policy.ProofKindAttenuatedCapV1, proofBytes); err != nil {
+		t.Fatalf("显式 VerifyCapabilityProof 应通过，实际: %v", err)
+	}
+
+	// 3. 尝试放宽作用域拦截（客户端 AttenuateCap 直接拒绝放宽流/操作/过期时间/撤权代/主体）
+	if _, err := policy.AttenuateCap(tok1, hop2Priv, policy.CapScope{
+		AuthorityID:         "hub-alice",
+		OwnerID:             "owner-alice",
+		MinAuthEpoch:        2,
+		AllowedStreams:      []string{"swarm:*"},
+		AllowedPayloadTypes: []string{"nerv.v1.MessagePostedEvent"},
+		AllowedSubjects:     []string{"agent-1"},
+		ExpiresAtUnixNs:     now.Add(15 * time.Minute).UnixNano(),
+	}, hop3Pub); spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+		t.Fatalf("尝试放宽 AllowedStreams 必须被拒 AUTH_DENIED，实际: %v", err)
+	}
+	if _, err := policy.AttenuateCap(tok1, hop2Priv, policy.CapScope{
+		AuthorityID:         "hub-alice",
+		OwnerID:             "owner-alice",
+		MinAuthEpoch:        2,
+		AllowedStreams:      []string{"swarm:sw-1"},
+		AllowedPayloadTypes: []string{"nerv.v1.MessagePostedEvent"},
+		AllowedSubjects:     []string{"agent-1"},
+		ExpiresAtUnixNs:     now.Add(20 * time.Minute).UnixNano(),
+	}, hop3Pub); spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+		t.Fatalf("尝试延长 ExpiresAtUnixNs 必须被拒 AUTH_DENIED，实际: %v", err)
+	}
+
+	// 4. 越界目标（合法签名但目标流/主体/操作不在最终收窄作用域内）拦截
+	outOfScopeEnv := newBaseEnv("op-other-stream", "sw-2", "nerv.v1.MessagePostedEvent", []byte("nope"))
+	tok2Unpinned, err := policy.AttenuateCap(tok1, hop2Priv, policy.CapScope{
+		AuthorityID:         "hub-alice",
+		OwnerID:             "owner-alice",
+		MinAuthEpoch:        2,
+		AllowedStreams:      []string{"swarm:sw-1"},
+		AllowedPayloadTypes: []string{"nerv.v1.MessagePostedEvent"},
+		AllowedSubjects:     []string{"agent-1"},
+		ExpiresAtUnixNs:     now.Add(10 * time.Minute).UnixNano(),
+	}, hop3Pub)
+	if err != nil {
+		t.Fatalf("构造未钉扎 op_id 衰减链失败: %v", err)
+	}
+	outOfScopeProof, err := policy.BindAttenuatedCapToEnvelope(tok2Unpinned, hop3Priv, outOfScopeEnv)
+	if err != nil {
+		t.Fatalf("绑定越界测试信封失败: %v", err)
+	}
+	outOfScopeEnv.ProofKind = nervv1.ProofKind_PROOF_KIND_BISCUIT_V3
+	outOfScopeEnv.ProofBytes = outOfScopeProof
+	if dec := eng.Evaluate(snap, outOfScopeEnv); dec.Allowed || dec.ErrorCode != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+		t.Fatalf("目标流 sw-2 超出衰减作用域必须返回 AUTH_DENIED，实际: %+v", dec)
+	}
+
+	// 5. 过期、篡改、跨操作重放、跨 op_id 重放、去尾截断、撤权代次落后、吊销根密钥拦截
+	// 5a. 过期拦截（第 2 跳在 +10m 过期，推进时钟至 +11m）
+	setNow(now.Add(11 * time.Minute))
+	if dec := eng.Evaluate(snap, envWithEnum); dec.Allowed || dec.ErrorCode != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+		t.Fatalf("过期能力证明 Evaluate 必须拦截 AUTH_DENIED，实际: %+v", dec)
+	}
+	if out := eng.Decide(snap, envWithEnum); !out.Rejected || out.ErrorCode != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+		t.Fatalf("过期能力证明 Decide 必须拦截 AUTH_DENIED，实际: %+v", out)
+	}
+	setNow(now)
+
+	// 5b. 篡改证明字节（修改操作绑定签名末字节）
+	var tamperedTok policy.AttenuatedCapToken
+	if err := json.Unmarshal(proofBytes, &tamperedTok); err != nil {
+		t.Fatalf("反序列化令牌失败: %v", err)
+	}
+	tamperedTok.OperationBindingSig[0] ^= 0xff
+	tamperedBytes, _ := json.Marshal(tamperedTok)
+	tamperedEnv := proto.Clone(validEnv).(*nervv1.CanonicalEnvelope)
+	tamperedEnv.ProofKind = nervv1.ProofKind_PROOF_KIND_BISCUIT_V3
+	tamperedEnv.ProofBytes = tamperedBytes
+	if dec := eng.Evaluate(snap, tamperedEnv); dec.Allowed || dec.ErrorCode != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+		t.Fatalf("篡改签名必须拦截 AUTH_DENIED，实际: %+v", dec)
+	}
+
+	// 5c. 跨操作重放（改 payload 或改 op_id，即使未钉扎 AllowedOpID）
+	unpinnedEnv := newBaseEnv("op-unpinned-1", "sw-1", "nerv.v1.MessagePostedEvent", []byte("msg-1"))
+	unpinnedProof, err := policy.BindAttenuatedCapToEnvelope(tok2Unpinned, hop3Priv, unpinnedEnv)
+	if err != nil {
+		t.Fatalf("绑定 unpinned 令牌失败: %v", err)
+	}
+	replayPayload := proto.Clone(unpinnedEnv).(*nervv1.CanonicalEnvelope)
+	replayPayload.Payload = []byte("msg-tampered")
+	replayPayload.ProofKind = nervv1.ProofKind_PROOF_KIND_BISCUIT_V3
+	replayPayload.ProofBytes = unpinnedProof
+	if dec := eng.Evaluate(snap, replayPayload); dec.Allowed || dec.ErrorCode != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+		t.Fatalf("篡改 payload 跨操作重放必须拦截 AUTH_DENIED，实际: %+v", dec)
+	}
+	replayOpID := proto.Clone(unpinnedEnv).(*nervv1.CanonicalEnvelope)
+	replayOpID.OpId = "op-unpinned-2"
+	replayOpID.ProofKind = nervv1.ProofKind_PROOF_KIND_BISCUIT_V3
+	replayOpID.ProofBytes = unpinnedProof
+	if dec := eng.Evaluate(snap, replayOpID); dec.Allowed || dec.ErrorCode != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+		t.Fatalf("跨 op_id 重放必须拦截 AUTH_DENIED，实际: %+v", dec)
+	}
+
+	// 5d. 去尾截断攻击（剥离 Hop 2 试图恢复 Hop 1 权限，仅持 hop3Priv 无法为 Hop 1 签发绑定）
+	var truncTok policy.AttenuatedCapToken
+	_ = json.Unmarshal(proofBytes, &truncTok)
+	truncTok.Blocks = truncTok.Blocks[:2]
+	truncBytes, _ := json.Marshal(truncTok)
+	truncEnv := proto.Clone(validEnv).(*nervv1.CanonicalEnvelope)
+	truncEnv.ProofKind = nervv1.ProofKind_PROOF_KIND_BISCUIT_V3
+	truncEnv.ProofBytes = truncBytes
+	if dec := eng.Evaluate(snap, truncEnv); dec.Allowed || dec.ErrorCode != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+		t.Fatalf("去尾截断攻击必须拦截 AUTH_DENIED，实际: %+v", dec)
+	}
+
+	// 5e. 撤权代次推进后，旧 MinAuthEpoch=2 的能力证明必须被拒 AUTH_EPOCH_STALE
+	revokedSnap := policy.CloneSnapshot(snap)
+	revokedSnap.PeerAuthEpochs["owner-alice"] = 3
+	staleEnv := proto.Clone(envWithEnum).(*nervv1.CanonicalEnvelope)
+	staleEnv.AuthEpoch = 3
+	staleProof, err := policy.BindAttenuatedCapToEnvelope(tok2, hop3Priv, staleEnv)
+	if err != nil {
+		t.Fatalf("绑定撤权代次测试信封失败: %v", err)
+	}
+	staleEnv.ProofBytes = staleProof
+	if dec := eng.Evaluate(revokedSnap, staleEnv); dec.Allowed || dec.ErrorCode != nervv1.ErrorCode_ERROR_CODE_AUTH_EPOCH_STALE {
+		t.Fatalf("撤权代次推进后旧令牌必须返回 AUTH_EPOCH_STALE，实际: %+v", dec)
+	}
+
+	// 5f. 已吊销根密钥签发的令牌必须被拒
+	revokedTok, err := policy.IssueAttenuatedCap("root-revoked", revokedPriv, policy.CapScope{
+		AuthorityID:         "hub-alice",
+		OwnerID:             "owner-alice",
+		MinAuthEpoch:        2,
+		AllowedStreams:      []string{"swarm:sw-1"},
+		AllowedPayloadTypes: []string{"nerv.v1.MessagePostedEvent"},
+		ExpiresAtUnixNs:     now.Add(10 * time.Minute).UnixNano(),
+	}, hop1Pub)
+	if err != nil {
+		t.Fatalf("签发吊销根密钥测试令牌失败: %v", err)
+	}
+	revokedProof, _ := policy.BindAttenuatedCapToEnvelope(revokedTok, hop1Priv, validEnv)
+	revokedKeyEnv := proto.Clone(validEnv).(*nervv1.CanonicalEnvelope)
+	revokedKeyEnv.ProofKind = nervv1.ProofKind_PROOF_KIND_BISCUIT_V3
+	revokedKeyEnv.ProofBytes = revokedProof
+	if dec := eng.Evaluate(snap, revokedKeyEnv); dec.Allowed || dec.ErrorCode != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+		t.Fatalf("已吊销根密钥签发的令牌必须拦截 AUTH_DENIED，实际: %+v", dec)
+	}
+
+	// 6. 未知 proof_kind 严格 fail-closed 拦截矩阵（Evaluate 与 Decide 双路径）
+	unknownCases := []struct {
+		name       string
+		kind       nervv1.ProofKind
+		proofBytes []byte
+	}{
+		{name: "未注册枚举SPIFFE_JWT", kind: nervv1.ProofKind_PROOF_KIND_SPIFFE_JWT, proofBytes: []byte("opaque-jwt-token")},
+		{name: "未注册枚举ED25519_GRANT", kind: nervv1.ProofKind_PROOF_KIND_ED25519_GRANT, proofBytes: []byte("raw-grant")},
+		{name: "未注册枚举MTLS_SIGNED_INTENT", kind: nervv1.ProofKind_PROOF_KIND_MTLS_SIGNED_INTENT, proofBytes: []byte("raw-mtls")},
+		{name: "未知未来枚举号99", kind: nervv1.ProofKind(99), proofBytes: []byte("future-proof")},
+		{name: "自描述未知字符串proof_kind", kind: nervv1.ProofKind_PROOF_KIND_UNSPECIFIED, proofBytes: []byte(`{"proof_kind":"nerv.unknown_future.v9","data":"abc"}`)},
+		{name: "空枚举配无头垃圾proof_bytes", kind: nervv1.ProofKind_PROOF_KIND_UNSPECIFIED, proofBytes: []byte("not-even-json")},
+		{name: "显式BISCUIT_V3但proof_bytes为空", kind: nervv1.ProofKind_PROOF_KIND_BISCUIT_V3, proofBytes: nil},
+		{name: "枚举与内嵌proof_kind冲突", kind: nervv1.ProofKind_PROOF_KIND_BISCUIT_V3, proofBytes: []byte(`{"proof_kind":"nerv.other_kind.v1"}`)},
+	}
+	for _, tc := range unknownCases {
+		t.Run("FailClosed/"+tc.name, func(t *testing.T) {
+			e := proto.Clone(validEnv).(*nervv1.CanonicalEnvelope)
+			e.ProofKind = tc.kind
+			e.ProofBytes = tc.proofBytes
+			if dec := eng.Evaluate(snap, e); dec.Allowed || dec.ErrorCode != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+				t.Fatalf("Evaluate [%s] 必须 fail-closed 返回 AUTH_DENIED，实际: %+v", tc.name, dec)
+			}
+			if out := eng.Decide(snap, e); !out.Rejected || out.ErrorCode != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+				t.Fatalf("Decide [%s] 必须 fail-closed 返回 AUTH_DENIED，实际: %+v", tc.name, out)
+			}
+		})
+	}
+
+	// 7. 可插拔注册表自定义 ProofVerifier + 多协程 -race 并发压测
+	const customKind = "nerv.custom_plugin.v1"
+	if err := eng.ProofRegistry().Register(customKind, policy.ProofVerifierFunc(func(req policy.ProofVerifyRequest) error {
+		var body struct {
+			ProofKind string `json:"proof_kind"`
+			Tag       string `json:"tag"`
+		}
+		if err := json.Unmarshal(req.ProofBytes, &body); err != nil || body.Tag != "trusted-ok" {
+			return spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "自定义校验器拒收")
+		}
+		return nil
+	})); err != nil {
+		t.Fatalf("注册自定义 ProofVerifier 失败: %v", err)
+	}
+
+	customOK := proto.Clone(validEnv).(*nervv1.CanonicalEnvelope)
+	customOK.ProofKind = nervv1.ProofKind_PROOF_KIND_UNSPECIFIED
+	customOK.ProofBytes = []byte(`{"proof_kind":"nerv.custom_plugin.v1","tag":"trusted-ok"}`)
+	if dec := eng.Evaluate(snap, customOK); !dec.Allowed {
+		t.Fatalf("自定义 ProofVerifier 合法证明应放行，实际: %+v", dec)
+	}
+	customBad := proto.Clone(validEnv).(*nervv1.CanonicalEnvelope)
+	customBad.ProofKind = nervv1.ProofKind_PROOF_KIND_UNSPECIFIED
+	customBad.ProofBytes = []byte(`{"proof_kind":"nerv.custom_plugin.v1","tag":"forged"}`)
+	if dec := eng.Evaluate(snap, customBad); dec.Allowed || dec.ErrorCode != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+		t.Fatalf("自定义 ProofVerifier 非法证明必须拒收，实际: %+v", dec)
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				if dec := eng.Evaluate(snap, envWithEnum); !dec.Allowed {
+					t.Errorf("并发 Evaluate 合法衰减链失败: %+v", dec)
+				}
+				if out := eng.Decide(snap, customOK); out.Rejected {
+					t.Errorf("并发 Decide 自定义校验器失败: %+v", out)
+				}
+				if err := eng.VerifyCapabilityProof(snap, validEnv, "nerv.unregistered.v1", []byte("x")); spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+					t.Errorf("并发未知 proof_kind 必须 fail-closed，实际: %v", err)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+// TestWebConsoleV3_AnswerQuestionProposalClosureWithdrawAndGlobalStop 覆盖 #231 策略层改动：
+// G-26 AnswerQuestion（透传 CardDecidedEvent.answer_text 且严禁用于非 QUESTION 卡片）、
+// B-13 TCB DecideCard 提案闭环（原子记签、达票自动提交、提案卡直推 APPLIED、竞争卡转 SUPERSEDED）、
+// G-25 WithdrawProposal（PROPOSED->WITHDRAWN 并取消剩余 OPEN 卡）及 G-21 EmergencyStop all_owned_nodes 互斥校验。
+func TestWebConsoleV3_AnswerQuestionProposalClosureWithdrawAndGlobalStop(t *testing.T) {
+	now := time.Date(2026, 12, 26, 13, 50, 0, 0, time.UTC)
+	alicePub, alicePriv, _ := ed25519.GenerateKey(rand.Reader)
+	bobPub, bobPriv, _ := ed25519.GenerateKey(rand.Reader)
+
+	eng := policy.NewEngine(policy.Config{
+		AuthorityOwnerID: "owner-alice",
+		Presence: policy.PresenceConfig{
+			AllowHeadscaleDeviceBoundFallback: true,
+			EnrolledDevices: map[string]policy.EnrolledDevice{
+				"dev-alice": {DeviceID: "dev-alice", OwnerID: "owner-alice", PublicKey: alicePub},
+				"dev-bob":   {DeviceID: "dev-bob", OwnerID: "owner-bob", PublicKey: bobPub},
+			},
+		},
+		Proposal: policy.ProposalConfig{
+			AuthorityOwnerID: "owner-alice",
+			Rules: map[string]policy.GovernanceRule{
+				"swarm_brief:sw-1": {RequiredSigners: []string{"owner-alice", "owner-bob"}, Threshold: 2},
+			},
+		},
+		Clock: func() time.Time { return now },
+	})
+
+	ad := sha256.Sum256([]byte("question-action"))
+	nonce := bytes.Repeat([]byte{0x42}, 32)
+	snap := &spi.PolicyStateSnapshot{
+		AuthorityID:   "hub-alice",
+		PolicyRev:     3,
+		GovernanceRev: 1,
+		SignerSetRev:  1,
+		Swarms: map[string]*nervv1.Swarm{
+			"sw-1": {
+				SwarmId:       "sw-1",
+				GovernanceRev: 1,
+				SignerSetRev:  1,
+				Brief:         &nervv1.SwarmBrief{SwarmId: "sw-1", Rev: 1, Title: "v1"},
+			},
+		},
+		Cards: map[string]*nervv1.PendingConfirmationCard{
+			"card-q1": {
+				CardId:           "card-q1",
+				CardRev:          1,
+				Kind:             nervv1.BlockedKind_BLOCKED_KIND_QUESTION,
+				State:            nervv1.CardState_CARD_STATE_OPEN,
+				OwnerId:          "owner-alice",
+				AuthorityId:      "hub-alice",
+				ActionDigest:     ad[:],
+				Nonce:            nonce,
+				PolicyRev:        3,
+				RequiredPresence: nervv1.PresenceTier_PRESENCE_TIER_SESSION_ONLY,
+				ExpiresAt:        timestamppb.New(now.Add(10 * time.Minute)),
+				RequestKey: &nervv1.RequestKey{
+					OwnerId:           "owner-alice",
+					NodeId:            "node-alice-1",
+					InstanceId:        "inst-1",
+					RunEpoch:          1,
+					ConnEpoch:         1,
+					NativeRequestId:   "q-42",
+					RequestGeneration: 1,
+					RequestDigest:     bytes.Repeat([]byte{0x11}, 32),
+					OptionsDigest:     bytes.Repeat([]byte{0x22}, 32),
+					CardRev:           1,
+				},
+			},
+			"card-perm-guard": {
+				CardId:           "card-perm-guard",
+				CardRev:          1,
+				Kind:             nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+				State:            nervv1.CardState_CARD_STATE_OPEN,
+				OwnerId:          "owner-alice",
+				AuthorityId:      "hub-alice",
+				ActionDigest:     ad[:],
+				Nonce:            nonce,
+				PolicyRev:        3,
+				RequiredPresence: nervv1.PresenceTier_PRESENCE_TIER_DEVICE_BOUND,
+				ExpiresAt:        timestamppb.New(now.Add(10 * time.Minute)),
+			},
+		},
+	}
+
+	// 1. G-26 AnswerQuestion 负测：非 QUESTION 卡、Agent 代答、跨 Owner Bob、空答复、错误版本均必须拦截
+	for _, tc := range []struct {
+		name     string
+		owner    string
+		kind     nervv1.PrincipalKind
+		req      *nervv1.AnswerQuestionRequest
+		wantCode nervv1.ErrorCode
+	}{
+		{
+			name:     "非QUESTION权限卡禁止经AnswerQuestion绕过签字",
+			owner:    "owner-alice",
+			kind:     nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN,
+			req:      &nervv1.AnswerQuestionRequest{CardId: "card-perm-guard", ExpectedCardRev: 1, AnswerText: "bypass"},
+			wantCode: nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED,
+		},
+		{
+			name:     "禁止Agent代人类回答提问卡",
+			owner:    "owner-alice",
+			kind:     nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT,
+			req:      &nervv1.AnswerQuestionRequest{CardId: "card-q1", ExpectedCardRev: 1, AnswerText: "agent-reply"},
+			wantCode: nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED,
+		},
+		{
+			name:     "禁止跨Owner回答他人提问卡",
+			owner:    "owner-bob",
+			kind:     nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN,
+			req:      &nervv1.AnswerQuestionRequest{CardId: "card-q1", ExpectedCardRev: 1, AnswerText: "bob-steal"},
+			wantCode: nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED,
+		},
+		{
+			name:     "空answer_text必须拒绝",
+			owner:    "owner-alice",
+			kind:     nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN,
+			req:      &nervv1.AnswerQuestionRequest{CardId: "card-q1", ExpectedCardRev: 1, AnswerText: "   "},
+			wantCode: nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF,
+		},
+		{
+			name:     "expected_card_rev失配必须拒绝",
+			owner:    "owner-alice",
+			kind:     nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN,
+			req:      &nervv1.AnswerQuestionRequest{CardId: "card-q1", ExpectedCardRev: 9, AnswerText: "使用方案 B"},
+			wantCode: nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH,
+		},
+	} {
+		t.Run("G26/"+tc.name, func(t *testing.T) {
+			out := eng.Decide(snap, makeEnvelope("hub-alice", tc.owner, "sub-"+tc.owner, tc.kind, "op-q-neg-"+tc.name, inbox.PayloadTypeAnswerQuestionRequest, mustMarshal(t, tc.req)))
+			if !out.Rejected || out.ErrorCode != tc.wantCode {
+				t.Fatalf("[%s] 期望拒绝 %v，实际: %+v", tc.name, tc.wantCode, out)
+			}
+		})
+	}
+
+	// 1b. G-26 正测：合法人类答复产出单条 CardDecidedEvent 并原样透传 answer_text
+	ansOut := eng.Decide(snap, makeEnvelope("hub-alice", "owner-alice", "human-alice", nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, "op-q-ok", inbox.PayloadTypeAnswerQuestionRequest, mustMarshal(t, &nervv1.AnswerQuestionRequest{
+		CardId:          "card-q1",
+		ExpectedCardRev: 1,
+		AnswerText:      "采用 PostgreSQL 事务方案",
+	})))
+	if ansOut.Rejected || len(ansOut.Events) != 1 || ansOut.Events[0].GetPayloadType() != inbox.PayloadTypeCardDecidedEvent {
+		t.Fatalf("合法 AnswerQuestion 应产出单条 CardDecidedEvent，实际: %+v", ansOut)
+	}
+	var ansEv nervv1.CardDecidedEvent
+	if err := proto.Unmarshal(ansOut.Events[0].GetPayload(), &ansEv); err != nil {
+		t.Fatalf("解析 CardDecidedEvent 失败: %v", err)
+	}
+	if ansEv.GetAnswerText() != "采用 PostgreSQL 事务方案" || ansEv.GetCardRev() != 2 || ansEv.GetTargetNodeId() != "node-alice-1" {
+		t.Fatalf("CardDecidedEvent 透传 answer_text 或元数据异常: %+v", &ansEv)
+	}
+	snap, err := eng.Apply(snap, ansOut.Events[0])
+	if err != nil || snap.Cards["card-q1"].GetState() != nervv1.CardState_CARD_STATE_DECIDED || snap.Cards["card-q1"].GetCardRev() != 2 {
+		t.Fatalf("Apply AnswerQuestion 后卡片状态异常: err=%v card=%+v", err, snap.Cards["card-q1"])
+	}
+
+	// 2. B-13：Propose 全量开卡 -> 通过 TCB DecideCard 逐一签字 -> 原子记签 + 卡片直推 APPLIED + 达票自动 COMMITTED + 竞争提案卡 SUPERSEDED
+	deltaA, _ := json.Marshal(proposal.SwarmBriefDelta{SwarmID: "sw-1", Title: "Plan TCB-A", Body: "body A"})
+	deltaB, _ := json.Marshal(proposal.SwarmBriefDelta{SwarmID: "sw-1", Title: "Plan TCB-B", Body: "body B"})
+	outPropA := eng.Decide(snap, makeEnvelope("hub-alice", "owner-alice", "human-alice", nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, "op-b13-a", proposal.PayloadTypeProposeRequest, mustMarshal(t, &nervv1.ProposeRequest{
+		ResourceKind: nervv1.GovernedResourceKind_GOVERNED_RESOURCE_KIND_SWARM_BRIEF,
+		ResourceKey:  "sw-1",
+		BaseRev:      1,
+		TypedDelta:   deltaA,
+		ExpiresAt:    timestamppb.New(now.Add(1 * time.Hour)),
+	})))
+	if outPropA.Rejected || len(outPropA.Events) != 1 {
+		t.Fatalf("Propose A 失败: %+v", outPropA)
+	}
+	snap, err = eng.Apply(snap, outPropA.Events[0])
+	if err != nil {
+		t.Fatalf("Apply Propose A 失败: %v", err)
+	}
+	var createdA nervv1.ProposalCreatedEvent
+	_ = proto.Unmarshal(outPropA.Events[0].GetPayload(), &createdA)
+
+	outPropB := eng.Decide(snap, makeEnvelope("hub-alice", "owner-alice", "human-alice", nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, "op-b13-b", proposal.PayloadTypeProposeRequest, mustMarshal(t, &nervv1.ProposeRequest{
+		ResourceKind: nervv1.GovernedResourceKind_GOVERNED_RESOURCE_KIND_SWARM_BRIEF,
+		ResourceKey:  "sw-1",
+		BaseRev:      1,
+		TypedDelta:   deltaB,
+		ExpiresAt:    timestamppb.New(now.Add(1 * time.Hour)),
+	})))
+	if outPropB.Rejected || len(outPropB.Events) != 1 {
+		t.Fatalf("Propose B 失败: %+v", outPropB)
+	}
+	snap, err = eng.Apply(snap, outPropB.Events[0])
+	if err != nil {
+		t.Fatalf("Apply Propose B 失败: %v", err)
+	}
+	var createdB nervv1.ProposalCreatedEvent
+	_ = proto.Unmarshal(outPropB.Events[0].GetPayload(), &createdB)
+
+	aliceCardID, okA := policy.SignerCardIDForProposal(snap, createdA.GetChangeId(), "owner-alice")
+	bobCardID, okB := policy.SignerCardIDForProposal(snap, createdA.GetChangeId(), "owner-bob")
+	bobCardBID, okBB := policy.SignerCardIDForProposal(snap, createdB.GetChangeId(), "owner-bob")
+	if !okA || !okB || !okBB || aliceCardID == bobCardID {
+		t.Fatalf("SignerCardIDForProposal 应为全部签字人分别找到独立卡片: a=%q(%v) b=%q(%v) bb=%q(%v)", aliceCardID, okA, bobCardID, okB, bobCardBID, okBB)
+	}
+
+	// Alice 经 TCB DecideCard 签署提案 A -> 原子产出 ProposalSignedEvent 且卡片直推 APPLIED
+	aliceCard := snap.Cards[aliceCardID]
+	tcbAlice := &nervv1.DecideCardRequest{
+		CardId:           aliceCardID,
+		ExpectedCardRev:  aliceCard.GetCardRev(),
+		ActionDigest:     aliceCard.GetActionDigest(),
+		DecisionOptionId: "approve",
+		PresenceProof:    makeDeviceProof("dev-alice", alicePriv, aliceCard.GetActionDigest(), aliceCard.GetNonce(), now),
+	}
+	outDecideA := eng.Decide(snap, makeEnvelope("hub-alice", "owner-alice", "human-alice", nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, "op-tcb-a", inbox.PayloadTypeDecideCardRequest, mustMarshal(t, tcbAlice)))
+	if outDecideA.Rejected || len(outDecideA.Events) != 1 || outDecideA.Events[0].GetPayloadType() != proposal.PayloadTypeProposalSignedEvent {
+		t.Fatalf("TCB DecideCard 签署提案 A 第一票应原子产出 ProposalSignedEvent，实际: %+v", outDecideA)
+	}
+	snap, err = eng.Apply(snap, outDecideA.Events[0])
+	if err != nil {
+		t.Fatalf("Apply ProposalSigned 失败: %v", err)
+	}
+	if snap.Cards[aliceCardID].GetState() != nervv1.CardState_CARD_STATE_APPLIED {
+		t.Fatalf("B-13：提案卡记签后应直接推进至 APPLIED，实际: %v", snap.Cards[aliceCardID].GetState())
+	}
+	if len(snap.Proposals[createdA.GetChangeId()].GetSignedBy()) != 1 || snap.Proposals[createdA.GetChangeId()].GetSignedBy()[0] != "owner-alice" {
+		t.Fatalf("提案 A signed_by 异常: %+v", snap.Proposals[createdA.GetChangeId()].GetSignedBy())
+	}
+
+	// Bob 经 TCB DecideCard 投第二票 -> 凑足 2/2 原子产出 ProposalCommittedEvent，双方卡均为 APPLIED，竞争提案 B 转 CONFLICT 且其卡转 SUPERSEDED
+	bobCard := snap.Cards[bobCardID]
+	tcbBob := &nervv1.DecideCardRequest{
+		CardId:           bobCardID,
+		ExpectedCardRev:  bobCard.GetCardRev(),
+		ActionDigest:     bobCard.GetActionDigest(),
+		DecisionOptionId: "approve",
+		PresenceProof:    makeDeviceProof("dev-bob", bobPriv, bobCard.GetActionDigest(), bobCard.GetNonce(), now),
+	}
+	outDecideB := eng.Decide(snap, makeEnvelope("hub-alice", "owner-bob", "human-bob", nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, "op-tcb-b", inbox.PayloadTypeDecideCardRequest, mustMarshal(t, tcbBob)))
+	if outDecideB.Rejected || len(outDecideB.Events) != 1 || outDecideB.Events[0].GetPayloadType() != proposal.PayloadTypeProposalCommittedEvent {
+		t.Fatalf("TCB DecideCard 凑足法定票数应原子产出 ProposalCommittedEvent，实际: %+v", outDecideB)
+	}
+	snap, err = eng.Apply(snap, outDecideB.Events[0])
+	if err != nil {
+		t.Fatalf("Apply ProposalCommitted 失败: %v", err)
+	}
+	if snap.Proposals[createdA.GetChangeId()].GetState() != nervv1.ProposalState_PROPOSAL_STATE_COMMITTED ||
+		snap.Cards[bobCardID].GetState() != nervv1.CardState_CARD_STATE_APPLIED ||
+		snap.Swarms["sw-1"].GetBrief().GetRev() != 2 ||
+		snap.Proposals[createdB.GetChangeId()].GetState() != nervv1.ProposalState_PROPOSAL_STATE_CONFLICT ||
+		snap.Cards[bobCardBID].GetState() != nervv1.CardState_CARD_STATE_SUPERSEDED {
+		t.Fatalf("B-13 提交后状态异常: propA=%v bobCard=%v briefRev=%d propB=%v bobCardB=%v",
+			snap.Proposals[createdA.GetChangeId()].GetState(),
+			snap.Cards[bobCardID].GetState(),
+			snap.Swarms["sw-1"].GetBrief().GetRev(),
+			snap.Proposals[createdB.GetChangeId()].GetState(),
+			snap.Cards[bobCardBID].GetState(),
+		)
+	}
+
+	// 3. G-25 WithdrawProposal：新起提案 C -> 非签字人 Carol 撤回被拒 -> Alice 撤回成功且关闭两张签字卡为 CANCELLED
+	deltaC, _ := json.Marshal(proposal.SwarmBriefDelta{SwarmID: "sw-1", Title: "Plan C", Body: "body C"})
+	outPropC := eng.Decide(snap, makeEnvelope("hub-alice", "owner-alice", "human-alice", nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, "op-g25-c", proposal.PayloadTypeProposeRequest, mustMarshal(t, &nervv1.ProposeRequest{
+		ResourceKind: nervv1.GovernedResourceKind_GOVERNED_RESOURCE_KIND_SWARM_BRIEF,
+		ResourceKey:  "sw-1",
+		BaseRev:      2,
+		TypedDelta:   deltaC,
+		ExpiresAt:    timestamppb.New(now.Add(1 * time.Hour)),
+	})))
+	if outPropC.Rejected || len(outPropC.Events) != 1 {
+		t.Fatalf("Propose C 失败: %+v", outPropC)
+	}
+	snap, _ = eng.Apply(snap, outPropC.Events[0])
+	var createdC nervv1.ProposalCreatedEvent
+	_ = proto.Unmarshal(outPropC.Events[0].GetPayload(), &createdC)
+	aliceCardC, _ := policy.SignerCardIDForProposal(snap, createdC.GetChangeId(), "owner-alice")
+	bobCardC, _ := policy.SignerCardIDForProposal(snap, createdC.GetChangeId(), "owner-bob")
+
+	wReq := &nervv1.WithdrawProposalRequest{ChangeId: createdC.GetChangeId(), Reason: "计划取消"}
+	if outOutsider := eng.Decide(snap, makeEnvelope("hub-alice", "owner-carol", "human-carol", nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, "op-w-carol", proposal.PayloadTypeWithdrawProposalRequest, mustMarshal(t, wReq))); !outOutsider.Rejected || outOutsider.ErrorCode != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+		t.Fatalf("非签字人 Carol 撤回提案必须被拒 AUTH_DENIED，实际: %+v", outOutsider)
+	}
+	outWithdraw := eng.Decide(snap, makeEnvelope("hub-alice", "owner-alice", "human-alice", nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, "op-w-alice", proposal.PayloadTypeWithdrawProposalRequest, mustMarshal(t, wReq)))
+	if outWithdraw.Rejected || len(outWithdraw.Events) != 1 || outWithdraw.Events[0].GetPayloadType() != proposal.PayloadTypeProposalClosedEvent {
+		t.Fatalf("合法撤回提案失败: %+v", outWithdraw)
+	}
+	snap, err = eng.Apply(snap, outWithdraw.Events[0])
+	if err != nil {
+		t.Fatalf("Apply ProposalClosed(WITHDRAWN) 失败: %v", err)
+	}
+	if snap.Proposals[createdC.GetChangeId()].GetState() != nervv1.ProposalState_PROPOSAL_STATE_WITHDRAWN ||
+		snap.Cards[aliceCardC].GetState() != nervv1.CardState_CARD_STATE_CANCELLED ||
+		snap.Cards[bobCardC].GetState() != nervv1.CardState_CARD_STATE_CANCELLED {
+		t.Fatalf("撤回后提案及签字卡终态异常: prop=%v cardA=%v cardB=%v",
+			snap.Proposals[createdC.GetChangeId()].GetState(),
+			snap.Cards[aliceCardC].GetState(),
+			snap.Cards[bobCardC].GetState(),
+		)
+	}
+
+	// 4. G-21 EmergencyStopRequest.all_owned_nodes 互斥校验
+	if out := eng.Decide(snap, makeEnvelope("hub-alice", "owner-alice", "human-alice", nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, "op-stop-conflict", revoke.PayloadTypeEmergencyStopRequest, mustMarshal(t, &nervv1.EmergencyStopRequest{
+		NodeId:        "node-alice-1",
+		AllOwnedNodes: true,
+		Reason:        "both set",
+	}))); !out.Rejected || out.ErrorCode != nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF {
+		t.Fatalf("all_owned_nodes 与 node_id 互斥必须返回 INVALID_SCOPE_REF，实际: %+v", out)
+	}
+	if out := eng.Decide(snap, makeEnvelope("hub-alice", "owner-alice", "human-alice", nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, "op-stop-all", revoke.PayloadTypeEmergencyStopRequest, mustMarshal(t, &nervv1.EmergencyStopRequest{
+		AllOwnedNodes: true,
+		Reason:        "global stop",
+	}))); out.Rejected || len(out.Events) != 1 {
+		t.Fatalf("单独指定 all_owned_nodes=true 应放行，实际: %+v", out)
+	}
+}
+
+// TestStage2Regressions_ProposalQuorumTCBAndEffectivePlanDigest 覆盖 Stage-2 阻断项：
+// - S2-P1-01 / S2-P1-02 / S2-P1-03：治理 2-of-2 与 2-of-3 全量签字人开卡、TCB 必填字段（32B Nonce/ActionDigest/RenderedParams/Options）、
+//   多协程并发双签经串行状态机零丢票（20/20 轮）、CanWithdrawProposal 权限边界；
+// - S2-P1-06：FreezeAgentLaunchPlan 与 ComputeEffectivePlanDigest 覆盖全量参数（role_flags=[] vs ["reviewer"] 必产出不同 32B 摘要）。
+func TestProposalQuorumTCBAndEffectivePlanDigest(t *testing.T) {
+	now := time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC)
+	alicePub, alicePriv, _ := ed25519.GenerateKey(rand.Reader)
+	bobPub, bobPriv, _ := ed25519.GenerateKey(rand.Reader)
+	carolPub, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	eng := policy.NewEngine(policy.Config{
+		AuthorityOwnerID: "owner-alice",
+		Presence: policy.PresenceConfig{
+			AllowHeadscaleDeviceBoundFallback: true,
+			EnrolledDevices: map[string]policy.EnrolledDevice{
+				"dev-alice": {DeviceID: "dev-alice", OwnerID: "owner-alice", PublicKey: alicePub},
+				"dev-bob":   {DeviceID: "dev-bob", OwnerID: "owner-bob", PublicKey: bobPub},
+				"dev-carol": {DeviceID: "dev-carol", OwnerID: "owner-carol", PublicKey: carolPub},
+			},
+		},
+		Proposal: policy.ProposalConfig{
+			AuthorityOwnerID: "owner-alice",
+		},
+		Clock: func() time.Time { return now },
+	})
+
+	// 1. S2-P1-02 & S2-P1-03：无预配规则时，2-of-2 治理提案必须为全部 2 名签字人开具 2 张 TCB 完备卡（含 32B Nonce/ActionDigest/RenderedParams/Options）
+	gov2of2Delta, _ := json.Marshal(proposal.GovernancePolicyDelta{
+		NewRequiredSigners: []string{"owner-alice", "owner-bob"},
+		NewThreshold:       2,
+	})
+	baseSnap := &spi.PolicyStateSnapshot{
+		AuthorityID:   "hub-alice",
+		PolicyRev:     1,
+		GovernanceRev: 1,
+		SignerSetRev:  1,
+	}
+	rule, crossOwner, err := policy.ResolveProposalRule(policy.ProposalConfig{AuthorityOwnerID: "owner-alice"}, baseSnap, nervv1.GovernedResourceKind_GOVERNED_RESOURCE_KIND_GOVERNANCE_POLICY, "sw-gov", gov2of2Delta, "owner-alice")
+	if err != nil || !crossOwner || len(rule.RequiredSigners) != 2 || rule.EffectiveThreshold() != 2 {
+		t.Fatalf("ResolveProposalRule(2-of-2 治理) 异常: rule=%+v cross=%v err=%v", rule, crossOwner, err)
+	}
+
+	// 连续 20 轮并发双签压测（模拟 M3 单写串行化下双协程并发提交 DecideCardRequest），验证 20/20 零丢票
+	for round := 0; round < 20; round++ {
+		snap := policy.CloneSnapshot(baseSnap)
+		proposeOut := eng.Decide(snap, makeEnvelope("hub-alice", "owner-alice", "human-alice", nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, "op-gov2-"+string(rune('a'+round)), proposal.PayloadTypeProposeRequest, mustMarshal(t, &nervv1.ProposeRequest{
+			ResourceKind: nervv1.GovernedResourceKind_GOVERNED_RESOURCE_KIND_GOVERNANCE_POLICY,
+			ResourceKey:  "sw-gov",
+			BaseRev:      1,
+			TypedDelta:   gov2of2Delta,
+			ExpiresAt:    timestamppb.New(now.Add(1 * time.Hour)),
+		})))
+		if proposeOut.Rejected || len(proposeOut.Events) != 1 {
+			t.Fatalf("round %d Propose(2-of-2) 失败: %+v", round, proposeOut)
+		}
+		snap, err = eng.Apply(snap, proposeOut.Events[0])
+		if err != nil {
+			t.Fatalf("round %d Apply Propose 失败: %v", round, err)
+		}
+		var created nervv1.ProposalCreatedEvent
+		_ = proto.Unmarshal(proposeOut.Events[0].GetPayload(), &created)
+		cidA, okA := policy.SignerCardIDForProposal(snap, created.GetChangeId(), "owner-alice")
+		cidB, okB := policy.SignerCardIDForProposal(snap, created.GetChangeId(), "owner-bob")
+		if !okA || !okB || cidA == cidB {
+			t.Fatalf("round %d 2-of-2 治理提案必须开出 2 张独立卡: a=%q(%v) b=%q(%v)", round, cidA, okA, cidB, okB)
+		}
+		for _, cid := range []string{cidA, cidB} {
+			c := snap.Cards[cid]
+			if len(c.GetNonce()) != 32 || len(c.GetActionDigest()) != 32 || len(c.GetRenderedParams()) == 0 || len(c.GetOptions()) < 2 || len(c.GetRequiredSigners()) != 2 {
+				t.Fatalf("S2-P1-03 提案卡 %s 字段不完备: nonce=%d digest=%d params=%d opts=%d signers=%d",
+					cid, len(c.GetNonce()), len(c.GetActionDigest()), len(c.GetRenderedParams()), len(c.GetOptions()), len(c.GetRequiredSigners()))
+			}
+		}
+
+		// 并发双协程通过单写串行临界区提交 DecideCardRequest
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		submitVote := func(owner, sub, dev string, priv ed25519.PrivateKey, cid, op string) {
+			defer wg.Done()
+			mu.Lock()
+			defer mu.Unlock()
+			c := snap.Cards[cid]
+			req := &nervv1.DecideCardRequest{
+				CardId:           cid,
+				ExpectedCardRev:  c.GetCardRev(),
+				ActionDigest:     c.GetActionDigest(),
+				DecisionOptionId: "approve",
+				PresenceProof:    makeDeviceProof(dev, priv, c.GetActionDigest(), c.GetNonce(), now),
+			}
+			out := eng.Decide(snap, makeEnvelope("hub-alice", owner, sub, nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, op, inbox.PayloadTypeDecideCardRequest, mustMarshal(t, req)))
+			if out.Rejected || len(out.Events) != 1 {
+				t.Errorf("round %d %s 签票失败: %+v", round, owner, out)
+				return
+			}
+			nextSnap, aErr := eng.Apply(snap, out.Events[0])
+			if aErr != nil {
+				t.Errorf("round %d %s Apply 失败: %v", round, owner, aErr)
+				return
+			}
+			snap = nextSnap
+		}
+		wg.Add(2)
+		go submitVote("owner-alice", "human-alice", "dev-alice", alicePriv, cidA, "op-va")
+		go submitVote("owner-bob", "human-bob", "dev-bob", bobPriv, cidB, "op-vb")
+		wg.Wait()
+
+		prop := snap.Proposals[created.GetChangeId()]
+		if prop.GetState() != nervv1.ProposalState_PROPOSAL_STATE_COMMITTED || len(prop.GetSignedBy()) != 2 {
+			t.Fatalf("S2-P1-01 round %d 并发双签丢票: state=%v signed_by=%v", round, prop.GetState(), prop.GetSignedBy())
+		}
+		if snap.Cards[cidA].GetState() != nervv1.CardState_CARD_STATE_APPLIED || snap.Cards[cidB].GetState() != nervv1.CardState_CARD_STATE_APPLIED {
+			t.Fatalf("round %d 双卡均须达到 APPLIED: cardA=%v cardB=%v", round, snap.Cards[cidA].GetState(), snap.Cards[cidB].GetState())
+		}
+	}
+
+	// 2. S2-P1-02：2-of-3 治理升级（旧 1-of-1 [alice] -> 新 2-of-3 [alice,bob,carol]），Alice+Bob 两人签满即应提交（无需 Carol），Carol 剩余卡转 SUPERSEDED
+	gov2of3Delta, _ := json.Marshal(proposal.GovernancePolicyDelta{
+		NewRequiredSigners: []string{"owner-alice", "owner-bob", "owner-carol"},
+		NewThreshold:       2,
+	})
+	snap3 := policy.CloneSnapshot(baseSnap)
+	out3 := eng.Decide(snap3, makeEnvelope("hub-alice", "owner-alice", "human-alice", nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, "op-gov-2of3", proposal.PayloadTypeProposeRequest, mustMarshal(t, &nervv1.ProposeRequest{
+		ResourceKind: nervv1.GovernedResourceKind_GOVERNED_RESOURCE_KIND_GOVERNANCE_POLICY,
+		ResourceKey:  "sw-gov-3",
+		BaseRev:      1,
+		TypedDelta:   gov2of3Delta,
+		ExpiresAt:    timestamppb.New(now.Add(1 * time.Hour)),
+	})))
+	if out3.Rejected || len(out3.Events) != 1 {
+		t.Fatalf("Propose(2-of-3) 失败: %+v", out3)
+	}
+	snap3, _ = eng.Apply(snap3, out3.Events[0])
+	var created3 nervv1.ProposalCreatedEvent
+	_ = proto.Unmarshal(out3.Events[0].GetPayload(), &created3)
+	cid3A, _ := policy.SignerCardIDForProposal(snap3, created3.GetChangeId(), "owner-alice")
+	cid3B, _ := policy.SignerCardIDForProposal(snap3, created3.GetChangeId(), "owner-bob")
+	cid3C, _ := policy.SignerCardIDForProposal(snap3, created3.GetChangeId(), "owner-carol")
+
+	// Alice 签第一票 -> PROPOSED（1/2）
+	cA := snap3.Cards[cid3A]
+	vA := eng.Decide(snap3, makeEnvelope("hub-alice", "owner-alice", "human-alice", nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, "op-3a", inbox.PayloadTypeDecideCardRequest, mustMarshal(t, &nervv1.DecideCardRequest{
+		CardId: cid3A, ExpectedCardRev: cA.GetCardRev(), ActionDigest: cA.GetActionDigest(), DecisionOptionId: "approve",
+		PresenceProof: makeDeviceProof("dev-alice", alicePriv, cA.GetActionDigest(), cA.GetNonce(), now),
+	})))
+	snap3, _ = eng.Apply(snap3, vA.Events[0])
+	if snap3.Proposals[created3.GetChangeId()].GetState() != nervv1.ProposalState_PROPOSAL_STATE_PROPOSED {
+		t.Fatalf("2-of-3 仅 1 票不应提交: %v", snap3.Proposals[created3.GetChangeId()].GetState())
+	}
+	// Bob 签第二票 -> 满足旧 1/1(alice) 与新 2/3(alice,bob)，立即 COMMITTED 且 Carol 卡片转 SUPERSEDED
+	cB := snap3.Cards[cid3B]
+	vB := eng.Decide(snap3, makeEnvelope("hub-alice", "owner-bob", "human-bob", nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, "op-3b", inbox.PayloadTypeDecideCardRequest, mustMarshal(t, &nervv1.DecideCardRequest{
+		CardId: cid3B, ExpectedCardRev: cB.GetCardRev(), ActionDigest: cB.GetActionDigest(), DecisionOptionId: "approve",
+		PresenceProof: makeDeviceProof("dev-bob", bobPriv, cB.GetActionDigest(), cB.GetNonce(), now),
+	})))
+	if vB.Rejected || vB.Events[0].GetPayloadType() != proposal.PayloadTypeProposalCommittedEvent {
+		t.Fatalf("2-of-3 凑足 Alice+Bob 应立即提交 ProposalCommittedEvent，实际: %+v", vB)
+	}
+	snap3, _ = eng.Apply(snap3, vB.Events[0])
+	if snap3.Proposals[created3.GetChangeId()].GetState() != nervv1.ProposalState_PROPOSAL_STATE_COMMITTED ||
+		snap3.Cards[cid3C].GetState() != nervv1.CardState_CARD_STATE_SUPERSEDED {
+		t.Fatalf("2-of-3 提交后终态异常: prop=%v carolCard=%v", snap3.Proposals[created3.GetChangeId()].GetState(), snap3.Cards[cid3C].GetState())
+	}
+
+	// CanWithdrawProposal 空主体与非签字人必须拒收
+	if policy.CanWithdrawProposal(policy.ProposalConfig{}, snap3.Proposals[created3.GetChangeId()], &nervv1.Principal{}) {
+		t.Fatal("空主体绝不可通过 CanWithdrawProposal 资格校验")
+	}
+
+	// 3. S2-P1-06：FreezeAgentLaunchPlan 全量参数 32B effective_plan_digest（flags=[] vs ["reviewer"] 必不相同）
+	loader := policy.NewProfileLoader()
+	ownerTOML := []byte("name = \"default\"\nprompt_mode = \"default\"\n")
+	planPlain, err := loader.FreezeAgentLaunchPlan(ownerTOML, nil, policy.AgentLaunchSpec{
+		SwarmID:    "sw-1",
+		Name:       "w1",
+		Role:       "worker",
+		RoleFlags:  nil,
+		Harness:    "sdk",
+		Model:      "m1",
+		NodeID:     "node-1",
+		PromptMode: nervv1.PromptMode_PROMPT_MODE_DEFAULT,
+	})
+	if err != nil || len(planPlain.EffectivePlanDigest) != 32 {
+		t.Fatalf("FreezeAgentLaunchPlan(flags=[]) 失败: plan=%+v err=%v", planPlain, err)
+	}
+	planReviewer, err := loader.FreezeAgentLaunchPlan(ownerTOML, nil, policy.AgentLaunchSpec{
+		SwarmID:    "sw-1",
+		Name:       "w1",
+		Role:       "worker",
+		RoleFlags:  []string{"reviewer"},
+		Harness:    "sdk",
+		Model:      "m1",
+		NodeID:     "node-1",
+		PromptMode: nervv1.PromptMode_PROMPT_MODE_DEFAULT,
+	})
+	if err != nil || len(planReviewer.EffectivePlanDigest) != 32 {
+		t.Fatalf("FreezeAgentLaunchPlan(flags=[reviewer]) 失败: plan=%+v err=%v", planReviewer, err)
+	}
+	if bytes.Equal(planPlain.EffectivePlanDigest, planReviewer.EffectivePlanDigest) {
+		t.Fatal("S2-P1-06 违例：role_flags=[] 与 [reviewer] 严禁产出相同 effective_plan_digest")
+	}
+	// 同集合不同顺序 role_flags 必须产出确定性一致的 32B 摘要
+	pOrder1, _ := loader.FreezeAgentLaunchPlan(ownerTOML, nil, policy.AgentLaunchSpec{
+		SwarmID: "sw-1", Name: "w1", Role: "worker", RoleFlags: []string{"reviewer", "search"}, Harness: "sdk", NodeID: "node-1",
+	})
+	pOrder2, _ := loader.FreezeAgentLaunchPlan(ownerTOML, nil, policy.AgentLaunchSpec{
+		SwarmID: "sw-1", Name: "w1", Role: "worker", RoleFlags: []string{"search", "reviewer"}, Harness: "sdk", NodeID: "node-1",
+	})
+	if !bytes.Equal(pOrder1.EffectivePlanDigest, pOrder2.EffectivePlanDigest) {
+		t.Fatal("同集合不同顺序 role_flags 应产出相同确定性 effective_plan_digest")
+	}
+	// WorkspaceBinding / InitialTaskBody 变动必导致不同 effective_plan_digest
+	pWithWB, _ := loader.FreezeAgentLaunchPlan(ownerTOML, nil, policy.AgentLaunchSpec{
+		SwarmID: "sw-1", Name: "w1", Role: "worker", Harness: "sdk", Model: "m1", NodeID: "node-1",
+		PromptMode:       nervv1.PromptMode_PROMPT_MODE_DEFAULT,
+		WorkspaceBinding: &nervv1.WorkspaceBinding{RepoId: "repo-1", WorktreeId: "wt-1"},
+	})
+	if bytes.Equal(planPlain.EffectivePlanDigest, pWithWB.EffectivePlanDigest) {
+		t.Fatal("workspace_binding 变化必须改变 effective_plan_digest")
 	}
 }

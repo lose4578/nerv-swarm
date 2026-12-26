@@ -206,7 +206,17 @@ func TestGatewayAllServicesOverH2CAndConnect(t *testing.T) {
 		StatusBadge: "green",
 		EmittedAt:   timestamppb.Now(),
 	})
-	if !st.Receive() || st.Msg().GetSummary().GetSwarmId() != swID {
+	gotLiveSwarm := false
+	for i := 0; i < 4; i++ {
+		if !st.Receive() {
+			break
+		}
+		if st.Msg().GetSummary().GetSwarmId() == swID {
+			gotLiveSwarm = true
+			break
+		}
+	}
+	if !gotLiveSwarm {
 		t.Fatalf("WatchMeshSummary 未收到实时推送事件: %v", st.Err())
 	}
 	_ = st.Close()
@@ -705,5 +715,119 @@ func TestGatewayMarkSeenOpKeyIdempotencyAndUntrustedHeaderHardening(t *testing.T
 	_, err = prefClient.GetUserPreferenceDoc(ctx, spoofReq)
 	if err == nil || connect.CodeOf(err) != connect.CodePermissionDenied {
 		t.Fatalf("非 LocalTrustOnly 网关绝不可信任未认证的伪造身份头，期望 PermissionDenied，实际: %v", err)
+	}
+}
+
+// TestGatewayTCBRedirectWhitelistHostOriginAndAfterBarriers 验证 /tcb/confirm 307 重定向参数白名单、
+// AllowedHosts + AllowedOrigins 双白名单独立校验以及 WatchMeshSummary(after_barriers) 滞后 MissedEvents。
+func TestGatewayTCBRedirectWhitelistHostOriginAndAfterBarriers(t *testing.T) {
+	backend := mockserver.NewBackend("hub-sec", "Security Hub")
+	srv := server.New(gateway.Config{
+		AuthorityID:          "hub-sec",
+		AuthorityName:        "Security Hub",
+		LocalTrustOnly:       true,
+		TrustIdentityHeaders: true,
+		TCBOrigin:            "https://tcb.example.com",
+		AllowedHosts:         []string{"console.example.com"},
+		AllowedOrigins:       []string{"https://app.example.com"},
+	}, server.Deps{
+		Mesh:             backend,
+		Swarm:            backend,
+		Collab:           backend,
+		Inbox:            backend,
+		Diagnostic:       backend,
+		Federation:       backend,
+		DefaultPrincipal: &nervv1.Principal{Issuer: "hub-sec", SubjectId: "human:alice", OwnerId: "owner_alice", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN},
+	})
+
+	// 1. /tcb/confirm 307 重定向严格白名单仅保留 card_id，严禁透传 short_code
+	req := httptest.NewRequest(http.MethodGet, "http://console.example.com/tcb/confirm?card_id=demo&short_code=1234&extra=evil", nil)
+	req.Host = "console.example.com"
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusTemporaryRedirect || rec.Header().Get("Location") != "https://tcb.example.com/tcb/confirm?card_id=demo" {
+		t.Fatalf("TCB 307 重定向不符预期: code=%d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 2. Host + Origin 双白名单独立校验
+	badHostReq := httptest.NewRequest(http.MethodGet, "http://evil.example.com/healthz", nil)
+	badHostReq.Host = "evil.example.com"
+	badHostRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(badHostRec, badHostReq)
+	if badHostRec.Code != http.StatusForbidden {
+		t.Fatalf("非白名单 Host 必须返回 403，实际 %d", badHostRec.Code)
+	}
+
+	sameHostBadOriginReq := httptest.NewRequest(http.MethodGet, "http://console.example.com/healthz", nil)
+	sameHostBadOriginReq.Host = "console.example.com"
+	sameHostBadOriginReq.Header.Set("Origin", "https://console.example.com")
+	sameHostBadOriginRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(sameHostBadOriginRec, sameHostBadOriginReq)
+	if sameHostBadOriginRec.Code != http.StatusForbidden {
+		t.Fatalf("不在显式 AllowedOrigins 内的 sameHost Origin 必须返回 403，实际 %d", sameHostBadOriginRec.Code)
+	}
+
+	okReq := httptest.NewRequest(http.MethodGet, "http://console.example.com/healthz", nil)
+	okReq.Host = "console.example.com"
+	okReq.Header.Set("Origin", "https://app.example.com")
+	okRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK || okRec.Header().Get("Access-Control-Allow-Origin") != "https://app.example.com" {
+		t.Fatalf("双白名单同时命中应放行 200，实际 code=%d acao=%q", okRec.Code, okRec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// 3. WatchMeshSummary(after_barriers) 落后于当前屏障时立即发射 MissedEvents
+	srv2 := server.New(gateway.Config{
+		AuthorityID:          "hub-sec",
+		AuthorityName:        "Security Hub",
+		LocalTrustOnly:       true,
+		TrustIdentityHeaders: true,
+	}, server.Deps{
+		Mesh:             backend,
+		Swarm:            backend,
+		Collab:           backend,
+		Inbox:            backend,
+		Diagnostic:       backend,
+		Federation:       backend,
+		DefaultPrincipal: &nervv1.Principal{Issuer: "hub-sec", SubjectId: "human:alice", OwnerId: "owner_alice", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN},
+	})
+	sk := &nervv1.StreamKey{AuthorityId: "hub-sec", ScopeKind: nervv1.ScopeKind_SCOPE_KIND_SWARM, ScopeId: "sw-1", HomeEpoch: 1}
+	srv2.StreamHub().PublishSummary(&nervv1.MeshSummaryEvent{
+		SwarmId:     "sw-1",
+		StatusBadge: "active",
+		Barrier:     &nervv1.EventRef{StreamKey: sk, Seq: 17},
+	})
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	streamCli := nervv1connect.NewStreamServiceClient(ts2.Client(), ts2.URL)
+	stream, err := streamCli.WatchMeshSummary(ctx, connect.NewRequest(&nervv1.WatchMeshSummaryRequest{
+		AfterBarriers: []*nervv1.EventRef{{StreamKey: sk, Seq: 12}},
+	}))
+	if err != nil {
+		t.Fatalf("WatchMeshSummary 失败: %v", err)
+	}
+	defer stream.Close()
+	if !stream.Receive() || stream.Msg().GetInitialBarriers() == nil {
+		t.Fatalf("首帧应为 InitialBarriers，实际 msg=%+v err=%v", stream.Msg(), stream.Err())
+	}
+	var missed *nervv1.MissedEvents
+	for i := 0; i < 4; i++ {
+		if !stream.Receive() {
+			t.Fatalf("期望收到 MissedEvents，实际断流: %v", stream.Err())
+		}
+		if m := stream.Msg().GetMissed(); m != nil {
+			missed = m
+			break
+		}
+		if strings.HasPrefix(stream.Msg().GetSummary().GetStatusBadge(), "stop_state:SYNC_COMPLETE:") {
+			continue
+		}
+		t.Fatalf("期望收到 SYNC_COMPLETE 或 MissedEvents，实际: %+v", stream.Msg())
+	}
+	if missed == nil || !strings.Contains(missed.GetReason(), "after_barriers") || len(missed.GetScopeBarriers()) == 0 || missed.GetScopeBarriers()[0].GetSeq() != 17 {
+		t.Fatalf("MissedEvents 载荷不符，期望 scope_barriers[0].seq=17，实际: %+v", stream.Msg())
 	}
 }

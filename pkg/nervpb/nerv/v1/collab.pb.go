@@ -414,6 +414,7 @@ const (
 	RoomControlAction_ROOM_CONTROL_ACTION_PROMOTE_TO_BOARD RoomControlAction = 5
 	RoomControlAction_ROOM_CONTROL_ACTION_PROMOTE_TO_FORUM RoomControlAction = 6
 	RoomControlAction_ROOM_CONTROL_ACTION_CLOSE            RoomControlAction = 7
+	RoomControlAction_ROOM_CONTROL_ACTION_VOID_ROUND       RoomControlAction = 8
 )
 
 // Enum value maps for RoomControlAction.
@@ -427,6 +428,7 @@ var (
 		5: "ROOM_CONTROL_ACTION_PROMOTE_TO_BOARD",
 		6: "ROOM_CONTROL_ACTION_PROMOTE_TO_FORUM",
 		7: "ROOM_CONTROL_ACTION_CLOSE",
+		8: "ROOM_CONTROL_ACTION_VOID_ROUND",
 	}
 	RoomControlAction_value = map[string]int32{
 		"ROOM_CONTROL_ACTION_UNSPECIFIED":      0,
@@ -437,6 +439,7 @@ var (
 		"ROOM_CONTROL_ACTION_PROMOTE_TO_BOARD": 5,
 		"ROOM_CONTROL_ACTION_PROMOTE_TO_FORUM": 6,
 		"ROOM_CONTROL_ACTION_CLOSE":            7,
+		"ROOM_CONTROL_ACTION_VOID_ROUND":       8,
 	}
 )
 
@@ -686,6 +689,59 @@ func (x TriggerConcurrency) Number() protoreflect.EnumNumber {
 // Deprecated: Use TriggerConcurrency.Descriptor instead.
 func (TriggerConcurrency) EnumDescriptor() ([]byte, []int) {
 	return file_nerv_v1_collab_proto_rawDescGZIP(), []int{11}
+}
+
+// G-09：频道与群内 DM 会话列表查询（DM 仅返回调用方为其中一方的会话）。
+type ChannelKind int32
+
+const (
+	ChannelKind_CHANNEL_KIND_UNSPECIFIED ChannelKind = 0
+	ChannelKind_CHANNEL_KIND_MAIN        ChannelKind = 1
+	ChannelKind_CHANNEL_KIND_TOPIC       ChannelKind = 2
+	ChannelKind_CHANNEL_KIND_DM          ChannelKind = 3
+)
+
+// Enum value maps for ChannelKind.
+var (
+	ChannelKind_name = map[int32]string{
+		0: "CHANNEL_KIND_UNSPECIFIED",
+		1: "CHANNEL_KIND_MAIN",
+		2: "CHANNEL_KIND_TOPIC",
+		3: "CHANNEL_KIND_DM",
+	}
+	ChannelKind_value = map[string]int32{
+		"CHANNEL_KIND_UNSPECIFIED": 0,
+		"CHANNEL_KIND_MAIN":        1,
+		"CHANNEL_KIND_TOPIC":       2,
+		"CHANNEL_KIND_DM":          3,
+	}
+)
+
+func (x ChannelKind) Enum() *ChannelKind {
+	p := new(ChannelKind)
+	*p = x
+	return p
+}
+
+func (x ChannelKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ChannelKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_nerv_v1_collab_proto_enumTypes[12].Descriptor()
+}
+
+func (ChannelKind) Type() protoreflect.EnumType {
+	return &file_nerv_v1_collab_proto_enumTypes[12]
+}
+
+func (x ChannelKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ChannelKind.Descriptor instead.
+func (ChannelKind) EnumDescriptor() ([]byte, []int) {
+	return file_nerv_v1_collab_proto_rawDescGZIP(), []int{12}
 }
 
 // 会议室参会成员（绑定稳定 agent_id 或人类 subject_id，严禁绑定易变 instance_id）。
@@ -998,8 +1054,14 @@ type RoomStateHeader struct {
 	MyRole         RoomRole               `protobuf:"varint,6,opt,name=my_role,json=myRole,proto3,enum=nerv.v1.RoomRole" json:"my_role,omitempty"`
 	MyCommitRef    string                 `protobuf:"bytes,7,opt,name=my_commit_ref,json=myCommitRef,proto3" json:"my_commit_ref,omitempty"`
 	AllowedActions []string               `protobuf:"bytes,8,rep,name=allowed_actions,json=allowedActions,proto3" json:"allowed_actions,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// G-05：盲评实时状态头扩展字段（供 UI 与 TailScope 直接展示法定人数与策略）。
+	MinQuorum     uint32            `protobuf:"varint,9,opt,name=min_quorum,json=minQuorum,proto3" json:"min_quorum,omitempty"`
+	VoterCount    uint32            `protobuf:"varint,10,opt,name=voter_count,json=voterCount,proto3" json:"voter_count,omitempty"`
+	PhaseRev      uint64            `protobuf:"varint,11,opt,name=phase_rev,json=phaseRev,proto3" json:"phase_rev,omitempty"`
+	OnShortfall   ShortfallPolicy   `protobuf:"varint,12,opt,name=on_shortfall,json=onShortfall,proto3,enum=nerv.v1.ShortfallPolicy" json:"on_shortfall,omitempty"`
+	EarlyReveal   EarlyRevealPolicy `protobuf:"varint,13,opt,name=early_reveal,json=earlyReveal,proto3,enum=nerv.v1.EarlyRevealPolicy" json:"early_reveal,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RoomStateHeader) Reset() {
@@ -1086,6 +1148,41 @@ func (x *RoomStateHeader) GetAllowedActions() []string {
 		return x.AllowedActions
 	}
 	return nil
+}
+
+func (x *RoomStateHeader) GetMinQuorum() uint32 {
+	if x != nil {
+		return x.MinQuorum
+	}
+	return 0
+}
+
+func (x *RoomStateHeader) GetVoterCount() uint32 {
+	if x != nil {
+		return x.VoterCount
+	}
+	return 0
+}
+
+func (x *RoomStateHeader) GetPhaseRev() uint64 {
+	if x != nil {
+		return x.PhaseRev
+	}
+	return 0
+}
+
+func (x *RoomStateHeader) GetOnShortfall() ShortfallPolicy {
+	if x != nil {
+		return x.OnShortfall
+	}
+	return ShortfallPolicy_SHORTFALL_POLICY_UNSPECIFIED
+}
+
+func (x *RoomStateHeader) GetEarlyReveal() EarlyRevealPolicy {
+	if x != nil {
+		return x.EarlyReveal
+	}
+	return EarlyRevealPolicy_EARLY_REVEAL_POLICY_UNSPECIFIED
 }
 
 // 4 宫格通用已决消息视图。
@@ -1763,11 +1860,15 @@ type ReadMessagesRequest struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	ScopeRef string                 `protobuf:"bytes,1,opt,name=scope_ref,json=scopeRef,proto3" json:"scope_ref,omitempty"`
 	Channel  string                 `protobuf:"bytes,2,opt,name=channel,proto3" json:"channel,omitempty"`
-	// 定点拉取指定 seq，绝不推进消费游标。
-	Seqs          []uint64  `protobuf:"varint,3,rep,packed,name=seqs,proto3" json:"seqs,omitempty"`
-	AfterRef      *EventRef `protobuf:"bytes,4,opt,name=after_ref,json=afterRef,proto3" json:"after_ref,omitempty"`
-	MinEventRef   *EventRef `protobuf:"bytes,5,opt,name=min_event_ref,json=minEventRef,proto3" json:"min_event_ref,omitempty"`
-	Limit         uint32    `protobuf:"varint,6,opt,name=limit,proto3" json:"limit,omitempty"`
+	// 定点拉取指定 seq，绝不推进消费游标（seqs / after_ref / before_ref / latest 四者至多填一项）。
+	Seqs        []uint64  `protobuf:"varint,3,rep,packed,name=seqs,proto3" json:"seqs,omitempty"`
+	AfterRef    *EventRef `protobuf:"bytes,4,opt,name=after_ref,json=afterRef,proto3" json:"after_ref,omitempty"`
+	MinEventRef *EventRef `protobuf:"bytes,5,opt,name=min_event_ref,json=minEventRef,proto3" json:"min_event_ref,omitempty"`
+	Limit       uint32    `protobuf:"varint,6,opt,name=limit,proto3" json:"limit,omitempty"`
+	// G-22：返回该引用之前的最多 limit 条（升序输出）。
+	BeforeRef *EventRef `protobuf:"bytes,7,opt,name=before_ref,json=beforeRef,proto3" json:"before_ref,omitempty"`
+	// G-22：true 时返回最新 limit 条（升序输出）。
+	Latest        bool `protobuf:"varint,8,opt,name=latest,proto3" json:"latest,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1842,6 +1943,20 @@ func (x *ReadMessagesRequest) GetLimit() uint32 {
 		return x.Limit
 	}
 	return 0
+}
+
+func (x *ReadMessagesRequest) GetBeforeRef() *EventRef {
+	if x != nil {
+		return x.BeforeRef
+	}
+	return nil
+}
+
+func (x *ReadMessagesRequest) GetLatest() bool {
+	if x != nil {
+		return x.Latest
+	}
+	return false
 }
 
 type ReadMessagesResponse struct {
@@ -3669,6 +3784,866 @@ func (x *UpsertTriggerResponse) GetRule() *TriggerRule {
 	return nil
 }
 
+// G-04：会议室只读摘要与列表/详情查询。
+type RoomSummary struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	RoomScopeRef     string                 `protobuf:"bytes,1,opt,name=room_scope_ref,json=roomScopeRef,proto3" json:"room_scope_ref,omitempty"`
+	Config           *ScopeConfig           `protobuf:"bytes,2,opt,name=config,proto3" json:"config,omitempty"`
+	State            *RoomStateHeader       `protobuf:"bytes,3,opt,name=state,proto3" json:"state,omitempty"`
+	CreatedBy        *Principal             `protobuf:"bytes,4,opt,name=created_by,json=createdBy,proto3" json:"created_by,omitempty"`
+	ProjectId        string                 `protobuf:"bytes,5,opt,name=project_id,json=projectId,proto3" json:"project_id,omitempty"`
+	Closed           bool                   `protobuf:"varint,6,opt,name=closed,proto3" json:"closed,omitempty"`
+	PendingCardId    string                 `protobuf:"bytes,7,opt,name=pending_card_id,json=pendingCardId,proto3" json:"pending_card_id,omitempty"`
+	CreatedAt        *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	CurrentRoundSpec *BlindRoundOpenSpec    `protobuf:"bytes,9,opt,name=current_round_spec,json=currentRoundSpec,proto3" json:"current_round_spec,omitempty"`
+	// G-30：跨 Owner 视角裁剪敏感字段时置 true。
+	Redacted      bool `protobuf:"varint,10,opt,name=redacted,proto3" json:"redacted,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RoomSummary) Reset() {
+	*x = RoomSummary{}
+	mi := &file_nerv_v1_collab_proto_msgTypes[38]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoomSummary) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoomSummary) ProtoMessage() {}
+
+func (x *RoomSummary) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_collab_proto_msgTypes[38]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoomSummary.ProtoReflect.Descriptor instead.
+func (*RoomSummary) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_collab_proto_rawDescGZIP(), []int{38}
+}
+
+func (x *RoomSummary) GetRoomScopeRef() string {
+	if x != nil {
+		return x.RoomScopeRef
+	}
+	return ""
+}
+
+func (x *RoomSummary) GetConfig() *ScopeConfig {
+	if x != nil {
+		return x.Config
+	}
+	return nil
+}
+
+func (x *RoomSummary) GetState() *RoomStateHeader {
+	if x != nil {
+		return x.State
+	}
+	return nil
+}
+
+func (x *RoomSummary) GetCreatedBy() *Principal {
+	if x != nil {
+		return x.CreatedBy
+	}
+	return nil
+}
+
+func (x *RoomSummary) GetProjectId() string {
+	if x != nil {
+		return x.ProjectId
+	}
+	return ""
+}
+
+func (x *RoomSummary) GetClosed() bool {
+	if x != nil {
+		return x.Closed
+	}
+	return false
+}
+
+func (x *RoomSummary) GetPendingCardId() string {
+	if x != nil {
+		return x.PendingCardId
+	}
+	return ""
+}
+
+func (x *RoomSummary) GetCreatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return nil
+}
+
+func (x *RoomSummary) GetCurrentRoundSpec() *BlindRoundOpenSpec {
+	if x != nil {
+		return x.CurrentRoundSpec
+	}
+	return nil
+}
+
+func (x *RoomSummary) GetRedacted() bool {
+	if x != nil {
+		return x.Redacted
+	}
+	return false
+}
+
+type ListRoomsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ProjectId     string                 `protobuf:"bytes,1,opt,name=project_id,json=projectId,proto3" json:"project_id,omitempty"`
+	SwarmId       string                 `protobuf:"bytes,2,opt,name=swarm_id,json=swarmId,proto3" json:"swarm_id,omitempty"`
+	Rhythm        RoomRhythm             `protobuf:"varint,3,opt,name=rhythm,proto3,enum=nerv.v1.RoomRhythm" json:"rhythm,omitempty"`
+	IncludeClosed bool                   `protobuf:"varint,4,opt,name=include_closed,json=includeClosed,proto3" json:"include_closed,omitempty"`
+	MinEventRef   *EventRef              `protobuf:"bytes,5,opt,name=min_event_ref,json=minEventRef,proto3" json:"min_event_ref,omitempty"`
+	PageSize      uint32                 `protobuf:"varint,6,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	PageToken     string                 `protobuf:"bytes,7,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListRoomsRequest) Reset() {
+	*x = ListRoomsRequest{}
+	mi := &file_nerv_v1_collab_proto_msgTypes[39]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRoomsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRoomsRequest) ProtoMessage() {}
+
+func (x *ListRoomsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_collab_proto_msgTypes[39]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRoomsRequest.ProtoReflect.Descriptor instead.
+func (*ListRoomsRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_collab_proto_rawDescGZIP(), []int{39}
+}
+
+func (x *ListRoomsRequest) GetProjectId() string {
+	if x != nil {
+		return x.ProjectId
+	}
+	return ""
+}
+
+func (x *ListRoomsRequest) GetSwarmId() string {
+	if x != nil {
+		return x.SwarmId
+	}
+	return ""
+}
+
+func (x *ListRoomsRequest) GetRhythm() RoomRhythm {
+	if x != nil {
+		return x.Rhythm
+	}
+	return RoomRhythm_ROOM_RHYTHM_UNSPECIFIED
+}
+
+func (x *ListRoomsRequest) GetIncludeClosed() bool {
+	if x != nil {
+		return x.IncludeClosed
+	}
+	return false
+}
+
+func (x *ListRoomsRequest) GetMinEventRef() *EventRef {
+	if x != nil {
+		return x.MinEventRef
+	}
+	return nil
+}
+
+func (x *ListRoomsRequest) GetPageSize() uint32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *ListRoomsRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
+type ListRoomsResponse struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Rooms          []*RoomSummary         `protobuf:"bytes,1,rep,name=rooms,proto3" json:"rooms,omitempty"`
+	NextPageToken  string                 `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
+	AppliedThrough []*EventRef            `protobuf:"bytes,3,rep,name=applied_through,json=appliedThrough,proto3" json:"applied_through,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ListRoomsResponse) Reset() {
+	*x = ListRoomsResponse{}
+	mi := &file_nerv_v1_collab_proto_msgTypes[40]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRoomsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRoomsResponse) ProtoMessage() {}
+
+func (x *ListRoomsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_collab_proto_msgTypes[40]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRoomsResponse.ProtoReflect.Descriptor instead.
+func (*ListRoomsResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_collab_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *ListRoomsResponse) GetRooms() []*RoomSummary {
+	if x != nil {
+		return x.Rooms
+	}
+	return nil
+}
+
+func (x *ListRoomsResponse) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
+}
+
+func (x *ListRoomsResponse) GetAppliedThrough() []*EventRef {
+	if x != nil {
+		return x.AppliedThrough
+	}
+	return nil
+}
+
+type GetRoomRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RoomScopeRef  string                 `protobuf:"bytes,1,opt,name=room_scope_ref,json=roomScopeRef,proto3" json:"room_scope_ref,omitempty"`
+	MinEventRef   *EventRef              `protobuf:"bytes,2,opt,name=min_event_ref,json=minEventRef,proto3" json:"min_event_ref,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetRoomRequest) Reset() {
+	*x = GetRoomRequest{}
+	mi := &file_nerv_v1_collab_proto_msgTypes[41]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetRoomRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetRoomRequest) ProtoMessage() {}
+
+func (x *GetRoomRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_collab_proto_msgTypes[41]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetRoomRequest.ProtoReflect.Descriptor instead.
+func (*GetRoomRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_collab_proto_rawDescGZIP(), []int{41}
+}
+
+func (x *GetRoomRequest) GetRoomScopeRef() string {
+	if x != nil {
+		return x.RoomScopeRef
+	}
+	return ""
+}
+
+func (x *GetRoomRequest) GetMinEventRef() *EventRef {
+	if x != nil {
+		return x.MinEventRef
+	}
+	return nil
+}
+
+type GetRoomResponse struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Room           *RoomSummary           `protobuf:"bytes,1,opt,name=room,proto3" json:"room,omitempty"`
+	AppliedThrough []*EventRef            `protobuf:"bytes,2,rep,name=applied_through,json=appliedThrough,proto3" json:"applied_through,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *GetRoomResponse) Reset() {
+	*x = GetRoomResponse{}
+	mi := &file_nerv_v1_collab_proto_msgTypes[42]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetRoomResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetRoomResponse) ProtoMessage() {}
+
+func (x *GetRoomResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_collab_proto_msgTypes[42]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetRoomResponse.ProtoReflect.Descriptor instead.
+func (*GetRoomResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_collab_proto_rawDescGZIP(), []int{42}
+}
+
+func (x *GetRoomResponse) GetRoom() *RoomSummary {
+	if x != nil {
+		return x.Room
+	}
+	return nil
+}
+
+func (x *GetRoomResponse) GetAppliedThrough() []*EventRef {
+	if x != nil {
+		return x.AppliedThrough
+	}
+	return nil
+}
+
+type ChannelInfo struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SwarmId       string                 `protobuf:"bytes,1,opt,name=swarm_id,json=swarmId,proto3" json:"swarm_id,omitempty"`
+	Channel       string                 `protobuf:"bytes,2,opt,name=channel,proto3" json:"channel,omitempty"`
+	Kind          ChannelKind            `protobuf:"varint,3,opt,name=kind,proto3,enum=nerv.v1.ChannelKind" json:"kind,omitempty"`
+	Members       []string               `protobuf:"bytes,4,rep,name=members,proto3" json:"members,omitempty"`
+	LastRef       *EventRef              `protobuf:"bytes,5,opt,name=last_ref,json=lastRef,proto3" json:"last_ref,omitempty"`
+	LastAt        *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=last_at,json=lastAt,proto3" json:"last_at,omitempty"`
+	Archived      bool                   `protobuf:"varint,7,opt,name=archived,proto3" json:"archived,omitempty"`
+	Subscribed    bool                   `protobuf:"varint,8,opt,name=subscribed,proto3" json:"subscribed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ChannelInfo) Reset() {
+	*x = ChannelInfo{}
+	mi := &file_nerv_v1_collab_proto_msgTypes[43]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ChannelInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ChannelInfo) ProtoMessage() {}
+
+func (x *ChannelInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_collab_proto_msgTypes[43]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ChannelInfo.ProtoReflect.Descriptor instead.
+func (*ChannelInfo) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_collab_proto_rawDescGZIP(), []int{43}
+}
+
+func (x *ChannelInfo) GetSwarmId() string {
+	if x != nil {
+		return x.SwarmId
+	}
+	return ""
+}
+
+func (x *ChannelInfo) GetChannel() string {
+	if x != nil {
+		return x.Channel
+	}
+	return ""
+}
+
+func (x *ChannelInfo) GetKind() ChannelKind {
+	if x != nil {
+		return x.Kind
+	}
+	return ChannelKind_CHANNEL_KIND_UNSPECIFIED
+}
+
+func (x *ChannelInfo) GetMembers() []string {
+	if x != nil {
+		return x.Members
+	}
+	return nil
+}
+
+func (x *ChannelInfo) GetLastRef() *EventRef {
+	if x != nil {
+		return x.LastRef
+	}
+	return nil
+}
+
+func (x *ChannelInfo) GetLastAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.LastAt
+	}
+	return nil
+}
+
+func (x *ChannelInfo) GetArchived() bool {
+	if x != nil {
+		return x.Archived
+	}
+	return false
+}
+
+func (x *ChannelInfo) GetSubscribed() bool {
+	if x != nil {
+		return x.Subscribed
+	}
+	return false
+}
+
+type ListChannelsRequest struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	SwarmId         string                 `protobuf:"bytes,1,opt,name=swarm_id,json=swarmId,proto3" json:"swarm_id,omitempty"`
+	Kind            ChannelKind            `protobuf:"varint,2,opt,name=kind,proto3,enum=nerv.v1.ChannelKind" json:"kind,omitempty"`
+	IncludeArchived bool                   `protobuf:"varint,3,opt,name=include_archived,json=includeArchived,proto3" json:"include_archived,omitempty"`
+	MinEventRef     *EventRef              `protobuf:"bytes,4,opt,name=min_event_ref,json=minEventRef,proto3" json:"min_event_ref,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *ListChannelsRequest) Reset() {
+	*x = ListChannelsRequest{}
+	mi := &file_nerv_v1_collab_proto_msgTypes[44]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListChannelsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListChannelsRequest) ProtoMessage() {}
+
+func (x *ListChannelsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_collab_proto_msgTypes[44]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListChannelsRequest.ProtoReflect.Descriptor instead.
+func (*ListChannelsRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_collab_proto_rawDescGZIP(), []int{44}
+}
+
+func (x *ListChannelsRequest) GetSwarmId() string {
+	if x != nil {
+		return x.SwarmId
+	}
+	return ""
+}
+
+func (x *ListChannelsRequest) GetKind() ChannelKind {
+	if x != nil {
+		return x.Kind
+	}
+	return ChannelKind_CHANNEL_KIND_UNSPECIFIED
+}
+
+func (x *ListChannelsRequest) GetIncludeArchived() bool {
+	if x != nil {
+		return x.IncludeArchived
+	}
+	return false
+}
+
+func (x *ListChannelsRequest) GetMinEventRef() *EventRef {
+	if x != nil {
+		return x.MinEventRef
+	}
+	return nil
+}
+
+type ListChannelsResponse struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Channels       []*ChannelInfo         `protobuf:"bytes,1,rep,name=channels,proto3" json:"channels,omitempty"`
+	AppliedThrough []*EventRef            `protobuf:"bytes,2,rep,name=applied_through,json=appliedThrough,proto3" json:"applied_through,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ListChannelsResponse) Reset() {
+	*x = ListChannelsResponse{}
+	mi := &file_nerv_v1_collab_proto_msgTypes[45]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListChannelsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListChannelsResponse) ProtoMessage() {}
+
+func (x *ListChannelsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_collab_proto_msgTypes[45]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListChannelsResponse.ProtoReflect.Descriptor instead.
+func (*ListChannelsResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_collab_proto_rawDescGZIP(), []int{45}
+}
+
+func (x *ListChannelsResponse) GetChannels() []*ChannelInfo {
+	if x != nil {
+		return x.Channels
+	}
+	return nil
+}
+
+func (x *ListChannelsResponse) GetAppliedThrough() []*EventRef {
+	if x != nil {
+		return x.AppliedThrough
+	}
+	return nil
+}
+
+// G-20：按根事件 URI 查询论坛/看板回复线程。
+type GetThreadRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RootUri       string                 `protobuf:"bytes,1,opt,name=root_uri,json=rootUri,proto3" json:"root_uri,omitempty"`
+	MinEventRef   *EventRef              `protobuf:"bytes,2,opt,name=min_event_ref,json=minEventRef,proto3" json:"min_event_ref,omitempty"`
+	Limit         uint32                 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetThreadRequest) Reset() {
+	*x = GetThreadRequest{}
+	mi := &file_nerv_v1_collab_proto_msgTypes[46]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetThreadRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetThreadRequest) ProtoMessage() {}
+
+func (x *GetThreadRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_collab_proto_msgTypes[46]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetThreadRequest.ProtoReflect.Descriptor instead.
+func (*GetThreadRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_collab_proto_rawDescGZIP(), []int{46}
+}
+
+func (x *GetThreadRequest) GetRootUri() string {
+	if x != nil {
+		return x.RootUri
+	}
+	return ""
+}
+
+func (x *GetThreadRequest) GetMinEventRef() *EventRef {
+	if x != nil {
+		return x.MinEventRef
+	}
+	return nil
+}
+
+func (x *GetThreadRequest) GetLimit() uint32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type GetThreadResponse struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Root           *BoardMessage          `protobuf:"bytes,1,opt,name=root,proto3" json:"root,omitempty"`
+	Replies        []*BoardMessage        `protobuf:"bytes,2,rep,name=replies,proto3" json:"replies,omitempty"`
+	AppliedThrough []*EventRef            `protobuf:"bytes,3,rep,name=applied_through,json=appliedThrough,proto3" json:"applied_through,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *GetThreadResponse) Reset() {
+	*x = GetThreadResponse{}
+	mi := &file_nerv_v1_collab_proto_msgTypes[47]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetThreadResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetThreadResponse) ProtoMessage() {}
+
+func (x *GetThreadResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_collab_proto_msgTypes[47]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetThreadResponse.ProtoReflect.Descriptor instead.
+func (*GetThreadResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_collab_proto_rawDescGZIP(), []int{47}
+}
+
+func (x *GetThreadResponse) GetRoot() *BoardMessage {
+	if x != nil {
+		return x.Root
+	}
+	return nil
+}
+
+func (x *GetThreadResponse) GetReplies() []*BoardMessage {
+	if x != nil {
+		return x.Replies
+	}
+	return nil
+}
+
+func (x *GetThreadResponse) GetAppliedThrough() []*EventRef {
+	if x != nil {
+		return x.AppliedThrough
+	}
+	return nil
+}
+
+// G-24：群内双人私信读取（服务端强制校验调用方必须为 DM 双方之一）。
+type ReadDirectMessagesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SwarmId       string                 `protobuf:"bytes,1,opt,name=swarm_id,json=swarmId,proto3" json:"swarm_id,omitempty"`
+	Peer          string                 `protobuf:"bytes,2,opt,name=peer,proto3" json:"peer,omitempty"`
+	AfterRef      *EventRef              `protobuf:"bytes,3,opt,name=after_ref,json=afterRef,proto3" json:"after_ref,omitempty"`
+	BeforeRef     *EventRef              `protobuf:"bytes,4,opt,name=before_ref,json=beforeRef,proto3" json:"before_ref,omitempty"`
+	Latest        bool                   `protobuf:"varint,5,opt,name=latest,proto3" json:"latest,omitempty"`
+	Limit         uint32                 `protobuf:"varint,6,opt,name=limit,proto3" json:"limit,omitempty"`
+	MinEventRef   *EventRef              `protobuf:"bytes,7,opt,name=min_event_ref,json=minEventRef,proto3" json:"min_event_ref,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadDirectMessagesRequest) Reset() {
+	*x = ReadDirectMessagesRequest{}
+	mi := &file_nerv_v1_collab_proto_msgTypes[48]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadDirectMessagesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadDirectMessagesRequest) ProtoMessage() {}
+
+func (x *ReadDirectMessagesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_collab_proto_msgTypes[48]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadDirectMessagesRequest.ProtoReflect.Descriptor instead.
+func (*ReadDirectMessagesRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_collab_proto_rawDescGZIP(), []int{48}
+}
+
+func (x *ReadDirectMessagesRequest) GetSwarmId() string {
+	if x != nil {
+		return x.SwarmId
+	}
+	return ""
+}
+
+func (x *ReadDirectMessagesRequest) GetPeer() string {
+	if x != nil {
+		return x.Peer
+	}
+	return ""
+}
+
+func (x *ReadDirectMessagesRequest) GetAfterRef() *EventRef {
+	if x != nil {
+		return x.AfterRef
+	}
+	return nil
+}
+
+func (x *ReadDirectMessagesRequest) GetBeforeRef() *EventRef {
+	if x != nil {
+		return x.BeforeRef
+	}
+	return nil
+}
+
+func (x *ReadDirectMessagesRequest) GetLatest() bool {
+	if x != nil {
+		return x.Latest
+	}
+	return false
+}
+
+func (x *ReadDirectMessagesRequest) GetLimit() uint32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+func (x *ReadDirectMessagesRequest) GetMinEventRef() *EventRef {
+	if x != nil {
+		return x.MinEventRef
+	}
+	return nil
+}
+
+type ReadDirectMessagesResponse struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Messages       []*BoardMessage        `protobuf:"bytes,1,rep,name=messages,proto3" json:"messages,omitempty"`
+	AppliedThrough []*EventRef            `protobuf:"bytes,2,rep,name=applied_through,json=appliedThrough,proto3" json:"applied_through,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ReadDirectMessagesResponse) Reset() {
+	*x = ReadDirectMessagesResponse{}
+	mi := &file_nerv_v1_collab_proto_msgTypes[49]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadDirectMessagesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadDirectMessagesResponse) ProtoMessage() {}
+
+func (x *ReadDirectMessagesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_collab_proto_msgTypes[49]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadDirectMessagesResponse.ProtoReflect.Descriptor instead.
+func (*ReadDirectMessagesResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_collab_proto_rawDescGZIP(), []int{49}
+}
+
+func (x *ReadDirectMessagesResponse) GetMessages() []*BoardMessage {
+	if x != nil {
+		return x.Messages
+	}
+	return nil
+}
+
+func (x *ReadDirectMessagesResponse) GetAppliedThrough() []*EventRef {
+	if x != nil {
+		return x.AppliedThrough
+	}
+	return nil
+}
+
 var File_nerv_v1_collab_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_collab_proto_rawDesc = "" +
@@ -3705,7 +4680,7 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"min_quorum\x18\x05 \x01(\rR\tminQuorum\x126\n" +
 	"\bdeadline\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\bdeadline\x12;\n" +
 	"\fon_shortfall\x18\a \x01(\x0e2\x18.nerv.v1.ShortfallPolicyR\vonShortfall\x12=\n" +
-	"\fearly_reveal\x18\b \x01(\x0e2\x1a.nerv.v1.EarlyRevealPolicyR\vearlyReveal\"\xde\x02\n" +
+	"\fearly_reveal\x18\b \x01(\x0e2\x1a.nerv.v1.EarlyRevealPolicyR\vearlyReveal\"\xb7\x04\n" +
 	"\x0fRoomStateHeader\x12+\n" +
 	"\x06rhythm\x18\x01 \x01(\x0e2\x13.nerv.v1.RoomRhythmR\x06rhythm\x12\x14\n" +
 	"\x05round\x18\x02 \x01(\rR\x05round\x12.\n" +
@@ -3714,7 +4689,15 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"\bdeadline\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\bdeadline\x12*\n" +
 	"\amy_role\x18\x06 \x01(\x0e2\x11.nerv.v1.RoomRoleR\x06myRole\x12\"\n" +
 	"\rmy_commit_ref\x18\a \x01(\tR\vmyCommitRef\x12'\n" +
-	"\x0fallowed_actions\x18\b \x03(\tR\x0eallowedActions\"\xc0\x04\n" +
+	"\x0fallowed_actions\x18\b \x03(\tR\x0eallowedActions\x12\x1d\n" +
+	"\n" +
+	"min_quorum\x18\t \x01(\rR\tminQuorum\x12\x1f\n" +
+	"\vvoter_count\x18\n" +
+	" \x01(\rR\n" +
+	"voterCount\x12\x1b\n" +
+	"\tphase_rev\x18\v \x01(\x04R\bphaseRev\x12;\n" +
+	"\fon_shortfall\x18\f \x01(\x0e2\x18.nerv.v1.ShortfallPolicyR\vonShortfall\x12=\n" +
+	"\fearly_reveal\x18\r \x01(\x0e2\x1a.nerv.v1.EarlyRevealPolicyR\vearlyReveal\"\xc0\x04\n" +
 	"\fBoardMessage\x12#\n" +
 	"\x03ref\x18\x01 \x01(\v2\x11.nerv.v1.EventRefR\x03ref\x12\x1b\n" +
 	"\tscope_ref\x18\x02 \x01(\tR\bscopeRef\x12\x1b\n" +
@@ -3789,14 +4772,17 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"\x16_expected_resource_rev\"q\n" +
 	"\x13PostMessageResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12/\n" +
-	"\amessage\x18\x02 \x01(\v2\x15.nerv.v1.BoardMessageR\amessage\"\xdd\x01\n" +
+	"\amessage\x18\x02 \x01(\v2\x15.nerv.v1.BoardMessageR\amessage\"\xa7\x02\n" +
 	"\x13ReadMessagesRequest\x12\x1b\n" +
 	"\tscope_ref\x18\x01 \x01(\tR\bscopeRef\x12\x18\n" +
 	"\achannel\x18\x02 \x01(\tR\achannel\x12\x12\n" +
 	"\x04seqs\x18\x03 \x03(\x04R\x04seqs\x12.\n" +
 	"\tafter_ref\x18\x04 \x01(\v2\x11.nerv.v1.EventRefR\bafterRef\x125\n" +
 	"\rmin_event_ref\x18\x05 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x14\n" +
-	"\x05limit\x18\x06 \x01(\rR\x05limit\"\xbe\x01\n" +
+	"\x05limit\x18\x06 \x01(\rR\x05limit\x120\n" +
+	"\n" +
+	"before_ref\x18\a \x01(\v2\x11.nerv.v1.EventRefR\tbeforeRef\x12\x16\n" +
+	"\x06latest\x18\b \x01(\bR\x06latest\"\xbe\x01\n" +
 	"\x14ReadMessagesResponse\x121\n" +
 	"\bmessages\x18\x01 \x03(\v2\x15.nerv.v1.BoardMessageR\bmessages\x12:\n" +
 	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\x127\n" +
@@ -3951,7 +4937,81 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"\x11required_features\x18\x03 \x03(\tR\x10requiredFeatures\"l\n" +
 	"\x15UpsertTriggerResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12(\n" +
-	"\x04rule\x18\x02 \x01(\v2\x14.nerv.v1.TriggerRuleR\x04rule*\xc2\x01\n" +
+	"\x04rule\x18\x02 \x01(\v2\x14.nerv.v1.TriggerRuleR\x04rule\"\xc5\x03\n" +
+	"\vRoomSummary\x12$\n" +
+	"\x0eroom_scope_ref\x18\x01 \x01(\tR\froomScopeRef\x12,\n" +
+	"\x06config\x18\x02 \x01(\v2\x14.nerv.v1.ScopeConfigR\x06config\x12.\n" +
+	"\x05state\x18\x03 \x01(\v2\x18.nerv.v1.RoomStateHeaderR\x05state\x121\n" +
+	"\n" +
+	"created_by\x18\x04 \x01(\v2\x12.nerv.v1.PrincipalR\tcreatedBy\x12\x1d\n" +
+	"\n" +
+	"project_id\x18\x05 \x01(\tR\tprojectId\x12\x16\n" +
+	"\x06closed\x18\x06 \x01(\bR\x06closed\x12&\n" +
+	"\x0fpending_card_id\x18\a \x01(\tR\rpendingCardId\x129\n" +
+	"\n" +
+	"created_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x12I\n" +
+	"\x12current_round_spec\x18\t \x01(\v2\x1b.nerv.v1.BlindRoundOpenSpecR\x10currentRoundSpec\x12\x1a\n" +
+	"\bredacted\x18\n" +
+	" \x01(\bR\bredacted\"\x93\x02\n" +
+	"\x10ListRoomsRequest\x12\x1d\n" +
+	"\n" +
+	"project_id\x18\x01 \x01(\tR\tprojectId\x12\x19\n" +
+	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12+\n" +
+	"\x06rhythm\x18\x03 \x01(\x0e2\x13.nerv.v1.RoomRhythmR\x06rhythm\x12%\n" +
+	"\x0einclude_closed\x18\x04 \x01(\bR\rincludeClosed\x125\n" +
+	"\rmin_event_ref\x18\x05 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x1b\n" +
+	"\tpage_size\x18\x06 \x01(\rR\bpageSize\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\a \x01(\tR\tpageToken\"\xa3\x01\n" +
+	"\x11ListRoomsResponse\x12*\n" +
+	"\x05rooms\x18\x01 \x03(\v2\x14.nerv.v1.RoomSummaryR\x05rooms\x12&\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12:\n" +
+	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"m\n" +
+	"\x0eGetRoomRequest\x12$\n" +
+	"\x0eroom_scope_ref\x18\x01 \x01(\tR\froomScopeRef\x125\n" +
+	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"w\n" +
+	"\x0fGetRoomResponse\x12(\n" +
+	"\x04room\x18\x01 \x01(\v2\x14.nerv.v1.RoomSummaryR\x04room\x12:\n" +
+	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xa5\x02\n" +
+	"\vChannelInfo\x12\x19\n" +
+	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x12\x18\n" +
+	"\achannel\x18\x02 \x01(\tR\achannel\x12(\n" +
+	"\x04kind\x18\x03 \x01(\x0e2\x14.nerv.v1.ChannelKindR\x04kind\x12\x18\n" +
+	"\amembers\x18\x04 \x03(\tR\amembers\x12,\n" +
+	"\blast_ref\x18\x05 \x01(\v2\x11.nerv.v1.EventRefR\alastRef\x123\n" +
+	"\alast_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\x06lastAt\x12\x1a\n" +
+	"\barchived\x18\a \x01(\bR\barchived\x12\x1e\n" +
+	"\n" +
+	"subscribed\x18\b \x01(\bR\n" +
+	"subscribed\"\xbc\x01\n" +
+	"\x13ListChannelsRequest\x12\x19\n" +
+	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x12(\n" +
+	"\x04kind\x18\x02 \x01(\x0e2\x14.nerv.v1.ChannelKindR\x04kind\x12)\n" +
+	"\x10include_archived\x18\x03 \x01(\bR\x0fincludeArchived\x125\n" +
+	"\rmin_event_ref\x18\x04 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\x84\x01\n" +
+	"\x14ListChannelsResponse\x120\n" +
+	"\bchannels\x18\x01 \x03(\v2\x14.nerv.v1.ChannelInfoR\bchannels\x12:\n" +
+	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"z\n" +
+	"\x10GetThreadRequest\x12\x19\n" +
+	"\broot_uri\x18\x01 \x01(\tR\arootUri\x125\n" +
+	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x14\n" +
+	"\x05limit\x18\x03 \x01(\rR\x05limit\"\xab\x01\n" +
+	"\x11GetThreadResponse\x12)\n" +
+	"\x04root\x18\x01 \x01(\v2\x15.nerv.v1.BoardMessageR\x04root\x12/\n" +
+	"\areplies\x18\x02 \x03(\v2\x15.nerv.v1.BoardMessageR\areplies\x12:\n" +
+	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x91\x02\n" +
+	"\x19ReadDirectMessagesRequest\x12\x19\n" +
+	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x12\x12\n" +
+	"\x04peer\x18\x02 \x01(\tR\x04peer\x12.\n" +
+	"\tafter_ref\x18\x03 \x01(\v2\x11.nerv.v1.EventRefR\bafterRef\x120\n" +
+	"\n" +
+	"before_ref\x18\x04 \x01(\v2\x11.nerv.v1.EventRefR\tbeforeRef\x12\x16\n" +
+	"\x06latest\x18\x05 \x01(\bR\x06latest\x12\x14\n" +
+	"\x05limit\x18\x06 \x01(\rR\x05limit\x125\n" +
+	"\rmin_event_ref\x18\a \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\x8b\x01\n" +
+	"\x1aReadDirectMessagesResponse\x121\n" +
+	"\bmessages\x18\x01 \x03(\v2\x15.nerv.v1.BoardMessageR\bmessages\x12:\n" +
+	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough*\xc2\x01\n" +
 	"\x0eMembershipMode\x12\x1f\n" +
 	"\x1bMEMBERSHIP_MODE_UNSPECIFIED\x10\x00\x12!\n" +
 	"\x1dMEMBERSHIP_MODE_SWARM_DERIVED\x10\x01\x12#\n" +
@@ -3990,7 +5050,7 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"\x15CHANNEL_ACTION_CREATE\x10\x01\x12\x1c\n" +
 	"\x18CHANNEL_ACTION_SUBSCRIBE\x10\x02\x12\x1e\n" +
 	"\x1aCHANNEL_ACTION_UNSUBSCRIBE\x10\x03\x12\x1a\n" +
-	"\x16CHANNEL_ACTION_ARCHIVE\x10\x04*\xb5\x02\n" +
+	"\x16CHANNEL_ACTION_ARCHIVE\x10\x04*\xd9\x02\n" +
 	"\x11RoomControlAction\x12#\n" +
 	"\x1fROOM_CONTROL_ACTION_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aROOM_CONTROL_ACTION_INVITE\x10\x01\x12\x1e\n" +
@@ -3999,7 +5059,8 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	" ROOM_CONTROL_ACTION_REVEAL_ROUND\x10\x04\x12(\n" +
 	"$ROOM_CONTROL_ACTION_PROMOTE_TO_BOARD\x10\x05\x12(\n" +
 	"$ROOM_CONTROL_ACTION_PROMOTE_TO_FORUM\x10\x06\x12\x1d\n" +
-	"\x19ROOM_CONTROL_ACTION_CLOSE\x10\a*\x91\x01\n" +
+	"\x19ROOM_CONTROL_ACTION_CLOSE\x10\a\x12\"\n" +
+	"\x1eROOM_CONTROL_ACTION_VOID_ROUND\x10\b*\x91\x01\n" +
 	"\vLeaseAction\x12\x1c\n" +
 	"\x18LEASE_ACTION_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14LEASE_ACTION_ACQUIRE\x10\x01\x12\x16\n" +
@@ -4022,7 +5083,12 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"\x1fTRIGGER_CONCURRENCY_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aTRIGGER_CONCURRENCY_FORBID\x10\x01\x12\x1d\n" +
 	"\x19TRIGGER_CONCURRENCY_ALLOW\x10\x02\x12\x1f\n" +
-	"\x1bTRIGGER_CONCURRENCY_REPLACE\x10\x032\xfd\b\n" +
+	"\x1bTRIGGER_CONCURRENCY_REPLACE\x10\x03*o\n" +
+	"\vChannelKind\x12\x1c\n" +
+	"\x18CHANNEL_KIND_UNSPECIFIED\x10\x00\x12\x15\n" +
+	"\x11CHANNEL_KIND_MAIN\x10\x01\x12\x16\n" +
+	"\x12CHANNEL_KIND_TOPIC\x10\x02\x12\x13\n" +
+	"\x0fCHANNEL_KIND_DM\x10\x032\xef\v\n" +
 	"\rCollabService\x12H\n" +
 	"\vPostMessage\x12\x1b.nerv.v1.PostMessageRequest\x1a\x1c.nerv.v1.PostMessageResponse\x12K\n" +
 	"\fReadMessages\x12\x1c.nerv.v1.ReadMessagesRequest\x1a\x1d.nerv.v1.ReadMessagesResponse\x12Z\n" +
@@ -4042,7 +5108,12 @@ const file_nerv_v1_collab_proto_rawDesc = "" +
 	"PublishRef\x12\x1a.nerv.v1.PublishRefRequest\x1a\x1b.nerv.v1.PublishRefResponse\x12E\n" +
 	"\n" +
 	"QueryTrace\x12\x1a.nerv.v1.QueryTraceRequest\x1a\x1b.nerv.v1.QueryTraceResponse\x12N\n" +
-	"\rUpsertTrigger\x12\x1d.nerv.v1.UpsertTriggerRequest\x1a\x1e.nerv.v1.UpsertTriggerResponseB\x8f\x01\n" +
+	"\rUpsertTrigger\x12\x1d.nerv.v1.UpsertTriggerRequest\x1a\x1e.nerv.v1.UpsertTriggerResponse\x12B\n" +
+	"\tListRooms\x12\x19.nerv.v1.ListRoomsRequest\x1a\x1a.nerv.v1.ListRoomsResponse\x12<\n" +
+	"\aGetRoom\x12\x17.nerv.v1.GetRoomRequest\x1a\x18.nerv.v1.GetRoomResponse\x12K\n" +
+	"\fListChannels\x12\x1c.nerv.v1.ListChannelsRequest\x1a\x1d.nerv.v1.ListChannelsResponse\x12B\n" +
+	"\tGetThread\x12\x19.nerv.v1.GetThreadRequest\x1a\x1a.nerv.v1.GetThreadResponse\x12]\n" +
+	"\x12ReadDirectMessages\x12\".nerv.v1.ReadDirectMessagesRequest\x1a#.nerv.v1.ReadDirectMessagesResponseB\x8f\x01\n" +
 	"\vcom.nerv.v1B\vCollabProtoP\x01Z6github.com/nerv-project/nerv/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\aNerv.V1\xca\x02\aNerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\bNerv::V1b\x06proto3"
 
 var (
@@ -4057,192 +5128,246 @@ func file_nerv_v1_collab_proto_rawDescGZIP() []byte {
 	return file_nerv_v1_collab_proto_rawDescData
 }
 
-var file_nerv_v1_collab_proto_enumTypes = make([]protoimpl.EnumInfo, 12)
-var file_nerv_v1_collab_proto_msgTypes = make([]protoimpl.MessageInfo, 38)
+var file_nerv_v1_collab_proto_enumTypes = make([]protoimpl.EnumInfo, 13)
+var file_nerv_v1_collab_proto_msgTypes = make([]protoimpl.MessageInfo, 50)
 var file_nerv_v1_collab_proto_goTypes = []any{
-	(MembershipMode)(0),               // 0: nerv.v1.MembershipMode
-	(WakePolicy)(0),                   // 1: nerv.v1.WakePolicy
-	(ShortfallPolicy)(0),              // 2: nerv.v1.ShortfallPolicy
-	(EarlyRevealPolicy)(0),            // 3: nerv.v1.EarlyRevealPolicy
-	(RoomRole)(0),                     // 4: nerv.v1.RoomRole
-	(BlindRoundPhase)(0),              // 5: nerv.v1.BlindRoundPhase
-	(ChannelAction)(0),                // 6: nerv.v1.ChannelAction
-	(RoomControlAction)(0),            // 7: nerv.v1.RoomControlAction
-	(LeaseAction)(0),                  // 8: nerv.v1.LeaseAction
-	(TriggerKind)(0),                  // 9: nerv.v1.TriggerKind
-	(MisfirePolicy)(0),                // 10: nerv.v1.MisfirePolicy
-	(TriggerConcurrency)(0),           // 11: nerv.v1.TriggerConcurrency
-	(*RoomParticipant)(nil),           // 12: nerv.v1.RoomParticipant
-	(*ScopeConfig)(nil),               // 13: nerv.v1.ScopeConfig
-	(*BlindRoundOpenSpec)(nil),        // 14: nerv.v1.BlindRoundOpenSpec
-	(*RoomStateHeader)(nil),           // 15: nerv.v1.RoomStateHeader
-	(*BoardMessage)(nil),              // 16: nerv.v1.BoardMessage
-	(*ArtifactDescriptor)(nil),        // 17: nerv.v1.ArtifactDescriptor
-	(*LeaseRecord)(nil),               // 18: nerv.v1.LeaseRecord
-	(*TriggerRule)(nil),               // 19: nerv.v1.TriggerRule
-	(*PostMessageRequest)(nil),        // 20: nerv.v1.PostMessageRequest
-	(*PostMessageResponse)(nil),       // 21: nerv.v1.PostMessageResponse
-	(*ReadMessagesRequest)(nil),       // 22: nerv.v1.ReadMessagesRequest
-	(*ReadMessagesResponse)(nil),      // 23: nerv.v1.ReadMessagesResponse
-	(*SendDirectMessageRequest)(nil),  // 24: nerv.v1.SendDirectMessageRequest
-	(*SendDirectMessageResponse)(nil), // 25: nerv.v1.SendDirectMessageResponse
-	(*ManageChannelRequest)(nil),      // 26: nerv.v1.ManageChannelRequest
-	(*ManageChannelResponse)(nil),     // 27: nerv.v1.ManageChannelResponse
-	(*CreateRoomRequest)(nil),         // 28: nerv.v1.CreateRoomRequest
-	(*CreateRoomResponse)(nil),        // 29: nerv.v1.CreateRoomResponse
-	(*ControlRoomRequest)(nil),        // 30: nerv.v1.ControlRoomRequest
-	(*ControlRoomResponse)(nil),       // 31: nerv.v1.ControlRoomResponse
-	(*BrowseForumRequest)(nil),        // 32: nerv.v1.BrowseForumRequest
-	(*BrowseForumResponse)(nil),       // 33: nerv.v1.BrowseForumResponse
-	(*SearchForumRequest)(nil),        // 34: nerv.v1.SearchForumRequest
-	(*SearchForumResponse)(nil),       // 35: nerv.v1.SearchForumResponse
-	(*ResolveRefRequest)(nil),         // 36: nerv.v1.ResolveRefRequest
-	(*ResolveRefResponse)(nil),        // 37: nerv.v1.ResolveRefResponse
-	(*PutArtifactRequest)(nil),        // 38: nerv.v1.PutArtifactRequest
-	(*PutArtifactResponse)(nil),       // 39: nerv.v1.PutArtifactResponse
-	(*GetArtifactRequest)(nil),        // 40: nerv.v1.GetArtifactRequest
-	(*GetArtifactResponse)(nil),       // 41: nerv.v1.GetArtifactResponse
-	(*OperateLeaseRequest)(nil),       // 42: nerv.v1.OperateLeaseRequest
-	(*OperateLeaseResponse)(nil),      // 43: nerv.v1.OperateLeaseResponse
-	(*PublishRefRequest)(nil),         // 44: nerv.v1.PublishRefRequest
-	(*PublishRefResponse)(nil),        // 45: nerv.v1.PublishRefResponse
-	(*QueryTraceRequest)(nil),         // 46: nerv.v1.QueryTraceRequest
-	(*QueryTraceResponse)(nil),        // 47: nerv.v1.QueryTraceResponse
-	(*UpsertTriggerRequest)(nil),      // 48: nerv.v1.UpsertTriggerRequest
-	(*UpsertTriggerResponse)(nil),     // 49: nerv.v1.UpsertTriggerResponse
-	(*Principal)(nil),                 // 50: nerv.v1.Principal
-	(ScopeKind)(0),                    // 51: nerv.v1.ScopeKind
-	(RoomRhythm)(0),                   // 52: nerv.v1.RoomRhythm
-	(*timestamppb.Timestamp)(nil),     // 53: google.protobuf.Timestamp
-	(*EventRef)(nil),                  // 54: nerv.v1.EventRef
-	(IntentKind)(0),                   // 55: nerv.v1.IntentKind
-	(*WorkspaceBinding)(nil),          // 56: nerv.v1.WorkspaceBinding
-	(*OpKey)(nil),                     // 57: nerv.v1.OpKey
-	(*OpResult)(nil),                  // 58: nerv.v1.OpResult
-	(AuthorityClass)(0),               // 59: nerv.v1.AuthorityClass
+	(MembershipMode)(0),                // 0: nerv.v1.MembershipMode
+	(WakePolicy)(0),                    // 1: nerv.v1.WakePolicy
+	(ShortfallPolicy)(0),               // 2: nerv.v1.ShortfallPolicy
+	(EarlyRevealPolicy)(0),             // 3: nerv.v1.EarlyRevealPolicy
+	(RoomRole)(0),                      // 4: nerv.v1.RoomRole
+	(BlindRoundPhase)(0),               // 5: nerv.v1.BlindRoundPhase
+	(ChannelAction)(0),                 // 6: nerv.v1.ChannelAction
+	(RoomControlAction)(0),             // 7: nerv.v1.RoomControlAction
+	(LeaseAction)(0),                   // 8: nerv.v1.LeaseAction
+	(TriggerKind)(0),                   // 9: nerv.v1.TriggerKind
+	(MisfirePolicy)(0),                 // 10: nerv.v1.MisfirePolicy
+	(TriggerConcurrency)(0),            // 11: nerv.v1.TriggerConcurrency
+	(ChannelKind)(0),                   // 12: nerv.v1.ChannelKind
+	(*RoomParticipant)(nil),            // 13: nerv.v1.RoomParticipant
+	(*ScopeConfig)(nil),                // 14: nerv.v1.ScopeConfig
+	(*BlindRoundOpenSpec)(nil),         // 15: nerv.v1.BlindRoundOpenSpec
+	(*RoomStateHeader)(nil),            // 16: nerv.v1.RoomStateHeader
+	(*BoardMessage)(nil),               // 17: nerv.v1.BoardMessage
+	(*ArtifactDescriptor)(nil),         // 18: nerv.v1.ArtifactDescriptor
+	(*LeaseRecord)(nil),                // 19: nerv.v1.LeaseRecord
+	(*TriggerRule)(nil),                // 20: nerv.v1.TriggerRule
+	(*PostMessageRequest)(nil),         // 21: nerv.v1.PostMessageRequest
+	(*PostMessageResponse)(nil),        // 22: nerv.v1.PostMessageResponse
+	(*ReadMessagesRequest)(nil),        // 23: nerv.v1.ReadMessagesRequest
+	(*ReadMessagesResponse)(nil),       // 24: nerv.v1.ReadMessagesResponse
+	(*SendDirectMessageRequest)(nil),   // 25: nerv.v1.SendDirectMessageRequest
+	(*SendDirectMessageResponse)(nil),  // 26: nerv.v1.SendDirectMessageResponse
+	(*ManageChannelRequest)(nil),       // 27: nerv.v1.ManageChannelRequest
+	(*ManageChannelResponse)(nil),      // 28: nerv.v1.ManageChannelResponse
+	(*CreateRoomRequest)(nil),          // 29: nerv.v1.CreateRoomRequest
+	(*CreateRoomResponse)(nil),         // 30: nerv.v1.CreateRoomResponse
+	(*ControlRoomRequest)(nil),         // 31: nerv.v1.ControlRoomRequest
+	(*ControlRoomResponse)(nil),        // 32: nerv.v1.ControlRoomResponse
+	(*BrowseForumRequest)(nil),         // 33: nerv.v1.BrowseForumRequest
+	(*BrowseForumResponse)(nil),        // 34: nerv.v1.BrowseForumResponse
+	(*SearchForumRequest)(nil),         // 35: nerv.v1.SearchForumRequest
+	(*SearchForumResponse)(nil),        // 36: nerv.v1.SearchForumResponse
+	(*ResolveRefRequest)(nil),          // 37: nerv.v1.ResolveRefRequest
+	(*ResolveRefResponse)(nil),         // 38: nerv.v1.ResolveRefResponse
+	(*PutArtifactRequest)(nil),         // 39: nerv.v1.PutArtifactRequest
+	(*PutArtifactResponse)(nil),        // 40: nerv.v1.PutArtifactResponse
+	(*GetArtifactRequest)(nil),         // 41: nerv.v1.GetArtifactRequest
+	(*GetArtifactResponse)(nil),        // 42: nerv.v1.GetArtifactResponse
+	(*OperateLeaseRequest)(nil),        // 43: nerv.v1.OperateLeaseRequest
+	(*OperateLeaseResponse)(nil),       // 44: nerv.v1.OperateLeaseResponse
+	(*PublishRefRequest)(nil),          // 45: nerv.v1.PublishRefRequest
+	(*PublishRefResponse)(nil),         // 46: nerv.v1.PublishRefResponse
+	(*QueryTraceRequest)(nil),          // 47: nerv.v1.QueryTraceRequest
+	(*QueryTraceResponse)(nil),         // 48: nerv.v1.QueryTraceResponse
+	(*UpsertTriggerRequest)(nil),       // 49: nerv.v1.UpsertTriggerRequest
+	(*UpsertTriggerResponse)(nil),      // 50: nerv.v1.UpsertTriggerResponse
+	(*RoomSummary)(nil),                // 51: nerv.v1.RoomSummary
+	(*ListRoomsRequest)(nil),           // 52: nerv.v1.ListRoomsRequest
+	(*ListRoomsResponse)(nil),          // 53: nerv.v1.ListRoomsResponse
+	(*GetRoomRequest)(nil),             // 54: nerv.v1.GetRoomRequest
+	(*GetRoomResponse)(nil),            // 55: nerv.v1.GetRoomResponse
+	(*ChannelInfo)(nil),                // 56: nerv.v1.ChannelInfo
+	(*ListChannelsRequest)(nil),        // 57: nerv.v1.ListChannelsRequest
+	(*ListChannelsResponse)(nil),       // 58: nerv.v1.ListChannelsResponse
+	(*GetThreadRequest)(nil),           // 59: nerv.v1.GetThreadRequest
+	(*GetThreadResponse)(nil),          // 60: nerv.v1.GetThreadResponse
+	(*ReadDirectMessagesRequest)(nil),  // 61: nerv.v1.ReadDirectMessagesRequest
+	(*ReadDirectMessagesResponse)(nil), // 62: nerv.v1.ReadDirectMessagesResponse
+	(*Principal)(nil),                  // 63: nerv.v1.Principal
+	(ScopeKind)(0),                     // 64: nerv.v1.ScopeKind
+	(RoomRhythm)(0),                    // 65: nerv.v1.RoomRhythm
+	(*timestamppb.Timestamp)(nil),      // 66: google.protobuf.Timestamp
+	(*EventRef)(nil),                   // 67: nerv.v1.EventRef
+	(IntentKind)(0),                    // 68: nerv.v1.IntentKind
+	(*WorkspaceBinding)(nil),           // 69: nerv.v1.WorkspaceBinding
+	(*OpKey)(nil),                      // 70: nerv.v1.OpKey
+	(*OpResult)(nil),                   // 71: nerv.v1.OpResult
+	(AuthorityClass)(0),                // 72: nerv.v1.AuthorityClass
 }
 var file_nerv_v1_collab_proto_depIdxs = []int32{
-	50,  // 0: nerv.v1.RoomParticipant.principal:type_name -> nerv.v1.Principal
+	63,  // 0: nerv.v1.RoomParticipant.principal:type_name -> nerv.v1.Principal
 	4,   // 1: nerv.v1.RoomParticipant.role:type_name -> nerv.v1.RoomRole
-	51,  // 2: nerv.v1.ScopeConfig.scope_kind:type_name -> nerv.v1.ScopeKind
+	64,  // 2: nerv.v1.ScopeConfig.scope_kind:type_name -> nerv.v1.ScopeKind
 	0,   // 3: nerv.v1.ScopeConfig.membership_mode:type_name -> nerv.v1.MembershipMode
 	1,   // 4: nerv.v1.ScopeConfig.wake_policy:type_name -> nerv.v1.WakePolicy
-	52,  // 5: nerv.v1.ScopeConfig.rhythm:type_name -> nerv.v1.RoomRhythm
-	12,  // 6: nerv.v1.ScopeConfig.participants:type_name -> nerv.v1.RoomParticipant
-	53,  // 7: nerv.v1.BlindRoundOpenSpec.deadline:type_name -> google.protobuf.Timestamp
+	65,  // 5: nerv.v1.ScopeConfig.rhythm:type_name -> nerv.v1.RoomRhythm
+	13,  // 6: nerv.v1.ScopeConfig.participants:type_name -> nerv.v1.RoomParticipant
+	66,  // 7: nerv.v1.BlindRoundOpenSpec.deadline:type_name -> google.protobuf.Timestamp
 	2,   // 8: nerv.v1.BlindRoundOpenSpec.on_shortfall:type_name -> nerv.v1.ShortfallPolicy
 	3,   // 9: nerv.v1.BlindRoundOpenSpec.early_reveal:type_name -> nerv.v1.EarlyRevealPolicy
-	52,  // 10: nerv.v1.RoomStateHeader.rhythm:type_name -> nerv.v1.RoomRhythm
+	65,  // 10: nerv.v1.RoomStateHeader.rhythm:type_name -> nerv.v1.RoomRhythm
 	5,   // 11: nerv.v1.RoomStateHeader.phase:type_name -> nerv.v1.BlindRoundPhase
-	53,  // 12: nerv.v1.RoomStateHeader.deadline:type_name -> google.protobuf.Timestamp
+	66,  // 12: nerv.v1.RoomStateHeader.deadline:type_name -> google.protobuf.Timestamp
 	4,   // 13: nerv.v1.RoomStateHeader.my_role:type_name -> nerv.v1.RoomRole
-	54,  // 14: nerv.v1.BoardMessage.ref:type_name -> nerv.v1.EventRef
-	50,  // 15: nerv.v1.BoardMessage.principal:type_name -> nerv.v1.Principal
-	55,  // 16: nerv.v1.BoardMessage.intent:type_name -> nerv.v1.IntentKind
-	54,  // 17: nerv.v1.BoardMessage.parents:type_name -> nerv.v1.EventRef
-	54,  // 18: nerv.v1.BoardMessage.basis:type_name -> nerv.v1.EventRef
-	53,  // 19: nerv.v1.BoardMessage.created_at:type_name -> google.protobuf.Timestamp
-	56,  // 20: nerv.v1.ArtifactDescriptor.workspace_binding:type_name -> nerv.v1.WorkspaceBinding
-	53,  // 21: nerv.v1.ArtifactDescriptor.created_at:type_name -> google.protobuf.Timestamp
-	50,  // 22: nerv.v1.LeaseRecord.holder:type_name -> nerv.v1.Principal
-	53,  // 23: nerv.v1.LeaseRecord.expires_at:type_name -> google.protobuf.Timestamp
-	9,   // 24: nerv.v1.TriggerRule.kind:type_name -> nerv.v1.TriggerKind
-	10,  // 25: nerv.v1.TriggerRule.misfire_policy:type_name -> nerv.v1.MisfirePolicy
-	11,  // 26: nerv.v1.TriggerRule.concurrency:type_name -> nerv.v1.TriggerConcurrency
-	57,  // 27: nerv.v1.PostMessageRequest.op_key:type_name -> nerv.v1.OpKey
-	55,  // 28: nerv.v1.PostMessageRequest.intent:type_name -> nerv.v1.IntentKind
-	54,  // 29: nerv.v1.PostMessageRequest.parents:type_name -> nerv.v1.EventRef
-	54,  // 30: nerv.v1.PostMessageRequest.basis:type_name -> nerv.v1.EventRef
-	58,  // 31: nerv.v1.PostMessageResponse.result:type_name -> nerv.v1.OpResult
-	16,  // 32: nerv.v1.PostMessageResponse.message:type_name -> nerv.v1.BoardMessage
-	54,  // 33: nerv.v1.ReadMessagesRequest.after_ref:type_name -> nerv.v1.EventRef
-	54,  // 34: nerv.v1.ReadMessagesRequest.min_event_ref:type_name -> nerv.v1.EventRef
-	16,  // 35: nerv.v1.ReadMessagesResponse.messages:type_name -> nerv.v1.BoardMessage
-	54,  // 36: nerv.v1.ReadMessagesResponse.applied_through:type_name -> nerv.v1.EventRef
-	15,  // 37: nerv.v1.ReadMessagesResponse.room_state:type_name -> nerv.v1.RoomStateHeader
-	57,  // 38: nerv.v1.SendDirectMessageRequest.op_key:type_name -> nerv.v1.OpKey
-	58,  // 39: nerv.v1.SendDirectMessageResponse.result:type_name -> nerv.v1.OpResult
-	16,  // 40: nerv.v1.SendDirectMessageResponse.message:type_name -> nerv.v1.BoardMessage
-	57,  // 41: nerv.v1.ManageChannelRequest.op_key:type_name -> nerv.v1.OpKey
-	6,   // 42: nerv.v1.ManageChannelRequest.action:type_name -> nerv.v1.ChannelAction
-	58,  // 43: nerv.v1.ManageChannelResponse.result:type_name -> nerv.v1.OpResult
-	57,  // 44: nerv.v1.CreateRoomRequest.op_key:type_name -> nerv.v1.OpKey
-	13,  // 45: nerv.v1.CreateRoomRequest.config:type_name -> nerv.v1.ScopeConfig
-	58,  // 46: nerv.v1.CreateRoomResponse.result:type_name -> nerv.v1.OpResult
-	13,  // 47: nerv.v1.CreateRoomResponse.config:type_name -> nerv.v1.ScopeConfig
-	57,  // 48: nerv.v1.ControlRoomRequest.op_key:type_name -> nerv.v1.OpKey
-	7,   // 49: nerv.v1.ControlRoomRequest.action:type_name -> nerv.v1.RoomControlAction
-	12,  // 50: nerv.v1.ControlRoomRequest.participants:type_name -> nerv.v1.RoomParticipant
-	14,  // 51: nerv.v1.ControlRoomRequest.round_spec:type_name -> nerv.v1.BlindRoundOpenSpec
-	54,  // 52: nerv.v1.ControlRoomRequest.included_refs:type_name -> nerv.v1.EventRef
-	58,  // 53: nerv.v1.ControlRoomResponse.result:type_name -> nerv.v1.OpResult
-	15,  // 54: nerv.v1.ControlRoomResponse.room_state:type_name -> nerv.v1.RoomStateHeader
-	54,  // 55: nerv.v1.BrowseForumRequest.min_event_ref:type_name -> nerv.v1.EventRef
-	16,  // 56: nerv.v1.BrowseForumResponse.posts:type_name -> nerv.v1.BoardMessage
-	54,  // 57: nerv.v1.BrowseForumResponse.applied_through:type_name -> nerv.v1.EventRef
-	54,  // 58: nerv.v1.SearchForumRequest.min_event_ref:type_name -> nerv.v1.EventRef
-	16,  // 59: nerv.v1.SearchForumResponse.matches:type_name -> nerv.v1.BoardMessage
-	54,  // 60: nerv.v1.SearchForumResponse.applied_through:type_name -> nerv.v1.EventRef
-	54,  // 61: nerv.v1.ResolveRefRequest.min_event_ref:type_name -> nerv.v1.EventRef
-	59,  // 62: nerv.v1.ResolveRefResponse.authority_class:type_name -> nerv.v1.AuthorityClass
-	16,  // 63: nerv.v1.ResolveRefResponse.message:type_name -> nerv.v1.BoardMessage
-	17,  // 64: nerv.v1.ResolveRefResponse.artifact:type_name -> nerv.v1.ArtifactDescriptor
-	54,  // 65: nerv.v1.ResolveRefResponse.applied_through:type_name -> nerv.v1.EventRef
-	57,  // 66: nerv.v1.PutArtifactRequest.op_key:type_name -> nerv.v1.OpKey
-	56,  // 67: nerv.v1.PutArtifactRequest.workspace_binding:type_name -> nerv.v1.WorkspaceBinding
-	58,  // 68: nerv.v1.PutArtifactResponse.result:type_name -> nerv.v1.OpResult
-	17,  // 69: nerv.v1.PutArtifactResponse.descriptor:type_name -> nerv.v1.ArtifactDescriptor
-	17,  // 70: nerv.v1.GetArtifactResponse.descriptor:type_name -> nerv.v1.ArtifactDescriptor
-	57,  // 71: nerv.v1.OperateLeaseRequest.op_key:type_name -> nerv.v1.OpKey
-	8,   // 72: nerv.v1.OperateLeaseRequest.action:type_name -> nerv.v1.LeaseAction
-	54,  // 73: nerv.v1.OperateLeaseRequest.verification_ref:type_name -> nerv.v1.EventRef
-	58,  // 74: nerv.v1.OperateLeaseResponse.result:type_name -> nerv.v1.OpResult
-	18,  // 75: nerv.v1.OperateLeaseResponse.lease:type_name -> nerv.v1.LeaseRecord
-	57,  // 76: nerv.v1.PublishRefRequest.key:type_name -> nerv.v1.OpKey
-	54,  // 77: nerv.v1.PublishRefRequest.verification_ref:type_name -> nerv.v1.EventRef
-	58,  // 78: nerv.v1.PublishRefResponse.result:type_name -> nerv.v1.OpResult
-	54,  // 79: nerv.v1.QueryTraceRequest.min_event_ref:type_name -> nerv.v1.EventRef
-	16,  // 80: nerv.v1.QueryTraceResponse.events:type_name -> nerv.v1.BoardMessage
-	54,  // 81: nerv.v1.QueryTraceResponse.applied_through:type_name -> nerv.v1.EventRef
-	57,  // 82: nerv.v1.UpsertTriggerRequest.op_key:type_name -> nerv.v1.OpKey
-	19,  // 83: nerv.v1.UpsertTriggerRequest.rule:type_name -> nerv.v1.TriggerRule
-	58,  // 84: nerv.v1.UpsertTriggerResponse.result:type_name -> nerv.v1.OpResult
-	19,  // 85: nerv.v1.UpsertTriggerResponse.rule:type_name -> nerv.v1.TriggerRule
-	20,  // 86: nerv.v1.CollabService.PostMessage:input_type -> nerv.v1.PostMessageRequest
-	22,  // 87: nerv.v1.CollabService.ReadMessages:input_type -> nerv.v1.ReadMessagesRequest
-	24,  // 88: nerv.v1.CollabService.SendDirectMessage:input_type -> nerv.v1.SendDirectMessageRequest
-	26,  // 89: nerv.v1.CollabService.ManageChannel:input_type -> nerv.v1.ManageChannelRequest
-	28,  // 90: nerv.v1.CollabService.CreateRoom:input_type -> nerv.v1.CreateRoomRequest
-	30,  // 91: nerv.v1.CollabService.ControlRoom:input_type -> nerv.v1.ControlRoomRequest
-	32,  // 92: nerv.v1.CollabService.BrowseForum:input_type -> nerv.v1.BrowseForumRequest
-	34,  // 93: nerv.v1.CollabService.SearchForum:input_type -> nerv.v1.SearchForumRequest
-	36,  // 94: nerv.v1.CollabService.ResolveRef:input_type -> nerv.v1.ResolveRefRequest
-	38,  // 95: nerv.v1.CollabService.PutArtifact:input_type -> nerv.v1.PutArtifactRequest
-	40,  // 96: nerv.v1.CollabService.GetArtifact:input_type -> nerv.v1.GetArtifactRequest
-	42,  // 97: nerv.v1.CollabService.OperateLease:input_type -> nerv.v1.OperateLeaseRequest
-	44,  // 98: nerv.v1.CollabService.PublishRef:input_type -> nerv.v1.PublishRefRequest
-	46,  // 99: nerv.v1.CollabService.QueryTrace:input_type -> nerv.v1.QueryTraceRequest
-	48,  // 100: nerv.v1.CollabService.UpsertTrigger:input_type -> nerv.v1.UpsertTriggerRequest
-	21,  // 101: nerv.v1.CollabService.PostMessage:output_type -> nerv.v1.PostMessageResponse
-	23,  // 102: nerv.v1.CollabService.ReadMessages:output_type -> nerv.v1.ReadMessagesResponse
-	25,  // 103: nerv.v1.CollabService.SendDirectMessage:output_type -> nerv.v1.SendDirectMessageResponse
-	27,  // 104: nerv.v1.CollabService.ManageChannel:output_type -> nerv.v1.ManageChannelResponse
-	29,  // 105: nerv.v1.CollabService.CreateRoom:output_type -> nerv.v1.CreateRoomResponse
-	31,  // 106: nerv.v1.CollabService.ControlRoom:output_type -> nerv.v1.ControlRoomResponse
-	33,  // 107: nerv.v1.CollabService.BrowseForum:output_type -> nerv.v1.BrowseForumResponse
-	35,  // 108: nerv.v1.CollabService.SearchForum:output_type -> nerv.v1.SearchForumResponse
-	37,  // 109: nerv.v1.CollabService.ResolveRef:output_type -> nerv.v1.ResolveRefResponse
-	39,  // 110: nerv.v1.CollabService.PutArtifact:output_type -> nerv.v1.PutArtifactResponse
-	41,  // 111: nerv.v1.CollabService.GetArtifact:output_type -> nerv.v1.GetArtifactResponse
-	43,  // 112: nerv.v1.CollabService.OperateLease:output_type -> nerv.v1.OperateLeaseResponse
-	45,  // 113: nerv.v1.CollabService.PublishRef:output_type -> nerv.v1.PublishRefResponse
-	47,  // 114: nerv.v1.CollabService.QueryTrace:output_type -> nerv.v1.QueryTraceResponse
-	49,  // 115: nerv.v1.CollabService.UpsertTrigger:output_type -> nerv.v1.UpsertTriggerResponse
-	101, // [101:116] is the sub-list for method output_type
-	86,  // [86:101] is the sub-list for method input_type
-	86,  // [86:86] is the sub-list for extension type_name
-	86,  // [86:86] is the sub-list for extension extendee
-	0,   // [0:86] is the sub-list for field type_name
+	2,   // 14: nerv.v1.RoomStateHeader.on_shortfall:type_name -> nerv.v1.ShortfallPolicy
+	3,   // 15: nerv.v1.RoomStateHeader.early_reveal:type_name -> nerv.v1.EarlyRevealPolicy
+	67,  // 16: nerv.v1.BoardMessage.ref:type_name -> nerv.v1.EventRef
+	63,  // 17: nerv.v1.BoardMessage.principal:type_name -> nerv.v1.Principal
+	68,  // 18: nerv.v1.BoardMessage.intent:type_name -> nerv.v1.IntentKind
+	67,  // 19: nerv.v1.BoardMessage.parents:type_name -> nerv.v1.EventRef
+	67,  // 20: nerv.v1.BoardMessage.basis:type_name -> nerv.v1.EventRef
+	66,  // 21: nerv.v1.BoardMessage.created_at:type_name -> google.protobuf.Timestamp
+	69,  // 22: nerv.v1.ArtifactDescriptor.workspace_binding:type_name -> nerv.v1.WorkspaceBinding
+	66,  // 23: nerv.v1.ArtifactDescriptor.created_at:type_name -> google.protobuf.Timestamp
+	63,  // 24: nerv.v1.LeaseRecord.holder:type_name -> nerv.v1.Principal
+	66,  // 25: nerv.v1.LeaseRecord.expires_at:type_name -> google.protobuf.Timestamp
+	9,   // 26: nerv.v1.TriggerRule.kind:type_name -> nerv.v1.TriggerKind
+	10,  // 27: nerv.v1.TriggerRule.misfire_policy:type_name -> nerv.v1.MisfirePolicy
+	11,  // 28: nerv.v1.TriggerRule.concurrency:type_name -> nerv.v1.TriggerConcurrency
+	70,  // 29: nerv.v1.PostMessageRequest.op_key:type_name -> nerv.v1.OpKey
+	68,  // 30: nerv.v1.PostMessageRequest.intent:type_name -> nerv.v1.IntentKind
+	67,  // 31: nerv.v1.PostMessageRequest.parents:type_name -> nerv.v1.EventRef
+	67,  // 32: nerv.v1.PostMessageRequest.basis:type_name -> nerv.v1.EventRef
+	71,  // 33: nerv.v1.PostMessageResponse.result:type_name -> nerv.v1.OpResult
+	17,  // 34: nerv.v1.PostMessageResponse.message:type_name -> nerv.v1.BoardMessage
+	67,  // 35: nerv.v1.ReadMessagesRequest.after_ref:type_name -> nerv.v1.EventRef
+	67,  // 36: nerv.v1.ReadMessagesRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	67,  // 37: nerv.v1.ReadMessagesRequest.before_ref:type_name -> nerv.v1.EventRef
+	17,  // 38: nerv.v1.ReadMessagesResponse.messages:type_name -> nerv.v1.BoardMessage
+	67,  // 39: nerv.v1.ReadMessagesResponse.applied_through:type_name -> nerv.v1.EventRef
+	16,  // 40: nerv.v1.ReadMessagesResponse.room_state:type_name -> nerv.v1.RoomStateHeader
+	70,  // 41: nerv.v1.SendDirectMessageRequest.op_key:type_name -> nerv.v1.OpKey
+	71,  // 42: nerv.v1.SendDirectMessageResponse.result:type_name -> nerv.v1.OpResult
+	17,  // 43: nerv.v1.SendDirectMessageResponse.message:type_name -> nerv.v1.BoardMessage
+	70,  // 44: nerv.v1.ManageChannelRequest.op_key:type_name -> nerv.v1.OpKey
+	6,   // 45: nerv.v1.ManageChannelRequest.action:type_name -> nerv.v1.ChannelAction
+	71,  // 46: nerv.v1.ManageChannelResponse.result:type_name -> nerv.v1.OpResult
+	70,  // 47: nerv.v1.CreateRoomRequest.op_key:type_name -> nerv.v1.OpKey
+	14,  // 48: nerv.v1.CreateRoomRequest.config:type_name -> nerv.v1.ScopeConfig
+	71,  // 49: nerv.v1.CreateRoomResponse.result:type_name -> nerv.v1.OpResult
+	14,  // 50: nerv.v1.CreateRoomResponse.config:type_name -> nerv.v1.ScopeConfig
+	70,  // 51: nerv.v1.ControlRoomRequest.op_key:type_name -> nerv.v1.OpKey
+	7,   // 52: nerv.v1.ControlRoomRequest.action:type_name -> nerv.v1.RoomControlAction
+	13,  // 53: nerv.v1.ControlRoomRequest.participants:type_name -> nerv.v1.RoomParticipant
+	15,  // 54: nerv.v1.ControlRoomRequest.round_spec:type_name -> nerv.v1.BlindRoundOpenSpec
+	67,  // 55: nerv.v1.ControlRoomRequest.included_refs:type_name -> nerv.v1.EventRef
+	71,  // 56: nerv.v1.ControlRoomResponse.result:type_name -> nerv.v1.OpResult
+	16,  // 57: nerv.v1.ControlRoomResponse.room_state:type_name -> nerv.v1.RoomStateHeader
+	67,  // 58: nerv.v1.BrowseForumRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	17,  // 59: nerv.v1.BrowseForumResponse.posts:type_name -> nerv.v1.BoardMessage
+	67,  // 60: nerv.v1.BrowseForumResponse.applied_through:type_name -> nerv.v1.EventRef
+	67,  // 61: nerv.v1.SearchForumRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	17,  // 62: nerv.v1.SearchForumResponse.matches:type_name -> nerv.v1.BoardMessage
+	67,  // 63: nerv.v1.SearchForumResponse.applied_through:type_name -> nerv.v1.EventRef
+	67,  // 64: nerv.v1.ResolveRefRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	72,  // 65: nerv.v1.ResolveRefResponse.authority_class:type_name -> nerv.v1.AuthorityClass
+	17,  // 66: nerv.v1.ResolveRefResponse.message:type_name -> nerv.v1.BoardMessage
+	18,  // 67: nerv.v1.ResolveRefResponse.artifact:type_name -> nerv.v1.ArtifactDescriptor
+	67,  // 68: nerv.v1.ResolveRefResponse.applied_through:type_name -> nerv.v1.EventRef
+	70,  // 69: nerv.v1.PutArtifactRequest.op_key:type_name -> nerv.v1.OpKey
+	69,  // 70: nerv.v1.PutArtifactRequest.workspace_binding:type_name -> nerv.v1.WorkspaceBinding
+	71,  // 71: nerv.v1.PutArtifactResponse.result:type_name -> nerv.v1.OpResult
+	18,  // 72: nerv.v1.PutArtifactResponse.descriptor:type_name -> nerv.v1.ArtifactDescriptor
+	18,  // 73: nerv.v1.GetArtifactResponse.descriptor:type_name -> nerv.v1.ArtifactDescriptor
+	70,  // 74: nerv.v1.OperateLeaseRequest.op_key:type_name -> nerv.v1.OpKey
+	8,   // 75: nerv.v1.OperateLeaseRequest.action:type_name -> nerv.v1.LeaseAction
+	67,  // 76: nerv.v1.OperateLeaseRequest.verification_ref:type_name -> nerv.v1.EventRef
+	71,  // 77: nerv.v1.OperateLeaseResponse.result:type_name -> nerv.v1.OpResult
+	19,  // 78: nerv.v1.OperateLeaseResponse.lease:type_name -> nerv.v1.LeaseRecord
+	70,  // 79: nerv.v1.PublishRefRequest.key:type_name -> nerv.v1.OpKey
+	67,  // 80: nerv.v1.PublishRefRequest.verification_ref:type_name -> nerv.v1.EventRef
+	71,  // 81: nerv.v1.PublishRefResponse.result:type_name -> nerv.v1.OpResult
+	67,  // 82: nerv.v1.QueryTraceRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	17,  // 83: nerv.v1.QueryTraceResponse.events:type_name -> nerv.v1.BoardMessage
+	67,  // 84: nerv.v1.QueryTraceResponse.applied_through:type_name -> nerv.v1.EventRef
+	70,  // 85: nerv.v1.UpsertTriggerRequest.op_key:type_name -> nerv.v1.OpKey
+	20,  // 86: nerv.v1.UpsertTriggerRequest.rule:type_name -> nerv.v1.TriggerRule
+	71,  // 87: nerv.v1.UpsertTriggerResponse.result:type_name -> nerv.v1.OpResult
+	20,  // 88: nerv.v1.UpsertTriggerResponse.rule:type_name -> nerv.v1.TriggerRule
+	14,  // 89: nerv.v1.RoomSummary.config:type_name -> nerv.v1.ScopeConfig
+	16,  // 90: nerv.v1.RoomSummary.state:type_name -> nerv.v1.RoomStateHeader
+	63,  // 91: nerv.v1.RoomSummary.created_by:type_name -> nerv.v1.Principal
+	66,  // 92: nerv.v1.RoomSummary.created_at:type_name -> google.protobuf.Timestamp
+	15,  // 93: nerv.v1.RoomSummary.current_round_spec:type_name -> nerv.v1.BlindRoundOpenSpec
+	65,  // 94: nerv.v1.ListRoomsRequest.rhythm:type_name -> nerv.v1.RoomRhythm
+	67,  // 95: nerv.v1.ListRoomsRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	51,  // 96: nerv.v1.ListRoomsResponse.rooms:type_name -> nerv.v1.RoomSummary
+	67,  // 97: nerv.v1.ListRoomsResponse.applied_through:type_name -> nerv.v1.EventRef
+	67,  // 98: nerv.v1.GetRoomRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	51,  // 99: nerv.v1.GetRoomResponse.room:type_name -> nerv.v1.RoomSummary
+	67,  // 100: nerv.v1.GetRoomResponse.applied_through:type_name -> nerv.v1.EventRef
+	12,  // 101: nerv.v1.ChannelInfo.kind:type_name -> nerv.v1.ChannelKind
+	67,  // 102: nerv.v1.ChannelInfo.last_ref:type_name -> nerv.v1.EventRef
+	66,  // 103: nerv.v1.ChannelInfo.last_at:type_name -> google.protobuf.Timestamp
+	12,  // 104: nerv.v1.ListChannelsRequest.kind:type_name -> nerv.v1.ChannelKind
+	67,  // 105: nerv.v1.ListChannelsRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	56,  // 106: nerv.v1.ListChannelsResponse.channels:type_name -> nerv.v1.ChannelInfo
+	67,  // 107: nerv.v1.ListChannelsResponse.applied_through:type_name -> nerv.v1.EventRef
+	67,  // 108: nerv.v1.GetThreadRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	17,  // 109: nerv.v1.GetThreadResponse.root:type_name -> nerv.v1.BoardMessage
+	17,  // 110: nerv.v1.GetThreadResponse.replies:type_name -> nerv.v1.BoardMessage
+	67,  // 111: nerv.v1.GetThreadResponse.applied_through:type_name -> nerv.v1.EventRef
+	67,  // 112: nerv.v1.ReadDirectMessagesRequest.after_ref:type_name -> nerv.v1.EventRef
+	67,  // 113: nerv.v1.ReadDirectMessagesRequest.before_ref:type_name -> nerv.v1.EventRef
+	67,  // 114: nerv.v1.ReadDirectMessagesRequest.min_event_ref:type_name -> nerv.v1.EventRef
+	17,  // 115: nerv.v1.ReadDirectMessagesResponse.messages:type_name -> nerv.v1.BoardMessage
+	67,  // 116: nerv.v1.ReadDirectMessagesResponse.applied_through:type_name -> nerv.v1.EventRef
+	21,  // 117: nerv.v1.CollabService.PostMessage:input_type -> nerv.v1.PostMessageRequest
+	23,  // 118: nerv.v1.CollabService.ReadMessages:input_type -> nerv.v1.ReadMessagesRequest
+	25,  // 119: nerv.v1.CollabService.SendDirectMessage:input_type -> nerv.v1.SendDirectMessageRequest
+	27,  // 120: nerv.v1.CollabService.ManageChannel:input_type -> nerv.v1.ManageChannelRequest
+	29,  // 121: nerv.v1.CollabService.CreateRoom:input_type -> nerv.v1.CreateRoomRequest
+	31,  // 122: nerv.v1.CollabService.ControlRoom:input_type -> nerv.v1.ControlRoomRequest
+	33,  // 123: nerv.v1.CollabService.BrowseForum:input_type -> nerv.v1.BrowseForumRequest
+	35,  // 124: nerv.v1.CollabService.SearchForum:input_type -> nerv.v1.SearchForumRequest
+	37,  // 125: nerv.v1.CollabService.ResolveRef:input_type -> nerv.v1.ResolveRefRequest
+	39,  // 126: nerv.v1.CollabService.PutArtifact:input_type -> nerv.v1.PutArtifactRequest
+	41,  // 127: nerv.v1.CollabService.GetArtifact:input_type -> nerv.v1.GetArtifactRequest
+	43,  // 128: nerv.v1.CollabService.OperateLease:input_type -> nerv.v1.OperateLeaseRequest
+	45,  // 129: nerv.v1.CollabService.PublishRef:input_type -> nerv.v1.PublishRefRequest
+	47,  // 130: nerv.v1.CollabService.QueryTrace:input_type -> nerv.v1.QueryTraceRequest
+	49,  // 131: nerv.v1.CollabService.UpsertTrigger:input_type -> nerv.v1.UpsertTriggerRequest
+	52,  // 132: nerv.v1.CollabService.ListRooms:input_type -> nerv.v1.ListRoomsRequest
+	54,  // 133: nerv.v1.CollabService.GetRoom:input_type -> nerv.v1.GetRoomRequest
+	57,  // 134: nerv.v1.CollabService.ListChannels:input_type -> nerv.v1.ListChannelsRequest
+	59,  // 135: nerv.v1.CollabService.GetThread:input_type -> nerv.v1.GetThreadRequest
+	61,  // 136: nerv.v1.CollabService.ReadDirectMessages:input_type -> nerv.v1.ReadDirectMessagesRequest
+	22,  // 137: nerv.v1.CollabService.PostMessage:output_type -> nerv.v1.PostMessageResponse
+	24,  // 138: nerv.v1.CollabService.ReadMessages:output_type -> nerv.v1.ReadMessagesResponse
+	26,  // 139: nerv.v1.CollabService.SendDirectMessage:output_type -> nerv.v1.SendDirectMessageResponse
+	28,  // 140: nerv.v1.CollabService.ManageChannel:output_type -> nerv.v1.ManageChannelResponse
+	30,  // 141: nerv.v1.CollabService.CreateRoom:output_type -> nerv.v1.CreateRoomResponse
+	32,  // 142: nerv.v1.CollabService.ControlRoom:output_type -> nerv.v1.ControlRoomResponse
+	34,  // 143: nerv.v1.CollabService.BrowseForum:output_type -> nerv.v1.BrowseForumResponse
+	36,  // 144: nerv.v1.CollabService.SearchForum:output_type -> nerv.v1.SearchForumResponse
+	38,  // 145: nerv.v1.CollabService.ResolveRef:output_type -> nerv.v1.ResolveRefResponse
+	40,  // 146: nerv.v1.CollabService.PutArtifact:output_type -> nerv.v1.PutArtifactResponse
+	42,  // 147: nerv.v1.CollabService.GetArtifact:output_type -> nerv.v1.GetArtifactResponse
+	44,  // 148: nerv.v1.CollabService.OperateLease:output_type -> nerv.v1.OperateLeaseResponse
+	46,  // 149: nerv.v1.CollabService.PublishRef:output_type -> nerv.v1.PublishRefResponse
+	48,  // 150: nerv.v1.CollabService.QueryTrace:output_type -> nerv.v1.QueryTraceResponse
+	50,  // 151: nerv.v1.CollabService.UpsertTrigger:output_type -> nerv.v1.UpsertTriggerResponse
+	53,  // 152: nerv.v1.CollabService.ListRooms:output_type -> nerv.v1.ListRoomsResponse
+	55,  // 153: nerv.v1.CollabService.GetRoom:output_type -> nerv.v1.GetRoomResponse
+	58,  // 154: nerv.v1.CollabService.ListChannels:output_type -> nerv.v1.ListChannelsResponse
+	60,  // 155: nerv.v1.CollabService.GetThread:output_type -> nerv.v1.GetThreadResponse
+	62,  // 156: nerv.v1.CollabService.ReadDirectMessages:output_type -> nerv.v1.ReadDirectMessagesResponse
+	137, // [137:157] is the sub-list for method output_type
+	117, // [117:137] is the sub-list for method input_type
+	117, // [117:117] is the sub-list for extension type_name
+	117, // [117:117] is the sub-list for extension extendee
+	0,   // [0:117] is the sub-list for field type_name
 }
 
 func init() { file_nerv_v1_collab_proto_init() }
@@ -4257,8 +5382,8 @@ func file_nerv_v1_collab_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nerv_v1_collab_proto_rawDesc), len(file_nerv_v1_collab_proto_rawDesc)),
-			NumEnums:      12,
-			NumMessages:   38,
+			NumEnums:      13,
+			NumMessages:   50,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

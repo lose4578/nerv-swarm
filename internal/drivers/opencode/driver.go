@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/nerv-project/nerv/internal/drivers/shared"
@@ -892,10 +891,14 @@ func (d *Driver) ForwardPermissionReply(ctx context.Context, key *nervv1.OpKey, 
 		return res, nil
 	}
 
-	// 执行实际权限回送
+	// 执行实际权限回送（优先透传自由文本 AnswerText，其次 Reason）
+	replyMsg := decision.Reason
+	if decision.AnswerText != "" {
+		replyMsg = decision.AnswerText
+	}
 	err = sess.client.replyPermission(ctx, nativeID, permissionReplyRequest{
 		Reply:   replyEnum,
-		Message: decision.Reason,
+		Message: replyMsg,
 	})
 	if err != nil {
 		releaseInFlight()
@@ -1153,7 +1156,7 @@ func (d *Driver) prepareServeEndpoint(ctx context.Context, spec spi.SpawnSpec) (
 	if spec.WorkDir != "" {
 		cmd.Dir = spec.WorkDir
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureServeProcAttr(cmd)
 	// 持续排空 stdout/stderr，避免慢读背压影响进程运行
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
@@ -1293,9 +1296,7 @@ func (s *ocSession) watchOwnedProcessExit(proc *ownedProcess) {
 		var exitErr *exec.ExitError
 		if errors.As(proc.exitErr, &exitErr) {
 			exitCode = exitErr.ExitCode()
-			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-				sigName = ws.Signal().String()
-			}
+			sigName = extractServeSignalName(exitErr)
 		} else {
 			exitCode = -1
 		}
@@ -1483,6 +1484,42 @@ func (s *ocSession) handleSSEData(data []byte) {
 				ConnEpoch:  s.handle.ConnEpoch,
 				TurnID:     spi.TurnID(p.Info.ID),
 				ObservedAt: time.Now(),
+			})
+		}
+
+	case "message.part.updated", "message.part.delta":
+		var p struct {
+			SessionID string `json:"sessionID"`
+			Part      struct {
+				SessionID string `json:"sessionID"`
+				Type      string `json:"type"`
+			} `json:"part"`
+		}
+		_ = json.Unmarshal(props, &p)
+		sid := p.SessionID
+		if sid == "" {
+			sid = p.Part.SessionID
+		}
+		if sid != "" && sid != s.nativeSessionID {
+			return
+		}
+		if payload := shared.BoundSurfacePayload(props); len(payload) > 0 {
+			chunkKind := "token_delta"
+			if p.Part.Type == "tool" || p.Part.Type == "patch" || p.Part.Type == "tool-invocation" {
+				chunkKind = "tool_diff"
+			}
+			s.turnMu.Lock()
+			turnID := s.activeTurnID
+			s.turnMu.Unlock()
+			s.emitFact(spi.DriverFact{
+				Kind:             spi.FactSurfaceChunk,
+				InstanceID:       s.handle.InstanceID,
+				RunEpoch:         s.handle.RunEpoch,
+				ConnEpoch:        s.handle.ConnEpoch,
+				TurnID:           turnID,
+				SurfaceChunkKind: chunkKind,
+				SurfacePayload:   payload,
+				ObservedAt:       time.Now(),
 			})
 		}
 	}

@@ -195,8 +195,10 @@ type DraftState struct {
 	ClientId           string                 `protobuf:"bytes,4,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
 	Active             bool                   `protobuf:"varint,5,opt,name=active,proto3" json:"active,omitempty"`
 	HardCapRemainingMs uint32                 `protobuf:"varint,6,opt,name=hard_cap_remaining_ms,json=hardCapRemainingMs,proto3" json:"hard_cap_remaining_ms,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// G-23：仅当确有待件因人类草稿被暂缓时为 true（UI 仅在 deferring=true 时显示倒计时）。
+	Deferring     bool `protobuf:"varint,7,opt,name=deferring,proto3" json:"deferring,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DraftState) Reset() {
@@ -269,6 +271,13 @@ func (x *DraftState) GetHardCapRemainingMs() uint32 {
 		return x.HardCapRemainingMs
 	}
 	return 0
+}
+
+func (x *DraftState) GetDeferring() bool {
+	if x != nil {
+		return x.Deferring
+	}
+	return false
 }
 
 type WatchMeshSummaryRequest struct {
@@ -514,6 +523,107 @@ func (x *TailScopeRequest) GetMaxBufferItems() uint32 {
 	return 0
 }
 
+// G-08：作用域内受管 Agent 实时运行在场状态帧（随 TailScope 下发）。
+type AgentPresence struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AgentId       string                 `protobuf:"bytes,1,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
+	RuntimeState  RuntimeState           `protobuf:"varint,2,opt,name=runtime_state,json=runtimeState,proto3,enum=nerv.v1.RuntimeState" json:"runtime_state,omitempty"`
+	TurnOpen      bool                   `protobuf:"varint,3,opt,name=turn_open,json=turnOpen,proto3" json:"turn_open,omitempty"`
+	QuiesceState  QuiesceState           `protobuf:"varint,4,opt,name=quiesce_state,json=quiesceState,proto3,enum=nerv.v1.QuiesceState" json:"quiesce_state,omitempty"`
+	BlockedKind   BlockedKind            `protobuf:"varint,5,opt,name=blocked_kind,json=blockedKind,proto3,enum=nerv.v1.BlockedKind" json:"blocked_kind,omitempty"`
+	OwnerId       string                 `protobuf:"bytes,6,opt,name=owner_id,json=ownerId,proto3" json:"owner_id,omitempty"`
+	Barrier       *EventRef              `protobuf:"bytes,7,opt,name=barrier,proto3" json:"barrier,omitempty"`
+	EmittedAt     *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=emitted_at,json=emittedAt,proto3" json:"emitted_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AgentPresence) Reset() {
+	*x = AgentPresence{}
+	mi := &file_nerv_v1_stream_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AgentPresence) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AgentPresence) ProtoMessage() {}
+
+func (x *AgentPresence) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_stream_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AgentPresence.ProtoReflect.Descriptor instead.
+func (*AgentPresence) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_stream_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *AgentPresence) GetAgentId() string {
+	if x != nil {
+		return x.AgentId
+	}
+	return ""
+}
+
+func (x *AgentPresence) GetRuntimeState() RuntimeState {
+	if x != nil {
+		return x.RuntimeState
+	}
+	return RuntimeState_RUNTIME_STATE_UNSPECIFIED
+}
+
+func (x *AgentPresence) GetTurnOpen() bool {
+	if x != nil {
+		return x.TurnOpen
+	}
+	return false
+}
+
+func (x *AgentPresence) GetQuiesceState() QuiesceState {
+	if x != nil {
+		return x.QuiesceState
+	}
+	return QuiesceState_QUIESCE_STATE_UNSPECIFIED
+}
+
+func (x *AgentPresence) GetBlockedKind() BlockedKind {
+	if x != nil {
+		return x.BlockedKind
+	}
+	return BlockedKind_BLOCKED_KIND_UNSPECIFIED
+}
+
+func (x *AgentPresence) GetOwnerId() string {
+	if x != nil {
+		return x.OwnerId
+	}
+	return ""
+}
+
+func (x *AgentPresence) GetBarrier() *EventRef {
+	if x != nil {
+		return x.Barrier
+	}
+	return nil
+}
+
+func (x *AgentPresence) GetEmittedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.EmittedAt
+	}
+	return nil
+}
+
 type TailScopeResponse struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	SubscriptionId string                 `protobuf:"bytes,1,opt,name=subscription_id,json=subscriptionId,proto3" json:"subscription_id,omitempty"`
@@ -523,6 +633,8 @@ type TailScopeResponse struct {
 	//	*TailScopeResponse_Message
 	//	*TailScopeResponse_RoomState
 	//	*TailScopeResponse_Missed
+	//	*TailScopeResponse_AgentPresence
+	//	*TailScopeResponse_DraftState
 	Frame         isTailScopeResponse_Frame `protobuf_oneof:"frame"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -530,7 +642,7 @@ type TailScopeResponse struct {
 
 func (x *TailScopeResponse) Reset() {
 	*x = TailScopeResponse{}
-	mi := &file_nerv_v1_stream_proto_msgTypes[6]
+	mi := &file_nerv_v1_stream_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -542,7 +654,7 @@ func (x *TailScopeResponse) String() string {
 func (*TailScopeResponse) ProtoMessage() {}
 
 func (x *TailScopeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nerv_v1_stream_proto_msgTypes[6]
+	mi := &file_nerv_v1_stream_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -555,7 +667,7 @@ func (x *TailScopeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TailScopeResponse.ProtoReflect.Descriptor instead.
 func (*TailScopeResponse) Descriptor() ([]byte, []int) {
-	return file_nerv_v1_stream_proto_rawDescGZIP(), []int{6}
+	return file_nerv_v1_stream_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *TailScopeResponse) GetSubscriptionId() string {
@@ -608,6 +720,24 @@ func (x *TailScopeResponse) GetMissed() *MissedEvents {
 	return nil
 }
 
+func (x *TailScopeResponse) GetAgentPresence() *AgentPresence {
+	if x != nil {
+		if x, ok := x.Frame.(*TailScopeResponse_AgentPresence); ok {
+			return x.AgentPresence
+		}
+	}
+	return nil
+}
+
+func (x *TailScopeResponse) GetDraftState() *DraftState {
+	if x != nil {
+		if x, ok := x.Frame.(*TailScopeResponse_DraftState); ok {
+			return x.DraftState
+		}
+	}
+	return nil
+}
+
 type isTailScopeResponse_Frame interface {
 	isTailScopeResponse_Frame()
 }
@@ -628,6 +758,14 @@ type TailScopeResponse_Missed struct {
 	Missed *MissedEvents `protobuf:"bytes,5,opt,name=missed,proto3,oneof"`
 }
 
+type TailScopeResponse_AgentPresence struct {
+	AgentPresence *AgentPresence `protobuf:"bytes,6,opt,name=agent_presence,json=agentPresence,proto3,oneof"`
+}
+
+type TailScopeResponse_DraftState struct {
+	DraftState *DraftState `protobuf:"bytes,7,opt,name=draft_state,json=draftState,proto3,oneof"`
+}
+
 func (*TailScopeResponse_InitialBarriers) isTailScopeResponse_Frame() {}
 
 func (*TailScopeResponse_Message) isTailScopeResponse_Frame() {}
@@ -635,6 +773,10 @@ func (*TailScopeResponse_Message) isTailScopeResponse_Frame() {}
 func (*TailScopeResponse_RoomState) isTailScopeResponse_Frame() {}
 
 func (*TailScopeResponse_Missed) isTailScopeResponse_Frame() {}
+
+func (*TailScopeResponse_AgentPresence) isTailScopeResponse_Frame() {}
+
+func (*TailScopeResponse_DraftState) isTailScopeResponse_Frame() {}
 
 type UpdateDraftRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
@@ -648,7 +790,7 @@ type UpdateDraftRequest struct {
 
 func (x *UpdateDraftRequest) Reset() {
 	*x = UpdateDraftRequest{}
-	mi := &file_nerv_v1_stream_proto_msgTypes[7]
+	mi := &file_nerv_v1_stream_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -660,7 +802,7 @@ func (x *UpdateDraftRequest) String() string {
 func (*UpdateDraftRequest) ProtoMessage() {}
 
 func (x *UpdateDraftRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nerv_v1_stream_proto_msgTypes[7]
+	mi := &file_nerv_v1_stream_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -673,7 +815,7 @@ func (x *UpdateDraftRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateDraftRequest.ProtoReflect.Descriptor instead.
 func (*UpdateDraftRequest) Descriptor() ([]byte, []int) {
-	return file_nerv_v1_stream_proto_rawDescGZIP(), []int{7}
+	return file_nerv_v1_stream_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *UpdateDraftRequest) GetClientId() string {
@@ -713,7 +855,7 @@ type UpdateDraftResponse struct {
 
 func (x *UpdateDraftResponse) Reset() {
 	*x = UpdateDraftResponse{}
-	mi := &file_nerv_v1_stream_proto_msgTypes[8]
+	mi := &file_nerv_v1_stream_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -725,7 +867,7 @@ func (x *UpdateDraftResponse) String() string {
 func (*UpdateDraftResponse) ProtoMessage() {}
 
 func (x *UpdateDraftResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nerv_v1_stream_proto_msgTypes[8]
+	mi := &file_nerv_v1_stream_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -738,7 +880,7 @@ func (x *UpdateDraftResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateDraftResponse.ProtoReflect.Descriptor instead.
 func (*UpdateDraftResponse) Descriptor() ([]byte, []int) {
-	return file_nerv_v1_stream_proto_rawDescGZIP(), []int{8}
+	return file_nerv_v1_stream_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *UpdateDraftResponse) GetState() *DraftState {
@@ -752,7 +894,7 @@ var File_nerv_v1_stream_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_stream_proto_rawDesc = "" +
 	"\n" +
-	"\x14nerv/v1/stream.proto\x12\anerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x14nerv/v1/collab.proto\x1a\x16nerv/v1/envelope.proto\x1a\x13nerv/v1/inbox.proto\"\x94\x02\n" +
+	"\x14nerv/v1/stream.proto\x12\anerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x14nerv/v1/collab.proto\x1a\x16nerv/v1/envelope.proto\x1a\x13nerv/v1/inbox.proto\x1a\x13nerv/v1/swarm.proto\"\x94\x02\n" +
 	"\fMissedEvents\x12'\n" +
 	"\x0fsubscription_id\x18\x01 \x01(\tR\x0esubscriptionId\x128\n" +
 	"\x0escope_barriers\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\rscopeBarriers\x12I\n" +
@@ -773,7 +915,7 @@ const file_nerv_v1_stream_proto_rawDesc = "" +
 	"\x10InboxCountsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\rR\x05value:\x028\x01B\x17\n" +
-	"\x15_estimated_usd_micros\"\xe1\x01\n" +
+	"\x15_estimated_usd_micros\"\xff\x01\n" +
 	"\n" +
 	"DraftState\x12\x19\n" +
 	"\bowner_id\x18\x01 \x01(\tR\aownerId\x12(\n" +
@@ -781,7 +923,8 @@ const file_nerv_v1_stream_proto_rawDesc = "" +
 	"\x0ftarget_agent_id\x18\x03 \x01(\tR\rtargetAgentId\x12\x1b\n" +
 	"\tclient_id\x18\x04 \x01(\tR\bclientId\x12\x16\n" +
 	"\x06active\x18\x05 \x01(\bR\x06active\x121\n" +
-	"\x15hard_cap_remaining_ms\x18\x06 \x01(\rR\x12hardCapRemainingMs\"p\n" +
+	"\x15hard_cap_remaining_ms\x18\x06 \x01(\rR\x12hardCapRemainingMs\x12\x1c\n" +
+	"\tdeferring\x18\a \x01(\bR\tdeferring\"p\n" +
 	"\x17WatchMeshSummaryRequest\x12\x1b\n" +
 	"\tclient_id\x18\x01 \x01(\tR\bclientId\x128\n" +
 	"\x0eafter_barriers\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\rafterBarriers\"\xb1\x02\n" +
@@ -796,14 +939,27 @@ const file_nerv_v1_stream_proto_rawDesc = "" +
 	"\tscope_ref\x18\x01 \x01(\tR\bscopeRef\x12\x18\n" +
 	"\achannel\x18\x02 \x01(\tR\achannel\x12.\n" +
 	"\tafter_ref\x18\x03 \x01(\v2\x11.nerv.v1.EventRefR\bafterRef\x12(\n" +
-	"\x10max_buffer_items\x18\x04 \x01(\rR\x0emaxBufferItems\"\xa8\x02\n" +
+	"\x10max_buffer_items\x18\x04 \x01(\rR\x0emaxBufferItems\"\xfb\x02\n" +
+	"\rAgentPresence\x12\x19\n" +
+	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12:\n" +
+	"\rruntime_state\x18\x02 \x01(\x0e2\x15.nerv.v1.RuntimeStateR\fruntimeState\x12\x1b\n" +
+	"\tturn_open\x18\x03 \x01(\bR\bturnOpen\x12:\n" +
+	"\rquiesce_state\x18\x04 \x01(\x0e2\x15.nerv.v1.QuiesceStateR\fquiesceState\x127\n" +
+	"\fblocked_kind\x18\x05 \x01(\x0e2\x14.nerv.v1.BlockedKindR\vblockedKind\x12\x19\n" +
+	"\bowner_id\x18\x06 \x01(\tR\aownerId\x12+\n" +
+	"\abarrier\x18\a \x01(\v2\x11.nerv.v1.EventRefR\abarrier\x129\n" +
+	"\n" +
+	"emitted_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\temittedAt\"\xa1\x03\n" +
 	"\x11TailScopeResponse\x12'\n" +
 	"\x0fsubscription_id\x18\x01 \x01(\tR\x0esubscriptionId\x12B\n" +
 	"\x10initial_barriers\x18\x02 \x01(\v2\x15.nerv.v1.MissedEventsH\x00R\x0finitialBarriers\x121\n" +
 	"\amessage\x18\x03 \x01(\v2\x15.nerv.v1.BoardMessageH\x00R\amessage\x129\n" +
 	"\n" +
 	"room_state\x18\x04 \x01(\v2\x18.nerv.v1.RoomStateHeaderH\x00R\troomState\x12/\n" +
-	"\x06missed\x18\x05 \x01(\v2\x15.nerv.v1.MissedEventsH\x00R\x06missedB\a\n" +
+	"\x06missed\x18\x05 \x01(\v2\x15.nerv.v1.MissedEventsH\x00R\x06missed\x12?\n" +
+	"\x0eagent_presence\x18\x06 \x01(\v2\x16.nerv.v1.AgentPresenceH\x00R\ragentPresence\x126\n" +
+	"\vdraft_state\x18\a \x01(\v2\x13.nerv.v1.DraftStateH\x00R\n" +
+	"draftStateB\a\n" +
 	"\x05frame\"\x9b\x01\n" +
 	"\x12UpdateDraftRequest\x12\x1b\n" +
 	"\tclient_id\x18\x01 \x01(\tR\bclientId\x12(\n" +
@@ -830,7 +986,7 @@ func file_nerv_v1_stream_proto_rawDescGZIP() []byte {
 	return file_nerv_v1_stream_proto_rawDescData
 }
 
-var file_nerv_v1_stream_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_nerv_v1_stream_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_nerv_v1_stream_proto_goTypes = []any{
 	(*MissedEvents)(nil),             // 0: nerv.v1.MissedEvents
 	(*MeshSummaryEvent)(nil),         // 1: nerv.v1.MeshSummaryEvent
@@ -838,45 +994,56 @@ var file_nerv_v1_stream_proto_goTypes = []any{
 	(*WatchMeshSummaryRequest)(nil),  // 3: nerv.v1.WatchMeshSummaryRequest
 	(*WatchMeshSummaryResponse)(nil), // 4: nerv.v1.WatchMeshSummaryResponse
 	(*TailScopeRequest)(nil),         // 5: nerv.v1.TailScopeRequest
-	(*TailScopeResponse)(nil),        // 6: nerv.v1.TailScopeResponse
-	(*UpdateDraftRequest)(nil),       // 7: nerv.v1.UpdateDraftRequest
-	(*UpdateDraftResponse)(nil),      // 8: nerv.v1.UpdateDraftResponse
-	nil,                              // 9: nerv.v1.MissedEvents.ControlRevsEntry
-	nil,                              // 10: nerv.v1.MeshSummaryEvent.InboxCountsEntry
-	(*EventRef)(nil),                 // 11: nerv.v1.EventRef
-	(*timestamppb.Timestamp)(nil),    // 12: google.protobuf.Timestamp
-	(*InboxItem)(nil),                // 13: nerv.v1.InboxItem
-	(*BoardMessage)(nil),             // 14: nerv.v1.BoardMessage
-	(*RoomStateHeader)(nil),          // 15: nerv.v1.RoomStateHeader
+	(*AgentPresence)(nil),            // 6: nerv.v1.AgentPresence
+	(*TailScopeResponse)(nil),        // 7: nerv.v1.TailScopeResponse
+	(*UpdateDraftRequest)(nil),       // 8: nerv.v1.UpdateDraftRequest
+	(*UpdateDraftResponse)(nil),      // 9: nerv.v1.UpdateDraftResponse
+	nil,                              // 10: nerv.v1.MissedEvents.ControlRevsEntry
+	nil,                              // 11: nerv.v1.MeshSummaryEvent.InboxCountsEntry
+	(*EventRef)(nil),                 // 12: nerv.v1.EventRef
+	(*timestamppb.Timestamp)(nil),    // 13: google.protobuf.Timestamp
+	(*InboxItem)(nil),                // 14: nerv.v1.InboxItem
+	(RuntimeState)(0),                // 15: nerv.v1.RuntimeState
+	(QuiesceState)(0),                // 16: nerv.v1.QuiesceState
+	(BlockedKind)(0),                 // 17: nerv.v1.BlockedKind
+	(*BoardMessage)(nil),             // 18: nerv.v1.BoardMessage
+	(*RoomStateHeader)(nil),          // 19: nerv.v1.RoomStateHeader
 }
 var file_nerv_v1_stream_proto_depIdxs = []int32{
-	11, // 0: nerv.v1.MissedEvents.scope_barriers:type_name -> nerv.v1.EventRef
-	9,  // 1: nerv.v1.MissedEvents.control_revs:type_name -> nerv.v1.MissedEvents.ControlRevsEntry
-	10, // 2: nerv.v1.MeshSummaryEvent.inbox_counts:type_name -> nerv.v1.MeshSummaryEvent.InboxCountsEntry
-	11, // 3: nerv.v1.MeshSummaryEvent.barrier:type_name -> nerv.v1.EventRef
-	12, // 4: nerv.v1.MeshSummaryEvent.emitted_at:type_name -> google.protobuf.Timestamp
-	11, // 5: nerv.v1.WatchMeshSummaryRequest.after_barriers:type_name -> nerv.v1.EventRef
+	12, // 0: nerv.v1.MissedEvents.scope_barriers:type_name -> nerv.v1.EventRef
+	10, // 1: nerv.v1.MissedEvents.control_revs:type_name -> nerv.v1.MissedEvents.ControlRevsEntry
+	11, // 2: nerv.v1.MeshSummaryEvent.inbox_counts:type_name -> nerv.v1.MeshSummaryEvent.InboxCountsEntry
+	12, // 3: nerv.v1.MeshSummaryEvent.barrier:type_name -> nerv.v1.EventRef
+	13, // 4: nerv.v1.MeshSummaryEvent.emitted_at:type_name -> google.protobuf.Timestamp
+	12, // 5: nerv.v1.WatchMeshSummaryRequest.after_barriers:type_name -> nerv.v1.EventRef
 	0,  // 6: nerv.v1.WatchMeshSummaryResponse.initial_barriers:type_name -> nerv.v1.MissedEvents
 	1,  // 7: nerv.v1.WatchMeshSummaryResponse.summary:type_name -> nerv.v1.MeshSummaryEvent
-	13, // 8: nerv.v1.WatchMeshSummaryResponse.inbox_update:type_name -> nerv.v1.InboxItem
+	14, // 8: nerv.v1.WatchMeshSummaryResponse.inbox_update:type_name -> nerv.v1.InboxItem
 	0,  // 9: nerv.v1.WatchMeshSummaryResponse.missed:type_name -> nerv.v1.MissedEvents
-	11, // 10: nerv.v1.TailScopeRequest.after_ref:type_name -> nerv.v1.EventRef
-	0,  // 11: nerv.v1.TailScopeResponse.initial_barriers:type_name -> nerv.v1.MissedEvents
-	14, // 12: nerv.v1.TailScopeResponse.message:type_name -> nerv.v1.BoardMessage
-	15, // 13: nerv.v1.TailScopeResponse.room_state:type_name -> nerv.v1.RoomStateHeader
-	0,  // 14: nerv.v1.TailScopeResponse.missed:type_name -> nerv.v1.MissedEvents
-	2,  // 15: nerv.v1.UpdateDraftResponse.state:type_name -> nerv.v1.DraftState
-	3,  // 16: nerv.v1.StreamService.WatchMeshSummary:input_type -> nerv.v1.WatchMeshSummaryRequest
-	5,  // 17: nerv.v1.StreamService.TailScope:input_type -> nerv.v1.TailScopeRequest
-	7,  // 18: nerv.v1.StreamService.UpdateDraft:input_type -> nerv.v1.UpdateDraftRequest
-	4,  // 19: nerv.v1.StreamService.WatchMeshSummary:output_type -> nerv.v1.WatchMeshSummaryResponse
-	6,  // 20: nerv.v1.StreamService.TailScope:output_type -> nerv.v1.TailScopeResponse
-	8,  // 21: nerv.v1.StreamService.UpdateDraft:output_type -> nerv.v1.UpdateDraftResponse
-	19, // [19:22] is the sub-list for method output_type
-	16, // [16:19] is the sub-list for method input_type
-	16, // [16:16] is the sub-list for extension type_name
-	16, // [16:16] is the sub-list for extension extendee
-	0,  // [0:16] is the sub-list for field type_name
+	12, // 10: nerv.v1.TailScopeRequest.after_ref:type_name -> nerv.v1.EventRef
+	15, // 11: nerv.v1.AgentPresence.runtime_state:type_name -> nerv.v1.RuntimeState
+	16, // 12: nerv.v1.AgentPresence.quiesce_state:type_name -> nerv.v1.QuiesceState
+	17, // 13: nerv.v1.AgentPresence.blocked_kind:type_name -> nerv.v1.BlockedKind
+	12, // 14: nerv.v1.AgentPresence.barrier:type_name -> nerv.v1.EventRef
+	13, // 15: nerv.v1.AgentPresence.emitted_at:type_name -> google.protobuf.Timestamp
+	0,  // 16: nerv.v1.TailScopeResponse.initial_barriers:type_name -> nerv.v1.MissedEvents
+	18, // 17: nerv.v1.TailScopeResponse.message:type_name -> nerv.v1.BoardMessage
+	19, // 18: nerv.v1.TailScopeResponse.room_state:type_name -> nerv.v1.RoomStateHeader
+	0,  // 19: nerv.v1.TailScopeResponse.missed:type_name -> nerv.v1.MissedEvents
+	6,  // 20: nerv.v1.TailScopeResponse.agent_presence:type_name -> nerv.v1.AgentPresence
+	2,  // 21: nerv.v1.TailScopeResponse.draft_state:type_name -> nerv.v1.DraftState
+	2,  // 22: nerv.v1.UpdateDraftResponse.state:type_name -> nerv.v1.DraftState
+	3,  // 23: nerv.v1.StreamService.WatchMeshSummary:input_type -> nerv.v1.WatchMeshSummaryRequest
+	5,  // 24: nerv.v1.StreamService.TailScope:input_type -> nerv.v1.TailScopeRequest
+	8,  // 25: nerv.v1.StreamService.UpdateDraft:input_type -> nerv.v1.UpdateDraftRequest
+	4,  // 26: nerv.v1.StreamService.WatchMeshSummary:output_type -> nerv.v1.WatchMeshSummaryResponse
+	7,  // 27: nerv.v1.StreamService.TailScope:output_type -> nerv.v1.TailScopeResponse
+	9,  // 28: nerv.v1.StreamService.UpdateDraft:output_type -> nerv.v1.UpdateDraftResponse
+	26, // [26:29] is the sub-list for method output_type
+	23, // [23:26] is the sub-list for method input_type
+	23, // [23:23] is the sub-list for extension type_name
+	23, // [23:23] is the sub-list for extension extendee
+	0,  // [0:23] is the sub-list for field type_name
 }
 
 func init() { file_nerv_v1_stream_proto_init() }
@@ -887,6 +1054,7 @@ func file_nerv_v1_stream_proto_init() {
 	file_nerv_v1_collab_proto_init()
 	file_nerv_v1_envelope_proto_init()
 	file_nerv_v1_inbox_proto_init()
+	file_nerv_v1_swarm_proto_init()
 	file_nerv_v1_stream_proto_msgTypes[1].OneofWrappers = []any{}
 	file_nerv_v1_stream_proto_msgTypes[4].OneofWrappers = []any{
 		(*WatchMeshSummaryResponse_InitialBarriers)(nil),
@@ -894,11 +1062,13 @@ func file_nerv_v1_stream_proto_init() {
 		(*WatchMeshSummaryResponse_InboxUpdate)(nil),
 		(*WatchMeshSummaryResponse_Missed)(nil),
 	}
-	file_nerv_v1_stream_proto_msgTypes[6].OneofWrappers = []any{
+	file_nerv_v1_stream_proto_msgTypes[7].OneofWrappers = []any{
 		(*TailScopeResponse_InitialBarriers)(nil),
 		(*TailScopeResponse_Message)(nil),
 		(*TailScopeResponse_RoomState)(nil),
 		(*TailScopeResponse_Missed)(nil),
+		(*TailScopeResponse_AgentPresence)(nil),
+		(*TailScopeResponse_DraftState)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -906,7 +1076,7 @@ func file_nerv_v1_stream_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nerv_v1_stream_proto_rawDesc), len(file_nerv_v1_stream_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   11,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

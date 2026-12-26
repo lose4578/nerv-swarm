@@ -144,12 +144,16 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return ExitOK
 	case "up":
 		err = a.runUp(ctx, &g, subArgs)
+	case "node":
+		err = a.runNode(ctx, &g, subArgs)
 	case "swarm":
 		err = a.runSwarm(ctx, &g, subArgs)
 	case "chat":
 		err = a.runChat(ctx, &g, subArgs)
 	case "room":
 		err = a.runRoom(ctx, &g, subArgs)
+	case "forum":
+		err = a.runForum(ctx, &g, subArgs)
 	case "agent":
 		err = a.runAgent(ctx, &g, subArgs)
 	case "promote":
@@ -166,7 +170,11 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		err = a.runHooks(ctx, &g, subArgs)
 	case "federation":
 		err = a.runFederation(ctx, &g, subArgs)
-	case "operation":
+	case "proposal":
+		err = a.runProposal(ctx, &g, subArgs)
+	case "peer":
+		err = a.runPeer(ctx, &g, subArgs)
+	case "operation", "op":
 		err = a.runOperation(ctx, &g, subArgs)
 	case "stop":
 		err = a.runStop(ctx, &g, subArgs)
@@ -202,10 +210,12 @@ func (a *App) printHelp() {
 
 常用子命令:
   up                                幂等探测或拉起本机 standalone nervd（LOCAL_TRUST_ONLY）
-  swarm start                       一键启动 Swarm
+  node list                         列出集群节点与在线/Harness 状态
+  swarm start|list                  一键启动或列出 Swarm
   chat <swarm> post|read|tail       群体直聊、读取、尾随与 draft_wait 状态上报
-  room start                        创建自由讨论室或盲评室（blind_round 自动开轮）
-  agent explain|cancel|steer|kill|respawn  卡住处置与白盒归因
+  room start|list                   创建或列出自由讨论室/盲评室（blind_round 自动开轮）
+  forum browse|search|post|promote  公共广场论坛浏览、CJK 检索、发帖与盲评室毕业沉淀
+  agent list|spawn|explain|cancel|steer|kill|respawn  Agent 列表、拉起、卡住处置与白盒归因
   promote                           就地升格（默认 ForkFromHandoff + Link）
   api schema                        查询网关能力与支持服务清单
   inbox list|show|answer            无头 Attention Inbox 查看与答复
@@ -213,7 +223,9 @@ func (a *App) printHelp() {
   prepare / sign-request            无头端发起 SSH Device-Code 签字请求（仅输出短码与权威名）
   hooks install|uninstall <harness> 显式可逆托管 Hook 安装与卸载（T15 零残留）
   federation propose|sign|delegate|revoke|status  多签治理、委托与可证伪撤权
-  operation get <op_id>             查询操作最终回执（LookupOperation）
+  proposal list                     列出多签治理提案
+  peer list                         列出跨 Operator mTLS 对端与撤权状态
+  operation get|list                查询操作最终回执与回执列表（同范围鉴权）
   stop                              紧急刹车（EmergencyStop）
   notify self                       本地会话自报通知（NotifySelf）`)
 }

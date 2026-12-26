@@ -1101,8 +1101,14 @@ type GetCapabilitiesResponse struct {
 	SupportedFeatures []string               `protobuf:"bytes,2,rep,name=supported_features,json=supportedFeatures,proto3" json:"supported_features,omitempty"`
 	Services          []string               `protobuf:"bytes,3,rep,name=services,proto3" json:"services,omitempty"`
 	LocalTrustOnly    bool                   `protobuf:"varint,4,opt,name=local_trust_only,json=localTrustOnly,proto3" json:"local_trust_only,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// G-07：whoami 身份与权威元信息，供客户端判定跨 Owner 隔离与待签归属。
+	Principal     *Principal `protobuf:"bytes,5,opt,name=principal,proto3" json:"principal,omitempty"`
+	AuthorityId   string     `protobuf:"bytes,6,opt,name=authority_id,json=authorityId,proto3" json:"authority_id,omitempty"`
+	AuthorityName string     `protobuf:"bytes,7,opt,name=authority_name,json=authorityName,proto3" json:"authority_name,omitempty"`
+	// G-28：物理隔离的 TCB 独立 Origin（为空时不展示网页签字入口）。
+	TcbOrigin     string `protobuf:"bytes,8,opt,name=tcb_origin,json=tcbOrigin,proto3" json:"tcb_origin,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GetCapabilitiesResponse) Reset() {
@@ -1161,6 +1167,312 @@ func (x *GetCapabilitiesResponse) GetLocalTrustOnly() bool {
 		return x.LocalTrustOnly
 	}
 	return false
+}
+
+func (x *GetCapabilitiesResponse) GetPrincipal() *Principal {
+	if x != nil {
+		return x.Principal
+	}
+	return nil
+}
+
+func (x *GetCapabilitiesResponse) GetAuthorityId() string {
+	if x != nil {
+		return x.AuthorityId
+	}
+	return ""
+}
+
+func (x *GetCapabilitiesResponse) GetAuthorityName() string {
+	if x != nil {
+		return x.AuthorityName
+	}
+	return ""
+}
+
+func (x *GetCapabilitiesResponse) GetTcbOrigin() string {
+	if x != nil {
+		return x.TcbOrigin
+	}
+	return ""
+}
+
+// G-10：节点 × Harness 实测能力矩阵查询。
+type NodeCapabilityEvidence struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Evidence      *CapabilityEvidence    `protobuf:"bytes,2,opt,name=evidence,proto3" json:"evidence,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeCapabilityEvidence) Reset() {
+	*x = NodeCapabilityEvidence{}
+	mi := &file_nerv_v1_diagnostic_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeCapabilityEvidence) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeCapabilityEvidence) ProtoMessage() {}
+
+func (x *NodeCapabilityEvidence) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_diagnostic_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeCapabilityEvidence.ProtoReflect.Descriptor instead.
+func (*NodeCapabilityEvidence) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_diagnostic_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *NodeCapabilityEvidence) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *NodeCapabilityEvidence) GetEvidence() *CapabilityEvidence {
+	if x != nil {
+		return x.Evidence
+	}
+	return nil
+}
+
+type ListCapabilityEvidenceRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Binary        string                 `protobuf:"bytes,2,opt,name=binary,proto3" json:"binary,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListCapabilityEvidenceRequest) Reset() {
+	*x = ListCapabilityEvidenceRequest{}
+	mi := &file_nerv_v1_diagnostic_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListCapabilityEvidenceRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListCapabilityEvidenceRequest) ProtoMessage() {}
+
+func (x *ListCapabilityEvidenceRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_diagnostic_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListCapabilityEvidenceRequest.ProtoReflect.Descriptor instead.
+func (*ListCapabilityEvidenceRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_diagnostic_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *ListCapabilityEvidenceRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *ListCapabilityEvidenceRequest) GetBinary() string {
+	if x != nil {
+		return x.Binary
+	}
+	return ""
+}
+
+type ListCapabilityEvidenceResponse struct {
+	state         protoimpl.MessageState    `protogen:"open.v1"`
+	Items         []*NodeCapabilityEvidence `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListCapabilityEvidenceResponse) Reset() {
+	*x = ListCapabilityEvidenceResponse{}
+	mi := &file_nerv_v1_diagnostic_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListCapabilityEvidenceResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListCapabilityEvidenceResponse) ProtoMessage() {}
+
+func (x *ListCapabilityEvidenceResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_diagnostic_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListCapabilityEvidenceResponse.ProtoReflect.Descriptor instead.
+func (*ListCapabilityEvidenceResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_diagnostic_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *ListCapabilityEvidenceResponse) GetItems() []*NodeCapabilityEvidence {
+	if x != nil {
+		return x.Items
+	}
+	return nil
+}
+
+// G-14：同范围鉴权下的操作回执列表查询（仅返回调用方 issuer/subject 归属记录）。
+type ListOperationsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TargetScope   string                 `protobuf:"bytes,1,opt,name=target_scope,json=targetScope,proto3" json:"target_scope,omitempty"`
+	Statuses      []OutcomeStatus        `protobuf:"varint,2,rep,packed,name=statuses,proto3,enum=nerv.v1.OutcomeStatus" json:"statuses,omitempty"`
+	Since         *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=since,proto3" json:"since,omitempty"`
+	PageSize      uint32                 `protobuf:"varint,4,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	PageToken     string                 `protobuf:"bytes,5,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListOperationsRequest) Reset() {
+	*x = ListOperationsRequest{}
+	mi := &file_nerv_v1_diagnostic_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListOperationsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListOperationsRequest) ProtoMessage() {}
+
+func (x *ListOperationsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_diagnostic_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListOperationsRequest.ProtoReflect.Descriptor instead.
+func (*ListOperationsRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_diagnostic_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *ListOperationsRequest) GetTargetScope() string {
+	if x != nil {
+		return x.TargetScope
+	}
+	return ""
+}
+
+func (x *ListOperationsRequest) GetStatuses() []OutcomeStatus {
+	if x != nil {
+		return x.Statuses
+	}
+	return nil
+}
+
+func (x *ListOperationsRequest) GetSince() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Since
+	}
+	return nil
+}
+
+func (x *ListOperationsRequest) GetPageSize() uint32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *ListOperationsRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
+type ListOperationsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Results       []*OpResult            `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`
+	NextPageToken string                 `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListOperationsResponse) Reset() {
+	*x = ListOperationsResponse{}
+	mi := &file_nerv_v1_diagnostic_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListOperationsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListOperationsResponse) ProtoMessage() {}
+
+func (x *ListOperationsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1_diagnostic_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListOperationsResponse.ProtoReflect.Descriptor instead.
+func (*ListOperationsResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1_diagnostic_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *ListOperationsResponse) GetResults() []*OpResult {
+	if x != nil {
+		return x.Results
+	}
+	return nil
+}
+
+func (x *ListOperationsResponse) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
 }
 
 var File_nerv_v1_diagnostic_proto protoreflect.FileDescriptor
@@ -1267,22 +1579,47 @@ const file_nerv_v1_diagnostic_proto_rawDesc = "" +
 	"\x05since\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\x05since\"R\n" +
 	"\x17GetCacheMetricsResponse\x127\n" +
 	"\ametrics\x18\x01 \x03(\v2\x1d.nerv.v1.BucketedCacheMetricsR\ametrics\"\x18\n" +
-	"\x16GetCapabilitiesRequest\"\xb9\x01\n" +
+	"\x16GetCapabilitiesRequest\"\xd4\x02\n" +
 	"\x17GetCapabilitiesResponse\x12)\n" +
 	"\x10protocol_version\x18\x01 \x01(\tR\x0fprotocolVersion\x12-\n" +
 	"\x12supported_features\x18\x02 \x03(\tR\x11supportedFeatures\x12\x1a\n" +
 	"\bservices\x18\x03 \x03(\tR\bservices\x12(\n" +
-	"\x10local_trust_only\x18\x04 \x01(\bR\x0elocalTrustOnly*\x9a\x01\n" +
+	"\x10local_trust_only\x18\x04 \x01(\bR\x0elocalTrustOnly\x120\n" +
+	"\tprincipal\x18\x05 \x01(\v2\x12.nerv.v1.PrincipalR\tprincipal\x12!\n" +
+	"\fauthority_id\x18\x06 \x01(\tR\vauthorityId\x12%\n" +
+	"\x0eauthority_name\x18\a \x01(\tR\rauthorityName\x12\x1d\n" +
+	"\n" +
+	"tcb_origin\x18\b \x01(\tR\ttcbOrigin\"j\n" +
+	"\x16NodeCapabilityEvidence\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x127\n" +
+	"\bevidence\x18\x02 \x01(\v2\x1b.nerv.v1.CapabilityEvidenceR\bevidence\"P\n" +
+	"\x1dListCapabilityEvidenceRequest\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x16\n" +
+	"\x06binary\x18\x02 \x01(\tR\x06binary\"W\n" +
+	"\x1eListCapabilityEvidenceResponse\x125\n" +
+	"\x05items\x18\x01 \x03(\v2\x1f.nerv.v1.NodeCapabilityEvidenceR\x05items\"\xdc\x01\n" +
+	"\x15ListOperationsRequest\x12!\n" +
+	"\ftarget_scope\x18\x01 \x01(\tR\vtargetScope\x122\n" +
+	"\bstatuses\x18\x02 \x03(\x0e2\x16.nerv.v1.OutcomeStatusR\bstatuses\x120\n" +
+	"\x05since\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\x05since\x12\x1b\n" +
+	"\tpage_size\x18\x04 \x01(\rR\bpageSize\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\x05 \x01(\tR\tpageToken\"m\n" +
+	"\x16ListOperationsResponse\x12+\n" +
+	"\aresults\x18\x01 \x03(\v2\x11.nerv.v1.OpResultR\aresults\x12&\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken*\x9a\x01\n" +
 	"\x10CapabilityStatus\x12!\n" +
 	"\x1dCAPABILITY_STATUS_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aCAPABILITY_STATUS_VERIFIED\x10\x01\x12!\n" +
 	"\x1dCAPABILITY_STATUS_UNSUPPORTED\x10\x02\x12 \n" +
-	"\x1cCAPABILITY_STATUS_UNVERIFIED\x10\x032\xe2\x02\n" +
+	"\x1cCAPABILITY_STATUS_UNVERIFIED\x10\x032\xa0\x04\n" +
 	"\x11DiagnosticService\x12T\n" +
 	"\x0fLookupOperation\x12\x1f.nerv.v1.LookupOperationRequest\x1a .nerv.v1.LookupOperationResponse\x12K\n" +
 	"\fExplainAgent\x12\x1c.nerv.v1.ExplainAgentRequest\x1a\x1d.nerv.v1.ExplainAgentResponse\x12T\n" +
 	"\x0fGetCacheMetrics\x12\x1f.nerv.v1.GetCacheMetricsRequest\x1a .nerv.v1.GetCacheMetricsResponse\x12T\n" +
-	"\x0fGetCapabilities\x12\x1f.nerv.v1.GetCapabilitiesRequest\x1a .nerv.v1.GetCapabilitiesResponseB\x93\x01\n" +
+	"\x0fGetCapabilities\x12\x1f.nerv.v1.GetCapabilitiesRequest\x1a .nerv.v1.GetCapabilitiesResponse\x12i\n" +
+	"\x16ListCapabilityEvidence\x12&.nerv.v1.ListCapabilityEvidenceRequest\x1a'.nerv.v1.ListCapabilityEvidenceResponse\x12Q\n" +
+	"\x0eListOperations\x12\x1e.nerv.v1.ListOperationsRequest\x1a\x1f.nerv.v1.ListOperationsResponseB\x93\x01\n" +
 	"\vcom.nerv.v1B\x0fDiagnosticProtoP\x01Z6github.com/nerv-project/nerv/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\aNerv.V1\xca\x02\aNerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\bNerv::V1b\x06proto3"
 
 var (
@@ -1298,71 +1635,88 @@ func file_nerv_v1_diagnostic_proto_rawDescGZIP() []byte {
 }
 
 var file_nerv_v1_diagnostic_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_nerv_v1_diagnostic_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_nerv_v1_diagnostic_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
 var file_nerv_v1_diagnostic_proto_goTypes = []any{
-	(CapabilityStatus)(0),           // 0: nerv.v1.CapabilityStatus
-	(*CapabilityEntry)(nil),         // 1: nerv.v1.CapabilityEntry
-	(*CapabilityEvidence)(nil),      // 2: nerv.v1.CapabilityEvidence
-	(*CoverageView)(nil),            // 3: nerv.v1.CoverageView
-	(*AgentExplanation)(nil),        // 4: nerv.v1.AgentExplanation
-	(*BucketedCacheMetrics)(nil),    // 5: nerv.v1.BucketedCacheMetrics
-	(*LookupOperationRequest)(nil),  // 6: nerv.v1.LookupOperationRequest
-	(*LookupOperationResponse)(nil), // 7: nerv.v1.LookupOperationResponse
-	(*ExplainAgentRequest)(nil),     // 8: nerv.v1.ExplainAgentRequest
-	(*ExplainAgentResponse)(nil),    // 9: nerv.v1.ExplainAgentResponse
-	(*GetCacheMetricsRequest)(nil),  // 10: nerv.v1.GetCacheMetricsRequest
-	(*GetCacheMetricsResponse)(nil), // 11: nerv.v1.GetCacheMetricsResponse
-	(*GetCapabilitiesRequest)(nil),  // 12: nerv.v1.GetCapabilitiesRequest
-	(*GetCapabilitiesResponse)(nil), // 13: nerv.v1.GetCapabilitiesResponse
-	(*timestamppb.Timestamp)(nil),   // 14: google.protobuf.Timestamp
-	(OwnershipMode)(0),              // 15: nerv.v1.OwnershipMode
-	(RuntimeState)(0),               // 16: nerv.v1.RuntimeState
-	(QuiesceState)(0),               // 17: nerv.v1.QuiesceState
-	(TurnCloseReason)(0),            // 18: nerv.v1.TurnCloseReason
-	(BlockedKind)(0),                // 19: nerv.v1.BlockedKind
-	(*EventRef)(nil),                // 20: nerv.v1.EventRef
-	(*OpKey)(nil),                   // 21: nerv.v1.OpKey
-	(TrustTier)(0),                  // 22: nerv.v1.TrustTier
-	(PromptMode)(0),                 // 23: nerv.v1.PromptMode
-	(*RequestKey)(nil),              // 24: nerv.v1.RequestKey
-	(*OpResult)(nil),                // 25: nerv.v1.OpResult
+	(CapabilityStatus)(0),                  // 0: nerv.v1.CapabilityStatus
+	(*CapabilityEntry)(nil),                // 1: nerv.v1.CapabilityEntry
+	(*CapabilityEvidence)(nil),             // 2: nerv.v1.CapabilityEvidence
+	(*CoverageView)(nil),                   // 3: nerv.v1.CoverageView
+	(*AgentExplanation)(nil),               // 4: nerv.v1.AgentExplanation
+	(*BucketedCacheMetrics)(nil),           // 5: nerv.v1.BucketedCacheMetrics
+	(*LookupOperationRequest)(nil),         // 6: nerv.v1.LookupOperationRequest
+	(*LookupOperationResponse)(nil),        // 7: nerv.v1.LookupOperationResponse
+	(*ExplainAgentRequest)(nil),            // 8: nerv.v1.ExplainAgentRequest
+	(*ExplainAgentResponse)(nil),           // 9: nerv.v1.ExplainAgentResponse
+	(*GetCacheMetricsRequest)(nil),         // 10: nerv.v1.GetCacheMetricsRequest
+	(*GetCacheMetricsResponse)(nil),        // 11: nerv.v1.GetCacheMetricsResponse
+	(*GetCapabilitiesRequest)(nil),         // 12: nerv.v1.GetCapabilitiesRequest
+	(*GetCapabilitiesResponse)(nil),        // 13: nerv.v1.GetCapabilitiesResponse
+	(*NodeCapabilityEvidence)(nil),         // 14: nerv.v1.NodeCapabilityEvidence
+	(*ListCapabilityEvidenceRequest)(nil),  // 15: nerv.v1.ListCapabilityEvidenceRequest
+	(*ListCapabilityEvidenceResponse)(nil), // 16: nerv.v1.ListCapabilityEvidenceResponse
+	(*ListOperationsRequest)(nil),          // 17: nerv.v1.ListOperationsRequest
+	(*ListOperationsResponse)(nil),         // 18: nerv.v1.ListOperationsResponse
+	(*timestamppb.Timestamp)(nil),          // 19: google.protobuf.Timestamp
+	(OwnershipMode)(0),                     // 20: nerv.v1.OwnershipMode
+	(RuntimeState)(0),                      // 21: nerv.v1.RuntimeState
+	(QuiesceState)(0),                      // 22: nerv.v1.QuiesceState
+	(TurnCloseReason)(0),                   // 23: nerv.v1.TurnCloseReason
+	(BlockedKind)(0),                       // 24: nerv.v1.BlockedKind
+	(*EventRef)(nil),                       // 25: nerv.v1.EventRef
+	(*OpKey)(nil),                          // 26: nerv.v1.OpKey
+	(TrustTier)(0),                         // 27: nerv.v1.TrustTier
+	(PromptMode)(0),                        // 28: nerv.v1.PromptMode
+	(*RequestKey)(nil),                     // 29: nerv.v1.RequestKey
+	(*OpResult)(nil),                       // 30: nerv.v1.OpResult
+	(*Principal)(nil),                      // 31: nerv.v1.Principal
+	(OutcomeStatus)(0),                     // 32: nerv.v1.OutcomeStatus
 }
 var file_nerv_v1_diagnostic_proto_depIdxs = []int32{
 	0,  // 0: nerv.v1.CapabilityEntry.status:type_name -> nerv.v1.CapabilityStatus
 	1,  // 1: nerv.v1.CapabilityEvidence.entries:type_name -> nerv.v1.CapabilityEntry
-	14, // 2: nerv.v1.CapabilityEvidence.probed_at:type_name -> google.protobuf.Timestamp
-	15, // 3: nerv.v1.AgentExplanation.ownership:type_name -> nerv.v1.OwnershipMode
+	19, // 2: nerv.v1.CapabilityEvidence.probed_at:type_name -> google.protobuf.Timestamp
+	20, // 3: nerv.v1.AgentExplanation.ownership:type_name -> nerv.v1.OwnershipMode
 	2,  // 4: nerv.v1.AgentExplanation.capability_evidence:type_name -> nerv.v1.CapabilityEvidence
-	16, // 5: nerv.v1.AgentExplanation.runtime_state:type_name -> nerv.v1.RuntimeState
-	17, // 6: nerv.v1.AgentExplanation.quiesce_state:type_name -> nerv.v1.QuiesceState
-	18, // 7: nerv.v1.AgentExplanation.last_turn_close_reason:type_name -> nerv.v1.TurnCloseReason
-	19, // 8: nerv.v1.AgentExplanation.blocked_kind:type_name -> nerv.v1.BlockedKind
+	21, // 5: nerv.v1.AgentExplanation.runtime_state:type_name -> nerv.v1.RuntimeState
+	22, // 6: nerv.v1.AgentExplanation.quiesce_state:type_name -> nerv.v1.QuiesceState
+	23, // 7: nerv.v1.AgentExplanation.last_turn_close_reason:type_name -> nerv.v1.TurnCloseReason
+	24, // 8: nerv.v1.AgentExplanation.blocked_kind:type_name -> nerv.v1.BlockedKind
 	3,  // 9: nerv.v1.AgentExplanation.coverages:type_name -> nerv.v1.CoverageView
-	20, // 10: nerv.v1.AgentExplanation.pending_event_refs:type_name -> nerv.v1.EventRef
-	21, // 11: nerv.v1.AgentExplanation.pending_op_keys:type_name -> nerv.v1.OpKey
-	22, // 12: nerv.v1.AgentExplanation.trust_tier:type_name -> nerv.v1.TrustTier
-	23, // 13: nerv.v1.AgentExplanation.prompt_mode:type_name -> nerv.v1.PromptMode
-	24, // 14: nerv.v1.AgentExplanation.pending_native_requests:type_name -> nerv.v1.RequestKey
-	14, // 15: nerv.v1.BucketedCacheMetrics.last_turn_end_at:type_name -> google.protobuf.Timestamp
-	14, // 16: nerv.v1.BucketedCacheMetrics.observed_at:type_name -> google.protobuf.Timestamp
-	21, // 17: nerv.v1.LookupOperationRequest.key:type_name -> nerv.v1.OpKey
-	25, // 18: nerv.v1.LookupOperationResponse.result:type_name -> nerv.v1.OpResult
+	25, // 10: nerv.v1.AgentExplanation.pending_event_refs:type_name -> nerv.v1.EventRef
+	26, // 11: nerv.v1.AgentExplanation.pending_op_keys:type_name -> nerv.v1.OpKey
+	27, // 12: nerv.v1.AgentExplanation.trust_tier:type_name -> nerv.v1.TrustTier
+	28, // 13: nerv.v1.AgentExplanation.prompt_mode:type_name -> nerv.v1.PromptMode
+	29, // 14: nerv.v1.AgentExplanation.pending_native_requests:type_name -> nerv.v1.RequestKey
+	19, // 15: nerv.v1.BucketedCacheMetrics.last_turn_end_at:type_name -> google.protobuf.Timestamp
+	19, // 16: nerv.v1.BucketedCacheMetrics.observed_at:type_name -> google.protobuf.Timestamp
+	26, // 17: nerv.v1.LookupOperationRequest.key:type_name -> nerv.v1.OpKey
+	30, // 18: nerv.v1.LookupOperationResponse.result:type_name -> nerv.v1.OpResult
 	4,  // 19: nerv.v1.ExplainAgentResponse.explanation:type_name -> nerv.v1.AgentExplanation
-	14, // 20: nerv.v1.GetCacheMetricsRequest.since:type_name -> google.protobuf.Timestamp
+	19, // 20: nerv.v1.GetCacheMetricsRequest.since:type_name -> google.protobuf.Timestamp
 	5,  // 21: nerv.v1.GetCacheMetricsResponse.metrics:type_name -> nerv.v1.BucketedCacheMetrics
-	6,  // 22: nerv.v1.DiagnosticService.LookupOperation:input_type -> nerv.v1.LookupOperationRequest
-	8,  // 23: nerv.v1.DiagnosticService.ExplainAgent:input_type -> nerv.v1.ExplainAgentRequest
-	10, // 24: nerv.v1.DiagnosticService.GetCacheMetrics:input_type -> nerv.v1.GetCacheMetricsRequest
-	12, // 25: nerv.v1.DiagnosticService.GetCapabilities:input_type -> nerv.v1.GetCapabilitiesRequest
-	7,  // 26: nerv.v1.DiagnosticService.LookupOperation:output_type -> nerv.v1.LookupOperationResponse
-	9,  // 27: nerv.v1.DiagnosticService.ExplainAgent:output_type -> nerv.v1.ExplainAgentResponse
-	11, // 28: nerv.v1.DiagnosticService.GetCacheMetrics:output_type -> nerv.v1.GetCacheMetricsResponse
-	13, // 29: nerv.v1.DiagnosticService.GetCapabilities:output_type -> nerv.v1.GetCapabilitiesResponse
-	26, // [26:30] is the sub-list for method output_type
-	22, // [22:26] is the sub-list for method input_type
-	22, // [22:22] is the sub-list for extension type_name
-	22, // [22:22] is the sub-list for extension extendee
-	0,  // [0:22] is the sub-list for field type_name
+	31, // 22: nerv.v1.GetCapabilitiesResponse.principal:type_name -> nerv.v1.Principal
+	2,  // 23: nerv.v1.NodeCapabilityEvidence.evidence:type_name -> nerv.v1.CapabilityEvidence
+	14, // 24: nerv.v1.ListCapabilityEvidenceResponse.items:type_name -> nerv.v1.NodeCapabilityEvidence
+	32, // 25: nerv.v1.ListOperationsRequest.statuses:type_name -> nerv.v1.OutcomeStatus
+	19, // 26: nerv.v1.ListOperationsRequest.since:type_name -> google.protobuf.Timestamp
+	30, // 27: nerv.v1.ListOperationsResponse.results:type_name -> nerv.v1.OpResult
+	6,  // 28: nerv.v1.DiagnosticService.LookupOperation:input_type -> nerv.v1.LookupOperationRequest
+	8,  // 29: nerv.v1.DiagnosticService.ExplainAgent:input_type -> nerv.v1.ExplainAgentRequest
+	10, // 30: nerv.v1.DiagnosticService.GetCacheMetrics:input_type -> nerv.v1.GetCacheMetricsRequest
+	12, // 31: nerv.v1.DiagnosticService.GetCapabilities:input_type -> nerv.v1.GetCapabilitiesRequest
+	15, // 32: nerv.v1.DiagnosticService.ListCapabilityEvidence:input_type -> nerv.v1.ListCapabilityEvidenceRequest
+	17, // 33: nerv.v1.DiagnosticService.ListOperations:input_type -> nerv.v1.ListOperationsRequest
+	7,  // 34: nerv.v1.DiagnosticService.LookupOperation:output_type -> nerv.v1.LookupOperationResponse
+	9,  // 35: nerv.v1.DiagnosticService.ExplainAgent:output_type -> nerv.v1.ExplainAgentResponse
+	11, // 36: nerv.v1.DiagnosticService.GetCacheMetrics:output_type -> nerv.v1.GetCacheMetricsResponse
+	13, // 37: nerv.v1.DiagnosticService.GetCapabilities:output_type -> nerv.v1.GetCapabilitiesResponse
+	16, // 38: nerv.v1.DiagnosticService.ListCapabilityEvidence:output_type -> nerv.v1.ListCapabilityEvidenceResponse
+	18, // 39: nerv.v1.DiagnosticService.ListOperations:output_type -> nerv.v1.ListOperationsResponse
+	34, // [34:40] is the sub-list for method output_type
+	28, // [28:34] is the sub-list for method input_type
+	28, // [28:28] is the sub-list for extension type_name
+	28, // [28:28] is the sub-list for extension extendee
+	0,  // [0:28] is the sub-list for field type_name
 }
 
 func init() { file_nerv_v1_diagnostic_proto_init() }
@@ -1380,7 +1734,7 @@ func file_nerv_v1_diagnostic_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nerv_v1_diagnostic_proto_rawDesc), len(file_nerv_v1_diagnostic_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   13,
+			NumMessages:   18,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -239,19 +239,54 @@ func (a *App) runInboxShow(ctx context.Context, g *GlobalConfig, args []string) 
 func (a *App) runInboxAnswer(ctx context.Context, g *GlobalConfig, args []string) error {
 	fs := newFlagSet("inbox answer")
 	bindGlobalFlags(fs, g, true)
-	var optionID, sessionToken string
+	var optionID, answerText, sessionToken string
 	var expectedRev uint64
 	fs.StringVar(&optionID, "option", "", "决策选项 ID（如 approve / deny / once）")
+	fs.StringVar(&answerText, "answer", "", "提问卡（QUESTION）自由文本回答正文（G-26）")
 	fs.Uint64Var(&expectedRev, "expected-rev", 0, "期望的 card_rev（默认自动读取卡片当前版本）")
 	fs.StringVar(&sessionToken, "session-token", "local-session", "SESSION_ONLY 会话令牌标识")
 	pos, err := parseFlagsInterleaved(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) == 0 || optionID == "" {
-		return NewCLIError(ExitInvalidArgument, "invalid_argument", "inbox answer 需要 <card_id> 与 --option <option_id>", "用法: nervctl inbox answer <card_id> --option <option_id>", "")
+	if len(pos) == 0 || (optionID == "" && strings.TrimSpace(answerText) == "") {
+		return NewCLIError(ExitInvalidArgument, "invalid_argument", "inbox answer 需要 <card_id> 与 --option <option_id> 或 --answer <text>", "用法: nervctl inbox answer <card_id> --option <option_id> | --answer <文本>", "")
 	}
 	cardID := pos[0]
+	if strings.TrimSpace(answerText) != "" && optionID == "" {
+		c, err := a.clients(*g)
+		if err != nil {
+			return err
+		}
+		if expectedRev == 0 {
+			cardResp, err := c.Inbox.GetCard(ctx, connect.NewRequest(&nervv1.GetCardRequest{CardId: cardID}))
+			if err != nil {
+				return err
+			}
+			expectedRev = cardResp.Msg.GetCard().GetCardRev()
+		}
+		opKey, err := g.NewOpKey(fmt.Sprintf("%s/inbox/%s", g.Issuer, cardID))
+		if err != nil {
+			return err
+		}
+		resp, err := c.Inbox.AnswerQuestion(ctx, connect.NewRequest(&nervv1.AnswerQuestionRequest{
+			OpKey:           opKey,
+			CardId:          cardID,
+			ExpectedCardRev: expectedRev,
+			AnswerText:      answerText,
+		}))
+		if err != nil {
+			return err
+		}
+		if ResolveFormat(*g, a.IO) == FormatJSON {
+			return WriteJSON(a.IO.Out, resp.Msg)
+		}
+		return WriteKV(a.IO.Out, [][2]string{
+			{"状态", resp.Msg.GetResult().GetStatus().String()},
+			{"卡片状态", resp.Msg.GetCardState().String()},
+			{"新版本", strconv.FormatUint(resp.Msg.GetNewCardRev(), 10)},
+		})
+	}
 
 	c, err := a.clients(*g)
 	if err != nil {
@@ -397,20 +432,22 @@ func (a *App) runDeviceInit(g *GlobalConfig, args []string) error {
 func (a *App) runDeviceSign(ctx context.Context, g *GlobalConfig, args []string) error {
 	fs := newFlagSet("device sign")
 	bindGlobalFlags(fs, g, true)
-	var homeOverride, shortCode, optionID string
+	var homeOverride, cardFlag, authorityFlag, shortCode, optionID string
 	fs.StringVar(&homeOverride, "home", "", "覆写用户主目录（用于读取 device.json）")
+	fs.StringVar(&cardFlag, "card", "", "目标确认卡 ID（与位置参数 <card_id> 等价）")
+	fs.StringVar(&authorityFlag, "authority", "", "期望签字的权威域名称或 ID（不匹配时硬拒防钓鱼）")
 	fs.StringVar(&shortCode, "short-code", "", "按 SSH Device-Code 短码定位卡片")
 	fs.StringVar(&optionID, "option", "approve", "决策选项 ID")
 	pos, err := parseFlagsInterleaved(fs, args)
 	if err != nil {
 		return err
 	}
-	cardID := ""
-	if len(pos) > 0 {
+	cardID := strings.TrimSpace(cardFlag)
+	if cardID == "" && len(pos) > 0 {
 		cardID = pos[0]
 	}
 	if cardID == "" && shortCode == "" {
-		return NewCLIError(ExitInvalidArgument, "invalid_argument", "device sign 必须指定 <card_id> 或 --short-code", "用法: nervctl device sign <card_id> [--option approve]", "")
+		return NewCLIError(ExitInvalidArgument, "invalid_argument", "device sign 必须指定 --card <card_id>、<card_id> 或 --short-code", "用法: nervctl device sign --authority <权威名> --card <card_id> [--option approve]", "")
 	}
 
 	homeDir, err := resolveHomeDir(homeOverride)
@@ -434,6 +471,15 @@ func (a *App) runDeviceSign(ctx context.Context, g *GlobalConfig, args []string)
 		return ErrorFromRPC(err, cardID)
 	}
 	card := getResp.Msg.GetCard()
+	// S2-P1-03：若传入 --authority，严格核验卡片权威名或权威 ID 一致，杜绝跨权威钓鱼签字。
+	if expAuth := strings.TrimSpace(authorityFlag); expAuth != "" {
+		if !strings.EqualFold(expAuth, strings.TrimSpace(card.GetAuthorityName())) &&
+			!strings.EqualFold(expAuth, strings.TrimSpace(card.GetAuthorityId())) {
+			return NewCLIError(ExitPolicyDenied, "auth_denied",
+				fmt.Sprintf("卡片权威域不匹配：期望 %q，实际 authority_name=%q authority_id=%q", expAuth, card.GetAuthorityName(), card.GetAuthorityId()),
+				"请核实待签卡片所属权威域后再执行签字", card.GetCardId())
+		}
+	}
 	if len(card.GetActionDigest()) == 0 || len(card.GetNonce()) == 0 {
 		return NewCLIError(ExitPreconditionFailed, "precondition_failed", "卡片缺少 action_digest 或 nonce，无法执行设备签字", "请确认卡片处于 OPEN 状态且已由权威端签发挑战", card.GetCardId())
 	}

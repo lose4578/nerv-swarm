@@ -113,19 +113,30 @@ def audit_secrets() -> None:
     else:
         fail("缺少 docs/nerv-v3.2.1-package/SHA256SUMS.txt")
 
-    # 1.2 检查仓库中是否残留本地数据库或被 git 跟踪的生成 SDK
+    # 1.2 检查仓库中是否残留本地数据库，并按当前里程碑阶段（Wave 0-1 vs Gate W1+）校验 SDK 跟踪规则
+    gitignore_path = repo / ".gitignore"
+    active_ig_lines: list[str] = []
+    if gitignore_path.is_file():
+        active_ig_lines = [
+            ln.strip()
+            for ln in gitignore_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+    sdk_ignored = any(pat in ln for ln in active_ig_lines for pat in ("sdk/go", "sdk/ts/src/gen"))
+
     rc, tracked_out, _ = run_cmd(["git", "ls-files"])
     tracked_files = tracked_out.splitlines() if rc == 0 else []
-    bad_tracked = [
+    bad_db_tracked = [f for f in tracked_files if f.endswith((".db", ".db-wal", ".db-shm"))]
+    bad_sdk_tracked = [
         f for f in tracked_files
-        if f.startswith("sdk/go/")
-        or f.startswith("sdk/ts/src/gen/")
-        or f.endswith((".db", ".db-wal", ".db-shm"))
+        if sdk_ignored and (f.startswith("sdk/go/") or f.startswith("sdk/ts/src/gen/"))
     ]
-    if bad_tracked:
-        fail(f"检测到禁止入库的 SDK 生成物或本地数据库被 Git 跟踪: {bad_tracked[:10]}")
+    if bad_db_tracked or bad_sdk_tracked:
+        fail(f"检测到禁止入库的本地数据库或未解锁 SDK 生成物被 Git 跟踪: {(bad_db_tracked + bad_sdk_tracked)[:10]}")
+    elif sdk_ignored:
+        ok("Git 跟踪文件无 sdk/go、sdk/ts/src/gen 或 *.db 违规入库（Wave 0-1 模式）")
     else:
-        ok("Git 跟踪文件无 sdk/go、sdk/ts/src/gen 或 *.db 违规入库")
+        ok("Git 跟踪文件无 *.db 违规入库（Gate W1+ 模式：sdk/go 与 sdk/ts/src/gen 已纳入零漂移基线）")
 
     # 检查磁盘上是否残留 *.db 文件在 testdata/traces/ 下
     traces_dir = repo / "testdata" / "traces"
@@ -161,7 +172,7 @@ def audit_secrets() -> None:
     if canary_env_val and len(canary_env_val) >= 6:
         trace_canary_patterns.append(("环境变量金丝雀实值", re.compile(re.escape(canary_env_val))))
 
-    ignore_dirs = {".git", "node_modules", ".pnpm-store", "dist", "build"}
+    ignore_dirs = {".git", "node_modules", ".pnpm-store", "dist", "build", "target"}
     secret_hits: list[str] = []
     canary_hits: list[str] = []
 
@@ -335,15 +346,25 @@ def audit_skeleton() -> None:
         else:
             ok("buf.gen.yaml 符合 pkg/nervpb（纯消息）与 sdk/go、sdk/ts/src/gen 分离规则")
 
-    # 校验 .gitignore
+    # 校验 .gitignore（兼容 Wave 0-1 忽略 SDK 与 Gate W1+ 跟踪 SDK 两种合规阶段）
     gitignore = repo / ".gitignore"
     if gitignore.is_file():
-        txt = gitignore.read_text(encoding="utf-8", errors="ignore")
-        missing_ig = [pat for pat in ("sdk/go", "sdk/ts/src/gen", "*.db") if pat not in txt]
-        if missing_ig:
-            fail(f".gitignore 缺少必备忽略项: {missing_ig}")
-        else:
+        active_lines = [
+            ln.strip()
+            for ln in gitignore.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        has_db_ignore = any("*.db" in ln for ln in active_lines)
+        has_go_sdk_ignore = any("sdk/go" in ln for ln in active_lines)
+        has_ts_sdk_ignore = any("sdk/ts/src/gen" in ln for ln in active_lines)
+        if not has_db_ignore:
+            fail(".gitignore 缺少必备忽略项: *.db")
+        elif has_go_sdk_ignore != has_ts_sdk_ignore:
+            fail(".gitignore 对 sdk/go 与 sdk/ts/src/gen 忽略策略不一致")
+        elif has_go_sdk_ignore:
             ok(".gitignore 包含 Wave 0-1 SDK 与 *.db 忽略规则")
+        else:
+            ok(".gitignore 合规（包含 *.db 忽略规则，已切换至 Gate W1+ SDK 零漂移跟踪模式）")
 
     # 校验 LICENSE 为真实 Apache 2.0 文本
     lic = repo / "LICENSE"
@@ -771,12 +792,21 @@ def audit_m0() -> None:
     else:
         ok(f"proto/nerv/holder/v1/ 包含 {len(holder_protos)} 个 holder IPC proto 文件")
 
-    # 4.2 buf lint & buf generate
+    # 4.2 buf lint & buf breaking & buf generate
     rc, out, err = run_cmd(["buf", "lint"])
     if rc == 0:
         ok("buf lint 零告警通过")
     else:
         fail(f"buf lint 失败 (rc={rc}):\n{out}{err}")
+
+    # 若 Milestone 1 历史基线提交 16e5d13 存在，强验 buf breaking 零破坏性漂移
+    rc_ref, _, _ = run_cmd(["git", "rev-parse", "--verify", "16e5d13^{commit}"])
+    if rc_ref == 0:
+        rc_brk, out_brk, err_brk = run_cmd(["buf", "breaking", "--against", ".git#ref=16e5d13"])
+        if rc_brk == 0:
+            ok("buf breaking --against '.git#ref=16e5d13' 零破坏性变更通过")
+        else:
+            fail(f"buf breaking 检测到不兼容契约变更 (rc={rc_brk}):\n{out_brk}{err_brk}")
 
     rc, out, err = run_cmd(["buf", "generate"])
     if rc == 0:

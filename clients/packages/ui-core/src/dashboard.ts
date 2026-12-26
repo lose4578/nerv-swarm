@@ -1,6 +1,7 @@
 import {
   BlindRoundPhase,
   BlockedKind,
+  CardState,
   formatScopeRef,
   QuiesceState,
   RoomRhythm,
@@ -18,13 +19,13 @@ import {
   type SwarmSummary,
 } from "@nerv/sdk-ts";
 
-/** L1 Swarm 全局看板与 Attention Inbox 纯状态模型。 */
+/** L1 Swarm 全局看板与 Attention Inbox 纯状态模型（以服务端快照与权威流为单源真相）。 */
 export interface DashboardState {
   readonly swarms: readonly SwarmSummary[];
   readonly inboxItems: readonly InboxItem[];
   readonly pendingCardsTotal: number;
   readonly localTrustOnly: boolean;
-  /** 分作用域 EventRef 屏障表（key 为规范 scope_ref URI，严禁退化为单标量 seq）。 */
+  /** 分作用域 EventRef 屏障表（key 为规范 scope_ref URI）。 */
   readonly scopeBarriers: Readonly<Record<string, EventRef>>;
   readonly needsResync: boolean;
   readonly resyncReason: string;
@@ -80,14 +81,108 @@ function mergeBarriers(
   return next;
 }
 
+/** 判断卡片状态是否已进入不可逆终态（APPLIED / STALE / EXPIRED / CANCELLED / SUPERSEDED）。 */
+export function isTerminalCardState(state: CardState): boolean {
+  return (
+    state === CardState.APPLIED ||
+    state === CardState.STALE ||
+    state === CardState.EXPIRED ||
+    state === CardState.CANCELLED ||
+    state === CardState.SUPERSEDED
+  );
+}
+
+/** 判断收件箱条目是否携带仍处于 OPEN 态的待签/待处理卡片。 */
+export function isOpenInboxCard(item: InboxItem): boolean {
+  if (!item.card?.cardId) return false;
+  return item.card.state === CardState.UNSPECIFIED || item.card.state === CardState.OPEN;
+}
+
+/** L1 WatchMeshSummary 推送的权威 STOP/Resume 实时控制事件（对齐后端 PublishSummary 约定）。 */
+export interface StopStateSignal {
+  readonly phase: StopPhase;
+  readonly scopeKind: "global" | "node" | "swarm" | "agent";
+  readonly targetId: string;
+  readonly stopEpoch: bigint;
+  readonly rawScopeKey: string;
+}
+
+const STOP_STATE_PREFIX = "stop_state:";
+
+/** 解析 WatchMeshSummary 权威停机回放结束屏障（stop_state:SYNC_COMPLETE:global:<seq>）中的单调序号。 */
+export function parseStopStateSyncCompleteSeq(statusBadge: string): bigint | null {
+  const raw = statusBadge.trim();
+  if (!raw.startsWith(STOP_STATE_PREFIX)) return null;
+  const body = raw.slice(STOP_STATE_PREFIX.length);
+  const parts = body.split(":");
+  if (parts.length !== 3) return null;
+  if (parts[0].trim().toUpperCase() !== "SYNC_COMPLETE") return null;
+  const scope = parts[1].trim().toLowerCase();
+  if (scope !== "global" && scope !== "all_owned_nodes") return null;
+  const seqToken = parts[2].trim();
+  if (!/^\d+$/.test(seqToken)) return null;
+  return BigInt(seqToken);
+}
+
+/** 判断 statusBadge 是否为权威停机回放结束屏障 stop_state:SYNC_COMPLETE:global:<seq>。 */
+export function isStopStateSyncCompleteBadge(statusBadge: string): boolean {
+  return parseStopStateSyncCompleteSeq(statusBadge) !== null;
+}
+
+/** 判断 statusBadge 是否为任意 stop_state:* 内部控制徽标（含 SYNC_COMPLETE），绝不污染常规 Swarm 状态徽标。 */
+export function isStopStateControlBadge(statusBadge: string): boolean {
+  return statusBadge.trim().startsWith(STOP_STATE_PREFIX);
+}
+
+/** 解析 MeshSummaryEvent.statusBadge 携带的权威 STOP/Resume 实时控制信号；非控制信号（含 SYNC_COMPLETE）返回 null。 */
+export function parseStopStateSummaryBadge(statusBadge: string): StopStateSignal | null {
+  const raw = statusBadge.trim();
+  if (!raw.startsWith(STOP_STATE_PREFIX)) return null;
+  const body = raw.slice(STOP_STATE_PREFIX.length);
+  const firstColon = body.indexOf(":");
+  const lastColon = body.lastIndexOf(":");
+  if (firstColon <= 0 || lastColon <= firstColon) return null;
+
+  const phaseToken = body.slice(0, firstColon).trim().toUpperCase();
+  const rawScopeKey = body.slice(firstColon + 1, lastColon).trim();
+  const epochToken = body.slice(lastColon + 1).trim();
+  if (!rawScopeKey || !/^\d+$/.test(epochToken)) return null;
+
+  let phase: StopPhase;
+  if (phaseToken === "STOPPED") phase = StopPhase.STOPPED;
+  else if (phaseToken === "STOP_REQUESTED") phase = StopPhase.STOP_REQUESTED;
+  else if (phaseToken === "STOPPING") phase = StopPhase.STOPPING;
+  else if (phaseToken === "LOCAL_ADMISSION_CLOSED") phase = StopPhase.LOCAL_ADMISSION_CLOSED;
+  else if (phaseToken === "PARTIAL") phase = StopPhase.PARTIAL;
+  else if (phaseToken === "RUNNING") phase = StopPhase.RUNNING;
+  else if (phaseToken === "UNKNOWN") phase = StopPhase.UNKNOWN;
+  else return null;
+
+  const stopEpoch = BigInt(epochToken);
+  const lowerScope = rawScopeKey.toLowerCase();
+  if (lowerScope === "global" || lowerScope === "all_owned_nodes") {
+    return { phase, scopeKind: "global", targetId: "", stopEpoch, rawScopeKey };
+  }
+  const scopeColon = rawScopeKey.indexOf(":");
+  if (scopeColon <= 0) return null;
+  const kindToken = rawScopeKey.slice(0, scopeColon).toLowerCase();
+  const targetId = rawScopeKey.slice(scopeColon + 1).trim();
+  if (!targetId) return null;
+  if (kindToken === "node" || kindToken === "swarm" || kindToken === "agent") {
+    return { phase, scopeKind: kindToken, targetId, stopEpoch, rawScopeKey };
+  }
+  return null;
+}
+
 export function applyMeshOverview(
   state: DashboardState,
   overview: GetMeshOverviewResponse,
 ): DashboardState {
+  const openInInbox = state.inboxItems.filter(isOpenInboxCard).length;
   return {
     ...state,
     swarms: overview.swarms.slice(),
-    pendingCardsTotal: overview.pendingCardsTotal,
+    pendingCardsTotal: Math.max(openInInbox, overview.pendingCardsTotal),
     localTrustOnly: overview.localTrustOnly,
     scopeBarriers: mergeBarriers(state.scopeBarriers, overview.appliedThrough),
     needsResync: false,
@@ -99,6 +194,15 @@ export function applySummaryEvent(
   state: DashboardState,
   event: MeshSummaryEvent,
 ): DashboardState {
+  // stop_state:* 属于控制面实时信号与回放屏障，绝不污染 Swarm 常规徽标与未读计数
+  if (isStopStateControlBadge(event.statusBadge)) {
+    if (!event.barrier) return state;
+    return {
+      ...state,
+      scopeBarriers: mergeBarriers(state.scopeBarriers, [event.barrier]),
+    };
+  }
+
   const swarms = state.swarms.slice();
   const idx = swarms.findIndex((s) => s.swarmId === event.swarmId);
   const unreadCount = Object.values(event.inboxCounts).reduce((acc, n) => acc + n, 0);
@@ -123,21 +227,33 @@ export function applySummaryEvent(
   };
 }
 
-export function applyInboxList(state: DashboardState, res: ListInboxResponse): DashboardState {
+export function applyInboxList(
+  state: DashboardState,
+  res: ListInboxResponse,
+): DashboardState {
+  const sorted = sortInboxItems(res.items);
+  const openInList = sorted.filter(isOpenInboxCard).length;
   return {
     ...state,
-    inboxItems: sortInboxItems(res.items),
-    pendingCardsTotal: res.pendingCardsTotal,
+    inboxItems: sorted,
+    pendingCardsTotal: Math.max(openInList, res.pendingCardsTotal),
     scopeBarriers: mergeBarriers(state.scopeBarriers, res.appliedThrough),
   };
 }
 
 export function applyInboxUpdate(state: DashboardState, item: InboxItem): DashboardState {
+  const prev = state.inboxItems.find((it) => it.itemId === item.itemId);
+  const wasOpen = prev ? isOpenInboxCard(prev) : false;
+  const nowOpen = isOpenInboxCard(item);
   const filtered = state.inboxItems.filter((it) => it.itemId !== item.itemId);
   filtered.push(item);
+  const sorted = sortInboxItems(filtered);
+  const openInList = sorted.filter(isOpenInboxCard).length;
+  const delta = (nowOpen ? 1 : 0) - (wasOpen ? 1 : 0);
   return {
     ...state,
-    inboxItems: sortInboxItems(filtered),
+    inboxItems: sorted,
+    pendingCardsTotal: Math.max(openInList, Math.max(0, state.pendingCardsTotal + delta)),
   };
 }
 
@@ -155,7 +271,7 @@ export function applyMarkSeen(
   };
 }
 
-/** 处理 MissedEvents 失效帧：记录分作用域 EventRef 屏障向量并触发三步快照重同步。 */
+/** 处理 MissedEvents 失效帧：记录分作用域 EventRef 屏障并标记需要快照重同步。 */
 export function applyMissedEvents(state: DashboardState, missed: MissedEvents): DashboardState {
   return {
     ...state,

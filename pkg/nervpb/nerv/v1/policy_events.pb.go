@@ -233,7 +233,9 @@ type CardDecidedEvent struct {
 	PolicyRev    uint64 `protobuf:"varint,14,opt,name=policy_rev,json=policyRev,proto3" json:"policy_rev,omitempty"`
 	PairingEpoch uint64 `protobuf:"varint,15,opt,name=pairing_epoch,json=pairingEpoch,proto3" json:"pairing_epoch,omitempty"`
 	// 可选：指向 Home 权威流中该决定事件的完整锚点引用。
-	AuthorityRef  *EventRef `protobuf:"bytes,16,opt,name=authority_ref,json=authorityRef,proto3" json:"authority_ref,omitempty"`
+	AuthorityRef *EventRef `protobuf:"bytes,16,opt,name=authority_ref,json=authorityRef,proto3" json:"authority_ref,omitempty"`
+	// G-26：当回答 BLOCKED_KIND_QUESTION 卡片时透传自由文本答复内容。
+	AnswerText    string `protobuf:"bytes,17,opt,name=answer_text,json=answerText,proto3" json:"answer_text,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -378,6 +380,13 @@ func (x *CardDecidedEvent) GetAuthorityRef() *EventRef {
 		return x.AuthorityRef
 	}
 	return nil
+}
+
+func (x *CardDecidedEvent) GetAnswerText() string {
+	if x != nil {
+		return x.AnswerText
+	}
+	return ""
 }
 
 // 节点执行回送终态上报事件（Node->Hub：APPLIED | STALE | EXPIRED | UNKNOWN）。
@@ -1422,7 +1431,7 @@ const file_nerv_v1_policy_events_proto_rawDesc = "" +
 	"\x10required_signers\x18\x11 \x03(\tR\x0frequiredSigners\x129\n" +
 	"\n" +
 	"expires_at\x18\x12 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12$\n" +
-	"\x0etarget_node_id\x18\x13 \x01(\tR\ftargetNodeId\"\xb9\x05\n" +
+	"\x0etarget_node_id\x18\x13 \x01(\tR\ftargetNodeId\"\xda\x05\n" +
 	"\x10CardDecidedEvent\x12\x17\n" +
 	"\acard_id\x18\x01 \x01(\tR\x06cardId\x12\x19\n" +
 	"\bcard_rev\x18\x02 \x01(\x04R\acardRev\x12\x19\n" +
@@ -1444,7 +1453,9 @@ const file_nerv_v1_policy_events_proto_rawDesc = "" +
 	"\n" +
 	"policy_rev\x18\x0e \x01(\x04R\tpolicyRev\x12#\n" +
 	"\rpairing_epoch\x18\x0f \x01(\x04R\fpairingEpoch\x126\n" +
-	"\rauthority_ref\x18\x10 \x01(\v2\x11.nerv.v1.EventRefR\fauthorityRef\"\xdb\x02\n" +
+	"\rauthority_ref\x18\x10 \x01(\v2\x11.nerv.v1.EventRefR\fauthorityRef\x12\x1f\n" +
+	"\vanswer_text\x18\x11 \x01(\tR\n" +
+	"answerText\"\xdb\x02\n" +
 	"\x17CardResultReportedEvent\x12\x17\n" +
 	"\acard_id\x18\x01 \x01(\tR\x06cardId\x12\x19\n" +
 	"\bcard_rev\x18\x02 \x01(\x04R\acardRev\x12\x17\n" +

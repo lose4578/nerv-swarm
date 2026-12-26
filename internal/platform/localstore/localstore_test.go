@@ -568,6 +568,104 @@ func TestProjectionDBRebuildCJKFTS5AndDualStreamSameSeq(t *testing.T) {
 	verifyState("after-rebuild")
 }
 
+func TestS1P102_TriggerStopAtEpochAtomicMonotonicAlignment(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "local-state.db")
+	backupPath := filepath.Join(dir, "backup-epoch1.db")
+	anchor := NewFileAnchor(filepath.Join(dir, "anchor.json"))
+
+	db, err := OpenLocalState(ctx, LocalStateConfig{Path: dbPath, Anchor: anchor})
+	if err != nil {
+		t.Fatalf("OpenLocalState failed: %v", err)
+	}
+
+	// 1. 首次 STOP 对齐 Hub 下发 epoch=1，并验证按 epoch=1 正常解停。
+	st1, applied, err := db.TriggerStopAtEpochAtomic(ctx, "node:worker-c", "stop-1", 1, "", nil)
+	if err != nil || !applied || st1.StopEpoch != 1 {
+		t.Fatalf("stop-1 期望 applied=true epoch=1，实际 st=%+v applied=%v err=%v", st1, applied, err)
+	}
+	if _, err := db.Backup(ctx, backupPath); err != nil {
+		t.Fatalf("Backup failed: %v", err)
+	}
+	if err := db.ClearStop(ctx, "node:worker-c", 1); err != nil {
+		t.Fatalf("ClearStop(1) 失败: %v", err)
+	}
+
+	// 2. 模拟 Hub 下发 epoch=2 投递丢失，随后 Hub 下发 epoch=3 到达节点：
+	// 本地必须单调持久化为 3，而非 2，从而按 Hub 回执 epoch=3 解停成功！
+	st3, applied, err := db.TriggerStopAtEpochAtomic(ctx, "node:worker-c", "stop-3-after-miss", 3, "", nil)
+	if err != nil || !applied || st3.StopEpoch != 3 {
+		t.Fatalf("S1-P1-02 违背：跳过缺失的 epoch=2 后应持久化 epoch=3，实际 st=%+v applied=%v err=%v", st3, applied, err)
+	}
+	got, ok, err := db.GetStopState(ctx, "node:worker-c")
+	if err != nil || !ok || got.StopEpoch != 3 || got.DesiredState != "stopped" {
+		t.Fatalf("GetStopState 期望 stopped@3，实际 %+v ok=%v err=%v", got, ok, err)
+	}
+	if err := db.ClearStop(ctx, "node:worker-c", 3); err != nil {
+		t.Fatalf("按 Hub 回执 epoch=3 解停必须成功，实际 err=%v", err)
+	}
+
+	// 3. S1-P1-02 晚到旧 STOP 幂等忽略守卫：当前已恢复为 running@3，晚到的 late@2 / late@3 必须直接忽略（applied=false），
+	// 绝不重新落锁、绝不抬高代次、绝不执行回调！
+	callbackRan := false
+	stLate, applied, err := db.TriggerStopAtEpochAtomic(ctx, "node:worker-c", "late-stop-2", 2, "runtime", func(*ScopedTx, StopState) error {
+		callbackRan = true
+		return nil
+	})
+	if err != nil || applied || callbackRan || stLate.StopEpoch != 3 || stLate.DesiredState != "running" {
+		t.Fatalf("S1-P1-02 违背：晚到 late@2 必须被幂等忽略并保持 running@3，实际 st=%+v applied=%v cb=%v err=%v", stLate, applied, callbackRan, err)
+	}
+	gotAfterLate, ok, err := db.GetStopState(ctx, "node:worker-c")
+	if err != nil || !ok || gotAfterLate.StopEpoch != 3 || gotAfterLate.DesiredState != "running" {
+		t.Fatalf("晚到旧 STOP 后本地状态必须仍为 running@3，实际 %+v ok=%v err=%v", gotAfterLate, ok, err)
+	}
+
+	// 随后新下发 incomingEpoch=4 正常推进至 stopped@4，本地无代次 incomingEpoch=0 推进至 stopped@5。
+	st4, applied, err := db.TriggerStopAtEpochAtomic(ctx, "node:worker-c", "stop-4", 4, "", nil)
+	if err != nil || !applied || st4.StopEpoch != 4 {
+		t.Fatalf("incomingEpoch=4 应正常落锁为 4，实际 st=%+v applied=%v err=%v", st4, applied, err)
+	}
+	st5, applied, err := db.TriggerStopAtEpochAtomic(ctx, "node:worker-c", "zero-incoming", 0, "", nil)
+	if err != nil || !applied || st5.StopEpoch != 5 {
+		t.Fatalf("收到 incomingEpoch=0 时必须单调递增为 5，实际 st=%+v applied=%v err=%v", st5, applied, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// 4. 恢复期外锚水位守卫（P0-01 + S1-P1-02）：覆盖为 epoch=1 旧备并以 RestoreMode 打开（外锚 ScopeStopFloors=5, MinStopEpoch=5）：
+	// 收到旧 incomingEpoch=3 <= ScopeStopFloors(5) 应幂等忽略；收到本地 incomingEpoch=0 推进至 6；收到更高 incomingEpoch=9 推进至 9！
+	for _, suffix := range []string{"-wal", "-shm"} {
+		_ = os.Remove(dbPath + suffix)
+	}
+	rawBackup, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatalf("read backup failed: %v", err)
+	}
+	if err := os.WriteFile(dbPath, rawBackup, 0o600); err != nil {
+		t.Fatalf("overwrite db failed: %v", err)
+	}
+	restored, err := OpenLocalState(ctx, LocalStateConfig{Path: dbPath, Anchor: anchor, RestoreMode: true})
+	if err != nil {
+		t.Fatalf("OpenLocalState(RestoreMode) failed: %v", err)
+	}
+	defer restored.Close()
+
+	stRecStale, applied, err := restored.TriggerStopAtEpochAtomic(ctx, "node:worker-c", "restore-stale-3", 3, "", nil)
+	if err != nil || applied || stRecStale.StopEpoch != 5 {
+		t.Fatalf("恢复期晚到 incomingEpoch=3(<=ScopeStopFloors=5) 应幂等忽略，实际 st=%+v applied=%v err=%v", stRecStale, applied, err)
+	}
+	stRecLocal, applied, err := restored.TriggerStopAtEpochAtomic(ctx, "node:worker-c", "restore-local-0", 0, "", nil)
+	if err != nil || !applied || stRecLocal.StopEpoch != 6 {
+		t.Fatalf("恢复期本地 incomingEpoch=0 应推进至外锚水位+1(6)，实际 st=%+v applied=%v err=%v", stRecLocal, applied, err)
+	}
+	stRecHigh, applied, err := restored.TriggerStopAtEpochAtomic(ctx, "node:worker-c", "restore-high", 9, "", nil)
+	if err != nil || !applied || stRecHigh.StopEpoch != 9 {
+		t.Fatalf("恢复期高 incomingEpoch=9 应推进至 9，实际 st=%+v applied=%v err=%v", stRecHigh, applied, err)
+	}
+}
+
 func TestZeroBusinessImports(t *testing.T) {
 	// Rule G6 静态守卫：internal/platform/localstore 严禁导入任何业务模块。
 	forbidden := []string{
