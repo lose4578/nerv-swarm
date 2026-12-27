@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 func TestTOMLConfigDiscoveryAndPrecedence(t *testing.T) {
@@ -187,5 +188,71 @@ func TestStandaloneDefaultUDSAlignmentAndLengthGuard(t *testing.T) {
 	resolveDefaultUDSPath(RoleStandalone, &cfgLong)
 	if cfgLong.UDSPath != "" {
 		t.Fatalf("路径 >=100 字节时不应自动设置 UDSPath，实际 %q (len=%d)", cfgLong.UDSPath, len(cfgLong.UDSPath))
+	}
+}
+
+func TestTOMLConfigJoinAndNATSTLSFields(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, k := range []string{
+		"NERV_CONFIG", "NERV_HUB_HTTP_URL", "NERV_JOIN_TOKEN", "NERV_BEACON_INTERVAL",
+		"NERV_NATS_TLS", "NERV_HUB_NATS_CA", "NERV_BOOTSTRAP_TOKEN",
+	} {
+		t.Setenv(k, "")
+	}
+
+	cfgPath := filepath.Join(home, "node.toml")
+	tomlContent := `
+hub_http_url = "https://hub.example.com:7420"
+beacon_interval = "8s"
+
+[nats]
+tls = true
+tls_san = ["hub.example.com", "10.0.0.10"]
+hub_nats_ca = "~/certs/hub-nats-ca.pem"
+
+[security]
+bootstrap_token = "nbt_from_toml"
+`
+	if err := os.WriteFile(cfgPath, []byte(tomlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := parseRoleFlags(RoleNode, []string{"--config", cfgPath})
+	if err != nil {
+		t.Fatalf("解析含 Join/TLS 字段的 TOML 失败: %v", err)
+	}
+	wantCA := filepath.Join(home, "certs", "hub-nats-ca.pem")
+	if cfg.HubHTTPURL != "https://hub.example.com:7420" || cfg.BeaconInterval != 8*time.Second {
+		t.Fatalf("TOML hub_http_url/beacon_interval 未生效: hub=%q interval=%v", cfg.HubHTTPURL, cfg.BeaconInterval)
+	}
+	if !cfg.NATSTLS || cfg.HubNATSCAFile != wantCA || len(cfg.NATSTLSSANs) != 2 || cfg.BootstrapToken != "nbt_from_toml" {
+		t.Fatalf("TOML NATS TLS / bootstrap_token 未生效: tls=%v ca=%q sans=%v boot=%q",
+			cfg.NATSTLS, cfg.HubNATSCAFile, cfg.NATSTLSSANs, cfg.BootstrapToken)
+	}
+
+	// 环境变量覆盖 TOML，CLI flag 覆盖环境变量
+	t.Setenv("NERV_HUB_HTTP_URL", "https://env-hub.example.com")
+	t.Setenv("NERV_BEACON_INTERVAL", "5s")
+	t.Setenv("NERV_NATS_TLS", "false")
+	t.Setenv("NERV_HUB_NATS_CA", filepath.Join(home, "env-ca.pem"))
+	t.Setenv("NERV_JOIN_TOKEN", "njt_from_env")
+
+	cfgEnv, err := parseRoleFlags(RoleNode, []string{"--config", cfgPath, "--hub", "https://cli-hub.example.com"})
+	if err != nil {
+		t.Fatalf("环境变量与 CLI 覆盖失败: %v", err)
+	}
+	if cfgEnv.HubHTTPURL != "https://cli-hub.example.com" || cfgEnv.BeaconInterval != 5*time.Second ||
+		cfgEnv.NATSTLS || cfgEnv.HubNATSCAFile != filepath.Join(home, "env-ca.pem") || cfgEnv.JoinToken != "njt_from_env" {
+		t.Fatalf("优先级合并异常: %+v", cfgEnv)
+	}
+
+	// 非法 beacon_interval 必须直接报错
+	badCfg := filepath.Join(home, "bad-beacon.toml")
+	if err := os.WriteFile(badCfg, []byte("beacon_interval = \"not-a-duration\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseRoleFlags(RoleNode, []string{"--config", badCfg}); err == nil {
+		t.Fatal("非法 beacon_interval 必须报错")
 	}
 }

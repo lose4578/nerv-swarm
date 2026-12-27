@@ -656,6 +656,10 @@ func applyNodeJoinCredentials(cfg *CommonFlags, creds nodeJoinCredentials) {
 	if creds.HubJSDomain != "" {
 		cfg.HubJetStreamDomain = creds.HubJSDomain
 	}
+	// 当入网凭据包含随令牌下发的 Hub NATS CA 文件且未显式指定 --hub-nats-ca 时，自动启用 TLS 校验连接 Hub LeafNode。
+	if strings.TrimSpace(cfg.HubNATSCAFile) == "" && len(cfg.HubNATSCAPEM) == 0 && strings.TrimSpace(creds.NATSCAPEMFile) != "" {
+		cfg.HubNATSCAFile = strings.TrimSpace(creds.NATSCAPEMFile)
+	}
 	if pub, err := hex.DecodeString(strings.TrimSpace(creds.HubVerifyPubKeyHex)); err == nil && len(pub) == ed25519.PublicKeySize {
 		cfg.HubVerifyPubKey = ed25519.PublicKey(pub)
 	}

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/nerv-project/nerv/internal/gateway/webembed"
@@ -14,15 +15,17 @@ import (
 
 // NervdTOMLConfig 定义 nervd.toml 声明式配置文件结构（优先级：CLI flag > 环境变量 > TOML > 默认值）。
 type NervdTOMLConfig struct {
-	DataDir       string             `toml:"data_dir"`
-	AuthorityID   string             `toml:"authority_id"`
-	AuthorityName string             `toml:"authority_name"`
-	NodeID        string             `toml:"node_id"`
-	OwnerID       string             `toml:"owner_id"`
-	Server        ServerTOMLConfig   `toml:"server"`
-	NATS          NATSTOMLConfig     `toml:"nats"`
-	Security      SecurityTOMLConfig `toml:"security"`
-	Federation    FedTOMLConfig      `toml:"federation"`
+	DataDir        string             `toml:"data_dir"`
+	AuthorityID    string             `toml:"authority_id"`
+	AuthorityName  string             `toml:"authority_name"`
+	NodeID         string             `toml:"node_id"`
+	OwnerID        string             `toml:"owner_id"`
+	HubHTTPURL     string             `toml:"hub_http_url"`
+	BeaconInterval string             `toml:"beacon_interval"`
+	Server         ServerTOMLConfig   `toml:"server"`
+	NATS           NATSTOMLConfig     `toml:"nats"`
+	Security       SecurityTOMLConfig `toml:"security"`
+	Federation     FedTOMLConfig      `toml:"federation"`
 }
 
 // ServerTOMLConfig 定义 HTTP/UDS/Web/TCB 监听与静态资源配置段。
@@ -159,6 +162,14 @@ func mergeTOMLConfig(cfg *CommonFlags, role Role, explicitFlags map[string]bool)
 	setStr("authority-name", &cfg.AuthorityName, doc.AuthorityName)
 	setStr("node-id", &cfg.NodeID, doc.NodeID)
 	setStr("owner-id", &cfg.OwnerID, doc.OwnerID)
+	setStr("hub", &cfg.HubHTTPURL, doc.HubHTTPURL)
+	if !explicitFlags["beacon-interval"] && strings.TrimSpace(doc.BeaconInterval) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(doc.BeaconInterval))
+		if err != nil || d <= 0 {
+			return fmt.Errorf("配置文件 %s 中 beacon_interval 非法 %q", path, doc.BeaconInterval)
+		}
+		cfg.BeaconInterval = d
+	}
 
 	setStr("listen", &cfg.ListenAddr, doc.Server.Listen)
 	setPath("uds", &cfg.UDSPath, doc.Server.UDS)
@@ -264,6 +275,17 @@ func applyEnvConfig(cfg *CommonFlags, explicitFlags map[string]bool) error {
 	envStr("NERV_LEAF_LISTEN", "leaf-listen", &cfg.LeafListenAddr)
 	envStr("NERV_HUB_NATS", "hub-nats", &cfg.HubNATSURL)
 	envStr("NERV_HUB_JS_DOMAIN", "hub-js-domain", &cfg.HubJetStreamDomain)
+	envStr("NERV_HUB_HTTP_URL", "hub", &cfg.HubHTTPURL)
+	envStr("NERV_JOIN_TOKEN", "join-token", &cfg.JoinToken)
+	if !explicitFlags["beacon-interval"] {
+		if raw := strings.TrimSpace(os.Getenv("NERV_BEACON_INTERVAL")); raw != "" {
+			d, err := time.ParseDuration(raw)
+			if err != nil || d <= 0 {
+				return fmt.Errorf("环境变量 NERV_BEACON_INTERVAL 非法 %q", raw)
+			}
+			cfg.BeaconInterval = d
+		}
+	}
 	envStr("NERV_SOCKS5_PROXY", "socks5", &cfg.Socks5ProxyURL)
 	envPath("NERV_NATS_TLS_CERT", "nats-tls-cert", &cfg.NATSTLSCertFile)
 	envPath("NERV_NATS_TLS_KEY", "nats-tls-key", &cfg.NATSTLSKeyFile)

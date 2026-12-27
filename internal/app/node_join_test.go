@@ -22,10 +22,6 @@ import (
 	fakedriver "github.com/nerv-project/nerv/testkit/fakes/driver"
 )
 
-type staticTLSCAPEM []byte
-
-func (p staticTLSCAPEM) TLSCAPEM() []byte { return p }
-
 // TestNodeJoin_EndToEnd 真实 Hub + Node 端到端闭环验证：
 // 1. Join Token 签发（KV 仅存 SHA-256，无明文）+ 列表只读元数据 + 吊销/过期硬拒 AUTH_DENIED；
 // 2. 并发防双花 CAS 原子兑换（N 路并发严格仅 1 路成功，其余全返 PermissionDenied）；
@@ -53,6 +49,7 @@ func TestNodeJoin_EndToEnd(t *testing.T) {
 		AuthorityName:        "Epic2 Hub",
 		NodeID:               "hub-epic2-main",
 		OwnerID:              ownerID,
+		NATSTLS:              true,
 		LocalTrustOnly:       true,
 		TrustIdentityHeaders: true,
 	})
@@ -61,11 +58,10 @@ func TestNodeJoin_EndToEnd(t *testing.T) {
 	}
 	defer hub.Close(context.Background())
 
-	// 注入可选 TLS CA 提供者验证零耦合透传 nats_ca_pem -> hub-nats-ca.pem。
-	fakeCA := []byte("-----BEGIN CERTIFICATE-----\nEPIC2-TEST-CA\n-----END CERTIFICATE-----\n")
-	hub.backend.mu.Lock()
-	hub.backend.tlsCAProvider = staticTLSCAPEM(fakeCA)
-	hub.backend.mu.Unlock()
+	hubCAPEM := hub.Transport.TLSCAPEM()
+	if len(hubCAPEM) == 0 {
+		t.Fatal("Hub 开启 NATSTLS 后必须生成非空 Root CA PEM")
+	}
 
 	httpCli := &http.Client{Timeout: 10 * time.Second}
 	joinCli := nervv1alpha1connect.NewNodeJoinServiceClient(httpCli, hub.ListenURL)
@@ -232,11 +228,14 @@ func TestNodeJoin_EndToEnd(t *testing.T) {
 	}
 	caPath := filepath.Join(nodeDataDir, hubNATSCAPEMFileName)
 	caBytes, err := os.ReadFile(caPath)
-	if err != nil || !bytes.Equal(caBytes, fakeCA) {
+	if err != nil || !bytes.Equal(caBytes, hubCAPEM) {
 		t.Fatalf("hub-nats-ca.pem 透传失败: err=%v got=%q", err, string(caBytes))
 	}
 	if caInfo, err := os.Stat(caPath); err != nil || caInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("hub-nats-ca.pem 权限必须为 0600: info=%v err=%v", caInfo, err)
+	}
+	if worker1.Config.HubNATSCAFile != caPath {
+		t.Fatalf("Node 首次入网应自动设置 HubNATSCAFile=%q，实际=%q", caPath, worker1.Config.HubNATSCAFile)
 	}
 
 	// 5. 等待自动 Beacon 到达 Hub：节点在线且处于 PENDING、能力矩阵带真实 Entries、GetTopology 含真实 Edges。
@@ -339,9 +338,9 @@ func TestNodeJoin_EndToEnd(t *testing.T) {
 	}
 	defer worker2.Close(context.Background())
 
-	if worker2.Config.NodeID != joinedNodeID || worker2.Config.AuthorityID != authorityID || worker2.Config.OwnerID != ownerID {
-		t.Fatalf("重启后未正确恢复节点身份: node=%q auth=%q owner=%q",
-			worker2.Config.NodeID, worker2.Config.AuthorityID, worker2.Config.OwnerID)
+	if worker2.Config.NodeID != joinedNodeID || worker2.Config.AuthorityID != authorityID || worker2.Config.OwnerID != ownerID || worker2.Config.HubNATSCAFile != caPath {
+		t.Fatalf("重启后未正确恢复节点身份与 TLS CA: node=%q auth=%q owner=%q ca=%q",
+			worker2.Config.NodeID, worker2.Config.AuthorityID, worker2.Config.OwnerID, worker2.Config.HubNATSCAFile)
 	}
 
 	// 验证重启后自动 Beacon 刷新时间戳且仍保持 ACTIVE@2 与在线拓扑边。
