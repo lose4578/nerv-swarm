@@ -32,6 +32,7 @@ const (
 	RoleHolder     Role = "holder"
 	RoleConnect    Role = "connect"
 	RoleSDKWorker  Role = "sdk-worker"
+	RoleService    Role = "service"
 )
 
 // CommonFlags 汇总多角色共用的基础运行参数。
@@ -100,6 +101,8 @@ func Run(ctx context.Context, args []string) error {
 		return RunStandaloneArgs(ctx, rest)
 	case RoleConnect:
 		return RunConnectArgs(ctx, rest)
+	case RoleService:
+		return RunServiceArgs(ctx, rest)
 	default:
 		return fmt.Errorf("不支持的 nervd 角色 %q（可选：hub | node | standalone | holder | connect | sdk-worker）", args[0])
 	}

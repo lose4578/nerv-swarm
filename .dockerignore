@@ -1,0 +1,46 @@
+# 版本控制与 CI 元数据
+.git
+.gitignore
+.github
+.golangci.yml
+
+# 前端依赖、构建产物与缓存
+node_modules
+**/node_modules
+.pnpm-store
+dist
+dist-tcb
+**/dist
+**/dist-tcb
+
+# Rust / Tauri 构建产物
+target
+**/target
+
+# 本地数据库、外锚与运行态数据
+*.db
+*.db-wal
+*.db-shm
+*.anchor
+.nerv*
+data/
+
+# 本地 Go 构建产物与测试输出
+bin/
+coverage.out
+*.test
+*.out
+.DS_Store
+
+# 测试数据、探针与文档（发行二进制零依赖，保持构建上下文精简）
+testdata/
+testkit/
+cmd/probe/
+docs/
+scripts/
+
+# 排除宿主机残留的内嵌前端产物（容器内由 Stage 1 干净重建并复制）
+internal/gateway/webembed/console/*
+!internal/gateway/webembed/console/.gitkeep
+internal/gateway/webembed/tcb/*
+!internal/gateway/webembed/tcb/.gitkeep
