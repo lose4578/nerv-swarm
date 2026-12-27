@@ -1,0 +1,75 @@
+# nerv Hub + Node 开箱即用双节点容器编排示例
+# 启动：docker compose up -d --build
+# 生产部署前请务必通过环境变量或 .env 替换默认 NATS 密码，并配置公信 HTTPS Origin 与认证。
+
+services:
+  nerv-hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${NERV_IMAGE:-nerv:local}
+    container_name: nerv-hub
+    command: ["hub"]
+    restart: unless-stopped
+    environment:
+      NERV_AUTHORITY_ID: ${NERV_AUTHORITY_ID:-hub-compose}
+      NERV_AUTHORITY_NAME: ${NERV_AUTHORITY_NAME:-Nerv Compose Hub}
+      NERV_OWNER_ID: ${NERV_OWNER_ID:-owner_local}
+      NERV_NODE_ID: ${NERV_HUB_NODE_ID:-hub-main}
+      NERV_DATA_DIR: /var/lib/nerv
+      NERV_LISTEN: 0.0.0.0:7420
+      NERV_TCB_LISTEN: 0.0.0.0:7421
+      NERV_CONSOLE_ORIGIN: ${NERV_CONSOLE_ORIGIN:-http://127.0.0.1:7420}
+      NERV_TCB_ORIGIN: ${NERV_TCB_ORIGIN:-http://127.0.0.1:7421}
+      NERV_NATS_LISTEN: 127.0.0.1:4222
+      NERV_LEAF_LISTEN: 0.0.0.0:7422
+      NERV_NATS_USER: ${NERV_NATS_USER:-nerv_sequencer}
+      NERV_NATS_PASS: ${NERV_NATS_PASS:-nerv-compose-dev-secret}
+      NERV_LOCAL_TRUST_ONLY: ${NERV_LOCAL_TRUST_ONLY:-false}
+      NERV_HEALTH_URL: http://127.0.0.1:7420/healthz
+    ports:
+      # 主控台 Web Console + Headless ConnectRPC 网关
+      - "${NERV_WEB_PORT:-7420}:7420"
+      # 独立 Origin 物理隔离 TCB 签字确认页（/tcb/confirm）
+      - "${NERV_TCB_PORT:-7421}:7421"
+      # NATS LeafNode 集群接入端口（供远端 Worker Node 连接）
+      - "${NERV_LEAF_PORT:-7422}:7422"
+    volumes:
+      - nerv_hub_data:/var/lib/nerv
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7420/healthz"]
+      interval: 10s
+      timeout: 3s
+      start_period: 10s
+      retries: 5
+
+  nerv-node:
+    image: ${NERV_IMAGE:-nerv:local}
+    container_name: nerv-node
+    command: ["node"]
+    restart: unless-stopped
+    depends_on:
+      nerv-hub:
+        condition: service_healthy
+    environment:
+      NERV_AUTHORITY_ID: ${NERV_AUTHORITY_ID:-hub-compose}
+      NERV_OWNER_ID: ${NERV_OWNER_ID:-owner_local}
+      NERV_NODE_ID: ${NERV_WORKER_NODE_ID:-worker-1}
+      NERV_DATA_DIR: /var/lib/nerv
+      NERV_LISTEN: 0.0.0.0:7421
+      NERV_NO_WEB: ${NERV_NODE_NO_WEB:-true}
+      NERV_NATS_LISTEN: 127.0.0.1:0
+      NERV_HUB_NATS: "nats-leaf://${NERV_NATS_USER:-nerv_sequencer}:${NERV_NATS_PASS:-nerv-compose-dev-secret}@nerv-hub:7422"
+      NERV_HEALTH_URL: http://127.0.0.1:7421/healthz
+    volumes:
+      - nerv_node_data:/var/lib/nerv
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7421/healthz"]
+      interval: 10s
+      timeout: 3s
+      start_period: 10s
+      retries: 5
+
+volumes:
+  nerv_hub_data:
+  nerv_node_data:
