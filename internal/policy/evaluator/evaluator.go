@@ -65,12 +65,20 @@ func New(cfg Config) *Engine {
 	if reg == nil {
 		reg = presence.NewProofVerifierRegistry(cfg.CapRootKeys)
 	}
+	if cfg.Presence.Dynamic == nil {
+		cfg.Presence.Dynamic = presence.NewDynamicRegistry()
+	}
 	return &Engine{
 		cfg:           cfg,
 		verifier:      presence.NewVerifier(cfg.Presence),
 		proofRegistry: reg,
 		scanner:       sc,
 	}
+}
+
+// PresenceDynamicRegistry 返回当前策略引擎绑定的纯内存热登记设备与 WebAuthn 凭证注册表。
+func (e *Engine) PresenceDynamicRegistry() *presence.DynamicRegistry {
+	return e.verifier.DynamicRegistry()
 }
 
 // ProofRegistry 返回当前策略引擎绑定的可插拔能力证明校验器注册表。

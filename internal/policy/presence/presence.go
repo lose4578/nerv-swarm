@@ -57,6 +57,8 @@ type Config struct {
 	WebAuthnCredentials map[string][]WebAuthnCredential
 	// EnrolledDevices 按 device_id 索引的已登记独立设备。
 	EnrolledDevices map[string]EnrolledDevice
+	// Dynamic 可选的并发安全纯内存热登记注册表（动态吊销优先覆盖静态配置，零存储）。
+	Dynamic *DynamicRegistry
 	// SessionValidator 可选的同主权会话令牌纯内存校验器。
 	SessionValidator func(ownerID, sessionTokenID string) bool
 }
@@ -74,6 +76,11 @@ func NewVerifier(cfg Config) *Verifier {
 // Config 返回当前只读配置副本。
 func (v *Verifier) Config() Config {
 	return v.cfg
+}
+
+// DynamicRegistry 返回当前验签器绑定的动态注册表（可能为 nil）。
+func (v *Verifier) DynamicRegistry() *DynamicRegistry {
+	return v.cfg.Dynamic
 }
 
 // PresenceSignPayload 构造 DEVICE_BOUND 与 VERIFIED 签字绑定的统一挑战载荷（action_digest || challenge_nonce）。
@@ -169,22 +176,12 @@ func (v *Verifier) HasWebAuthnCarrier(ownerID string) bool {
 	if !hasHTTPSOrigin {
 		return false
 	}
-	for _, cred := range v.cfg.WebAuthnCredentials[ownerID] {
-		if !cred.Revoked && cred.PublicKey != nil {
-			return true
-		}
-	}
-	return false
+	return v.cfg.Dynamic.HasActiveWebAuthnCredential(v.cfg.WebAuthnCredentials, ownerID)
 }
 
 // HasDeviceCarrier 检查指定主权者是否至少登记了一台有效的独立签名设备。
 func (v *Verifier) HasDeviceCarrier(ownerID string) bool {
-	for _, dev := range v.cfg.EnrolledDevices {
-		if !dev.Revoked && dev.OwnerID == ownerID && len(dev.PublicKey) == ed25519.PublicKeySize {
-			return true
-		}
-	}
-	return false
+	return v.cfg.Dynamic.HasActiveDevice(v.cfg.EnrolledDevices, ownerID)
 }
 
 // RequiredTierForAction 按动作类别、跨主权边界与当前可用高保证载体计算最低物理在场等级。
@@ -380,7 +377,7 @@ func (v *Verifier) verifyWebAuthn(card *nervv1.PendingConfirmationCard, proof *n
 		expectedRPID = u.Hostname()
 	}
 
-	creds := v.cfg.WebAuthnCredentials[card.GetOwnerId()]
+	creds := v.cfg.Dynamic.WebAuthnCredentialsForOwner(v.cfg.WebAuthnCredentials, card.GetOwnerId())
 	if len(creds) == 0 {
 		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "主权者 %q 未登记任何 WebAuthn 认证器公钥", card.GetOwnerId())
 	}
@@ -422,7 +419,7 @@ func (v *Verifier) verifyDeviceBound(card *nervv1.PendingConfirmationCard, proof
 	if proof.GetDeviceId() == "" || len(proof.GetDeviceSignature()) != ed25519.SignatureSize {
 		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "DEVICE_BOUND 缺少 device_id 或合法 64 字节 Ed25519 签名")
 	}
-	dev, ok := v.cfg.EnrolledDevices[proof.GetDeviceId()]
+	dev, ok := v.cfg.Dynamic.LookupDevice(v.cfg.EnrolledDevices, proof.GetDeviceId())
 	if !ok || dev.Revoked || len(dev.PublicKey) != ed25519.PublicKeySize {
 		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "签名设备 %q 未登记或已吊销", proof.GetDeviceId())
 	}
@@ -454,6 +451,11 @@ func (v *Verifier) verifySessionOnly(card *nervv1.PendingConfirmationCard, proof
 		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "SESSION_ONLY 会话令牌无效或归属不匹配")
 	}
 	return nil
+}
+
+// IsTrustedWebAuthnOrigin 校验 origin 是否为非 localhost / 非回环 IP 的公信 HTTPS 源。
+func IsTrustedWebAuthnOrigin(origin string) bool {
+	return isTrustedWebAuthnOrigin(origin)
 }
 
 func isTrustedWebAuthnOrigin(origin string) bool {

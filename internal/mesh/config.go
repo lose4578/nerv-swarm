@@ -71,6 +71,9 @@ type Config struct {
 	// 同时作用于 NATS 客户端/Leaf 拨号与 PeerTransfer P2P HTTP 拨号。
 	Socks5ProxyURL string
 
+	// TLS 可选 NATS Client 与 LeafNode 传输层 TLS 配置（默认 nil 保持明文兼容）。
+	TLS *TLSOptions
+
 	// SyncAlways 硬默认开启（Doc 01 §3.4 & Pre-Wave-0 实证 NATS 2.12.15 无可观测 fsync 水位）。
 	// 零值将在构建时强制纠正为 true；仅允许通过 AllowUnsafeDisableSyncAlways 显式关闭（测试基准专用）。
 	SyncAlways                 bool

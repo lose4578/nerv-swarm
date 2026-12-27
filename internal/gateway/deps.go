@@ -215,6 +215,17 @@ type AgentLifecycleBackend interface {
 	ListProfiles(ctx context.Context, req *nervv1alpha1.ListProfilesRequest) (*nervv1alpha1.ListProfilesResponse, error)
 }
 
+// DeviceAuthBackend 定义在线独立设备（DEVICE_BOUND）与 WebAuthn（VERIFIED）热登记后端端口。
+type DeviceAuthBackend interface {
+	EnrollDevice(ctx context.Context, req *nervv1alpha1.EnrollDeviceRequest) (*nervv1alpha1.EnrollDeviceResponse, error)
+	ListDevices(ctx context.Context, req *nervv1alpha1.ListDevicesRequest) (*nervv1alpha1.ListDevicesResponse, error)
+	RevokeDevice(ctx context.Context, req *nervv1alpha1.RevokeDeviceRequest) (*nervv1alpha1.RevokeDeviceResponse, error)
+	BeginWebAuthnRegister(ctx context.Context, req *nervv1alpha1.BeginWebAuthnRegisterRequest) (*nervv1alpha1.BeginWebAuthnRegisterResponse, error)
+	FinishWebAuthnRegister(ctx context.Context, req *nervv1alpha1.FinishWebAuthnRegisterRequest) (*nervv1alpha1.FinishWebAuthnRegisterResponse, error)
+	ListWebAuthnCredentials(ctx context.Context, req *nervv1alpha1.ListWebAuthnCredentialsRequest) (*nervv1alpha1.ListWebAuthnCredentialsResponse, error)
+	RevokeWebAuthnCredential(ctx context.Context, req *nervv1alpha1.RevokeWebAuthnCredentialRequest) (*nervv1alpha1.RevokeWebAuthnCredentialResponse, error)
+}
+
 // ToConnectError 将规范 spi.SPIError 或普通错误映射为标准 ConnectRPC 错误码，
 // 并在错误消息前缀保留规范 ErrorCode 名称供客户端做确定性退出码映射。
 func ToConnectError(err error) error {

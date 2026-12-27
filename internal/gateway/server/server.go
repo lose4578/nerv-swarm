@@ -60,6 +60,8 @@ type Deps struct {
 	Operator         gateway.OperatorBackend
 	HomePlacement    gateway.HomePlacementBackend
 	AgentLifecycle   gateway.AgentLifecycleBackend
+	DeviceAuth       gateway.DeviceAuthBackend
+	AuthStore        *gateway.TokenAuthStore
 	ScopeReplayer    gateway.ScopeReplayer
 	Barriers         streaming.BarrierProvider
 	Streams          *streaming.Hub
@@ -99,6 +101,10 @@ func New(cfg gateway.Config, deps Deps) *Server {
 		hub = streaming.NewHub(streaming.DefaultBufferSize, deps.Barriers)
 	}
 
+	if cfg.AuthResolver == nil && deps.AuthStore != nil {
+		cfg.AuthResolver = deps.AuthStore.Resolve
+	}
+
 	services := []string{
 		nervv1connect.MeshServiceName,
 		nervv1connect.SwarmServiceName,
@@ -114,6 +120,7 @@ func New(cfg gateway.Config, deps Deps) *Server {
 		nervv1alpha1connect.OperatorServiceName,
 		nervv1alpha1connect.HomePlacementServiceName,
 		nervv1alpha1connect.AgentLifecycleServiceName,
+		nervv1alpha1connect.DeviceAuthServiceName,
 	}
 
 	seenStore := prefs.NewSeenStore(deps.KV)
@@ -141,6 +148,7 @@ func New(cfg gateway.Config, deps Deps) *Server {
 
 	inboxHandler := handlers.NewInboxHandler(deps.Inbox, seenStore, hub, cfg.AllowUDSNativeReply, cfg.LocalTrustOnly)
 	fedHandler := handlers.NewFederationHandler(deps.Federation, hub)
+	deviceAuthHandler := handlers.NewDeviceAuthHandler(deps.DeviceAuth)
 
 	mount(nervv1connect.NewMeshServiceHandler(handlers.NewMeshHandler(deps.Mesh), handlerOpts...))
 	mount(nervv1connect.NewSwarmServiceHandler(handlers.NewSwarmHandler(deps.Swarm, cfg.LocalTrustOnly), handlerOpts...))
@@ -156,13 +164,15 @@ func New(cfg gateway.Config, deps Deps) *Server {
 	mount(nervv1alpha1connect.NewOperatorServiceHandler(handlers.NewOperatorHandler(deps.Operator), handlerOpts...))
 	mount(nervv1alpha1connect.NewHomePlacementServiceHandler(handlers.NewHomePlacementHandler(deps.HomePlacement), handlerOpts...))
 	mount(nervv1alpha1connect.NewAgentLifecycleServiceHandler(handlers.NewAgentLifecycleHandler(deps.AgentLifecycle), handlerOpts...))
+	mount(nervv1alpha1connect.NewDeviceAuthServiceHandler(deviceAuthHandler, handlerOpts...))
 
+	s.registerAuthHTTPRoutes(mux)
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.Handle("/tcb/", s.tcbStaticHandler())
 	mux.Handle("/tcb", http.RedirectHandler("/tcb/confirm", http.StatusTemporaryRedirect))
 	mux.Handle("/", s.webConsoleStaticHandler())
 
-	// S-04：独立 TCB 监听器仅挂载 /tcb/* 与签字所需最小 RPC（GetCard / DecideCard / GetNativePayload / SignProposal），零 CORS。
+	// S-04：独立 TCB 监听器仅挂载 /tcb/*、签字所需最小 RPC，以及 WebAuthn 注册双 RPC（绝不放行设备管理/查询/吊销或 /auth/*）。
 	inboxPath, inboxHTTP := nervv1connect.NewInboxServiceHandler(inboxHandler, handlerOpts...)
 	tcbMux.Handle(inboxPath, tcbAllowedMethodsOnly(inboxHTTP, map[string]bool{
 		nervv1connect.InboxServiceGetCardProcedure:          true,
@@ -172,6 +182,11 @@ func New(cfg gateway.Config, deps Deps) *Server {
 	fedPath, fedHTTP := nervv1connect.NewFederationServiceHandler(fedHandler, handlerOpts...)
 	tcbMux.Handle(fedPath, tcbAllowedMethodsOnly(fedHTTP, map[string]bool{
 		nervv1connect.FederationServiceSignProposalProcedure: true,
+	}))
+	devAuthPath, devAuthHTTP := nervv1alpha1connect.NewDeviceAuthServiceHandler(deviceAuthHandler, handlerOpts...)
+	tcbMux.Handle(devAuthPath, tcbAllowedMethodsOnly(devAuthHTTP, map[string]bool{
+		nervv1alpha1connect.DeviceAuthServiceBeginWebAuthnRegisterProcedure:  true,
+		nervv1alpha1connect.DeviceAuthServiceFinishWebAuthnRegisterProcedure: true,
 	}))
 	tcbMux.Handle("/tcb/", s.tcbStaticHandler())
 	tcbMux.Handle("/tcb", http.RedirectHandler("/tcb/confirm", http.StatusTemporaryRedirect))
@@ -421,8 +436,12 @@ func (s *Server) wrapHandler(viaUDS, viaTCB bool) http.Handler {
 
 		principal, authErr := s.resolvePrincipal(r, viaUDS)
 		if authErr != nil {
-			writeConnectError(w, connect.CodePermissionDenied, authErr)
-			return
+			// /auth/login 与 /auth/logout 允许在携带已过期/已吊销旧 Cookie 时重新登录或清会话
+			if viaTCB || !isAuthPublicBootstrapPath(r.URL.Path) {
+				writeConnectError(w, connect.CodePermissionDenied, authErr)
+				return
+			}
+			principal = nil
 		}
 		ac := gateway.AuthContext{
 			Principal:        principal,
@@ -694,8 +713,9 @@ func (s *Server) isAllowedCORSOrigin(origin, reqHost string) bool {
 func applyAllowedCORSHeaders(w http.ResponseWriter, origin string) {
 	w.Header().Set("Access-Control-Allow-Origin", origin)
 	w.Header().Set("Vary", "Origin")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Connect-Protocol-Version, Connect-Timeout-Ms, X-Grpc-Web, X-User-Agent, X-Nerv-Required-Features, X-Nerv-Issuer, X-Nerv-Subject, X-Nerv-Owner, X-Nerv-Principal-Kind, X-Nerv-Node-Id, X-Nerv-Route")
+	w.Header().Set("Access-Control-Allow-Credentials", "true")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Connect-Protocol-Version, Connect-Timeout-Ms, X-Grpc-Web, X-User-Agent, X-Nerv-Required-Features, X-Nerv-Issuer, X-Nerv-Subject, X-Nerv-Owner, X-Nerv-Principal-Kind, X-Nerv-Node-Id, X-Nerv-Route")
 	w.Header().Set("Access-Control-Expose-Headers", "Grpc-Status, Grpc-Message, X-Nerv-Trust-Notice")
 }
 

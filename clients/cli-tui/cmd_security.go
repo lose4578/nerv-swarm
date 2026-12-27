@@ -339,18 +339,24 @@ func (a *App) runInboxAnswer(ctx context.Context, g *GlobalConfig, args []string
 	return WriteKV(a.IO.Out, pairs)
 }
 
-// runDevice 派发 `nervctl device init|sign`。
+// runDevice 派发 `nervctl device init|enroll|list|revoke|sign`。
 func (a *App) runDevice(ctx context.Context, g *GlobalConfig, args []string) error {
 	if len(args) == 0 {
-		return NewCLIError(ExitInvalidArgument, "invalid_argument", "device 缺少子命令", "支持: init | sign", "")
+		return NewCLIError(ExitInvalidArgument, "invalid_argument", "device 缺少子命令", "支持: init | enroll | list | revoke | sign", "")
 	}
 	switch args[0] {
 	case "init":
 		return a.runDeviceInit(g, args[1:])
+	case "enroll":
+		return a.runDeviceEnroll(ctx, g, args[1:])
+	case "list":
+		return a.runDeviceList(ctx, g, args[1:])
+	case "revoke":
+		return a.runDeviceRevoke(ctx, g, args[1:])
 	case "sign":
 		return a.runDeviceSign(ctx, g, args[1:])
 	default:
-		return NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("未知 device 子命令: %s", args[0]), "支持: init | sign", "")
+		return NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("未知 device 子命令: %s", args[0]), "支持: init | enroll | list | revoke | sign", "")
 	}
 }
 

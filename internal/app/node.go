@@ -157,6 +157,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		HubJetStreamDomain: hubDomain,
 		HubAuthorityID:     cfg.AuthorityID,
 		Socks5ProxyURL:     cfg.Socks5ProxyURL,
+		TLS:                buildMeshTLSOptions(cfg),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("初始化 %s MeshTransport 失败: %w", role, err)
@@ -193,11 +194,19 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		return nil, fmt.Errorf("打开 %s projection.db 失败: %w", role, err)
 	}
 
+	authStore := gateway.NewTokenAuthStore(tr.KVStore(), cfg.AuthorityID)
 	pe := policy.NewEngine(policy.Config{
 		SupportedFeatures: supportedFeaturesMap(gwserver.DefaultSupportedFeatures),
-		Presence:          buildPresenceConfig(cfg, enrolledDevices),
+		Presence:          buildPresenceConfig(cfg, enrolledDevices, authStore),
 	})
 	pl := policy.NewProfileLoader()
+	devRegistry := NewDeviceRegistryStore(cfg, tr, pe, enrolledDevices, cfg.WebAuthnCredentials)
+	if err := devRegistry.LoadFromKV(ctx); err != nil {
+		_ = projDB.Close()
+		_ = localDB.Close()
+		_ = tr.Close(ctx)
+		return nil, err
+	}
 
 	ce, err := collab.NewEngine(collab.Config{
 		AuthorityID:       cfg.AuthorityID,
@@ -565,6 +574,8 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		Operator:         backend,
 		HomePlacement:    backend,
 		AgentLifecycle:   backend,
+		DeviceAuth:       devRegistry,
+		AuthStore:        authStore,
 		ScopeReplayer:    backend,
 		DefaultPrincipal: defPrincipal,
 	})

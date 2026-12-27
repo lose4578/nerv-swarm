@@ -36,6 +36,8 @@ type GlobalConfig struct {
 	Subject  string
 	Owner    string
 	ClientID string
+	Token    string
+	HomeDir  string
 }
 
 // DefaultGlobalConfig 从环境变量与本机默认值构造全局配置。
@@ -67,6 +69,7 @@ func DefaultGlobalConfig() GlobalConfig {
 		Subject:  subject,
 		Owner:    owner,
 		ClientID: "nervctl",
+		Token:    strings.TrimSpace(os.Getenv("NERV_TOKEN")),
 	}
 }
 
@@ -105,23 +108,26 @@ func (g GlobalConfig) NewOpKey(targetScope string) (*nervv1.OpKey, error) {
 
 // Clients 聚合全部北向 ConnectRPC 客户端。
 type Clients struct {
-	Endpoint     string
-	HTTPClient   *http.Client
-	Swarm        nervv1connect.SwarmServiceClient
-	Collab       nervv1connect.CollabServiceClient
-	Inbox        nervv1connect.InboxServiceClient
-	Federation   nervv1connect.FederationServiceClient
-	Diagnostic   nervv1connect.DiagnosticServiceClient
-	Stream       nervv1connect.StreamServiceClient
-	Mesh         nervv1connect.MeshServiceClient
-	Surface      nervv1alpha1connect.SurfaceDetailServiceClient
-	Preference    nervv1alpha1connect.PreferenceServiceClient
-	GlobalForum   nervv1alpha1connect.GlobalForumServiceClient
-	FedMTLS       nervv1alpha1connect.FederationMtlsServiceClient
-	FedAdmin      nervv1alpha1connect.FederationAdminServiceClient
+	Endpoint       string
+	BaseURL        string
+	AuthToken      string
+	HTTPClient     *http.Client
+	Swarm          nervv1connect.SwarmServiceClient
+	Collab         nervv1connect.CollabServiceClient
+	Inbox          nervv1connect.InboxServiceClient
+	Federation     nervv1connect.FederationServiceClient
+	Diagnostic     nervv1connect.DiagnosticServiceClient
+	Stream         nervv1connect.StreamServiceClient
+	Mesh           nervv1connect.MeshServiceClient
+	Surface        nervv1alpha1connect.SurfaceDetailServiceClient
+	Preference     nervv1alpha1connect.PreferenceServiceClient
+	GlobalForum    nervv1alpha1connect.GlobalForumServiceClient
+	FedMTLS        nervv1alpha1connect.FederationMtlsServiceClient
+	FedAdmin       nervv1alpha1connect.FederationAdminServiceClient
 	Operator       nervv1alpha1connect.OperatorServiceClient
 	HomePlacement  nervv1alpha1connect.HomePlacementServiceClient
 	AgentLifecycle nervv1alpha1connect.AgentLifecycleServiceClient
+	DeviceAuth     nervv1alpha1connect.DeviceAuthServiceClient
 }
 
 // NewClients 创建支持 http://、https:// 与 unix:///path.sock UDS 传输的 ConnectRPC 客户端集合。
@@ -136,28 +142,32 @@ func NewClients(g GlobalConfig, baseHTTP *http.Client) (*Clients, error) {
 		return nil, err
 	}
 
+	bearerToken := resolveAuthToken(g)
 	opts := []connect.ClientOption{
-		connect.WithInterceptors(identityInterceptor(g)),
+		connect.WithInterceptors(identityInterceptor(g, bearerToken)),
 	}
 
 	return &Clients{
-		Endpoint:    ep,
-		HTTPClient:  httpClient,
-		Swarm:       nervv1connect.NewSwarmServiceClient(httpClient, baseURL, opts...),
-		Collab:      nervv1connect.NewCollabServiceClient(httpClient, baseURL, opts...),
-		Inbox:       nervv1connect.NewInboxServiceClient(httpClient, baseURL, opts...),
-		Federation:  nervv1connect.NewFederationServiceClient(httpClient, baseURL, opts...),
-		Diagnostic:  nervv1connect.NewDiagnosticServiceClient(httpClient, baseURL, opts...),
-		Stream:      nervv1connect.NewStreamServiceClient(httpClient, baseURL, opts...),
-		Mesh:        nervv1connect.NewMeshServiceClient(httpClient, baseURL, opts...),
-		Surface:     nervv1alpha1connect.NewSurfaceDetailServiceClient(httpClient, baseURL, opts...),
-		Preference:    nervv1alpha1connect.NewPreferenceServiceClient(httpClient, baseURL, opts...),
-		GlobalForum:   nervv1alpha1connect.NewGlobalForumServiceClient(httpClient, baseURL, opts...),
-		FedMTLS:       nervv1alpha1connect.NewFederationMtlsServiceClient(httpClient, baseURL, opts...),
-		FedAdmin:      nervv1alpha1connect.NewFederationAdminServiceClient(httpClient, baseURL, opts...),
+		Endpoint:       ep,
+		BaseURL:        baseURL,
+		AuthToken:      bearerToken,
+		HTTPClient:     httpClient,
+		Swarm:          nervv1connect.NewSwarmServiceClient(httpClient, baseURL, opts...),
+		Collab:         nervv1connect.NewCollabServiceClient(httpClient, baseURL, opts...),
+		Inbox:          nervv1connect.NewInboxServiceClient(httpClient, baseURL, opts...),
+		Federation:     nervv1connect.NewFederationServiceClient(httpClient, baseURL, opts...),
+		Diagnostic:     nervv1connect.NewDiagnosticServiceClient(httpClient, baseURL, opts...),
+		Stream:         nervv1connect.NewStreamServiceClient(httpClient, baseURL, opts...),
+		Mesh:           nervv1connect.NewMeshServiceClient(httpClient, baseURL, opts...),
+		Surface:        nervv1alpha1connect.NewSurfaceDetailServiceClient(httpClient, baseURL, opts...),
+		Preference:     nervv1alpha1connect.NewPreferenceServiceClient(httpClient, baseURL, opts...),
+		GlobalForum:    nervv1alpha1connect.NewGlobalForumServiceClient(httpClient, baseURL, opts...),
+		FedMTLS:        nervv1alpha1connect.NewFederationMtlsServiceClient(httpClient, baseURL, opts...),
+		FedAdmin:       nervv1alpha1connect.NewFederationAdminServiceClient(httpClient, baseURL, opts...),
 		Operator:       nervv1alpha1connect.NewOperatorServiceClient(httpClient, baseURL, opts...),
 		HomePlacement:  nervv1alpha1connect.NewHomePlacementServiceClient(httpClient, baseURL, opts...),
 		AgentLifecycle: nervv1alpha1connect.NewAgentLifecycleServiceClient(httpClient, baseURL, opts...),
+		DeviceAuth:     nervv1alpha1connect.NewDeviceAuthServiceClient(httpClient, baseURL, opts...),
 	}, nil
 }
 
@@ -207,12 +217,13 @@ func buildTransport(endpoint, socks5 string, custom *http.Client) (*http.Client,
 }
 
 type clientIdentityInterceptor struct {
-	g GlobalConfig
+	g           GlobalConfig
+	bearerToken string
 }
 
 func (i clientIdentityInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-		applyIdentityHeaders(req.Header(), i.g)
+		applyIdentityHeaders(req.Header(), i.g, i.bearerToken)
 		return next(ctx, req)
 	}
 }
@@ -220,7 +231,7 @@ func (i clientIdentityInterceptor) WrapUnary(next connect.UnaryFunc) connect.Una
 func (i clientIdentityInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
 	return func(ctx context.Context, spec connect.Spec) connect.StreamingClientConn {
 		conn := next(ctx, spec)
-		applyIdentityHeaders(conn.RequestHeader(), i.g)
+		applyIdentityHeaders(conn.RequestHeader(), i.g, i.bearerToken)
 		return conn
 	}
 }
@@ -229,11 +240,11 @@ func (i clientIdentityInterceptor) WrapStreamingHandler(next connect.StreamingHa
 	return next
 }
 
-func identityInterceptor(g GlobalConfig) connect.Interceptor {
-	return clientIdentityInterceptor{g: g}
+func identityInterceptor(g GlobalConfig, bearerToken string) connect.Interceptor {
+	return clientIdentityInterceptor{g: g, bearerToken: bearerToken}
 }
 
-func applyIdentityHeaders(h http.Header, g GlobalConfig) {
+func applyIdentityHeaders(h http.Header, g GlobalConfig, bearerToken string) {
 	if g.Issuer != "" {
 		h.Set(HeaderIssuer, g.Issuer)
 	}
@@ -245,6 +256,9 @@ func applyIdentityHeaders(h http.Header, g GlobalConfig) {
 	}
 	if g.ClientID != "" {
 		h.Set(HeaderClient, g.ClientID)
+	}
+	if bearerToken != "" {
+		h.Set("Authorization", "Bearer "+bearerToken)
 	}
 }
 

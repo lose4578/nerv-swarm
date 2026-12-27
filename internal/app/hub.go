@@ -37,6 +37,9 @@ type HubInstance struct {
 	FederationMTLSURL string
 	LeafPort          int
 	LeafURL           string
+	BootstrapToken    string
+	AuthStore         *gateway.TokenAuthStore
+	DeviceAuth        *DeviceRegistryStore
 	fedMTLSServer     *http.Server
 	backend           *appBackend
 }
@@ -86,6 +89,7 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		LeafListenHost:    leafHost,
 		LeafListenPort:    leafPort,
 		Socks5ProxyURL:    cfg.Socks5ProxyURL,
+		TLS:               buildMeshTLSOptions(cfg),
 		SequencerUser:     seqUser,
 		SequencerPassword: seqPass,
 		HubSignPrivKey:    hubPriv,
@@ -123,11 +127,26 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		return nil, fmt.Errorf("打开 Hub projection.db 失败: %w", err)
 	}
 
+	authStore := gateway.NewTokenAuthStore(tr.KVStore(), cfg.AuthorityID)
 	pe := policy.NewEngine(policy.Config{
 		SupportedFeatures: supportedFeaturesMap(gwserver.DefaultSupportedFeatures),
-		Presence:          buildPresenceConfig(cfg, enrolledDevices),
+		Presence:          buildPresenceConfig(cfg, enrolledDevices, authStore),
 	})
 	pl := policy.NewProfileLoader()
+	devRegistry := NewDeviceRegistryStore(cfg, tr, pe, enrolledDevices, cfg.WebAuthnCredentials)
+	if err := devRegistry.LoadFromKV(ctx); err != nil {
+		_ = projDB.Close()
+		_ = localDB.Close()
+		_ = tr.Close(ctx)
+		return nil, err
+	}
+	bootstrapToken, err := ensureHubBootstrapToken(ctx, cfg, authStore)
+	if err != nil {
+		_ = projDB.Close()
+		_ = localDB.Close()
+		_ = tr.Close(ctx)
+		return nil, err
+	}
 
 	ce, err := collab.NewEngine(collab.Config{
 		AuthorityID:       cfg.AuthorityID,
@@ -221,6 +240,8 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		Operator:         backend,
 		HomePlacement:    backend,
 		AgentLifecycle:   backend,
+		DeviceAuth:       devRegistry,
+		AuthStore:        authStore,
 		ScopeReplayer:    backend,
 		DefaultPrincipal: defPrincipal,
 	})
@@ -300,6 +321,9 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		FederationMTLSURL: fedMTLSURL,
 		LeafPort:          tr.LeafNodePort(),
 		LeafURL:           fmt.Sprintf("nats-leaf://%s:%s@%s:%d", seqUser, seqPass, leafHost, tr.LeafNodePort()),
+		BootstrapToken:    bootstrapToken,
+		AuthStore:         authStore,
+		DeviceAuth:        devRegistry,
 		fedMTLSServer:     fedMTLSSrv,
 		backend:           backend,
 	}, nil
@@ -341,7 +365,7 @@ func RunHubArgs(ctx context.Context, args []string) error {
 	return inst.Close(context.Background())
 }
 
-func buildPresenceConfig(cfg CommonFlags, enrolledDevices map[string]policy.EnrolledDevice) policy.PresenceConfig {
+func buildPresenceConfig(cfg CommonFlags, enrolledDevices map[string]policy.EnrolledDevice, authStore *gateway.TokenAuthStore) policy.PresenceConfig {
 	webAuthnOrigins := append([]string(nil), cfg.AllowedWebAuthnOrigins...)
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.TCBOrigin)), "https://") {
 		webAuthnOrigins = append(webAuthnOrigins, strings.TrimSpace(cfg.TCBOrigin))
@@ -350,8 +374,11 @@ func buildPresenceConfig(cfg CommonFlags, enrolledDevices map[string]policy.Enro
 	if validator == nil {
 		localTrust := cfg.LocalTrustOnly
 		validator = func(ownerID, sessionTokenID string) bool {
+			if authStore != nil && authStore.ValidateSession(ownerID, sessionTokenID) {
+				return true
+			}
 			if !localTrust {
-				// 生产非 LOCAL_TRUST_ONLY 且未注入外部 SessionValidator 时 fail-closed 拒绝所有未校验会话令牌。
+				// 生产非 LOCAL_TRUST_ONLY 且未通过内置会话校验时 fail-closed 拒绝所有未校验会话令牌。
 				return false
 			}
 			tok := strings.TrimSpace(sessionTokenID)
@@ -364,6 +391,7 @@ func buildPresenceConfig(cfg CommonFlags, enrolledDevices map[string]policy.Enro
 		ExpectedRPID:           cfg.WebAuthnRPID,
 		WebAuthnCredentials:    cfg.WebAuthnCredentials,
 		EnrolledDevices:        enrolledDevices,
+		Dynamic:                policy.NewDynamicRegistry(),
 		SessionValidator:       validator,
 	}
 }
