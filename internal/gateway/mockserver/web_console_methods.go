@@ -104,6 +104,44 @@ func (b *Backend) ListProfiles(_ context.Context, _ *nervv1alpha1.ListProfilesRe
 	}, nil
 }
 
+func (b *Backend) BrowseNodeDirectories(_ context.Context, _ *nervv1.Principal, req *nervv1alpha1.BrowseNodeDirectoriesRequest) (*nervv1alpha1.BrowseNodeDirectoriesResponse, error) {
+	resolved := strings.TrimSpace(req.GetPath())
+	if resolved == "" || resolved == "~" {
+		resolved = "/home/mock"
+	}
+	return &nervv1alpha1.BrowseNodeDirectoriesResponse{
+		NodeId:       req.GetNodeId(),
+		HomeDir:      "/home/mock",
+		ResolvedPath: resolved,
+		ParentPath:   "/home",
+		Recommended: []*nervv1alpha1.DirectoryEntry{
+			{Name: "code", Path: "/home/mock/code", IsGitRepo: false},
+		},
+		Entries: []*nervv1alpha1.DirectoryEntry{
+			{Name: "project-a", Path: resolved + "/project-a", IsGitRepo: true},
+		},
+	}, nil
+}
+
+func (b *Backend) ListNodeHarnessModels(_ context.Context, _ *nervv1.Principal, req *nervv1alpha1.ListNodeHarnessModelsRequest) (*nervv1alpha1.ListNodeHarnessModelsResponse, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	var harnesses []*nervv1alpha1.HarnessModelCatalog
+	if n, ok := b.nodes[req.GetNodeId()]; ok {
+		for _, h := range n.GetBeacon().GetHarnesses() {
+			harnesses = append(harnesses, &nervv1alpha1.HarnessModelCatalog{
+				Harness:   h,
+				Installed: true,
+				ProbedAt:  timestamppb.Now(),
+			})
+		}
+	}
+	return &nervv1alpha1.ListNodeHarnessModelsResponse{
+		NodeId:    req.GetNodeId(),
+		Harnesses: harnesses,
+	}, nil
+}
+
 func (b *Backend) ResumeAfterStop(_ context.Context, req *nervv1.ResumeAfterStopRequest) (*nervv1.ResumeAfterStopResponse, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -167,6 +167,15 @@ CREATE TABLE IF NOT EXISTS runtime_card_results (
 );
 `,
 		},
+		{
+			Scope:   runtimeStoreScope,
+			Version: 2,
+			SQL: `
+ALTER TABLE runtime_agents ADD COLUMN work_dir TEXT NOT NULL DEFAULT '';
+ALTER TABLE runtime_agents ADD COLUMN permission_mode INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runtime_agents ADD COLUMN effort TEXT NOT NULL DEFAULT '';
+`,
+		},
 	}
 }
 

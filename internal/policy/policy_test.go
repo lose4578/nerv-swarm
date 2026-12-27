@@ -19,6 +19,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 	"github.com/nerv-project/nerv/internal/policy"
 	"github.com/nerv-project/nerv/internal/policy/acl"
@@ -2255,5 +2256,23 @@ func TestProposalQuorumTCBAndEffectivePlanDigest(t *testing.T) {
 	})
 	if bytes.Equal(planPlain.EffectivePlanDigest, pWithWB.EffectivePlanDigest) {
 		t.Fatal("workspace_binding 变化必须改变 effective_plan_digest")
+	}
+	// WorkDir / PermissionMode / Effort 变动均须改变 effective_plan_digest
+	pWithWorkDir, _ := loader.FreezeAgentLaunchPlan(ownerTOML, nil, policy.AgentLaunchSpec{
+		SwarmID: "sw-1", Name: "w1", Role: "worker", Harness: "sdk", Model: "m1", NodeID: "node-1",
+		PromptMode: nervv1.PromptMode_PROMPT_MODE_DEFAULT, WorkDir: "/tmp/repo-a",
+	})
+	pWithPerm, _ := loader.FreezeAgentLaunchPlan(ownerTOML, nil, policy.AgentLaunchSpec{
+		SwarmID: "sw-1", Name: "w1", Role: "worker", Harness: "sdk", Model: "m1", NodeID: "node-1",
+		PromptMode: nervv1.PromptMode_PROMPT_MODE_DEFAULT, PermissionMode: nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE,
+	})
+	pWithEffort, _ := loader.FreezeAgentLaunchPlan(ownerTOML, nil, policy.AgentLaunchSpec{
+		SwarmID: "sw-1", Name: "w1", Role: "worker", Harness: "sdk", Model: "m1", NodeID: "node-1",
+		PromptMode: nervv1.PromptMode_PROMPT_MODE_DEFAULT, Effort: "xhigh",
+	})
+	if bytes.Equal(planPlain.EffectivePlanDigest, pWithWorkDir.EffectivePlanDigest) ||
+		bytes.Equal(planPlain.EffectivePlanDigest, pWithPerm.EffectivePlanDigest) ||
+		bytes.Equal(planPlain.EffectivePlanDigest, pWithEffort.EffectivePlanDigest) {
+		t.Fatal("WorkDir / PermissionMode / Effort 变化必须改变 effective_plan_digest")
 	}
 }

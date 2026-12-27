@@ -81,10 +81,11 @@ func HygieneRules() []HygieneRule {
 func BuiltInRoleCards() map[string]string {
 	return map[string]string{
 		"coordinator": strings.Join([]string{
-			"角色：coordinator（以下规则仅适用于 nerv 工具）",
-			"1. 拆解目标为明确归属的子任务，按名派发并说明完成判据。",
-			"2. 按引用验收产出，将长耗时编码留给 Worker。",
-			"3. 向人类清晰汇报阶段结论或阻塞原因。",
+			"角色：coordinator（领路编排；以下仅适用于 nerv 工具）",
+			"1. 用 swarm_ctl(nodes/status) 查全网节点、可用 Harness/Model/Effort 与成员。",
+			"2. 用 swarm_ctl(add/steer/cancel_turn/respawn/kill) 跨节点拉起与管控子 Worker，用 room_ctl 建群。",
+			"3. 用 board_post 派发清晰任务与完成判据，编码交 Worker 并按引用验收。",
+			"4. 空闲调用 swarm_park 休眠；向人类清晰汇报结果或阻塞。",
 		}, "\n"),
 		"worker": strings.Join([]string{
 			"角色：worker（以下规则仅适用于 nerv 工具）",
@@ -452,13 +453,21 @@ func grantDirectLinkTool() ToolSpec {
 func swarmCtlTool() ToolSpec {
 	return ToolSpec{
 		Name:        "swarm_ctl",
-		Description: "在 Owner Profile 包络内查询本群状态、增员、取消在途回合或优雅退役成员。",
+		Description: "在 Owner Profile 包络内查询全网节点与成员，并跨节点拉起、引导、取消、重启或退役子 Worker。",
 		Properties: []ToolProperty{
-			{Name: "action", Type: "string", Description: "编排控制动作。", Enum: []string{"add", "cancel_turn", "retire", "status"}},
+			{Name: "action", Type: "string", Description: "编排控制动作。", Enum: []string{"add", "cancel_turn", "kill", "list", "nodes", "respawn", "retire", "status", "steer"}},
 			{Name: "brief", Type: "string", Description: "add 时的初始任务简报。"},
+			{Name: "effort", Type: "string", Description: "add 时的推理强度档位（如 low/medium/high/xhigh/max）。"},
+			{Name: "harness", Type: "string", Description: "add 时指定的目标驱动名称（如 codex/claude/opencode/antigravity/sdk）。"},
+			{Name: "model", Type: "string", Description: "add 时指定的模型标识。"},
 			{Name: "name", Type: "string", Description: "目标成员名称或 Agent ID。"},
+			{Name: "node_id", Type: "string", Description: "add 时指定的目标执行节点 ID。"},
+			{Name: "permission_mode", Type: "string", Description: "add 时指定的权限档位。", Enum: []string{"ask", "auto_workspace", "full_auto", "read_only"}},
+			{Name: "role", Type: "string", Description: "add 时指定的成员角色（默认 worker）。"},
+			{Name: "steer_body", Type: "string", Description: "steer 时发送给目标成员的引导指令正文。"},
 			{Name: "template", Type: "string", Description: "add 时引用的 Owner Profile 角色模板名。"},
 			{Name: "turn_id", Type: "string", Description: "cancel_turn 时指定的回合 ID。"},
+			{Name: "work_dir", Type: "string", Description: "add 时指定的目标节点工作目录。"},
 		},
 		Required: []string{"action"},
 	}

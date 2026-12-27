@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"connectrpc.com/connect"
 	"github.com/nerv-project/nerv/internal/gateway"
@@ -131,6 +132,46 @@ func (h *AgentLifecycleHandler) ListProfiles(
 		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("AgentLifecycleBackend 未配置"))
 	}
 	resp, err := h.backend.ListProfiles(ctx, req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (h *AgentLifecycleHandler) BrowseNodeDirectories(
+	ctx context.Context,
+	req *connect.Request[nervv1alpha1.BrowseNodeDirectoriesRequest],
+) (*connect.Response[nervv1alpha1.BrowseNodeDirectoriesResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("AgentLifecycleBackend 未配置"))
+	}
+	if err := requireAuthenticatedHuman(ctx); err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	if strings.TrimSpace(req.Msg.GetNodeId()) == "" {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "BrowseNodeDirectories 必须指定 node_id"))
+	}
+	resp, err := h.backend.BrowseNodeDirectories(ctx, viewerFromContext(ctx), req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (h *AgentLifecycleHandler) ListNodeHarnessModels(
+	ctx context.Context,
+	req *connect.Request[nervv1alpha1.ListNodeHarnessModelsRequest],
+) (*connect.Response[nervv1alpha1.ListNodeHarnessModelsResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("AgentLifecycleBackend 未配置"))
+	}
+	if err := requireAuthenticatedHuman(ctx); err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	if strings.TrimSpace(req.Msg.GetNodeId()) == "" {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "ListNodeHarnessModels 必须指定 node_id"))
+	}
+	resp, err := h.backend.ListNodeHarnessModels(ctx, viewerFromContext(ctx), req.Msg)
 	if err != nil {
 		return nil, gateway.ToConnectError(err)
 	}

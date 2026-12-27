@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nerv-project/nerv/internal/platform/localstore"
@@ -55,6 +56,8 @@ type Pool struct {
 	opDeriver              *OpIDDeriver
 	envelope               SwarmEnvelopePolicy
 	now                    func() time.Time
+	ctlMu                  sync.RWMutex
+	swarmCtl               SwarmController
 
 	// 启动即冻结各活跃端点工具允许集与规范 JSON 字节。
 	allowedTools map[string]map[string]bool
@@ -122,6 +125,20 @@ func NewPool(cfg PoolConfig) (*Pool, error) {
 		p.allowedTools[ep] = set
 	}
 	return p, nil
+}
+
+// SetSwarmController 线程安全地注入跨节点编排控制器（由组合根装配；未注入时自动回退本地 Runner）。
+func (p *Pool) SetSwarmController(ctl SwarmController) {
+	p.ctlMu.Lock()
+	p.swarmCtl = ctl
+	p.ctlMu.Unlock()
+}
+
+func (p *Pool) swarmController() SwarmController {
+	p.ctlMu.RLock()
+	ctl := p.swarmCtl
+	p.ctlMu.RUnlock()
+	return ctl
 }
 
 // ActiveEndpoints 返回当前已挂载的全部活跃静态端点路径。
@@ -880,21 +897,74 @@ func (p *Pool) toolSwarmCtl(ctx context.Context, attr CallAttribution, rawArgs j
 	}
 
 	var args struct {
-		Action   string `json:"action"`
-		Name     string `json:"name"`
-		Template string `json:"template"`
-		Brief    string `json:"brief"`
-		TurnID   string `json:"turn_id"`
+		Action         string `json:"action"`
+		Name           string `json:"name"`
+		Template       string `json:"template"`
+		Brief          string `json:"brief"`
+		TurnID         string `json:"turn_id"`
+		NodeID         string `json:"node_id"`
+		Harness        string `json:"harness"`
+		Model          string `json:"model"`
+		Effort         string `json:"effort"`
+		WorkDir        string `json:"work_dir"`
+		PermissionMode string `json:"permission_mode"`
+		Role           string `json:"role"`
+		SteerBody      string `json:"steer_body"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, err
 	}
-	if p.runner == nil {
+
+	ctl := p.swarmController()
+	if ctl == nil && p.runner == nil {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "AgentRunner 未装配")
+	}
+	principal, swarmID, err := p.resolveCallerIdentity(ctx, attr)
+	if err != nil {
+		return nil, err
 	}
 
 	switch args.Action {
-	case "status":
+	case "nodes":
+		if ctl != nil {
+			nodes, err := ctl.ListNodes(ctx, principal)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"nodes": nodes}, nil
+		}
+		return map[string]any{
+			"nodes": []SwarmNodeInfo{{
+				NodeID: p.nodeID,
+				State:  nervv1.NodeLifecycleState_NODE_LIFECYCLE_STATE_ACTIVE.String(),
+				Online: true,
+			}},
+		}, nil
+
+	case "status", "list":
+		if ctl != nil {
+			members, err := ctl.ListMembers(ctx, principal, swarmID)
+			if err != nil {
+				return nil, err
+			}
+			summaries := make([]map[string]any, 0, len(members))
+			for _, ag := range members {
+				summaries = append(summaries, map[string]any{
+					"agent_id":       ag.GetAgentId(),
+					"name":           ag.GetName(),
+					"node_id":        ag.GetNodeId(),
+					"role":           ag.GetRole(),
+					"harness":        ag.GetHarness(),
+					"model":          ag.GetModel(),
+					"ownership":      ag.GetOwnership().String(),
+					"runtime_state":  ag.GetRuntimeState().String(),
+					"turn_open":      ag.GetTurnOpen(),
+					"quiesce_state":  ag.GetQuiesceState().String(),
+					"blocked_reason": ag.GetBlockedReason(),
+				})
+			}
+			return map[string]any{"members": summaries}, nil
+		}
 		agents, err := p.runner.ListAgents(ctx)
 		if err != nil {
 			return nil, err
@@ -903,6 +973,8 @@ func (p *Pool) toolSwarmCtl(ctx context.Context, attr CallAttribution, rawArgs j
 		for _, a := range agents {
 			summaries = append(summaries, map[string]any{
 				"agent_id":       a.Agent.GetAgentId(),
+				"name":           a.Agent.GetName(),
+				"node_id":        a.Agent.GetNodeId(),
 				"role":           a.Agent.GetRole(),
 				"ownership":      a.Agent.GetOwnership().String(),
 				"runtime_state":  a.Agent.GetRuntimeState().String(),
@@ -915,49 +987,161 @@ func (p *Pool) toolSwarmCtl(ctx context.Context, attr CallAttribution, rawArgs j
 
 	case "add":
 		// 严格执行 Owner Profile 包络限制：超最大人数或非白名单模板强制转主权待签卡。
-		agents, err := p.runner.ListAgents(ctx)
-		if err != nil {
-			return nil, err
+		var memberCount int
+		if ctl != nil {
+			members, err := ctl.ListMembers(ctx, principal, swarmID)
+			if err != nil {
+				return nil, err
+			}
+			for _, m := range members {
+				if m.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+					memberCount++
+				}
+			}
+		} else {
+			agents, err := p.runner.ListAgents(ctx)
+			if err != nil {
+				return nil, err
+			}
+			memberCount = len(agents)
 		}
-		if p.envelope.MaxMembers > 0 && len(agents) >= p.envelope.MaxMembers {
+		if p.envelope.MaxMembers > 0 && memberCount >= p.envelope.MaxMembers {
 			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_SOVEREIGN_SIGNOFF_REQUIRED, "swarm_ctl add 超出 Owner Profile 最大成员包络(%d)，需主权签字卡片", p.envelope.MaxMembers)
 		}
-		if len(p.envelope.AllowedTemplates) > 0 && !p.envelope.AllowedTemplates[args.Template] {
-			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_SOVEREIGN_SIGNOFF_REQUIRED, "模板 %q 不在 Owner Profile 白名单包络内，需主权签字卡片", args.Template)
+		tplKey := strings.TrimSpace(args.Template)
+		if tplKey == "" {
+			tplKey = strings.TrimSpace(args.Role)
 		}
-		return map[string]any{"status": "admitted_within_profile_envelope", "name": args.Name, "template": args.Template}, nil
-
-	case "cancel_turn":
-		principal, _, err := p.resolveCallerIdentity(ctx, attr)
+		if len(p.envelope.AllowedTemplates) > 0 && !p.envelope.AllowedTemplates[tplKey] {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_SOVEREIGN_SIGNOFF_REQUIRED, "模板 %q 不在 Owner Profile 白名单包络内，需主权签字卡片", tplKey)
+		}
+		permMode, err := parsePermissionModeArg(args.PermissionMode)
 		if err != nil {
 			return nil, err
+		}
+		if ctl == nil {
+			return map[string]any{"status": "admitted_within_profile_envelope", "name": args.Name, "template": args.Template}, nil
 		}
 		opID, err := p.deriveOpID(ctx, attr, "swarm_ctl", rawArgs)
 		if err != nil {
 			return nil, err
 		}
-		return p.runner.CancelTurn(ctx, &nervv1.OpKey{
-			Issuer:      principal.GetIssuer(),
-			SubjectId:   principal.GetSubjectId(),
-			TargetScope: "agent:" + args.Name,
-			OpId:        opID,
-		}, args.Name, spi.TurnID(args.TurnID))
-
-	case "retire":
-		principal, _, err := p.resolveCallerIdentity(ctx, attr)
+		role := strings.TrimSpace(args.Role)
+		if role == "" {
+			role = strings.TrimSpace(args.Template)
+		}
+		if role == "" {
+			role = "worker"
+		}
+		ag, opRes, err := ctl.StartWorker(ctx, SwarmWorkerStartRequest{
+			OpKey: &nervv1.OpKey{
+				Issuer:      principal.GetIssuer(),
+				SubjectId:   principal.GetSubjectId(),
+				TargetScope: fmt.Sprintf("%s/swarm/%s", p.authorityID, swarmID),
+				OpId:        opID,
+			},
+			Caller:         principal,
+			SwarmID:        swarmID,
+			NodeID:         strings.TrimSpace(args.NodeID),
+			Name:           strings.TrimSpace(args.Name),
+			Role:           role,
+			Harness:        strings.TrimSpace(args.Harness),
+			Model:          strings.TrimSpace(args.Model),
+			Effort:         strings.TrimSpace(args.Effort),
+			WorkDir:        strings.TrimSpace(args.WorkDir),
+			PermissionMode: permMode,
+			Template:       strings.TrimSpace(args.Template),
+			Brief:          args.Brief,
+		})
 		if err != nil {
 			return nil, err
+		}
+		return map[string]any{
+			"status":   "started",
+			"agent_id": ag.GetAgentId(),
+			"name":     ag.GetName(),
+			"node_id":  ag.GetNodeId(),
+			"agent":    ag,
+			"result":   opRes,
+		}, nil
+
+	case "steer", "cancel_turn", "respawn", "retire", "kill":
+		target := strings.TrimSpace(args.Name)
+		if target == "" {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "swarm_ctl %s 必须指定目标 name 或 agent_id", args.Action)
+		}
+		steerBody := args.SteerBody
+		if steerBody == "" {
+			steerBody = args.Brief
+		}
+		if args.Action == "steer" && strings.TrimSpace(steerBody) == "" {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "swarm_ctl steer 必须指定 steer_body")
 		}
 		opID, err := p.deriveOpID(ctx, attr, "swarm_ctl", rawArgs)
 		if err != nil {
 			return nil, err
 		}
-		return p.runner.KillAgent(ctx, &nervv1.OpKey{
+		opKey := &nervv1.OpKey{
 			Issuer:      principal.GetIssuer(),
 			SubjectId:   principal.GetSubjectId(),
-			TargetScope: "agent:" + args.Name,
+			TargetScope: "agent:" + target,
 			OpId:        opID,
-		}, args.Name, "")
+		}
+		if ctl != nil {
+			var ctrlAction nervv1.AgentControlAction
+			switch args.Action {
+			case "steer":
+				ctrlAction = nervv1.AgentControlAction_AGENT_CONTROL_ACTION_STEER
+			case "cancel_turn":
+				ctrlAction = nervv1.AgentControlAction_AGENT_CONTROL_ACTION_CANCEL_TURN
+			case "respawn":
+				ctrlAction = nervv1.AgentControlAction_AGENT_CONTROL_ACTION_RESPAWN_FROM_HANDOFF
+			case "retire":
+				ctrlAction = nervv1.AgentControlAction_AGENT_CONTROL_ACTION_RETIRE
+			case "kill":
+				ctrlAction = nervv1.AgentControlAction_AGENT_CONTROL_ACTION_KILL
+			}
+			ag, res, err := ctl.ControlWorker(ctx, SwarmWorkerControlRequest{
+				OpKey:     opKey,
+				Caller:    principal,
+				SwarmID:   swarmID,
+				Target:    target,
+				Action:    ctrlAction,
+				TurnID:    strings.TrimSpace(args.TurnID),
+				SteerBody: steerBody,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"status": "ok",
+				"action": args.Action,
+				"agent":  ag,
+				"result": res,
+			}, nil
+		}
+
+		// 未注入跨节点控制器时回退原本地 Runner 逻辑，保障既有单测零破坏。
+		switch args.Action {
+		case "cancel_turn":
+			return p.runner.CancelTurn(ctx, opKey, target, spi.TurnID(args.TurnID))
+		case "steer":
+			return p.runner.Steer(ctx, opKey, target, &nervv1.DeliveryFrame{
+				FrameVersion:   "v1",
+				AuthorityClass: nervv1.AuthorityClass_AUTHORITY_CLASS_PEER,
+				From:           principal.GetSubjectId(),
+				OwnerId:        principal.GetOwnerId(),
+				Payload:        []byte(steerBody),
+			})
+		case "respawn":
+			ag, res, err := p.runner.RespawnFromHandoff(ctx, opKey, target, spi.AgentStartSpec{})
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"agent": ag, "result": res}, nil
+		default:
+			return p.runner.KillAgent(ctx, opKey, target, "")
+		}
 
 	default:
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 swarm_ctl.action=%q", args.Action)
@@ -1111,8 +1295,37 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 		}
 		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.RoomGraduatedEvent", payloadBytes)
 
-	case "invite", "close":
-		payloadBytes, err := proto.Marshal(&nervv1.RoomArchivedEvent{Reason: args.Action})
+	case "invite":
+		if len(args.Participants) == 0 {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "room_ctl invite 必须指定至少 1 名 participants")
+		}
+		roomRef, err := spi.FormatScopeRef(sk)
+		if err != nil {
+			return nil, err
+		}
+		parts := make([]*nervv1.RoomParticipant, 0, len(args.Participants))
+		for _, pid := range args.Participants {
+			trimmed := strings.TrimSpace(pid)
+			if trimmed == "" {
+				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "room_ctl invite 的 participant_id 不能为空")
+			}
+			parts = append(parts, &nervv1.RoomParticipant{
+				ParticipantId: trimmed,
+				Role:          nervv1.RoomRole_ROOM_ROLE_VOTER,
+			})
+		}
+		payloadBytes, err := proto.Marshal(&nervv1.ControlRoomRequest{
+			RoomScopeRef: roomRef,
+			Action:       nervv1.RoomControlAction_ROOM_CONTROL_ACTION_INVITE,
+			Participants: parts,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.ControlRoomRequest", payloadBytes)
+
+	case "close":
+		payloadBytes, err := proto.Marshal(&nervv1.RoomArchivedEvent{Reason: "close"})
 		if err != nil {
 			return nil, err
 		}
@@ -1214,6 +1427,10 @@ func (p *Pool) submitEnvelope(
 	if err := spi.ValidateOpKey(opKey); err != nil {
 		return nil, err
 	}
+	toAddr := ""
+	if payloadType == "nerv.v1.DirectMessageSentEvent" && strings.HasPrefix(channel, "dm.") {
+		toAddr = strings.TrimPrefix(channel, "dm.")
+	}
 	reqFeatures := spi.RequiredFeaturesFromContext(ctx)
 	env := &nervv1.CanonicalEnvelope{
 		ProtocolVersion:  "v1",
@@ -1225,6 +1442,7 @@ func (p *Pool) submitEnvelope(
 		Principal:        principal,
 		AuthorityId:      stream.GetAuthorityId(),
 		From:             principal.GetSubjectId(),
+		To:               toAddr,
 		Channel:          channel,
 		ExplicitMentions: mentions,
 		RefUris:          refURIs,

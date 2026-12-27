@@ -698,3 +698,43 @@ func TestB09_MCPRoomCtlVoidRoundDoesNotArchiveRoom(t *testing.T) {
 		t.Fatalf("ControlRoomRequest 载荷不符: %+v", &ctl)
 	}
 }
+
+func TestRoomCtlInviteSubmitsControlRoomInviteNotArchive(t *testing.T) {
+	collab := &stubCollab{}
+	pool, err := NewPool(PoolConfig{
+		AuthorityID: "hub-alice",
+		NodeID:      "node-1",
+		Collab:      collab,
+	})
+	if err != nil {
+		t.Fatalf("NewPool 失败: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, PathGatekeeper, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"room_ctl","arguments":{"action":"invite","room_id":"room://hub-alice/rm-inv/1","participants":["worker-b"]}}}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(HeaderAgentID, "coord-1")
+	rec := httptest.NewRecorder()
+	pool.ServeHTTP(rec, req)
+	var rpcResp rpcResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &rpcResp); err != nil || rpcResp.Error != nil {
+		t.Fatalf("room_ctl(invite) 失败: err=%v resp=%+v", err, rpcResp)
+	}
+	if len(collab.submitted) != 1 {
+		t.Fatalf("预期提交 1 条 SignedIntent，实际 %d", len(collab.submitted))
+	}
+	var env nervv1.CanonicalEnvelope
+	if err := proto.Unmarshal(collab.submitted[0].GetRawEnvelopeBytes(), &env); err != nil {
+		t.Fatalf("解码 CanonicalEnvelope 失败: %v", err)
+	}
+	if env.GetPayloadType() != "nerv.v1.ControlRoomRequest" {
+		t.Fatalf("room_ctl(invite) 严禁提交 RoomArchivedEvent，必须走 ControlRoomRequest，实际 %q", env.GetPayloadType())
+	}
+	var ctl nervv1.ControlRoomRequest
+	if err := proto.Unmarshal(env.GetPayload(), &ctl); err != nil {
+		t.Fatalf("解码 ControlRoomRequest 失败: %v", err)
+	}
+	if ctl.GetAction() != nervv1.RoomControlAction_ROOM_CONTROL_ACTION_INVITE ||
+		len(ctl.GetParticipants()) != 1 || ctl.GetParticipants()[0].GetParticipantId() != "worker-b" {
+		t.Fatalf("ControlRoomRequest(INVITE) 载荷不符: %+v", &ctl)
+	}
+}

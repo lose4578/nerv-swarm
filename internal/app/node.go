@@ -59,6 +59,8 @@ type NodeInstance struct {
 	unsubCancel func() error
 	unsubResume func() error
 	unsubAgent  func() error
+	unsubBrowse func() error
+	unsubModels func() error
 	bgCancel    context.CancelFunc
 	backend     *appBackend
 }
@@ -246,6 +248,15 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		drivers = reg
 	}
 
+	var hubCollab *hubProxyCollabEngine
+	var rtCollab spi.CollabEngine = ce
+	var rtRefResolver spi.RefResolver = ce
+	if role == RoleNode && strings.TrimSpace(cfg.HubNATSURL) != "" {
+		hubCollab = newHubProxyCollabEngine(cfg.AuthorityID, cfg.NodeID, cfg.OwnerID, tr.ControlBus())
+		rtCollab = hubCollab
+		rtRefResolver = hubCollab
+	}
+
 	var rt *runtime.Runtime
 	rt, err = runtime.New(runtime.Config{
 		NodeID:                 cfg.NodeID,
@@ -253,8 +264,8 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		Store:                  localDB,
 		Drivers:                drivers,
 		ControlBus:             tr.ControlBus(),
-		Collab:                 ce,
-		RefResolver:            ce,
+		Collab:                 rtCollab,
+		RefResolver:            rtRefResolver,
 		Workspace:              ce,
 		AutoStreamFacts:        true,
 		EnableOperatorEndpoint: cfg.EnableOperatorMCP,
@@ -499,9 +510,39 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		return nil, fmt.Errorf("注册节点 ResumeAfterStop 入口失败: %w", err)
 	}
 
-	// Epic 3：注册 Node 侧远程 Agent 启动与管控入口（start_agent / control_agent）。
-	unsubAgent, err := registerNodeAgentIngressHandlers(tr.ConcreteControlBus(), cfg.AuthorityID, cfg.NodeID, rt)
+	// 提前监听本地静态 MCP 端点池并包裹 per-agent 能力路径代理，确保 StartAgent 始终可注入真实 McpBaseURL。
+	mcpAddr := cfg.MCPListenAddr
+	if mcpAddr == "" {
+		mcpAddr = "127.0.0.1:0"
+	}
+	mcpLn, err := net.Listen("tcp", mcpAddr)
 	if err != nil {
+		bgCancel()
+		_ = unsubResume()
+		_ = unsubCancel()
+		_ = bcastSub.Close()
+		_ = rt.Close()
+		_ = projDB.Close()
+		_ = localDB.Close()
+		_ = tr.Close(ctx)
+		return nil, fmt.Errorf("监听 MCP 端点池 %s 失败: %w", mcpAddr, err)
+	}
+	mcpURL := "http://" + mcpLn.Addr().String()
+	mcpProxy := newMCPCapabilityProxy(mcpURL, rt.MCPPool)
+	mcpSrv := &http.Server{
+		Handler:           mcpProxy,
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	go func() {
+		_ = mcpSrv.Serve(mcpLn)
+	}()
+
+	modelCache := newNodeModelCache()
+
+	// Epic 3：注册 Node 侧远程 Agent 启动与管控入口（start_agent / control_agent）。
+	unsubAgent, err := registerNodeAgentIngressHandlers(tr.ConcreteControlBus(), cfg.AuthorityID, cfg.NodeID, rt, mcpProxy)
+	if err != nil {
+		_ = mcpSrv.Close()
 		bgCancel()
 		_ = unsubResume()
 		_ = unsubCancel()
@@ -512,6 +553,35 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		_ = tr.Close(ctx)
 		return nil, fmt.Errorf("注册节点 Agent 远程管控入口失败: %w", err)
 	}
+	unsubBrowse, err := registerNodeBrowseDirsIngress(tr.ConcreteControlBus(), cfg.AuthorityID, cfg.NodeID)
+	if err != nil {
+		_ = unsubAgent()
+		_ = mcpSrv.Close()
+		bgCancel()
+		_ = unsubResume()
+		_ = unsubCancel()
+		_ = bcastSub.Close()
+		_ = rt.Close()
+		_ = projDB.Close()
+		_ = localDB.Close()
+		_ = tr.Close(ctx)
+		return nil, fmt.Errorf("注册节点目录浏览入口失败: %w", err)
+	}
+	unsubModels, err := registerNodeRefreshModelsIngress(tr.ConcreteControlBus(), cfg.AuthorityID, cfg.NodeID, drivers, modelCache, &backendRef)
+	if err != nil {
+		_ = unsubBrowse()
+		_ = unsubAgent()
+		_ = mcpSrv.Close()
+		bgCancel()
+		_ = unsubResume()
+		_ = unsubCancel()
+		_ = bcastSub.Close()
+		_ = rt.Close()
+		_ = projDB.Close()
+		_ = localDB.Close()
+		_ = tr.Close(ctx)
+		return nil, fmt.Errorf("注册节点模型刷新入口失败: %w", err)
+	}
 
 	// NEW-P1-02：生产级权威流 -> Runner.EnqueueEventWithMeta 自动投递泵（Standalone 与双进程 Hub+Node 通用，零测试轮询器）。
 	deliverySub, err := tr.ControlBus().SubscribeControl(
@@ -520,8 +590,11 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		subjectBroadcastScopeDelivery,
 	)
 	if err != nil {
-		bgCancel()
+		_ = unsubModels()
+		_ = unsubBrowse()
 		_ = unsubAgent()
+		_ = mcpSrv.Close()
+		bgCancel()
 		_ = unsubResume()
 		_ = unsubCancel()
 		_ = bcastSub.Close()
@@ -537,9 +610,15 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 	go watchStopResumedEpochs(bgCtx, cfg, tr.KVStore(), localDB, rt, &backendRef)
 
 	backend := newAppBackend(cfg, tr, pe, pl, ce, rt)
+	backend.mcpProxy = mcpProxy
+	backend.hubCollab = hubCollab
+	backend.drivers = drivers
+	backend.modelCache = modelCache
 	backendRef.Store(backend)
 	// B-06：将全驱动族实时 L2 SurfaceChunk/Gap 回调零事务接通至 SurfaceDetailService 扇出中枢。
 	rt.SetOnSurfaceDetailChunk(backend.EmitSurfaceDetailChunk)
+	// 注入 Gatekeeper 跨节点编排控制器（swarm_ctl 复用 StartAgent/ControlAgent/ListAgents/ListNodes）。
+	rt.MCPPool.SetSwarmController(newAppSwarmController(backend))
 
 	// NEW-P0-03：Standalone 角色在开放服务前同样执行全部已有权威流恢复，防重启同 OpKey 重复写入。
 	if role == RoleStandalone {
@@ -547,7 +626,10 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 			localDB.CloseAdmission()
 			bgCancel()
 			_ = deliverySub.Close()
+			_ = unsubModels()
+			_ = unsubBrowse()
 			_ = unsubAgent()
+			_ = mcpSrv.Close()
 			_ = unsubResume()
 			_ = unsubCancel()
 			_ = bcastSub.Close()
@@ -611,7 +693,10 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		if err := backend.StartHubControlLoop(ctx); err != nil {
 			bgCancel()
 			_ = deliverySub.Close()
+			_ = unsubModels()
+			_ = unsubBrowse()
 			_ = unsubAgent()
+			_ = mcpSrv.Close()
 			_ = unsubResume()
 			_ = unsubCancel()
 			_ = bcastSub.Close()
@@ -623,42 +708,17 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		}
 	} else {
 		backend.replayPendingControlStops(ctx, true)
-		go runNodeBeaconLoop(bgCtx, cfg, tr, drivers, backend)
+		go runNodeBeaconLoop(bgCtx, cfg, tr, drivers, backend, modelCache)
 	}
 	backend.setStreamHub(gw.StreamHub())
-
-	// 启动本地静态 MCP 7/8/10/13 端点池。
-	mcpAddr := cfg.MCPListenAddr
-	if mcpAddr == "" {
-		mcpAddr = "127.0.0.1:0"
-	}
-	mcpLn, err := net.Listen("tcp", mcpAddr)
-	if err != nil {
-		bgCancel()
-		_ = deliverySub.Close()
-		_ = unsubAgent()
-		_ = unsubResume()
-		_ = unsubCancel()
-		_ = bcastSub.Close()
-		_ = rt.Close()
-		_ = projDB.Close()
-		_ = localDB.Close()
-		_ = tr.Close(ctx)
-		return nil, fmt.Errorf("监听 MCP 端点池 %s 失败: %w", mcpAddr, err)
-	}
-	mcpSrv := &http.Server{
-		Handler:           rt.MCPPool,
-		ReadHeaderTimeout: 15 * time.Second,
-	}
-	go func() {
-		_ = mcpSrv.Serve(mcpLn)
-	}()
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		_ = mcpSrv.Close()
 		bgCancel()
 		_ = deliverySub.Close()
+		_ = unsubModels()
+		_ = unsubBrowse()
 		_ = unsubAgent()
 		_ = unsubResume()
 		_ = unsubCancel()
@@ -680,6 +740,8 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 			_ = mcpSrv.Close()
 			bgCancel()
 			_ = deliverySub.Close()
+			_ = unsubModels()
+			_ = unsubBrowse()
 			_ = unsubAgent()
 			_ = unsubResume()
 			_ = unsubCancel()
@@ -714,15 +776,17 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		ProjDB:       projDB,
 		ListenURL:    "http://" + ln.Addr().String(),
 		TCBListenURL: tcbListenURL,
-		MCPURL:       "http://" + mcpLn.Addr().String(),
-		mcpServer:   mcpSrv,
-		bcastSub:    bcastSub,
+		MCPURL:       mcpURL,
+		mcpServer:    mcpSrv,
+		bcastSub:     bcastSub,
 		deliverySub:  deliverySub,
 		unsubCancel:  unsubCancel,
 		unsubResume:  unsubResume,
 		unsubAgent:   unsubAgent,
+		unsubBrowse:  unsubBrowse,
+		unsubModels:  unsubModels,
 		bgCancel:     bgCancel,
-		backend:     backend,
+		backend:      backend,
 	}, nil
 }
 
@@ -753,6 +817,12 @@ func (n *NodeInstance) Close(ctx context.Context) error {
 	}
 	if n.unsubAgent != nil {
 		_ = n.unsubAgent()
+	}
+	if n.unsubBrowse != nil {
+		_ = n.unsubBrowse()
+	}
+	if n.unsubModels != nil {
+		_ = n.unsubModels()
 	}
 	if n.deliverySub != nil {
 		_ = n.deliverySub.Close()
@@ -1080,7 +1150,7 @@ func runNodeScopeDeliveryPump(ctx context.Context, sub spi.ControlSubscription, 
 				}
 				mentioned = true
 			} else {
-				mentioned = matchesAgentMention(bm.GetExplicitMentions(), ag.GetAgentId())
+				mentioned = matchesAgentMention(bm.GetExplicitMentions(), ag.GetAgentId(), ag.GetName())
 				sameSwarm := swarmID != "" && ag.GetSwarmId() == swarmID
 				if !sameSwarm && !mentioned {
 					continue
@@ -1185,10 +1255,10 @@ func runNodeScopeDeliveryPump(ctx context.Context, sub spi.ControlSubscription, 
 	}
 }
 
-func matchesAgentMention(mentions []string, agentID string) bool {
+func matchesAgentMention(mentions []string, agentID, agentName string) bool {
 	for _, m := range mentions {
 		trimmed := strings.TrimPrefix(strings.TrimSpace(m), "@")
-		if trimmed == agentID || trimmed == "all" || trimmed == "everyone" || trimmed == "swarm" {
+		if trimmed == agentID || (agentName != "" && trimmed == agentName) || trimmed == "all" || trimmed == "everyone" || trimmed == "swarm" {
 			return true
 		}
 	}

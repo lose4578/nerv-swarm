@@ -33,7 +33,36 @@ type remoteStartAgentPayload struct {
 	OpKeyPB          []byte   `json:"op_key_pb"`
 	AgentPB          []byte   `json:"agent_pb"`
 	SecurityProfile  int32    `json:"security_profile,omitempty"`
+	WorkDir          string   `json:"work_dir,omitempty"`
+	PermissionMode   int32    `json:"permission_mode,omitempty"`
+	Effort           string   `json:"effort,omitempty"`
 	RequiredFeatures []string `json:"required_features,omitempty"`
+}
+
+func applyAgentLaunchDisplayMeta(ag *nervv1.Agent, workDir string, perm nervv1alpha1.PermissionMode, effort string) {
+	if ag == nil {
+		return
+	}
+	wd := strings.TrimSpace(workDir)
+	ef := strings.TrimSpace(effort)
+	if wd == "" && perm == nervv1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED && ef == "" {
+		return
+	}
+	if ag.DisplayMeta == nil {
+		ag.DisplayMeta = &nervv1.AgentDisplayMeta{}
+	}
+	if ag.DisplayMeta.Tokens == nil {
+		ag.DisplayMeta.Tokens = make(map[string]string)
+	}
+	if wd != "" {
+		ag.DisplayMeta.Tokens["work_dir"] = wd
+	}
+	if perm != nervv1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED {
+		ag.DisplayMeta.Tokens["permission_mode"] = perm.String()
+	}
+	if ef != "" {
+		ag.DisplayMeta.Tokens["effort"] = ef
+	}
 }
 
 // execLocalControlAgent 为本机与远端 Node 共享的单一 Agent 控制执行入口，
@@ -41,6 +70,7 @@ type remoteStartAgentPayload struct {
 func execLocalControlAgent(
 	ctx context.Context,
 	rt *runtime.Runtime,
+	mcpProxy *mcpCapabilityProxy,
 	caller *nervv1.Principal,
 	req *nervv1.ControlAgentRequest,
 ) (*nervv1.OpResult, *nervv1.Agent, error) {
@@ -113,8 +143,17 @@ func execLocalControlAgent(
 			return nil, nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_IDEMPOTENCY_CONFLICT,
 				"RespawnFromHandoff OpKey 冲突 (kind=%q agent=%q tag=%q)", cachedKind, cachedAgentID, cachedTag)
 		}
+		var respawnMCPBase string
+		if mcpProxy != nil {
+			if oldRec, gErr := rt.Runner.GetAgent(ctx, agentID); gErr == nil && oldRec != nil && oldRec.Agent != nil {
+				nextEpoch := oldRec.Agent.GetRunEpoch() + 1
+				nextInst := fmt.Sprintf("inst-%s-%d", agentID, nextEpoch)
+				respawnMCPBase = mcpProxy.IssueBaseURL(agentID, nextInst, nextEpoch)
+			}
+		}
 		ag, res, err := rt.Runner.RespawnFromHandoff(ctx, req.GetOpKey(), agentID, spi.AgentStartSpec{
-			Handoff: req.GetHandoff(),
+			McpBaseURL: respawnMCPBase,
+			Handoff:    req.GetHandoff(),
 		})
 		if err != nil {
 			return nil, nil, err
@@ -136,6 +175,7 @@ func registerNodeAgentIngressHandlers(
 	authorityID string,
 	nodeID string,
 	rt *runtime.Runtime,
+	mcpProxy *mcpCapabilityProxy,
 ) (func() error, error) {
 	if cb == nil || rt == nil || rt.Runner == nil {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "注册节点 Agent 入口缺少 ControlBus 或 Runtime")
@@ -189,12 +229,31 @@ func registerNodeAgentIngressHandlers(
 				"目标节点不匹配 (want=%s, got=%s)", nodeID, ag.GetNodeId())
 		}
 		ag.NodeId = nodeID
+		if ag.GetRunEpoch() == 0 {
+			ag.RunEpoch = 1
+		}
+		if ag.GetInstanceId() == "" {
+			ag.InstanceId = fmt.Sprintf("inst-%s-%d", ag.GetAgentId(), ag.GetRunEpoch())
+		}
+		// 在目标执行节点展开 ~ 并校验工作目录真实存在。
+		workDir, err := resolveLocalWorkDir(payload.WorkDir)
+		if err != nil {
+			return nil, err
+		}
+		permMode := nervv1alpha1.PermissionMode(payload.PermissionMode)
+		effort := strings.TrimSpace(payload.Effort)
+		applyAgentLaunchDisplayMeta(&ag, workDir, permMode, effort)
 
+		mcpBaseURL := mcpProxy.IssueBaseURL(ag.GetAgentId(), ag.GetInstanceId(), ag.GetRunEpoch())
 		started, opRes, err := rt.Runner.StartAgent(hCtx, opKey, spi.AgentStartSpec{
-			Agent: &ag,
+			Agent:      &ag,
+			McpBaseURL: mcpBaseURL,
 			SpawnSpec: spi.SpawnSpec{
 				Model:           ag.GetModel(),
+				WorkDir:         workDir,
 				SecurityProfile: nervv1.TrustMode(payload.SecurityProfile),
+				PermissionMode:  permMode,
+				Effort:          effort,
 			},
 		})
 		if err != nil {
@@ -246,7 +305,7 @@ func registerNodeAgentIngressHandlers(
 		if caller == nil {
 			caller = in.GetSigner()
 		}
-		res, ag, err := execLocalControlAgent(hCtx, rt, caller, &ctrlReq)
+		res, ag, err := execLocalControlAgent(hCtx, rt, mcpProxy, caller, &ctrlReq)
 		if err != nil {
 			return nil, err
 		}
@@ -315,6 +374,9 @@ func (b *appBackend) dispatchRemoteStartAgent(
 		RoleFlags:        slices.Clone(req.GetRoleFlags()),
 		Harness:          harness,
 		Model:            req.GetModel(),
+		Effort:           strings.TrimSpace(req.GetEffort()),
+		WorkDir:          strings.TrimSpace(req.GetWorkDir()),
+		PermissionMode:   req.GetPermissionMode(),
 		NodeID:           nodeID,
 		PromptMode:       promptMode,
 		WorkspaceBinding: req.GetWorkspaceBinding(),
@@ -391,6 +453,9 @@ func (b *appBackend) dispatchRemoteStartAgent(
 		OpKeyPB:          opKeyPB,
 		AgentPB:          agPB,
 		SecurityProfile:  int32(secProfile),
+		WorkDir:          strings.TrimSpace(req.GetWorkDir()),
+		PermissionMode:   int32(req.GetPermissionMode()),
+		Effort:           strings.TrimSpace(req.GetEffort()),
 		RequiredFeatures: slices.Clone(req.GetRequiredFeatures()),
 	})
 	if err != nil {
@@ -480,22 +545,7 @@ func (b *appBackend) dispatchRemoteStartAgent(
 	b.publishAgentPresenceEvent(started, "agent_started")
 
 	if body := strings.TrimSpace(req.GetInitialTaskBody()); body != "" {
-		scopeRef := fmt.Sprintf("board://%s/%s/1", b.cfg.AuthorityID, started.GetSwarmId())
-		taskOpKey := &nervv1.OpKey{
-			Issuer:      req.GetOpKey().GetIssuer(),
-			SubjectId:   req.GetOpKey().GetSubjectId(),
-			TargetScope: fmt.Sprintf("%s/swarm/%s", b.cfg.AuthorityID, started.GetSwarmId()),
-			OpId:        req.GetOpKey().GetOpId() + ":initial_task",
-		}
-		_, _ = b.PostMessage(ctx, &nervv1.PostMessageRequest{
-			OpKey:            taskOpKey,
-			ScopeRef:         scopeRef,
-			Channel:          "main",
-			Intent:           nervv1.IntentKind_INTENT_KIND_MESSAGE,
-			Body:             body,
-			ExplicitMentions: []string{started.GetAgentId()},
-			RefUris:          req.GetRefUris(),
-		})
+		b.postInitialTaskMessage(ctx, caller, req.GetOpKey(), started.GetSwarmId(), started.GetAgentId(), body, req.GetRefUris())
 	}
 	return resp, nil
 }
