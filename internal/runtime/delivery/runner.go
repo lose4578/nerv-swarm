@@ -47,6 +47,9 @@ type Config struct {
 	Now                    func() time.Time
 	OnPendingNativeRequest func(ctx context.Context, agentID string, req spi.PendingNativeRequest)
 	OnStateChanged         func(agentID string, state nervv1.RuntimeState)
+	// OnTurnAutoReply 在回合正常结束且未主动调用 board_post/dm_send、或异常终结未回板时回调，
+	// 由运行时桥接提交至原作用域对话板，彻底消除模型跑完不回板与报错静默吞噬。
+	OnTurnAutoReply func(ctx context.Context, reply TurnAutoReply)
 	// OnSurfaceDetailChunk 在收到驱动发射的 L2 实时详细流事实（FactSurfaceChunk / FactGap）时回调组合根，
 	// 供 internal/app 推入 EmitSurfaceDetailChunk（B-06，仅做同 Owner 遥测展示，绝不驱动状态机）。
 	OnSurfaceDetailChunk func(ownerID string, chunk *nervv1alpha1.SurfaceDetailChunk)
@@ -71,6 +74,8 @@ type Runner struct {
 
 	onPendingNativeRequest func(ctx context.Context, agentID string, req spi.PendingNativeRequest)
 	onStateChanged         func(agentID string, state nervv1.RuntimeState)
+	stateCbMu              sync.RWMutex
+	onAgentStateChanged    func(agentID string)
 	endpointMetaFunc       func(role nervv1.McpEndpointRole) (path string, sha256Hex string)
 	roleHeaderFunc         func(role string, mode nervv1.PromptMode, custom string) (string, error)
 
@@ -104,6 +109,11 @@ type Runner struct {
 	surfaceMu            sync.RWMutex
 	onSurfaceDetailChunk func(ownerID string, chunk *nervv1alpha1.SurfaceDetailChunk)
 	agentSurfaceMeta     map[string]agentSurfaceMeta
+
+	// 回合文本自动回板与失败可见汇报追踪表（按 agent_id + turn_id 聚合助手正文与主动回板状态）。
+	turnMu          sync.RWMutex
+	onTurnAutoReply func(ctx context.Context, reply TurnAutoReply)
+	turnStates      map[string]*agentTurnState
 }
 
 type agentSurfaceMeta struct {
@@ -230,6 +240,8 @@ func NewRunner(cfg Config) (*Runner, error) {
 		probeCache:             make(map[string]*nervv1.CapabilityEvidence),
 		onSurfaceDetailChunk:   cfg.OnSurfaceDetailChunk,
 		agentSurfaceMeta:       make(map[string]agentSurfaceMeta),
+		onTurnAutoReply:        cfg.OnTurnAutoReply,
+		turnStates:             make(map[string]*agentTurnState),
 	}
 	// P0-04：向 LocalStateDB 注册同步关闸回调，确保直接调用 CloseAdmissionErr 与 Runner.CloseAdmission
 	// 共用完全一致的同步撤销与收敛等待路径，彻底消除轮询间隙。
@@ -763,6 +775,7 @@ func (r *Runner) StartAgent(ctx context.Context, key *nervv1.OpKey, spec spi.Age
 	// 6. AutoStreamFacts=true 时在落库完成后立即建立生产级驱动事实流泵（保证不漏首条开轮/权限事实），并缓存 L2 元数据。
 	r.cacheAgentSurfaceMeta(agent.GetAgentId(), agent.GetOwnerId(), agent.GetSwarmId())
 	r.EnsureFactPump(agent.GetAgentId(), handle.DriverName, handle, 0)
+	r.emitState(agent.GetAgentId(), agent.GetRuntimeState())
 
 	return proto.Clone(agent).(*nervv1.Agent), opRes, nil
 }
@@ -965,9 +978,10 @@ func (r *Runner) bridgedBoundedPark(ctx context.Context, agentID string, req spi
 
 // HandleDriverFact 消费 M5 发射的纯客观事实事件，在同一 local-state.db 事务内推进 offset 与双谓词状态机。
 func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.DriverFact) error {
-	// B-06：FactSurfaceChunk（token_delta / tool_diff / pty_viewport / transient_gap）仅作同 Owner L2 实时遥测，
+	// B-06：FactSurfaceChunk（token_delta / tool_diff / pty_viewport / transient_gap）仅作同 Owner L2 实时遥测与本轮正文聚合，
 	// 严禁写入 SQLite 状态机或推进 LastDriverOffset，走无锁零事务快路径推送。
 	if fact.Kind == spi.FactSurfaceChunk {
+		r.appendTurnSurfaceChunk(agentID, string(fact.TurnID), fact.SurfaceChunkKind, fact.SurfacePayload)
 		r.emitSurfaceChunk(ctx, agentID, fact.SurfaceChunkKind, fact.SurfacePayload, fact.SurfaceChunkKind == "transient_gap", fact.ObservedAt)
 		return nil
 	}
@@ -975,7 +989,14 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 	var shouldDispatch bool
 	var pendingToReport *spi.PendingNativeRequest
 	var nextState nervv1.RuntimeState
-	var ownerID, swarmID string
+	var ownerID, nodeID, swarmID, instanceID string
+	var runEpoch uint64
+	var openedTurnID string
+	var closedTurnID, closedDeliveryID string
+	var closedReason nervv1.TurnCloseReason
+	var closedErrDetail string
+	var turnClosedFresh bool
+	var procExited bool
 	var skipped bool
 	now := r.now()
 
@@ -985,7 +1006,10 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 			return err
 		}
 		ownerID = rec.Agent.GetOwnerId()
+		nodeID = rec.Agent.GetNodeId()
 		swarmID = rec.Agent.GetSwarmId()
+		instanceID = rec.Agent.GetInstanceId()
+		runEpoch = rec.Agent.GetRunEpoch()
 		// 对已处理过的非零驱动事实偏移做幂等跳过（支持重启续泵重放，保留 Offset==0 合成事实兼容）；
 		// R4-P1-01：终态 FactProcExited 与 FactGap 绝不因偏移碰撞被静默跳过！
 		if fact.Kind != spi.FactProcExited && fact.Kind != spi.FactGap && fact.Offset > 0 && uint64(fact.Offset) <= rec.LastDriverOffset {
@@ -1003,6 +1027,7 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 		case spi.FactTurnOpened:
 			rec.Agent.TurnOpen = true
 			rec.CurrentTurnID = string(fact.TurnID)
+			openedTurnID = string(fact.TurnID)
 			// 若同轮子进程已抢先完成 swarm_park 切至 ARMED，保留 ARMED 避免迟到 TurnOpened 覆盖休眠态。
 			if rec.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_ARMED {
 				rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_WORKING
@@ -1033,6 +1058,12 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 			if turnID == "" {
 				turnID = rec.CurrentTurnID
 			}
+			closedDeliveryID = rec.ActiveDeliveryID
+			closedTurnID = turnID
+			closedReason = fact.CloseReason
+			closedErrDetail = strings.TrimSpace(fact.ErrorDetail)
+			turnClosedFresh = true
+
 			rec.Agent.TurnOpen = false
 			rec.LastClosedTurnID = turnID
 			rec.CurrentTurnID = ""
@@ -1092,7 +1123,12 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 				rec.ActiveDeliveryID = ""
 				rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_BLOCKED
 				rec.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_RUNTIME_BLOCKED
-				rec.Agent.BlockedReason = closeReasonBlockedLabel(fact.CloseReason)
+				label := closeReasonBlockedLabel(fact.CloseReason)
+				if closedErrDetail != "" {
+					rec.Agent.BlockedReason = label + ": " + closedErrDetail
+				} else {
+					rec.Agent.BlockedReason = label
+				}
 			}
 
 		case spi.FactNativeRequestPending:
@@ -1124,6 +1160,7 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 			rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_DEAD
 			rec.Agent.QuiesceState = nervv1.QuiesceState_QUIESCE_STATE_QUIESCENT
 			rec.LiveChildPIDs = nil
+			procExited = true
 
 		case spi.FactForeignInputDetected:
 			rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_SUSPENDED
@@ -1146,9 +1183,51 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 	}
 
 	r.cacheAgentSurfaceMeta(agentID, ownerID, swarmID)
+	if openedTurnID != "" {
+		r.onTurnOpenedTrack(agentID, openedTurnID)
+	}
+	if procExited {
+		r.clearAgentTurnTracks(agentID)
+	}
 	r.emitState(agentID, nextState)
 	if fact.Kind == spi.FactGap {
 		r.emitSurfaceChunk(ctx, agentID, "transient_gap", nil, true, fact.ObservedAt)
+	}
+	if turnClosedFresh {
+		target, assistantText, posted := r.finishTurnTrack(agentID, closedTurnID)
+		scopeRef := target.scopeRef
+		if scopeRef == "" && !target.controlOnly && swarmID != "" && r.authorityID != "" {
+			scopeRef = fmt.Sprintf("board://%s/%s/1", r.authorityID, swarmID)
+		}
+		if scopeRef != "" && !posted {
+			isCompleted := closedReason == nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED
+			isFailure := !isCompleted &&
+				closedReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_AWAITING_HUMAN &&
+				closedReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_UNSPECIFIED
+			if (isCompleted && strings.TrimSpace(assistantText) != "") || isFailure {
+				delID := target.deliveryID
+				if delID == "" {
+					delID = closedDeliveryID
+				}
+				r.emitTurnAutoReply(ctx, TurnAutoReply{
+					AgentID:       agentID,
+					OwnerID:       ownerID,
+					NodeID:        nodeID,
+					SwarmID:       swarmID,
+					InstanceID:    instanceID,
+					RunEpoch:      runEpoch,
+					DeliveryID:    delID,
+					TurnID:        closedTurnID,
+					ScopeRef:      scopeRef,
+					Channel:       target.channel,
+					TriggerFrom:   target.triggerFrom,
+					CloseReason:   closedReason,
+					ErrorDetail:   closedErrDetail,
+					AssistantText: assistantText,
+					PostedByTool:  posted,
+				})
+			}
+		}
 	}
 	if pendingToReport != nil && r.onPendingNativeRequest != nil {
 		r.onPendingNativeRequest(ctx, agentID, *pendingToReport)
@@ -1244,6 +1323,7 @@ func (r *Runner) TryDispatchPending(ctx context.Context, agentID string) error {
 	var deliveryID string
 	var opKey *nervv1.OpKey
 	var batchFrame *nervv1.DeliveryFrame
+	var batchTarget turnTarget
 	var batchIDs []int64
 	var handle spi.Handle
 	var driverName string
@@ -1295,6 +1375,7 @@ func (r *Runner) TryDispatchPending(ctx context.Context, agentID string) error {
 			batchIDs = append(batchIDs, row.ID)
 		}
 		batchFrame = coalesceDeliveryBatch(pendingNow, deliveryID)
+		batchTarget = extractBatchTarget(pendingNow, deliveryID, cur.Agent.GetSwarmId(), r.authorityID)
 		if err := markDeliveryBatchTx(ctx, tx, agentID, batchIDs, deliveryID, StageOffered, now); err != nil {
 			return err
 		}
@@ -1341,6 +1422,9 @@ func (r *Runner) TryDispatchPending(ctx context.Context, agentID string) error {
 		return nil
 	}
 	defer r.EndOutboundLaunch(launch)
+
+	// 在调用驱动 SubmitTurn 之前登记本轮投递目标，避免子进程抢先回板或发块丢失目标作用域。
+	r.recordDispatchTarget(agentID, batchTarget)
 
 	// Step 3: 在事务外经可被 STOP 取消的 opCtx 调用 M5 SubmitTurn（严禁在 SQLite 事务内阻塞等待管道/网络 I/O）。
 	res, callErr := driver.SubmitTurn(opCtx, handle, opKey, batchFrame)
@@ -1407,6 +1491,7 @@ func (r *Runner) handleSubmitOutcome(ctx context.Context, agentID, deliveryID st
 				rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_WAITING
 			}
 			nextState = rec.Agent.GetRuntimeState()
+			r.clearPendingDispatch(agentID, deliveryID)
 
 		default:
 			// UNKNOWN 严禁盲重发：立即切排他 RECONCILING 等待 Lookup/ListPending 核实。
@@ -1464,6 +1549,7 @@ func (r *Runner) RetryRedelivery(ctx context.Context, agentID string) (*nervv1.O
 	if !canRetry {
 		return rejectedResult(opKey, nervv1.ErrorCode_ERROR_CODE_QUOTA_EXCEEDED, fmt.Sprintf("已达默认重投上限 %d 次，需人类核查", r.maxAutoRedeliveries)), nil
 	}
+	r.emitState(agentID, nervv1.RuntimeState_RUNTIME_STATE_WAITING)
 	if err := r.TryDispatchPending(ctx, agentID); err != nil {
 		return nil, err
 	}
@@ -1835,6 +1921,7 @@ func (r *Runner) killAgentInternal(ctx context.Context, key *nervv1.OpKey, agent
 		return nil, err
 	}
 	if shouldStopPump {
+		r.clearAgentTurnTracks(agentID)
 		r.StopFactPumpForInstance(agentID, rec.Agent.GetInstanceId(), rec.Agent.GetRunEpoch())
 	}
 	if shouldEmit {
@@ -2132,7 +2219,8 @@ func (r *Runner) ClearStopScope(ctx context.Context, scopeKey string, expectedSt
 		return err
 	}
 	now := r.now()
-	return r.scoped.InTx(ctx, func(tx *localstore.ScopedTx) error {
+	var resumed []string
+	if err := r.scoped.InTx(ctx, func(tx *localstore.ScopedTx) error {
 		agents, err := listAgentsTx(ctx, tx)
 		if err != nil {
 			return err
@@ -2149,10 +2237,17 @@ func (r *Runner) ClearStopScope(ctx context.Context, scopeKey string, expectedSt
 				if err := saveAgentTx(ctx, tx, rec, now); err != nil {
 					return err
 				}
+				resumed = append(resumed, rec.Agent.GetAgentId())
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	for _, id := range resumed {
+		r.emitState(id, nervv1.RuntimeState_RUNTIME_STATE_WAITING)
+	}
+	return nil
 }
 
 // ReadCursorSeq 返回指定 (agent_id, scope_ref) 当前服务端托管的已展示游标水位（last_offered_seq）。
@@ -2966,6 +3061,12 @@ func (r *Runner) emitState(agentID string, state nervv1.RuntimeState) {
 	if r.onStateChanged != nil {
 		r.onStateChanged(agentID, state)
 	}
+	r.stateCbMu.RLock()
+	cb := r.onAgentStateChanged
+	r.stateCbMu.RUnlock()
+	if cb != nil && agentID != "" {
+		cb(agentID)
+	}
 }
 
 func extractFrames(rows []inboxRow) []*nervv1.DeliveryFrame {
@@ -2980,25 +3081,41 @@ func coalesceDeliveryBatch(rows []inboxRow, deliveryID string) *nervv1.DeliveryF
 	if len(rows) == 1 {
 		cp := proto.Clone(rows[0].Frame).(*nervv1.DeliveryFrame)
 		cp.DeliveryId = deliveryID
+		cp.Payload = formatInboxRowPayload(rows[0])
 		return cp
 	}
 	var payload []byte
+	var lastEventRef *nervv1.EventRef
+	var lastEventURI string
+	var metaFrame *nervv1.DeliveryFrame
 	for i, row := range rows {
 		if i > 0 {
 			payload = append(payload, '\n')
 		}
-		payload = append(payload, row.Frame.GetPayload()...)
+		payload = append(payload, formatInboxRowPayload(row)...)
+		if row.Frame.GetEventRef() != nil {
+			lastEventRef = row.Frame.GetEventRef()
+		}
+		if row.Frame.GetEventUri() != "" {
+			lastEventURI = row.Frame.GetEventUri()
+		}
+		if row.Frame.GetContentKind() != "turn0_role_card" && row.Frame.GetContentKind() != "handoff_snapshot" {
+			metaFrame = row.Frame
+		}
 	}
-	first := rows[0].Frame
+	if metaFrame == nil {
+		metaFrame = rows[0].Frame
+	}
 	return &nervv1.DeliveryFrame{
 		FrameVersion:   DeliveryFrameVersion,
-		AuthorityClass: first.GetAuthorityClass(),
-		From:           first.GetFrom(),
-		OwnerId:        first.GetOwnerId(),
-		Trust:          first.GetTrust(),
+		AuthorityClass: metaFrame.GetAuthorityClass(),
+		From:           metaFrame.GetFrom(),
+		OwnerId:        metaFrame.GetOwnerId(),
+		Trust:          metaFrame.GetTrust(),
+		SourceDomains:  append([]string(nil), metaFrame.GetSourceDomains()...),
 		ContentKind:    "coalesced_batch",
-		EventRef:       rows[len(rows)-1].Frame.GetEventRef(),
-		EventUri:       rows[len(rows)-1].Frame.GetEventUri(),
+		EventRef:       lastEventRef,
+		EventUri:       lastEventURI,
 		MaxBytes:       DefaultFrameMaxBytes,
 		DeliveryId:     deliveryID,
 		Payload:        payload,

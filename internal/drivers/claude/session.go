@@ -87,11 +87,13 @@ type claudeSession struct {
 	ctrlMu      sync.Mutex
 	ctrlWaiters map[string]chan controlResponseBody
 
-	stateMu         sync.Mutex
-	activeTurnID    spi.TurnID
-	cancelRequested bool
-	pending         map[string]*pendingPermission
-	facts           *shared.FactBroadcaster
+	stateMu          sync.Mutex
+	activeTurnID     spi.TurnID
+	cancelRequested  bool
+	turnStreamedText bool
+	turnEmittedText  bool
+	pending          map[string]*pendingPermission
+	facts            *shared.FactBroadcaster
 
 	doneCh chan struct{}
 }
@@ -206,35 +208,17 @@ func (s *claudeSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFra
 	case "control_request":
 		s.handleControlRequest(frame.GetOffset(), raw, sf)
 
-	case "assistant", "stream_event":
-		chunkKind := "token_delta"
-		if strings.Contains(string(raw), `"tool_use"`) || strings.Contains(string(raw), `"tool_result"`) {
-			chunkKind = "tool_diff"
-		}
-		if payload := shared.BoundSurfacePayload(raw); len(payload) > 0 {
-			s.stateMu.Lock()
-			turnID := s.activeTurnID
-			s.stateMu.Unlock()
-			s.emitFact(spi.DriverFact{
-				Offset:           s.nextOffset(frame.GetOffset()),
-				Kind:             spi.FactSurfaceChunk,
-				InstanceID:       s.instanceID,
-				RunEpoch:         s.runEpoch,
-				ConnEpoch:        s.connEpoch,
-				TurnID:           turnID,
-				SurfaceChunkKind: chunkKind,
-				SurfacePayload:   payload,
-				ObservedAt:       time.Now(),
-			})
-		}
+	case "stream_event":
+		s.handleStreamEventChunk(frame.GetOffset(), raw)
+
+	case "assistant":
+		s.handleAssistantChunk(frame.GetOffset(), raw)
 
 	case "result":
+		errDetail := extractClaudeResultError(sf)
 		// 若尚未收到 system/init 且直接收到错误 result（如 --resume 传非法 session_id），立即解除 init 等待
 		if sf.IsError && sf.Subtype == "error_during_execution" {
-			errMsg := sf.Result
-			if errMsg == "" && len(sf.Errors) > 0 {
-				errMsg = strings.Join(sf.Errors, "; ")
-			}
+			errMsg := errDetail
 			if errMsg == "" {
 				errMsg = "claude 执行初始化失败 (error_during_execution)"
 			}
@@ -251,11 +235,33 @@ func (s *claudeSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFra
 		s.stateMu.Lock()
 		turnID := s.activeTurnID
 		wasCancelled := s.cancelRequested
+		emittedAnyText := s.turnStreamedText || s.turnEmittedText
 		s.activeTurnID = ""
 		s.cancelRequested = false
+		s.turnStreamedText = false
+		s.turnEmittedText = false
 		s.stateMu.Unlock()
 
 		reason := mapClaudeResultSubtype(sf.Subtype, sf.IsError, wasCancelled)
+		// 若正常结束且本轮尚未发射过文本块，但 result.result 含最终助手正文，则补发一次纯文本 token_delta。
+		if reason == nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED {
+			if !emittedAnyText && strings.TrimSpace(sf.Result) != "" {
+				if payload := shared.BoundSurfacePayload([]byte(sf.Result)); len(payload) > 0 {
+					s.emitFact(spi.DriverFact{
+						Offset:           s.nextOffset(frame.GetOffset()),
+						Kind:             spi.FactSurfaceChunk,
+						InstanceID:       s.instanceID,
+						RunEpoch:         s.runEpoch,
+						ConnEpoch:        s.connEpoch,
+						TurnID:           turnID,
+						SurfaceChunkKind: "token_delta",
+						SurfacePayload:   payload,
+						ObservedAt:       time.Now(),
+					})
+				}
+			}
+			errDetail = ""
+		}
 		s.emitFact(spi.DriverFact{
 			Offset:      s.nextOffset(frame.GetOffset()),
 			Kind:        spi.FactTurnClosed,
@@ -264,6 +270,7 @@ func (s *claudeSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFra
 			ConnEpoch:   s.connEpoch,
 			TurnID:      turnID,
 			CloseReason: reason,
+			ErrorDetail: errDetail,
 			ObservedAt:  time.Now(),
 		})
 	}
@@ -528,4 +535,142 @@ func mapClaudeResultSubtype(subtype string, isError bool, wasCancelled bool) ner
 		}
 		return nervv1.TurnCloseReason_TURN_CLOSE_REASON_UNKNOWN
 	}
+}
+
+func (s *claudeSession) emitChunk(frameOffset uint64, chunkKind string, raw []byte) {
+	payload := shared.BoundSurfacePayload(raw)
+	if len(payload) == 0 {
+		return
+	}
+	s.stateMu.Lock()
+	turnID := s.activeTurnID
+	s.stateMu.Unlock()
+	s.emitFact(spi.DriverFact{
+		Offset:           s.nextOffset(frameOffset),
+		Kind:             spi.FactSurfaceChunk,
+		InstanceID:       s.instanceID,
+		RunEpoch:         s.runEpoch,
+		ConnEpoch:        s.connEpoch,
+		TurnID:           turnID,
+		SurfaceChunkKind: chunkKind,
+		SurfacePayload:   payload,
+		ObservedAt:       time.Now(),
+	})
+}
+
+func (s *claudeSession) handleStreamEventChunk(frameOffset uint64, raw []byte) {
+	var ev struct {
+		Event struct {
+			Type  string `json:"type"`
+			Delta struct {
+				Type     string `json:"type"`
+				Text     string `json:"text"`
+				Thinking string `json:"thinking"`
+			} `json:"delta"`
+		} `json:"event"`
+	}
+	if json.Unmarshal(raw, &ev) != nil {
+		return
+	}
+	switch ev.Event.Delta.Type {
+	case "text_delta":
+		if ev.Event.Delta.Text != "" {
+			s.stateMu.Lock()
+			s.turnStreamedText = true
+			s.stateMu.Unlock()
+			s.emitChunk(frameOffset, "token_delta", []byte(ev.Event.Delta.Text))
+		}
+	case "thinking_delta":
+		if ev.Event.Delta.Thinking != "" {
+			s.emitChunk(frameOffset, "reasoning_delta", []byte(ev.Event.Delta.Thinking))
+		}
+	case "input_json_delta":
+		s.emitChunk(frameOffset, "tool_diff", raw)
+	}
+}
+
+func (s *claudeSession) handleAssistantChunk(frameOffset uint64, raw []byte) {
+	var frame struct {
+		Message struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(raw, &frame) != nil || len(frame.Message.Content) == 0 {
+		return
+	}
+	var asStr string
+	if json.Unmarshal(frame.Message.Content, &asStr) == nil {
+		if asStr != "" {
+			s.stateMu.Lock()
+			streamed := s.turnStreamedText
+			if !streamed {
+				s.turnEmittedText = true
+			}
+			s.stateMu.Unlock()
+			if !streamed {
+				s.emitChunk(frameOffset, "token_delta", []byte(asStr))
+			}
+		}
+		return
+	}
+	var blocks []struct {
+		Type     string `json:"type"`
+		Text     string `json:"text"`
+		Thinking string `json:"thinking"`
+	}
+	if json.Unmarshal(frame.Message.Content, &blocks) != nil {
+		return
+	}
+	var texts []string
+	hasTool := false
+	for _, b := range blocks {
+		switch b.Type {
+		case "text":
+			if b.Text != "" {
+				texts = append(texts, b.Text)
+			}
+		case "tool_use", "tool_result":
+			hasTool = true
+		}
+	}
+	if hasTool {
+		s.emitChunk(frameOffset, "tool_diff", raw)
+	}
+	if len(texts) > 0 {
+		s.stateMu.Lock()
+		streamed := s.turnStreamedText
+		if !streamed {
+			s.turnEmittedText = true
+		}
+		s.stateMu.Unlock()
+		if !streamed {
+			s.emitChunk(frameOffset, "token_delta", []byte(strings.Join(texts, "\n")))
+		}
+	}
+}
+
+func extractClaudeResultError(sf streamFrame) string {
+	var parts []string
+	for _, e := range sf.Errors {
+		if t := strings.TrimSpace(e); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	if res := strings.TrimSpace(sf.Result); res != "" && (sf.IsError || sf.Subtype != "success") {
+		if len(parts) == 0 || !strings.Contains(strings.Join(parts, "; "), res) {
+			parts = append(parts, res)
+		}
+	}
+	if len(parts) == 0 && sf.Subtype != "" && sf.Subtype != "success" {
+		parts = append(parts, sf.Subtype)
+	}
+	out := strings.Join(parts, "; ")
+	if len(out) > 512 {
+		r := []rune(out)
+		if len(r) > 256 {
+			return string(r[:256]) + "..."
+		}
+		return out[:512]
+	}
+	return out
 }

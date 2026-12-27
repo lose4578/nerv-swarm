@@ -425,6 +425,8 @@ func (d *Driver) SubmitTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey
 	sess.stateMu.Lock()
 	sess.activeTurnID = turnID
 	sess.cancelRequested = false
+	sess.turnStreamedText = false
+	sess.turnEmittedText = false
 	sess.stateMu.Unlock()
 
 	wResp, err := sess.client.WriteUpstream(ctx, key, msgBytes)

@@ -301,6 +301,12 @@ func RunWorkerLoop(ctx context.Context, r io.Reader, w io.Writer, handler Worker
 func DefaultReferenceHandler() WorkerHandler {
 	return WorkerHandlerFunc(func(tc *TurnContext) (string, string) {
 		p := strings.TrimSpace(tc.Payload)
+		// 剥离运行时附加的 [nerv.message ...] 结构化上下文头，保持参考 Worker 指令匹配兼容。
+		if strings.HasPrefix(p, "[nerv.message ") {
+			if _, body, ok := strings.Cut(p, "\n"); ok {
+				p = strings.TrimSpace(body)
+			}
+		}
 
 		// 1. 权限回调或自由文本提问指令："require_permission:<req_id>" / "ask_question:<req_id>"
 		if strings.HasPrefix(p, "require_permission") || strings.HasPrefix(p, "ask_question") {

@@ -967,6 +967,11 @@ func (s *sdkSession) pumpEvents(ownerID, nodeID string) {
 				ObservedAt: time.Now(),
 			})
 		case "turn_closed":
+			reason := mapWireCloseReason(msg.CloseReason)
+			errDetail := strings.TrimSpace(msg.Reason)
+			if reason == nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED {
+				errDetail = ""
+			}
 			s.emitFact(spi.DriverFact{
 				Offset:      spi.EventOffset(item.Event.GetOffset()),
 				Kind:        spi.FactTurnClosed,
@@ -974,7 +979,8 @@ func (s *sdkSession) pumpEvents(ownerID, nodeID string) {
 				RunEpoch:    s.handle.RunEpoch,
 				ConnEpoch:   s.handle.ConnEpoch,
 				TurnID:      spi.TurnID(msg.TurnID),
-				CloseReason: mapWireCloseReason(msg.CloseReason),
+				CloseReason: reason,
+				ErrorDetail: errDetail,
 				ObservedAt:  time.Now(),
 			})
 		case "permission_request", "question_request":

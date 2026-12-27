@@ -52,8 +52,9 @@ type rpcEnvelope struct {
 }
 
 type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
 }
 
 type acpSession struct {
@@ -596,18 +597,29 @@ func (e *Engine) SubmitTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey
 	go func() {
 		resp, ok := <-ch
 		reason := nervv1.TurnCloseReason_TURN_CLOSE_REASON_UNKNOWN
+		var errDetail string
 		if ok {
 			if resp.Error != nil {
 				reason = nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED
+				errDetail = formatACPRPCError(resp.Error)
 			} else {
 				var r struct {
 					StopReason string `json:"stopReason"`
+					Error      string `json:"error,omitempty"`
 				}
 				_ = json.Unmarshal(resp.Result, &r)
 				reason = mapACPStopReason(r.StopReason)
+				if reason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED {
+					if msg := strings.TrimSpace(r.Error); msg != "" {
+						errDetail = msg
+					} else if sr := strings.TrimSpace(r.StopReason); sr != "" {
+						errDetail = "stopReason=" + sr
+					}
+				}
 			}
 		} else {
 			reason = nervv1.TurnCloseReason_TURN_CLOSE_REASON_CRASHED
+			errDetail = "ACP 连接中断或子进程异常退出"
 		}
 		sess.turnMu.Lock()
 		if sess.currentTurnID == turnID {
@@ -621,6 +633,7 @@ func (e *Engine) SubmitTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey
 			ConnEpoch:   sess.handle.ConnEpoch,
 			TurnID:      turnID,
 			CloseReason: reason,
+			ErrorDetail: errDetail,
 			ObservedAt:  time.Now(),
 		})
 	}()
@@ -1024,26 +1037,57 @@ func (s *acpSession) pumpEvents(ownerID, nodeID string) {
 }
 
 func (s *acpSession) handleSessionUpdate(offset uint64, params json.RawMessage) {
-	payload := shared.BoundSurfacePayload(params)
-	if len(payload) == 0 {
+	if len(params) == 0 {
 		return
 	}
 	var p struct {
 		Update struct {
 			SessionUpdate string `json:"sessionUpdate"`
+			Content       struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
 		} `json:"update"`
 	}
 	_ = json.Unmarshal(params, &p)
-	chunkKind := "token_delta"
+	var chunkKind string
+	var rawPayload []byte
 	switch p.Update.SessionUpdate {
 	case "tool_call", "tool_call_update":
 		chunkKind = "tool_diff"
+		rawPayload = params
 	case "terminal_output":
 		chunkKind = "pty_viewport"
-	case "agent_message_chunk", "agent_thought_chunk", "":
+		rawPayload = params
+	case "agent_thought_chunk":
+		chunkKind = "reasoning_delta"
+		if p.Update.Content.Text != "" {
+			rawPayload = []byte(p.Update.Content.Text)
+		} else {
+			rawPayload = params
+		}
+	case "agent_message_chunk":
+		if p.Update.Content.Type != "" && p.Update.Content.Type != "text" {
+			return
+		}
+		if p.Update.Content.Text == "" {
+			return
+		}
 		chunkKind = "token_delta"
+		rawPayload = []byte(p.Update.Content.Text)
+	case "":
+		if p.Update.Content.Text == "" {
+			return
+		}
+		chunkKind = "token_delta"
+		rawPayload = []byte(p.Update.Content.Text)
 	default:
-		chunkKind = "token_delta"
+		// 忽略 plan / available_commands_update / current_mode_update / user_message_chunk 等非助手正文更新。
+		return
+	}
+	payload := shared.BoundSurfacePayload(rawPayload)
+	if len(payload) == 0 {
+		return
 	}
 	s.turnMu.Lock()
 	turnID := s.currentTurnID
@@ -1059,6 +1103,34 @@ func (s *acpSession) handleSessionUpdate(offset uint64, params json.RawMessage) 
 		SurfacePayload:   payload,
 		ObservedAt:       time.Now(),
 	})
+}
+
+func formatACPRPCError(e *rpcError) string {
+	if e == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(e.Message)
+	base := fmt.Sprintf("ACP error (%d)", e.Code)
+	if msg != "" {
+		base = fmt.Sprintf("ACP error (%d): %s", e.Code, msg)
+	}
+	if data := strings.TrimSpace(string(e.Data)); data != "" && data != "null" && data != "{}" {
+		var dataStr string
+		if json.Unmarshal(e.Data, &dataStr) == nil && strings.TrimSpace(dataStr) != "" {
+			data = strings.TrimSpace(dataStr)
+		}
+		if !strings.Contains(base, data) {
+			base += " | " + data
+		}
+	}
+	if len(base) > 512 {
+		r := []rune(base)
+		if len(r) > 256 {
+			return string(r[:256]) + "..."
+		}
+		return base[:512]
+	}
+	return base
 }
 
 func (s *acpSession) handlePermissionRequest(ownerID, nodeID string, offset uint64, env rpcEnvelope, rawPayload []byte) {

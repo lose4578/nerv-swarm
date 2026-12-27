@@ -153,6 +153,8 @@ type ocSession struct {
 	turnOpenedEmitted bool
 	submittedMsgIDs   map[string]struct{}
 	seenUserMsgIDs    map[string]struct{}
+	partTextLen       map[string]int
+	partDeltaSeen     map[string]bool
 
 	// 权限请求缓存与已答集合（防 opencode 服务端对重复回送静默返回 200 true）
 	permMu       sync.Mutex
@@ -607,6 +609,8 @@ func (d *Driver) SubmitTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey
 	sess.activeTurnID = turnID
 	sess.turnOpen = true
 	sess.turnOpenedEmitted = false
+	clear(sess.partTextLen)
+	clear(sess.partDeltaSeen)
 	sess.turnMu.Unlock()
 
 	req := promptAsyncRequest{
@@ -1273,6 +1277,8 @@ func (d *Driver) registerAndStartSession(
 		sseDone:         make(chan struct{}),
 		submittedMsgIDs: make(map[string]struct{}),
 		seenUserMsgIDs:  make(map[string]struct{}),
+		partTextLen:     make(map[string]int),
+		partDeltaSeen:   make(map[string]bool),
 		pendingPerms:    make(map[string]spi.PendingNativeRequest),
 		repliedPerms:    make(map[string]struct{}),
 		inFlightPerm:    make(map[string]struct{}),
@@ -1417,7 +1423,7 @@ func (s *ocSession) handleSSEData(data []byte) {
 		if p.SessionID != "" && p.SessionID != s.nativeSessionID {
 			return
 		}
-		s.closeActiveTurn(nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED)
+		s.closeActiveTurn(nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED, "")
 
 	case "session.error":
 		var p sessionErrorProps
@@ -1427,7 +1433,7 @@ func (s *ocSession) handleSSEData(data []byte) {
 		if p.SessionID != "" && p.SessionID != s.nativeSessionID {
 			return
 		}
-		s.closeActiveTurn(mapOpenCodeErrorToCloseReason(p.Error))
+		s.closeActiveTurn(mapOpenCodeErrorToCloseReason(p.Error), formatOpenCodeTurnError(p.Error))
 
 	case "permission.asked":
 		var p permissionRequestWire
@@ -1497,12 +1503,56 @@ func (s *ocSession) handleSSEData(data []byte) {
 			})
 		}
 
-	case "message.part.updated", "message.part.delta":
+	case "message.part.delta":
+		var p struct {
+			SessionID string `json:"sessionID"`
+			MessageID string `json:"messageID"`
+			PartID    string `json:"partID"`
+			Field     string `json:"field"`
+			Delta     string `json:"delta"`
+		}
+		if json.Unmarshal(props, &p) != nil {
+			return
+		}
+		if p.SessionID != "" && p.SessionID != s.nativeSessionID {
+			return
+		}
+		if p.Delta == "" || (p.Field != "" && p.Field != "text") {
+			return
+		}
+		s.turnMu.Lock()
+		_, isOwnUser := s.submittedMsgIDs[p.MessageID]
+		_, isSeenUser := s.seenUserMsgIDs[p.MessageID]
+		turnID := s.activeTurnID
+		if !isOwnUser && !isSeenUser && p.PartID != "" {
+			s.partDeltaSeen[p.PartID] = true
+		}
+		s.turnMu.Unlock()
+		if isOwnUser || isSeenUser {
+			return
+		}
+		if payload := shared.BoundSurfacePayload([]byte(p.Delta)); len(payload) > 0 {
+			s.emitFact(spi.DriverFact{
+				Kind:             spi.FactSurfaceChunk,
+				InstanceID:       s.handle.InstanceID,
+				RunEpoch:         s.handle.RunEpoch,
+				ConnEpoch:        s.handle.ConnEpoch,
+				TurnID:           turnID,
+				SurfaceChunkKind: "token_delta",
+				SurfacePayload:   payload,
+				ObservedAt:       time.Now(),
+			})
+		}
+
+	case "message.part.updated":
 		var p struct {
 			SessionID string `json:"sessionID"`
 			Part      struct {
+				ID        string `json:"id"`
 				SessionID string `json:"sessionID"`
+				MessageID string `json:"messageID"`
 				Type      string `json:"type"`
+				Text      string `json:"text"`
 			} `json:"part"`
 		}
 		_ = json.Unmarshal(props, &p)
@@ -1513,14 +1563,42 @@ func (s *ocSession) handleSSEData(data []byte) {
 		if sid != "" && sid != s.nativeSessionID {
 			return
 		}
-		if payload := shared.BoundSurfacePayload(props); len(payload) > 0 {
-			chunkKind := "token_delta"
-			if p.Part.Type == "tool" || p.Part.Type == "patch" || p.Part.Type == "tool-invocation" {
-				chunkKind = "tool_diff"
+		s.turnMu.Lock()
+		_, isOwnUser := s.submittedMsgIDs[p.Part.MessageID]
+		_, isSeenUser := s.seenUserMsgIDs[p.Part.MessageID]
+		turnID := s.activeTurnID
+		var chunkKind string
+		var rawPayload []byte
+		switch p.Part.Type {
+		case "tool", "patch", "tool-invocation":
+			chunkKind = "tool_diff"
+			rawPayload = props
+		case "reasoning":
+			chunkKind = "reasoning_delta"
+			if p.Part.Text != "" {
+				rawPayload = []byte(p.Part.Text)
 			}
-			s.turnMu.Lock()
-			turnID := s.activeTurnID
-			s.turnMu.Unlock()
+		case "text":
+			if !isOwnUser && !isSeenUser && p.Part.Text != "" {
+				partKey := p.Part.ID
+				if partKey == "" {
+					partKey = p.Part.MessageID
+				}
+				if !s.partDeltaSeen[partKey] {
+					prev := s.partTextLen[partKey]
+					if len(p.Part.Text) > prev {
+						rawPayload = []byte(p.Part.Text[prev:])
+						s.partTextLen[partKey] = len(p.Part.Text)
+						chunkKind = "token_delta"
+					}
+				}
+			}
+		}
+		s.turnMu.Unlock()
+		if chunkKind == "" {
+			return
+		}
+		if payload := shared.BoundSurfacePayload(rawPayload); len(payload) > 0 {
 			s.emitFact(spi.DriverFact{
 				Kind:             spi.FactSurfaceChunk,
 				InstanceID:       s.handle.InstanceID,
@@ -1558,7 +1636,7 @@ func (s *ocSession) nextAscendingMessageIDLocked(nowMilli int64) string {
 }
 
 // closeActiveTurn 保证回合终结前已发射 FactTurnOpened，且每回合仅精确发射一次 FactTurnClosed（绝不发 IDLE）。
-func (s *ocSession) closeActiveTurn(reason nervv1.TurnCloseReason) {
+func (s *ocSession) closeActiveTurn(reason nervv1.TurnCloseReason, errDetail string) {
 	s.turnMu.Lock()
 	if !s.turnOpen {
 		s.turnMu.Unlock()
@@ -1569,6 +1647,8 @@ func (s *ocSession) closeActiveTurn(reason nervv1.TurnCloseReason) {
 	s.turnOpenedEmitted = true
 	s.turnOpen = false
 	s.activeTurnID = ""
+	clear(s.partTextLen)
+	clear(s.partDeltaSeen)
 	s.turnMu.Unlock()
 
 	now := time.Now()
@@ -1589,8 +1669,41 @@ func (s *ocSession) closeActiveTurn(reason nervv1.TurnCloseReason) {
 		ConnEpoch:   s.handle.ConnEpoch,
 		TurnID:      turnID,
 		CloseReason: reason,
+		ErrorDetail: errDetail,
 		ObservedAt:  now,
 	})
+}
+
+func formatOpenCodeTurnError(errObj *openCodeErrObj) string {
+	if errObj == nil {
+		return ""
+	}
+	name := strings.TrimSpace(errObj.Name)
+	msg := strings.TrimSpace(errObj.Data.Message)
+	var out string
+	switch {
+	case name != "" && msg != "":
+		out = fmt.Sprintf("%s: %s", name, msg)
+	case msg != "":
+		out = msg
+	case name != "":
+		out = name
+	}
+	if errObj.Data.StatusCode > 0 {
+		if out != "" {
+			out = fmt.Sprintf("%s (status=%d)", out, errObj.Data.StatusCode)
+		} else {
+			out = fmt.Sprintf("HTTP status=%d", errObj.Data.StatusCode)
+		}
+	}
+	if len(out) > 512 {
+		r := []rune(out)
+		if len(r) > 256 {
+			return string(r[:256]) + "..."
+		}
+		return out[:512]
+	}
+	return out
 }
 
 func (s *ocSession) upsertPendingLocked(item permissionRequestWire) (spi.PendingNativeRequest, error) {

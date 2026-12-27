@@ -219,6 +219,12 @@ func New(cfg Config) (*Runtime, error) {
 		MaxBridgedParkWait:     cfg.MaxBridgedParkWait,
 		AutoStreamFacts:        cfg.AutoStreamFacts,
 		OnSurfaceDetailChunk:   cfg.OnSurfaceDetailChunk,
+		OnTurnAutoReply: func(callCtx context.Context, reply delivery.TurnAutoReply) {
+			if cfg.Collab == nil {
+				return
+			}
+			_ = submitTurnAutoReply(callCtx, cfg.AuthorityID, cfg.NodeID, cfg.Collab, nowFn, reply)
+		},
 		Now:                    cfg.Now,
 		RoleHeaderFunc:         mcp.RenderTurn0Header,
 		EndpointMetaFunc: func(role nervv1.McpEndpointRole) (string, string) {
@@ -338,6 +344,14 @@ func (rt *Runtime) Start(ctx context.Context) error {
 func (rt *Runtime) SetOnSurfaceDetailChunk(fn func(ownerID string, chunk *nervv1alpha1.SurfaceDetailChunk)) {
 	if rt != nil && rt.Runner != nil {
 		rt.Runner.SetOnSurfaceDetailChunk(fn)
+	}
+}
+
+// SetOnAgentStateChanged 线程安全地注册轻量 Agent 状态变更回调（在状态变更/回合开闭/阻塞时触发），
+// 供组合根即时将节点运行态同步至 Hub KV。
+func (rt *Runtime) SetOnAgentStateChanged(fn func(agentID string)) {
+	if rt != nil && rt.Runner != nil {
+		rt.Runner.SetOnAgentStateChanged(fn)
 	}
 }
 

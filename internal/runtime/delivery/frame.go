@@ -197,3 +197,27 @@ func FrameScopeRef(frame *nervv1.DeliveryFrame) string {
 	}
 	return "control://default"
 }
+
+// FrameChannel 提取投递帧携带的可选频道标识（如 SourceDomains 中的 "channel:<ch>" 或 ContentKind 中的 "dm.*"）。
+func FrameChannel(frame *nervv1.DeliveryFrame) string {
+	if frame == nil {
+		return ""
+	}
+	for _, d := range frame.GetSourceDomains() {
+		if ch, ok := strings.CutPrefix(d, "channel:"); ok {
+			if ch = strings.TrimSpace(ch); ch != "" {
+				return ch
+			}
+		}
+	}
+	ck := strings.TrimSpace(frame.GetContentKind())
+	if strings.HasPrefix(ck, "dm.") {
+		return ck
+	}
+	if ck == "dm" || ck == "direct_message" {
+		if from := strings.TrimSpace(frame.GetFrom()); from != "" {
+			return "dm." + from
+		}
+	}
+	return ""
+}

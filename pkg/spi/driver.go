@@ -170,9 +170,11 @@ type DriverFact struct {
 	InstanceID     string
 	RunEpoch       uint64
 	ConnEpoch      uint64
-	TurnID         TurnID
-	CloseReason    nervv1.TurnCloseReason
-	PendingRequest *PendingNativeRequest
+	TurnID           TurnID
+	CloseReason      nervv1.TurnCloseReason
+	// ErrorDetail 记录回合失败或异常关闭时的真实错误摘要，供运行时持久化与对话板可见汇报。
+	ErrorDetail      string
+	PendingRequest   *PendingNativeRequest
 	ExitCode       int
 	SignalName     string
 	Quiesce        nervv1.QuiesceState

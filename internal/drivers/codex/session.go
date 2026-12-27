@@ -69,6 +69,7 @@ type codexSession struct {
 	stateMu         sync.Mutex
 	activeTurnID    spi.TurnID
 	openedTurns     map[spi.TurnID]bool
+	turnEmittedText bool
 	pending         map[string]*pendingApproval
 	resolvedWaiters map[string]chan struct{}
 	facts           *shared.FactBroadcaster
@@ -203,8 +204,14 @@ func (s *codexSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFram
 		if s.activeTurnID == turnID {
 			s.activeTurnID = ""
 		}
+		s.turnEmittedText = false
 		s.stateMu.Unlock()
 
+		reason := mapCodexTurnStatus(params.Turn.Status)
+		errDetail := ""
+		if reason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED {
+			errDetail = extractCodexTurnError(params.Turn.Error)
+		}
 		s.emitFact(spi.DriverFact{
 			Offset:      s.nextOffset(frame.GetOffset()),
 			Kind:        spi.FactTurnClosed,
@@ -212,7 +219,8 @@ func (s *codexSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFram
 			RunEpoch:    s.runEpoch,
 			ConnEpoch:   s.connEpoch,
 			TurnID:      turnID,
-			CloseReason: mapCodexTurnStatus(params.Turn.Status),
+			CloseReason: reason,
+			ErrorDetail: errDetail,
 			ObservedAt:  time.Now(),
 		})
 
@@ -231,8 +239,36 @@ func (s *codexSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFram
 			s.stateMu.Unlock()
 		}
 
-	case "item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta":
-		s.emitSurfaceChunk(frame.GetOffset(), "token_delta", env.Params)
+	case "item/agentMessage/delta":
+		if delta := extractCodexDeltaPayload(env.Params); len(delta) > 0 {
+			s.stateMu.Lock()
+			s.turnEmittedText = true
+			s.stateMu.Unlock()
+			s.emitSurfaceChunk(frame.GetOffset(), "token_delta", delta)
+		}
+
+	case "item/completed":
+		// 兜底非流式场景：若本轮未收到 delta 但 item/completed 含 agentMessage 正文，则补发一次正文块。
+		var params struct {
+			Item struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"item"`
+		}
+		if json.Unmarshal(env.Params, &params) == nil && params.Item.Type == "agentMessage" && params.Item.Text != "" {
+			s.stateMu.Lock()
+			already := s.turnEmittedText
+			if !already {
+				s.turnEmittedText = true
+			}
+			s.stateMu.Unlock()
+			if !already {
+				s.emitSurfaceChunk(frame.GetOffset(), "token_delta", []byte(params.Item.Text))
+			}
+		}
+
+	case "item/reasoning/textDelta", "item/reasoning/summaryTextDelta":
+		s.emitSurfaceChunk(frame.GetOffset(), "reasoning_delta", extractCodexDeltaPayload(env.Params))
 
 	case "item/fileChange/outputDelta", "turn/diff/updated", "item/plan/delta":
 		s.emitSurfaceChunk(frame.GetOffset(), "tool_diff", env.Params)
@@ -339,6 +375,7 @@ func (s *codexSession) emitTurnOpenedOnce(frameOffset uint64, turnID spi.TurnID)
 	}
 	s.openedTurns[turnID] = true
 	s.activeTurnID = turnID
+	s.turnEmittedText = false
 	s.stateMu.Unlock()
 
 	s.emitFact(spi.DriverFact{
@@ -555,4 +592,78 @@ func canonicalJSONID(raw json.RawMessage) string {
 		return s
 	}
 	return strings.TrimSpace(string(raw))
+}
+
+// extractCodexDeltaPayload 从 codex 增量通知参数提取纯文本载荷，无法解析时回退原字节。
+func extractCodexDeltaPayload(raw json.RawMessage) []byte {
+	var p struct {
+		Delta string `json:"delta"`
+		Text  string `json:"text"`
+	}
+	if json.Unmarshal(raw, &p) == nil {
+		if p.Delta != "" {
+			return []byte(p.Delta)
+		}
+		if p.Text != "" {
+			return []byte(p.Text)
+		}
+	}
+	return raw
+}
+
+// extractCodexTurnError 从 codex turn/completed 的 turn.error 提取可读错误摘要。
+func extractCodexTurnError(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == "{}" {
+		return ""
+	}
+	var asStr string
+	if json.Unmarshal(raw, &asStr) == nil {
+		return truncateErrorDetail(asStr)
+	}
+	var obj struct {
+		Message           string `json:"message"`
+		Error             string `json:"error"`
+		Detail            string `json:"detail"`
+		AdditionalDetails string `json:"additionalDetails"`
+		CodexErrorInfo    any    `json:"codexErrorInfo"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		mainMsg := strings.TrimSpace(obj.Message)
+		if mainMsg == "" {
+			mainMsg = strings.TrimSpace(obj.Error)
+		}
+		if mainMsg == "" {
+			mainMsg = strings.TrimSpace(obj.Detail)
+		}
+		extra := strings.TrimSpace(obj.AdditionalDetails)
+		if mainMsg != "" && extra != "" && !strings.Contains(mainMsg, extra) {
+			return truncateErrorDetail(mainMsg + " (" + extra + ")")
+		}
+		if mainMsg != "" {
+			return truncateErrorDetail(mainMsg)
+		}
+		if extra != "" {
+			return truncateErrorDetail(extra)
+		}
+		if obj.CodexErrorInfo != nil {
+			if b, err := json.Marshal(obj.CodexErrorInfo); err == nil {
+				return truncateErrorDetail(string(b))
+			}
+		}
+	}
+	return truncateErrorDetail(trimmed)
+}
+
+func truncateErrorDetail(s string) string {
+	s = strings.TrimSpace(s)
+	const maxLen = 512
+	if len(s) <= maxLen {
+		return s
+	}
+	r := []rune(s)
+	if len(r) > 256 {
+		return string(r[:256]) + "..."
+	}
+	return s[:maxLen]
 }

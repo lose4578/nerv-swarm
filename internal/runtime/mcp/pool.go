@@ -411,7 +411,11 @@ func (p *Pool) toolBoardPost(ctx context.Context, attr CallAttribution, rawArgs 
 		return nil, err
 	}
 
-	return p.submitEnvelope(ctx, principal, opID, parsed.StreamKey, args.Selector, args.Mentions, parentRefs, nil, "nerv.v1.MessagePostedEvent", payloadBytes)
+	res, err := p.submitEnvelope(ctx, principal, opID, parsed.StreamKey, args.Selector, args.Mentions, parentRefs, nil, "nerv.v1.MessagePostedEvent", payloadBytes)
+	if err == nil && res != nil && res.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED && p.runner != nil && attr.AgentID != "" {
+		p.runner.MarkTurnPosted(attr.AgentID, attr.TurnID)
+	}
+	return res, err
 }
 
 func (p *Pool) toolBoardRead(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
@@ -602,7 +606,11 @@ func (p *Pool) toolDMSend(ctx context.Context, attr CallAttribution, rawArgs jso
 	if err != nil {
 		return nil, err
 	}
-	return p.submitEnvelope(ctx, principal, opID, sk, "dm."+args.To, nil, nil, nil, "nerv.v1.DirectMessageSentEvent", payloadBytes)
+	res, err := p.submitEnvelope(ctx, principal, opID, sk, "dm."+args.To, nil, nil, nil, "nerv.v1.DirectMessageSentEvent", payloadBytes)
+	if err == nil && res != nil && res.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED && p.runner != nil && attr.AgentID != "" {
+		p.runner.MarkTurnPosted(attr.AgentID, attr.TurnID)
+	}
+	return res, err
 }
 
 func (p *Pool) toolRefGet(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
