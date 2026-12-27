@@ -115,6 +115,11 @@ func StartStandalone(ctx context.Context, cfg CommonFlags, customDrivers spi.Dri
 }
 
 func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDrivers spi.DriverRegistry) (*NodeInstance, error) {
+	if role == RoleNode {
+		if err := loadOrExchangeNodeJoinCreds(ctx, &cfg); err != nil {
+			return nil, err
+		}
+	}
 	if cfg.AuthorityID == "" {
 		cfg.AuthorityID = "hub-local"
 	}
@@ -132,7 +137,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 	if role == RoleNode {
 		meshRole = mesh.RoleNode
 		if cfg.HubNATSURL != "" {
-			leafRemotes = []mesh.LeafRemoteConfig{{URL: cfg.HubNATSURL}}
+			leafRemotes = []mesh.LeafRemoteConfig{{URL: buildLeafRemoteURL(cfg.HubNATSURL, cfg.NATSUser, cfg.NATSPass)}}
 			if hubDomain == "" {
 				hubDomain = "hub_" + sanitizeNATSDomain(cfg.AuthorityID)
 			}
@@ -157,6 +162,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		LeafRemotes:        leafRemotes,
 		HubJetStreamDomain: hubDomain,
 		HubAuthorityID:     cfg.AuthorityID,
+		HubVerifyPubKey:    cfg.HubVerifyPubKey,
 		Socks5ProxyURL:     cfg.Socks5ProxyURL,
 		TLS:                buildMeshTLSOptions(cfg),
 	})
@@ -617,6 +623,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		}
 	} else {
 		backend.replayPendingControlStops(ctx, true)
+		go runNodeBeaconLoop(bgCtx, cfg, tr, drivers, backend)
 	}
 	backend.setStreamHub(gw.StreamHub())
 
@@ -824,7 +831,11 @@ func resolveAuthoritativeVersions(ctx context.Context, kv spi.KVStore, nodeID, o
 		wg2.Add(1)
 		go func() {
 			defer wg2.Done()
-			nodeEpoch, nodeOK = readRev(kvBucketNodes, nodeID, 1)
+			if entry, err := kv.Get(ctx, kvBucketNodes, nodeID); err == nil {
+				nodeEpoch = nodePairingEpochFromEntry(entry)
+			} else if spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+				nodeEpoch, nodeOK = failClosed, false
+			}
 		}()
 	}
 	if ownerID != "" {
@@ -947,8 +958,8 @@ func runNodeAuthorityVersionWatch(ctx context.Context, cfg CommonFlags, kv spi.K
 
 	if cfg.NodeID != "" {
 		onNodeEntry := func(entry spi.KVEntry) {
-			if entry.Revision > 0 {
-				rt.Runner.ObserveAuthorityVersions("", 0, 0, entry.Revision)
+			if ep := nodePairingEpochFromEntry(entry); ep > 0 {
+				rt.Runner.ObserveAuthorityVersions("", 0, 0, ep)
 			}
 		}
 		watchBucket(kvBucketNodes, cfg.NodeID, func() {

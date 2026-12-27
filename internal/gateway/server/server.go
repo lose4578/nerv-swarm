@@ -62,6 +62,7 @@ type Deps struct {
 	AgentLifecycle   gateway.AgentLifecycleBackend
 	DeviceAuth       gateway.DeviceAuthBackend
 	AuthStore        *gateway.TokenAuthStore
+	NodeJoin         gateway.NodeJoinBackend
 	ScopeReplayer    gateway.ScopeReplayer
 	Barriers         streaming.BarrierProvider
 	Streams          *streaming.Hub
@@ -121,6 +122,7 @@ func New(cfg gateway.Config, deps Deps) *Server {
 		nervv1alpha1connect.HomePlacementServiceName,
 		nervv1alpha1connect.AgentLifecycleServiceName,
 		nervv1alpha1connect.DeviceAuthServiceName,
+		nervv1alpha1connect.NodeJoinServiceName,
 	}
 
 	seenStore := prefs.NewSeenStore(deps.KV)
@@ -165,6 +167,7 @@ func New(cfg gateway.Config, deps Deps) *Server {
 	mount(nervv1alpha1connect.NewHomePlacementServiceHandler(handlers.NewHomePlacementHandler(deps.HomePlacement), handlerOpts...))
 	mount(nervv1alpha1connect.NewAgentLifecycleServiceHandler(handlers.NewAgentLifecycleHandler(deps.AgentLifecycle), handlerOpts...))
 	mount(nervv1alpha1connect.NewDeviceAuthServiceHandler(deviceAuthHandler, handlerOpts...))
+	mount(nervv1alpha1connect.NewNodeJoinServiceHandler(handlers.NewNodeJoinHandler(deps.NodeJoin), handlerOpts...))
 
 	s.registerAuthHTTPRoutes(mux)
 	mux.HandleFunc("/healthz", s.handleHealthz)

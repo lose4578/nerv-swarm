@@ -103,6 +103,12 @@ type appBackend struct {
 	idleScanState     map[string]idleScanEntry // 记录周期巡检桶的 (lastScannedSeq, hasActive)，空闲 Hub 零临时消费者
 	surfaceHub        *surfaceDetailHub
 	peerMTLSStatus    map[string]*peerMTLSObs
+	hubVerifyPubKey   []byte
+	hubLeafHost       string
+	hubNATSUser       string
+	hubNATSPass       string
+	hubListenURL      string
+	tlsCAProvider     tlsCAPEMProvider
 	localDB           *localstore.LocalStateDB
 	ctlCancel         context.CancelFunc
 	ready             atomic.Bool
@@ -2810,12 +2816,20 @@ func opKeyID(k *nervv1.OpKey) string {
 // ---------------- MeshBackend ----------------
 
 func (b *appBackend) ListNodes(ctx context.Context, req *nervv1.ListNodesRequest) (*nervv1.ListNodesResponse, error) {
+	seen := make(map[string]struct{})
 	b.mu.RLock()
-	keys := make([]string, 0, len(b.nodeKeys))
 	for k := range b.nodeKeys {
-		keys = append(keys, k)
+		seen[k] = struct{}{}
 	}
 	b.mu.RUnlock()
+	for _, k := range b.listBucketKeys(ctx, kvBucketNodes) {
+		seen[k] = struct{}{}
+	}
+	keys := make([]string, 0, len(seen))
+	for k := range seen {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
 
 	var nodes []*nervv1.Node
 	for _, k := range keys {
@@ -2852,8 +2866,14 @@ func (b *appBackend) GetNode(ctx context.Context, req *nervv1.GetNodeRequest) (*
 
 func (b *appBackend) ReportNodeBeacon(ctx context.Context, req *nervv1.ReportNodeBeaconRequest) (*nervv1.ReportNodeBeaconResponse, error) {
 	bc := req.GetBeacon()
+	t0 := time.Now()
 	if err := b.transport.SendBeacon(ctx, bc); err != nil {
 		return nil, err
+	}
+	rttMs := uint32(max(int64(1), time.Since(t0).Milliseconds()))
+	relayRegion := ""
+	if strings.TrimSpace(b.cfg.Socks5ProxyURL) != "" {
+		relayRegion = "socks5"
 	}
 	kv := b.transport.KVStore()
 	var saved *nervv1.Node
@@ -2867,15 +2887,17 @@ func (b *appBackend) ReportNodeBeacon(ctx context.Context, req *nervv1.ReportNod
 				return nil, err
 			}
 			n := &nervv1.Node{
-				NodeId:         bc.GetNodeId(),
-				OwnerId:        b.principalFor(ctx, req.GetOpKey()).GetOwnerId(),
-				Track:          nervv1.NodeTrack_NODE_TRACK_USER_OWNED,
-				State:          nervv1.NodeLifecycleState_NODE_LIFECYCLE_STATE_PENDING,
-				NodeStateEpoch: 1,
-				LocalTrustOnly: b.cfg.LocalTrustOnly,
-				Beacon:         proto.Clone(bc).(*nervv1.NodeBeacon),
-				Online:         true,
-				UpdatedAt:      timestamppb.Now(),
+				NodeId:          bc.GetNodeId(),
+				OwnerId:         b.principalFor(ctx, req.GetOpKey()).GetOwnerId(),
+				Track:           nervv1.NodeTrack_NODE_TRACK_USER_OWNED,
+				State:           nervv1.NodeLifecycleState_NODE_LIFECYCLE_STATE_PENDING,
+				NodeStateEpoch:  1,
+				LocalTrustOnly:  b.cfg.LocalTrustOnly,
+				Beacon:          proto.Clone(bc).(*nervv1.NodeBeacon),
+				DirectLatencyMs: rttMs,
+				RelayRegion:     relayRegion,
+				Online:          true,
+				UpdatedAt:       timestamppb.Now(),
 			}
 			raw, mErr := proto.Marshal(n)
 			if mErr != nil {
@@ -2896,6 +2918,10 @@ func (b *appBackend) ReportNodeBeacon(ctx context.Context, req *nervv1.ReportNod
 			return nil, uErr
 		}
 		n.Beacon = proto.Clone(bc).(*nervv1.NodeBeacon)
+		n.DirectLatencyMs = rttMs
+		if relayRegion != "" {
+			n.RelayRegion = relayRegion
+		}
 		n.Online = true
 		n.UpdatedAt = timestamppb.Now()
 		raw, mErr := proto.Marshal(n)
@@ -3161,11 +3187,7 @@ func (b *appBackend) UpdateNodeState(ctx context.Context, req *nervv1.UpdateNode
 }
 
 func (b *appBackend) GetTopology(ctx context.Context, _ *nervv1.GetTopologyRequest) (*nervv1.GetTopologyResponse, error) {
-	resp, err := b.ListNodes(ctx, &nervv1.ListNodesRequest{})
-	if err != nil {
-		return nil, err
-	}
-	return &nervv1.GetTopologyResponse{Nodes: resp.GetNodes()}, nil
+	return b.buildTopology(ctx)
 }
 
 // ---------------- SwarmBackend ----------------

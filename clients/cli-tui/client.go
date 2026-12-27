@@ -128,6 +128,7 @@ type Clients struct {
 	HomePlacement  nervv1alpha1connect.HomePlacementServiceClient
 	AgentLifecycle nervv1alpha1connect.AgentLifecycleServiceClient
 	DeviceAuth     nervv1alpha1connect.DeviceAuthServiceClient
+	NodeJoin       nervv1alpha1connect.NodeJoinServiceClient
 }
 
 // NewClients 创建支持 http://、https:// 与 unix:///path.sock UDS 传输的 ConnectRPC 客户端集合。
@@ -168,6 +169,7 @@ func NewClients(g GlobalConfig, baseHTTP *http.Client) (*Clients, error) {
 		HomePlacement:  nervv1alpha1connect.NewHomePlacementServiceClient(httpClient, baseURL, opts...),
 		AgentLifecycle: nervv1alpha1connect.NewAgentLifecycleServiceClient(httpClient, baseURL, opts...),
 		DeviceAuth:     nervv1alpha1connect.NewDeviceAuthServiceClient(httpClient, baseURL, opts...),
+		NodeJoin:       nervv1alpha1connect.NewNodeJoinServiceClient(httpClient, baseURL, opts...),
 	}, nil
 }
 

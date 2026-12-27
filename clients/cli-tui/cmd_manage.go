@@ -11,10 +11,25 @@ import (
 	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 )
 
-// runNode 实现 `nervctl node list` -> MeshService.ListNodes。
+// runNode 派发 `nervctl node list|token|join|approve|quarantine|revoke`。
 func (a *App) runNode(ctx context.Context, g *GlobalConfig, args []string) error {
-	if len(args) == 0 || args[0] != "list" {
-		return NewCLIError(ExitInvalidArgument, "invalid_argument", "node 仅支持 list 子命令", "用法: nervctl node list [--json]", "")
+	if len(args) == 0 {
+		return NewCLIError(ExitInvalidArgument, "invalid_argument", "node 缺少子命令", "支持: list | token | join | approve | quarantine | revoke", "")
+	}
+	switch args[0] {
+	case "list":
+	case "token":
+		return a.runNodeToken(ctx, g, args[1:])
+	case "join":
+		return a.runNodeJoin(ctx, g, args[1:])
+	case "approve":
+		return a.runNodeStateAction(ctx, g, nervv1.NodeLifecycleState_NODE_LIFECYCLE_STATE_ACTIVE, args[1:])
+	case "quarantine":
+		return a.runNodeStateAction(ctx, g, nervv1.NodeLifecycleState_NODE_LIFECYCLE_STATE_QUARANTINED, args[1:])
+	case "revoke":
+		return a.runNodeStateAction(ctx, g, nervv1.NodeLifecycleState_NODE_LIFECYCLE_STATE_REVOKED, args[1:])
+	default:
+		return NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("未知 node 子命令: %s", args[0]), "支持: list | token | join | approve | quarantine | revoke", "")
 	}
 	fs := newFlagSet("node list")
 	bindGlobalFlags(fs, g, true)

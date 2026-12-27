@@ -49,6 +49,10 @@ type CommonFlags struct {
 	LeafListenAddr      string
 	HubNATSURL          string
 	HubJetStreamDomain  string
+	HubHTTPURL          string
+	JoinToken           string
+	BeaconInterval      time.Duration
+	HubVerifyPubKey     ed25519.PublicKey
 	Socks5ProxyURL      string
 	NATSTLS             bool
 	NATSTLSCertFile     string
@@ -154,6 +158,9 @@ func parseRoleFlags(role Role, args []string) (CommonFlags, error) {
 	fs.StringVar(&cfg.LeafListenAddr, "leaf-listen", "127.0.0.1:0", "Hub 侧 NATS LeafNode 监听地址（仅 hub）")
 	fs.StringVar(&cfg.HubNATSURL, "hub-nats", "", "Node 角色连接 Hub 的 NATS Leaf 地址")
 	fs.StringVar(&cfg.HubJetStreamDomain, "hub-js-domain", "", "Node 角色对接 Hub 的 JetStream 域（默认按 authority-id 推导）")
+	fs.StringVar(&cfg.HubHTTPURL, "hub", "", "Node 角色连接 Hub 的 HTTP 入口地址（用于一次性 Join Token 兑换）")
+	fs.StringVar(&cfg.JoinToken, "join-token", "", "Node 角色一次性入网令牌（njt_...，启动前自动兑换并落盘 node-join.json）")
+	fs.DurationVar(&cfg.BeaconInterval, "beacon-interval", defaultBeaconInterval, "Node 角色自动心跳信标与能力探测周期")
 	fs.StringVar(&cfg.Socks5ProxyURL, "socks5", "", "可选 SOCKS5 代理地址（如 127.0.0.1:1055 或 socks5://127.0.0.1:1055，默认读 NERV_SOCKS5_PROXY）")
 	var natsTLSSANsRaw string
 	fs.BoolVar(&cfg.NATSTLS, "nats-tls", false, "启用嵌入式 NATS Client/LeafNode TLS（未提供自定义证书时自动生成持久集群 CA 与服务端证书）")
@@ -260,6 +267,9 @@ func parseRoleFlags(role Role, args []string) (CommonFlags, error) {
 	mountEmbeddedWeb(&cfg)
 	applySmartOriginDefaults(&cfg)
 	resolveDefaultUDSPath(role, &cfg)
+	if role == RoleNode && !explicitFlags["node-id"] && strings.TrimSpace(cfg.JoinToken) != "" {
+		cfg.NodeID = ""
+	}
 	return cfg, nil
 }
 
