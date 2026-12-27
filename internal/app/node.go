@@ -58,11 +58,13 @@ type NodeInstance struct {
 	deliverySub spi.ControlSubscription
 	unsubCancel func() error
 	unsubResume func() error
-	unsubAgent  func() error
-	unsubBrowse func() error
-	unsubModels func() error
-	bgCancel    context.CancelFunc
-	backend     *appBackend
+	unsubAgent   func() error
+	unsubBrowse  func() error
+	unsubModels  func() error
+	unsubExplain func() error
+	agentSyncer  *nodeAgentStateSyncer
+	bgCancel     context.CancelFunc
+	backend      *appBackend
 }
 
 func resolveHolderBinary() string {
@@ -540,7 +542,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 	modelCache := newNodeModelCache()
 
 	// Epic 3：注册 Node 侧远程 Agent 启动与管控入口（start_agent / control_agent）。
-	unsubAgent, err := registerNodeAgentIngressHandlers(tr.ConcreteControlBus(), cfg.AuthorityID, cfg.NodeID, rt, mcpProxy)
+	unsubAgent, err := registerNodeAgentIngressHandlers(tr.ConcreteControlBus(), cfg, rt, mcpProxy)
 	if err != nil {
 		_ = mcpSrv.Close()
 		bgCancel()
@@ -582,6 +584,22 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		_ = tr.Close(ctx)
 		return nil, fmt.Errorf("注册节点模型刷新入口失败: %w", err)
 	}
+	unsubExplain, err := registerNodeExplainAgentIngress(tr.ConcreteControlBus(), cfg.AuthorityID, cfg.NodeID, rt)
+	if err != nil {
+		_ = unsubModels()
+		_ = unsubBrowse()
+		_ = unsubAgent()
+		_ = mcpSrv.Close()
+		bgCancel()
+		_ = unsubResume()
+		_ = unsubCancel()
+		_ = bcastSub.Close()
+		_ = rt.Close()
+		_ = projDB.Close()
+		_ = localDB.Close()
+		_ = tr.Close(ctx)
+		return nil, fmt.Errorf("注册节点 ExplainAgent 入口失败: %w", err)
+	}
 
 	// NEW-P1-02：生产级权威流 -> Runner.EnqueueEventWithMeta 自动投递泵（Standalone 与双进程 Hub+Node 通用，零测试轮询器）。
 	deliverySub, err := tr.ControlBus().SubscribeControl(
@@ -590,6 +608,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		subjectBroadcastScopeDelivery,
 	)
 	if err != nil {
+		_ = unsubExplain()
 		_ = unsubModels()
 		_ = unsubBrowse()
 		_ = unsubAgent()
@@ -604,8 +623,9 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		_ = tr.Close(ctx)
 		return nil, fmt.Errorf("订阅权威消息自动投递泵失败: %w", err)
 	}
+	agentSyncer := newNodeAgentStateSyncer(cfg, tr, rt, &backendRef)
 	go runNodeScopeDeliveryPump(bgCtx, deliverySub, rt)
-	go runNodeAgentPlacementSync(bgCtx, cfg, tr, rt)
+	go agentSyncer.Run(bgCtx)
 	go runNodeAuthorityVersionWatch(bgCtx, cfg, tr.KVStore(), rt)
 	go watchStopResumedEpochs(bgCtx, cfg, tr.KVStore(), localDB, rt, &backendRef)
 
@@ -615,8 +635,18 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 	backend.drivers = drivers
 	backend.modelCache = modelCache
 	backendRef.Store(backend)
-	// B-06：将全驱动族实时 L2 SurfaceChunk/Gap 回调零事务接通至 SurfaceDetailService 扇出中枢。
-	rt.SetOnSurfaceDetailChunk(backend.EmitSurfaceDetailChunk)
+	// B-06：将全驱动族实时 L2 SurfaceChunk/Gap 回调零事务接通至 SurfaceDetailService 扇出中枢；
+	// RoleNode 上联 Hub 时同步经 NATS 无流桥接实时送达 Hub。
+	if role == RoleNode && strings.TrimSpace(cfg.HubNATSURL) != "" {
+		surfaceBridge := newNodeSurfaceBridge(cfg, tr.ControlBus())
+		go surfaceBridge.Run(bgCtx)
+		rt.SetOnSurfaceDetailChunk(func(ownerID string, chunk *nervv1alpha1.SurfaceDetailChunk) {
+			backend.EmitSurfaceDetailChunk(ownerID, chunk)
+			surfaceBridge.Publish(ownerID, chunk)
+		})
+	} else {
+		rt.SetOnSurfaceDetailChunk(backend.EmitSurfaceDetailChunk)
+	}
 	// 注入 Gatekeeper 跨节点编排控制器（swarm_ctl 复用 StartAgent/ControlAgent/ListAgents/ListNodes）。
 	rt.MCPPool.SetSwarmController(newAppSwarmController(backend))
 
@@ -626,6 +656,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 			localDB.CloseAdmission()
 			bgCancel()
 			_ = deliverySub.Close()
+			_ = unsubExplain()
 			_ = unsubModels()
 			_ = unsubBrowse()
 			_ = unsubAgent()
@@ -693,6 +724,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		if err := backend.StartHubControlLoop(ctx); err != nil {
 			bgCancel()
 			_ = deliverySub.Close()
+			_ = unsubExplain()
 			_ = unsubModels()
 			_ = unsubBrowse()
 			_ = unsubAgent()
@@ -717,6 +749,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		_ = mcpSrv.Close()
 		bgCancel()
 		_ = deliverySub.Close()
+		_ = unsubExplain()
 		_ = unsubModels()
 		_ = unsubBrowse()
 		_ = unsubAgent()
@@ -740,6 +773,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 			_ = mcpSrv.Close()
 			bgCancel()
 			_ = deliverySub.Close()
+			_ = unsubExplain()
 			_ = unsubModels()
 			_ = unsubBrowse()
 			_ = unsubAgent()
@@ -785,9 +819,18 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		unsubAgent:   unsubAgent,
 		unsubBrowse:  unsubBrowse,
 		unsubModels:  unsubModels,
+		unsubExplain: unsubExplain,
+		agentSyncer:  agentSyncer,
 		bgCancel:     bgCancel,
 		backend:      backend,
 	}, nil
+}
+
+// TriggerAgentStateSync 立即触发一轮本节点 Agent 运行态向 Hub KV 的回写与在线态广播（供状态回调挂接）。
+func (n *NodeInstance) TriggerAgentStateSync() {
+	if n != nil && n.agentSyncer != nil {
+		n.agentSyncer.Trigger()
+	}
 }
 
 // EmitSurfaceDetailChunk 向同 Owner 的 L2 SurfaceDetail 订阅者推送详细流块。
@@ -824,6 +867,9 @@ func (n *NodeInstance) Close(ctx context.Context) error {
 	if n.unsubModels != nil {
 		_ = n.unsubModels()
 	}
+	if n.unsubExplain != nil {
+		_ = n.unsubExplain()
+	}
 	if n.deliverySub != nil {
 		_ = n.deliverySub.Close()
 	}
@@ -855,6 +901,11 @@ func resolveAuthoritativeVersions(ctx context.Context, kv spi.KVStore, nodeID, o
 		}
 		if len(entry.Value) == 8 && bucket == kvBucketPolicyMeta {
 			if v := binary.BigEndian.Uint64(entry.Value); v >= base {
+				return v, true
+			}
+		}
+		if bucket == kvBucketAgents {
+			if v := agentResourceRevFromEntry(entry); v >= base {
 				return v, true
 			}
 		}
@@ -1056,6 +1107,13 @@ func runNodeAuthorityVersionWatch(ctx context.Context, cfg CommonFlags, kv spi.K
 		})
 	}
 
+	onAgentEntry := func(agentID string, entry spi.KVEntry) {
+		if agentID != "" {
+			if rev := agentResourceRevFromEntry(entry); rev > 0 {
+				rt.Runner.ObserveAuthorityVersions(agentID, rev, 0, 0)
+			}
+		}
+	}
 	watchBucket(kvBucketAgents, ">", func() {
 		ags, err := rt.Runner.ListAgents(ctx)
 		if err != nil {
@@ -1065,14 +1123,12 @@ func runNodeAuthorityVersionWatch(ctx context.Context, cfg CommonFlags, kv spi.K
 			if rec == nil || rec.Agent == nil || rec.Agent.GetAgentId() == "" {
 				continue
 			}
-			if entry, err := kv.Get(ctx, kvBucketAgents, rec.Agent.GetAgentId()); err == nil && entry.Revision > 0 {
-				rt.Runner.ObserveAuthorityVersions(rec.Agent.GetAgentId(), entry.Revision, 0, 0)
+			if entry, err := kv.Get(ctx, kvBucketAgents, rec.Agent.GetAgentId()); err == nil {
+				onAgentEntry(rec.Agent.GetAgentId(), entry)
 			}
 		}
 	}, func(ev spi.KVWatchEvent) {
-		if ev.Entry.Key != "" && ev.Entry.Revision > 0 {
-			rt.Runner.ObserveAuthorityVersions(ev.Entry.Key, ev.Entry.Revision, 0, 0)
-		}
+		onAgentEntry(ev.Entry.Key, ev.Entry)
 	})
 }
 
@@ -1265,50 +1321,9 @@ func matchesAgentMention(mentions []string, agentID, agentName string) bool {
 	return false
 }
 
-// runNodeAgentPlacementSync 将本节点实际托管的 Agent 放置信息持续同步至权威 KVStore，
-// 确保即便直接通过 Node Runner.StartAgent 启动的 Agent 也能被 Hub CancelTurn/EmergencyStop 精准路由。
+// runNodeAgentPlacementSync 将本节点实际托管的 Agent 放置信息与全部关键运行态持续同步至权威 KVStore。
 func runNodeAgentPlacementSync(ctx context.Context, cfg CommonFlags, tr *mesh.Transport, rt *runtime.Runtime) {
-	syncOnce := func() {
-		kv := tr.KVStore()
-		if kv == nil {
-			return
-		}
-		agents, err := rt.Runner.ListAgents(ctx)
-		if err != nil {
-			return
-		}
-		for _, rec := range agents {
-			if rec == nil || rec.Agent == nil || rec.Agent.GetAgentId() == "" {
-				continue
-			}
-			ag := proto.Clone(rec.Agent).(*nervv1.Agent)
-			ag.NodeId = cfg.NodeID
-			raw, err := proto.Marshal(ag)
-			if err != nil {
-				continue
-			}
-			// 仅在不存在或节点/状态变更时写入，避免无谓刷新 KV 修订号导致 P1-12 resource_rev 漂移！
-			if entry, err := kv.Get(ctx, kvBucketAgents, ag.GetAgentId()); err == nil {
-				var cur nervv1.Agent
-				if proto.Unmarshal(entry.Value, &cur) == nil && cur.GetNodeId() == ag.GetNodeId() {
-					continue
-				}
-			}
-			_, _ = kv.Put(ctx, kvBucketAgents, ag.GetAgentId(), raw)
-		}
-	}
-
-	syncOnce()
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			syncOnce()
-		}
-	}
+	newNodeAgentStateSyncer(cfg, tr, rt, nil).Run(ctx)
 }
 
 func defaultSupportedFeatureSet() map[string]struct{} {

@@ -387,6 +387,11 @@ func (b *appBackend) StartHubControlLoop(ctx context.Context) error {
 		}
 	}()
 
+	// Hub 侧（rt==nil）监听远端 Node 写回的 nerv_agents KV，实时向本机 StreamHub 广播 AgentPresence。
+	if b.rt == nil {
+		b.startHubAgentPresenceWatch(loopCtx)
+	}
+
 	return nil
 }
 
@@ -3385,7 +3390,7 @@ func (b *appBackend) ControlAgent(ctx context.Context, req *nervv1.ControlAgentR
 			}
 		}
 		if localTarget {
-			res, ag, err := execLocalControlAgent(ctx, b.rt, b.mcpProxy, caller, req)
+			res, ag, err := execLocalControlAgent(ctx, b.cfg, b.rt, b.mcpProxy, caller, req)
 			if err != nil {
 				return nil, err
 			}
@@ -6003,29 +6008,25 @@ func (b *appBackend) LookupOperation(ctx context.Context, key *nervv1.OpKey) (*n
 
 func (b *appBackend) ExplainAgent(ctx context.Context, agentID string) (*nervv1.AgentExplanation, error) {
 	// S-03：强验调用方 Owner 隔离，禁止跨 Owner 窥探他人 Agent 白盒诊断详情！
-	if ac, ok := gateway.AuthFromContext(ctx); ok && ac.Principal != nil && ac.Principal.GetOwnerId() != "" {
-		if ownerID, found := b.lookupAgentOwner(ctx, agentID); found && ownerID != "" && ownerID != ac.Principal.GetOwnerId() {
-			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "禁止跨 Owner 查看他人 Agent %s 的白盒诊断详情", agentID)
+	var viewer *nervv1.Principal
+	if ac, ok := gateway.AuthFromContext(ctx); ok && ac.Principal != nil {
+		viewer = ac.Principal
+		if viewer.GetOwnerId() != "" {
+			if ownerID, found := b.lookupAgentOwner(ctx, agentID); found && ownerID != "" && ownerID != viewer.GetOwnerId() {
+				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "禁止跨 Owner 查看他人 Agent %s 的白盒诊断详情", agentID)
+			}
 		}
 	}
 	if b.rt != nil {
-		return b.rt.Runner.Explain(ctx, agentID)
+		exp, err := b.rt.Runner.Explain(ctx, agentID)
+		if err == nil {
+			return exp, nil
+		}
+		if spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+			return nil, err
+		}
 	}
-	var ag nervv1.Agent
-	if err := b.getProtoKV(ctx, kvBucketAgents, agentID, &ag); err != nil {
-		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "Agent %s 不存在", agentID)
-	}
-	return &nervv1.AgentExplanation{
-		AgentId:      ag.GetAgentId(),
-		SwarmId:      ag.GetSwarmId(),
-		NodeId:       ag.GetNodeId(),
-		InstanceId:   ag.GetInstanceId(),
-		RunEpoch:     ag.GetRunEpoch(),
-		Ownership:    ag.GetOwnership(),
-		RuntimeState: ag.GetRuntimeState(),
-		Role:         ag.GetRole(),
-		TrustTier:    ag.GetTrustTier(),
-	}, nil
+	return b.explainAgentViaRemoteOrKV(ctx, viewer, agentID)
 }
 
 func (b *appBackend) GetCacheMetrics(_ context.Context, _ *nervv1.GetCacheMetricsRequest) (*nervv1.GetCacheMetricsResponse, error) {

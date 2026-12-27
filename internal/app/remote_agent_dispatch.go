@@ -69,6 +69,7 @@ func applyAgentLaunchDisplayMeta(ag *nervv1.Agent, workDir string, perm nervv1al
 // 补齐 AGENT_CONTROL_ACTION_RESPAWN_FROM_HANDOFF 分支并严守不伪造成功原则。
 func execLocalControlAgent(
 	ctx context.Context,
+	cfg CommonFlags,
 	rt *runtime.Runtime,
 	mcpProxy *mcpCapabilityProxy,
 	caller *nervv1.Principal,
@@ -144,16 +145,21 @@ func execLocalControlAgent(
 				"RespawnFromHandoff OpKey 冲突 (kind=%q agent=%q tag=%q)", cachedKind, cachedAgentID, cachedTag)
 		}
 		var respawnMCPBase string
-		if mcpProxy != nil {
-			if oldRec, gErr := rt.Runner.GetAgent(ctx, agentID); gErr == nil && oldRec != nil && oldRec.Agent != nil {
+		var respawnExtraEnv map[string]string
+		if oldRec, gErr := rt.Runner.GetAgent(ctx, agentID); gErr == nil && oldRec != nil && oldRec.Agent != nil {
+			if mcpProxy != nil {
 				nextEpoch := oldRec.Agent.GetRunEpoch() + 1
 				nextInst := fmt.Sprintf("inst-%s-%d", agentID, nextEpoch)
 				respawnMCPBase = mcpProxy.IssueBaseURL(agentID, nextInst, nextEpoch)
 			}
+			respawnExtraEnv = resolveDriverExtraEnv(cfg, oldRec.Agent.GetHarness())
 		}
 		ag, res, err := rt.Runner.RespawnFromHandoff(ctx, req.GetOpKey(), agentID, spi.AgentStartSpec{
 			McpBaseURL: respawnMCPBase,
 			Handoff:    req.GetHandoff(),
+			SpawnSpec: spi.SpawnSpec{
+				ExtraEnv: respawnExtraEnv,
+			},
 		})
 		if err != nil {
 			return nil, nil, err
@@ -172,11 +178,12 @@ func execLocalControlAgent(
 // registerNodeAgentIngressHandlers 在 Node 侧注册 start_agent 与 control_agent 无流 Request-Reply 受理入口。
 func registerNodeAgentIngressHandlers(
 	cb *mesh.NATSControlBus,
-	authorityID string,
-	nodeID string,
+	cfg CommonFlags,
 	rt *runtime.Runtime,
 	mcpProxy *mcpCapabilityProxy,
 ) (func() error, error) {
+	authorityID := cfg.AuthorityID
+	nodeID := cfg.NodeID
 	if cb == nil || rt == nil || rt.Runner == nil {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "注册节点 Agent 入口缺少 ControlBus 或 Runtime")
 	}
@@ -251,6 +258,7 @@ func registerNodeAgentIngressHandlers(
 			SpawnSpec: spi.SpawnSpec{
 				Model:           ag.GetModel(),
 				WorkDir:         workDir,
+				ExtraEnv:        resolveDriverExtraEnv(cfg, ag.GetHarness()),
 				SecurityProfile: nervv1.TrustMode(payload.SecurityProfile),
 				PermissionMode:  permMode,
 				Effort:          effort,
@@ -305,7 +313,7 @@ func registerNodeAgentIngressHandlers(
 		if caller == nil {
 			caller = in.GetSigner()
 		}
-		res, ag, err := execLocalControlAgent(hCtx, rt, mcpProxy, caller, &ctrlReq)
+		res, ag, err := execLocalControlAgent(hCtx, cfg, rt, mcpProxy, caller, &ctrlReq)
 		if err != nil {
 			return nil, err
 		}

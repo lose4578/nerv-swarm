@@ -330,6 +330,7 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 		SpawnSpec: spi.SpawnSpec{
 			Model:           ag.GetModel(),
 			WorkDir:         workDir,
+			ExtraEnv:        resolveDriverExtraEnv(b.cfg, ag.GetHarness()),
 			SecurityProfile: secProfile,
 			PermissionMode:  req.GetPermissionMode(),
 			Effort:          effort,
