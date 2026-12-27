@@ -5,13 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https: http:; object-src 'none'; base-uri 'self'; form-action 'self'"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https: http:; object-src 'none'; base-uri 'self'; form-action 'self'"
     />
     <title>Nerv Desktop — L1 Swarm 控制台</title>
+    <link rel="icon" href="/assets/favicon/idle.svg" />
+    <link rel="stylesheet" href="/static/tokens.css" />
     <link rel="stylesheet" href="/static/styles.css" />
   </head>
   <body>
-    <div id="app-root"></div>
+    <div id="app-root" data-desktop-shell="true"></div>
     <script type="module" src="/src/main-app.ts"></script>
   </body>
 </html>

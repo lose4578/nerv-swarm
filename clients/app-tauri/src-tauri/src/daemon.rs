@@ -17,7 +17,14 @@ use crate::AppState;
 
 /// 与 Go internal/app/app.go 默认监听端口（Hub/Standalone 7420、Node 7421）保持一致。
 pub const DEFAULT_LOCAL_ENDPOINT: &str = "http://127.0.0.1:7420";
-pub const DEFAULT_REMOTE_HUB_HINT: &str = "http://100.126.211.29:7420";
+
+/// 可选远端 Hub 端点提示：仅从环境变量 NERV_REMOTE_HUB 读取，未配置时返回空串（严禁硬编码开发者私网地址）。
+pub fn default_remote_hub_hint() -> String {
+    std::env::var("NERV_REMOTE_HUB")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default()
+}
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
@@ -384,7 +391,7 @@ struct EndpointState {
     max_seen_epoch: u64,
 }
 
-/// 管理当前连接的 nervd/cs8000d 网关地址，并封装单调代次保护、ConnectRPC 探活与 Emergency STOP。
+/// 管理当前连接的 nervd/Hub 网关地址，并封装单调代次保护、ConnectRPC 探活与 Emergency STOP。
 pub struct DaemonConnector {
     state: Mutex<EndpointState>,
     http: Client,
@@ -717,12 +724,12 @@ mod tests {
 
     #[test]
     fn endpoint_classification_distinguishes_verified_device_bound_and_local_trust() {
-        let https_ts = classify_endpoint("https://cs8000d.tailnet.ts.net", true).unwrap();
+        let https_ts = classify_endpoint("https://hub.example.ts.net", true).unwrap();
         assert_eq!(https_ts.recommended_presence_tier, "VERIFIED");
         assert!(!https_ts.local_trust_only);
         assert!(https_ts.is_tailscale_ip);
 
-        let ts_http_with_key = classify_endpoint("http://100.126.211.29:7420", true).unwrap();
+        let ts_http_with_key = classify_endpoint("http://100.64.0.10:7420", true).unwrap();
         assert_eq!(ts_http_with_key.recommended_presence_tier, "DEVICE_BOUND");
         assert!(ts_http_with_key.local_trust_only);
         assert!(ts_http_with_key.is_tailscale_ip);
@@ -740,9 +747,9 @@ mod tests {
     fn stale_endpoint_epoch_is_rejected_to_prevent_split_brain() {
         let conn = DaemonConnector::new(DEFAULT_LOCAL_ENDPOINT);
         let (ep_c, epoch_c, seq_c, _) = conn
-            .set_endpoint_with_epoch("http://100.126.211.29:7420", Some(2))
+            .set_endpoint_with_epoch("http://100.64.0.10:7420", Some(2))
             .unwrap();
-        assert_eq!(ep_c, "http://100.126.211.29:7420");
+        assert_eq!(ep_c, "http://100.64.0.10:7420");
         assert_eq!(epoch_c, 2);
         assert_eq!(seq_c, 1);
 
@@ -750,14 +757,14 @@ mod tests {
         conn.validate_endpoint_switch("http://127.0.0.1:7421", Some(3))
             .unwrap();
         let (url_mid, epoch_mid, seq_mid) = conn.current_endpoint_and_epoch();
-        assert_eq!(url_mid, "http://100.126.211.29:7420");
+        assert_eq!(url_mid, "http://100.64.0.10:7420");
         assert_eq!(epoch_mid, 3);
         assert_eq!(seq_mid, 1);
 
         // 迟到的代次 2 切换必须被拒绝，当前原生端点保持不变
         let stale = conn.set_endpoint_with_epoch("http://127.0.0.1:7421", Some(2));
         assert!(matches!(stale, Err(DaemonError::StaleEndpointEpoch { provided: 2, current: 3 })));
-        assert_eq!(conn.current_endpoint(), "http://100.126.211.29:7420");
+        assert_eq!(conn.current_endpoint(), "http://100.64.0.10:7420");
     }
 
     #[test]

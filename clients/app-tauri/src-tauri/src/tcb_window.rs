@@ -403,13 +403,13 @@ mod tests {
             short_code: None,
         };
         let label_a = make_authority_window_label("http://127.0.0.1:7420", &req);
-        let label_b = make_authority_window_label("http://100.126.211.29:7420", &req);
+        let label_b = make_authority_window_label("http://100.64.0.10:7420", &req);
         assert!(label_a.starts_with(TCB_WINDOW_LABEL_PREFIX));
         assert!(label_b.starts_with(TCB_WINDOW_LABEL_PREFIX));
         assert_ne!(label_a, label_b);
-        assert!(is_stale_tcb_window_label(&label_a, "http://100.126.211.29:7420"));
-        assert!(!is_stale_tcb_window_label(&label_b, "http://100.126.211.29:7420"));
-        assert!(!is_stale_tcb_window_label("main", "http://100.126.211.29:7420"));
+        assert!(is_stale_tcb_window_label(&label_a, "http://100.64.0.10:7420"));
+        assert!(!is_stale_tcb_window_label(&label_b, "http://100.64.0.10:7420"));
+        assert!(!is_stale_tcb_window_label("main", "http://100.64.0.10:7420"));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 import { IntentKind, type BoardMessage } from "@nerv/sdk-ts";
 import { formatClockTime, formatId, stableScopeFromURI } from "@nerv/ui-core";
 import { icon } from "../components/icons";
+import { openFormModal } from "../components/modal";
 import {
   renderEmptyState,
   renderHighlightedText,
@@ -132,9 +133,24 @@ export function mountForumsView(
     const traceSlot = el("div", { class: "form-stack" });
 
     traceBtn.addEventListener("click", () => {
-      const traceId = window.prompt("输入 trace_id 查询因果链（或使用当前事件 URI）：", p.eventUri)?.trim();
-      if (!traceId) return;
       void (async () => {
+        const vals = await openFormModal({
+          title: "因果回放 (QueryTrace)",
+          badge: "CAUSAL TRACE",
+          confirmLabel: "查询因果链",
+          fields: [
+            {
+              name: "traceId",
+              label: "Trace ID 或事件 URI",
+              value: p.eventUri,
+              placeholder: "输入 trace_id 或事件 URI",
+              required: true,
+              mono: true,
+            },
+          ],
+        });
+        const traceId = vals?.traceId.trim();
+        if (!traceId) return;
         clearChildren(traceSlot);
         traceSlot.appendChild(el("div", { class: "muted mono" }, "正在拉取因果链…"));
         try {

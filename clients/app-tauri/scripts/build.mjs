@@ -5,8 +5,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(rootDir, "../..");
+const webConsoleStaticDir = path.join(repoRoot, "clients", "web-console", "static");
 const distDir = path.join(rootDir, "dist");
 const assetsDir = path.join(distDir, "assets");
+const faviconDir = path.join(assetsDir, "favicon");
 const tcbRootDir = path.join(distDir, "tcb");
 const tcbAssetsDir = path.join(tcbRootDir, "assets");
 const tcbRouteDir = path.join(tcbRootDir, "confirm");
@@ -17,6 +19,9 @@ const TCB_FORBIDDEN = [
   "PreferenceService",
   "GetUserPreferenceDoc",
   "PutUserPreferenceDoc",
+  "FederationAdminService",
+  "OperatorService",
+  "HomePlacementService",
   "displayMeta",
   "display_meta",
   "displayTitle",
@@ -24,10 +29,30 @@ const TCB_FORBIDDEN = [
   "dangerouslySetInnerHTML",
   "innerHTML",
   "outerHTML",
+  "insertAdjacentHTML",
   "tokens.css",
   "data-theme",
   "localStorage",
 ];
+
+// 主窗口反向安全门禁：严禁 DOM 注入与任何签字/认证器 API 进入主窗口包。
+const CONSOLE_FORBIDDEN = [
+  "dangerouslySetInnerHTML",
+  "innerHTML",
+  "outerHTML",
+  "insertAdjacentHTML",
+  "navigator.credentials",
+  "userVerification",
+  ".decideCard(",
+  ".signProposal(",
+  ".getNativePayload(",
+];
+
+function buildTokensWithSystemMedia(rawTokensCss) {
+  const lightMatch = rawTokensCss.match(/:root\[data-theme="light"\]\s*\{([\s\S]*?)\}/);
+  if (!lightMatch) return rawTokensCss;
+  return `${rawTokensCss}\n@media (prefers-color-scheme: light) {\n  :root:not([data-theme]) {${lightMatch[1]}}\n}\n`;
+}
 
 async function loadEsbuildWasm() {
   try {
@@ -72,7 +97,7 @@ async function loadEsbuildWasm() {
 const { build } = await loadEsbuildWasm();
 
 fs.rmSync(distDir, { recursive: true, force: true });
-fs.mkdirSync(assetsDir, { recursive: true });
+fs.mkdirSync(faviconDir, { recursive: true });
 fs.mkdirSync(tcbAssetsDir, { recursive: true });
 fs.mkdirSync(tcbRouteDir, { recursive: true });
 
@@ -102,18 +127,30 @@ await Promise.all([
   }),
 ]);
 
+// 复用 @nerv/web-console 的单源设计 Token、样式表与反射弧图标
+const tokensExpanded = buildTokensWithSystemMedia(
+  fs.readFileSync(path.join(webConsoleStaticDir, "tokens.css"), "utf8"),
+);
+fs.writeFileSync(path.join(assetsDir, "tokens.css"), tokensExpanded, "utf8");
 fs.copyFileSync(
-  path.join(rootDir, "static", "styles.css"),
+  path.join(webConsoleStaticDir, "styles.css"),
   path.join(assetsDir, "styles.css"),
 );
+for (const fav of ["idle.svg", "waiting.svg", "stop.svg", "stale.svg"]) {
+  fs.copyFileSync(
+    path.join(webConsoleStaticDir, "favicon", fav),
+    path.join(faviconDir, fav),
+  );
+}
 fs.copyFileSync(
   path.join(rootDir, "static", "tcb.css"),
   path.join(tcbAssetsDir, "tcb.css"),
 );
 
-// 主窗口 HTML：改写指向 /assets/app.js 与 /assets/styles.css
+// 主窗口 HTML：改写指向 /assets/tokens.css、/assets/styles.css 与 /assets/app.js
 const mainHtmlSrc = fs.readFileSync(path.join(rootDir, "index.html"), "utf8");
 const mainHtmlBuilt = mainHtmlSrc
+  .replace('href="/static/tokens.css"', 'href="/assets/tokens.css"')
   .replace('href="/static/styles.css"', 'href="/assets/styles.css"')
   .replace('src="/src/main-app.ts"', 'src="/assets/app.js"');
 fs.writeFileSync(path.join(distDir, "index.html"), mainHtmlBuilt, "utf8");
@@ -167,6 +204,14 @@ for (const file of [
     if (content.includes(sym)) {
       throw new Error(`TCB 红线违规：构建产物 ${file} 包含禁止符号 ${sym}`);
     }
+  }
+}
+
+// 主窗口反向安全门禁：确保 app.js 不含 DOM 注入与签字/认证器 API
+const mainBundle = fs.readFileSync(path.join(assetsDir, "app.js"), "utf8");
+for (const sym of CONSOLE_FORBIDDEN) {
+  if (mainBundle.includes(sym)) {
+    throw new Error(`安全红线违规：桌面主窗口产物 app.js 包含禁止符号 ${sym}`);
   }
 }
 

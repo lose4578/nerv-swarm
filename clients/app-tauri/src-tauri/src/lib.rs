@@ -23,7 +23,7 @@ impl AppState {
     }
 }
 
-/// 无头自检/冒烟验证模式（供 SSH 远程真机验证 Mach-O 产物、黄金向量与 cs8000d Hub 连通性）。
+/// 无头自检/冒烟验证模式（供 SSH 远程真机验证 Mach-O 产物、黄金向量与远端 Hub 连通性）。
 /// 若显式传入 endpoint 且探活不可达，直接返回 Err（非零退出码），严禁误绿。
 pub fn run_smoke_check(endpoint: Option<String>) -> Result<serde_json::Value, String> {
     let golden = compute_action_digest(

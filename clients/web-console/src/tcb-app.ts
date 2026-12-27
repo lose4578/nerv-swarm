@@ -13,6 +13,11 @@ import {
   type PendingConfirmationCard,
 } from "@nerv/sdk-ts";
 import {
+  createTcbWebAuthnClient,
+  type FinishWebAuthnRegisterResponse,
+  type TcbWebAuthnClient,
+} from "@nerv/sdk-ts/tcb-webauthn";
+import {
   buildSessionOnlyPresenceProof,
   buildTcbCardView,
   detectLocalTrustOnly,
@@ -244,11 +249,238 @@ export function readTcbCardIdFromSearch(search: string): string {
   return (params.get("card_id") ?? "").trim();
 }
 
+/** 严格白名单解析 TCB 路由模式：仅放行默认 confirm 与 Passkey 注册模式 register_passkey。 */
+export function readTcbModeFromSearch(search: string): "confirm" | "register_passkey" {
+  const params = new URLSearchParams(search);
+  return params.get("mode") === "register_passkey" ? "register_passkey" : "confirm";
+}
+
+export function base64UrlToBytes(input: string): Uint8Array<ArrayBuffer> {
+  const normalized = input.trim().replace(/-/g, "+").replace(/_/g, "/");
+  const padLen = (4 - (normalized.length % 4)) % 4;
+  const bin = globalThis.atob(normalized + "=".repeat(padLen));
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+export interface WebAuthnCreateProvider {
+  create(options?: CredentialCreationOptions): Promise<Credential | null>;
+}
+
+/**
+ * 在隔离 TCB Origin 内执行完整的 WebAuthn Passkey 注册仪式：
+ * beginWebAuthnRegister → navigator.credentials.create → response.getPublicKey() SPKI DER → finishWebAuthnRegister。
+ */
+export async function registerPasskeyInTcb(params: {
+  readonly webauthn: TcbWebAuthnClient;
+  readonly origin: string;
+  readonly label?: string;
+  readonly ownerId?: string;
+  readonly credentials?: WebAuthnCreateProvider;
+  readonly enforceVerifiedHttpsOrigin?: boolean;
+}): Promise<FinishWebAuthnRegisterResponse> {
+  if (params.enforceVerifiedHttpsOrigin !== false && detectLocalTrustOnly(params.origin, false)) {
+    throw new Error(
+      "当前源为 LOCAL_TRUST_ONLY（非公信 HTTPS 源），严禁注册 VERIFIED Passkey；请切换至公信 HTTPS TCB 源或使用独立 Ed25519 设备。",
+    );
+  }
+
+  const provider =
+    params.credentials ??
+    (typeof globalThis.navigator !== "undefined" ? globalThis.navigator.credentials : undefined);
+  if (!provider || typeof provider.create !== "function") {
+    throw new Error("当前浏览器环境不支持 WebAuthn Passkey 创建接口");
+  }
+
+  const label = (params.label ?? "").trim();
+  const beginRes = await params.webauthn.beginWebAuthnRegister({
+    ownerId: params.ownerId ?? "",
+    origin: params.origin,
+    label,
+  });
+
+  if (!beginRes.challengeId || beginRes.challenge.length === 0) {
+    throw new Error("服务端未返回合法的 WebAuthn 注册挑战");
+  }
+
+  const challengeBuf = new Uint8Array(new ArrayBuffer(beginRes.challenge.length));
+  challengeBuf.set(beginRes.challenge);
+  const userIdSrc = beginRes.userId.length > 0 ? beginRes.userId : new TextEncoder().encode("nerv-owner");
+  const userIdBuf = new Uint8Array(new ArrayBuffer(userIdSrc.length));
+  userIdBuf.set(userIdSrc);
+
+  const algs = beginRes.pubKeyCredParams.length > 0 ? beginRes.pubKeyCredParams : [-7, -8];
+  const publicKey: PublicKeyCredentialCreationOptions = {
+    challenge: challengeBuf,
+    rp: {
+      id: beginRes.rpId || new URL(params.origin).hostname,
+      name: beginRes.rpName || "Nerv Authority",
+    },
+    user: {
+      id: userIdBuf,
+      name: beginRes.userName || "owner",
+      displayName: beginRes.userName || "owner",
+    },
+    pubKeyCredParams: algs.map((alg) => ({ type: "public-key", alg })),
+    excludeCredentials: beginRes.excludeCredentialIds
+      .filter((id) => id.trim() !== "")
+      .map((id) => ({ type: "public-key", id: base64UrlToBytes(id) })),
+    authenticatorSelection: {
+      userVerification: "required",
+    },
+    timeout: 60_000,
+    attestation: "none",
+  };
+
+  const created = await provider.create({ publicKey });
+  if (!created) {
+    throw new Error("Passkey 注册已取消或认证器未返回凭据");
+  }
+
+  const pkCred = created as PublicKeyCredential;
+  const resp = pkCred.response as AuthenticatorAttestationResponse | undefined;
+  if (!resp || !(resp.clientDataJSON instanceof ArrayBuffer)) {
+    throw new Error("认证器响应缺少合法的 clientDataJSON");
+  }
+  if (typeof resp.getPublicKey !== "function") {
+    throw new Error("当前浏览器不支持 WebAuthn L2 response.getPublicKey() SPKI DER 导出");
+  }
+  const spkiBuf = resp.getPublicKey();
+  if (!spkiBuf || spkiBuf.byteLength === 0) {
+    throw new Error("认证器未返回有效的 X.509 SPKI DER 公钥");
+  }
+
+  const resolvedOrigin = beginRes.origin || params.origin;
+  return params.webauthn.finishWebAuthnRegister({
+    opKey: create(OpKeySchema, {
+      issuer: beginRes.rpId || "tcb-webauthn",
+      subjectId: params.ownerId || beginRes.userName || "owner-web",
+      targetScope: "webauthn-register",
+      opId: randomOpId(),
+    }),
+    challengeId: beginRes.challengeId,
+    credentialId: pkCred.id,
+    publicKeySpkiDer: new Uint8Array(spkiBuf),
+    clientDataJson: new Uint8Array(resp.clientDataJSON),
+    label,
+    origin: resolvedOrigin,
+  });
+}
+
+/** 渲染 TCB 独立 Origin 内的 Passkey 注册视图（零偏好、零未签名主文，导出供单测验证）。 */
+export function renderTcbPasskeyRegisterSection(
+  container: HTMLElement,
+  origin: string,
+  webauthn: TcbWebAuthnClient,
+  opts?: { readonly credentials?: WebAuthnCreateProvider; readonly enforceVerifiedHttpsOrigin?: boolean },
+): void {
+  clearChildren(container);
+  const isLocalOrigin = detectLocalTrustOnly(origin, false);
+
+  const labelInput = el("input", {
+    id: "tcb-passkey-label",
+    class: "input",
+    type: "text",
+    placeholder: "安全密钥名称（例如 YubiKey 5C / Touch ID）",
+    "data-tcb-passkey-label": "true",
+  }) as HTMLInputElement;
+
+  const submitBtn = el(
+    "button",
+    {
+      type: "submit",
+      class: "btn btn-primary",
+      "data-tcb-action": "register-passkey",
+      disabled: isLocalOrigin && opts?.enforceVerifiedHttpsOrigin !== false ? true : undefined,
+    },
+    isLocalOrigin && opts?.enforceVerifiedHttpsOrigin !== false
+      ? "Passkey 注册不可用（需公信 HTTPS TCB 源）"
+      : "使用 WebAuthn (UV=required) 注册 Passkey",
+  ) as HTMLButtonElement;
+
+  const statusBox = el(
+    "div",
+    { class: "status-box", role: "status", "data-tcb-passkey-status": "true" },
+    isLocalOrigin
+      ? "当前处于 LOCAL_TRUST_ONLY 非公信源，VERIFIED Passkey 注册已阻断；请使用公信 HTTPS TCB 源。"
+      : "点击下方按钮唤醒平台 Passkey 或硬件安全密钥完成 VERIFIED 凭证注册。",
+  );
+  const resultSlot = el("div");
+
+  const form = el(
+    "form",
+    { class: "lookup-form" },
+    el("label", { for: "tcb-passkey-label" }, "Passkey 备注名称"),
+    labelInput,
+    submitBtn,
+  );
+
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    void (async () => {
+      submitBtn.disabled = true;
+      statusBox.textContent = "正在请求注册挑战并唤醒物理认证器 (UV=required)…";
+      clearChildren(resultSlot);
+      try {
+        const res = await registerPasskeyInTcb({
+          webauthn,
+          origin,
+          label: labelInput.value,
+          credentials: opts?.credentials,
+          enforceVerifiedHttpsOrigin: opts?.enforceVerifiedHttpsOrigin,
+        });
+        const cred = res.credential;
+        statusBox.textContent = cred
+          ? `Passkey 注册成功：${cred.label || cred.credentialId} (${cred.algorithm || "WebAuthn"})`
+          : "Passkey 注册已提交并生效。";
+        if (cred) {
+          resultSlot.appendChild(
+            el(
+              "dl",
+              { class: "kv-grid", "data-tcb-passkey-result": cred.credentialId },
+              el("dt", undefined, "凭证 ID"),
+              el("dd", { class: "mono" }, cred.credentialId),
+              el("dt", undefined, "算法 / RP ID"),
+              el("dd", { class: "mono" }, `${cred.algorithm || "—"} · ${cred.rpId || "—"}`),
+              el("dt", undefined, "公钥指纹"),
+              el("dd", { class: "mono" }, cred.publicKeyFingerprint || "—"),
+            ),
+          );
+        }
+      } catch (err) {
+        statusBox.textContent = `Passkey 注册失败：${err instanceof Error ? err.message : String(err)}`;
+      } finally {
+        submitBtn.disabled = isLocalOrigin && opts?.enforceVerifiedHttpsOrigin !== false;
+      }
+    })();
+  });
+
+  container.appendChild(
+    el(
+      "section",
+      { class: "panel", "data-tcb-passkey-section": "true" },
+      el("h2", undefined, "注册 WebAuthn Passkey（VERIFIED 物理在场凭证）"),
+      el(
+        "p",
+        { class: "muted" },
+        "注册仪式完全在物理隔离的 TCB 源内完成，仅向网关上报 X.509 SPKI DER 公钥与 clientDataJSON。",
+      ),
+      form,
+      statusBox,
+      resultSlot,
+    ),
+  );
+}
+
 function mountTcbApp(): void {
   const root = document.getElementById("tcb-root");
   if (!root) return;
 
   const origin = window.location.origin;
+  const mode = readTcbModeFromSearch(window.location.search);
   const inbox = createTcbInboxClient({ baseUrl: origin });
   const isLocalOrigin = detectLocalTrustOnly(origin, false);
 
@@ -259,6 +491,29 @@ function mountTcbApp(): void {
         `LOCAL_TRUST_ONLY — 绑定源 ${origin} 非公信 HTTPS 源，仅限本机开发确认，对本机同 UID Agent 无防护。`,
       )
     : el("div", { class: "banner-ok" }, `可信绑定权威源：${origin}（HTTPS）`);
+
+  if (mode === "register_passkey") {
+    const webauthn = createTcbWebAuthnClient({ baseUrl: origin });
+    const registerSlot = el("div", { id: "tcb-passkey-slot" });
+    renderTcbPasskeyRegisterSection(registerSlot, origin, webauthn);
+
+    clearChildren(root);
+    root.appendChild(
+      el(
+        "main",
+        { class: "container tcb-container" },
+        el(
+          "header",
+          { class: "page-header" },
+          el("h1", undefined, "Nerv TCB · Passkey 注册"),
+          el("a", { href: "/tcb/confirm", class: "nav-link" }, "前往主权签字确认"),
+        ),
+        headerBanner,
+        registerSlot,
+      ),
+    );
+    return;
+  }
 
   const codeInput = el("input", {
     id: "tcb-lookup-input",

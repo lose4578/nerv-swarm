@@ -16,6 +16,7 @@ import {
   pushPulseSample,
 } from "@nerv/ui-core";
 import { icon, type IconName } from "./components/icons";
+import { hasOpenModal } from "./components/modal";
 import { renderPulseTrace, syncTcbSignLinks } from "./components/primitives";
 import {
   computeReflexArcSpec,
@@ -30,6 +31,7 @@ import {
   type ToastNotice,
 } from "./context";
 import { clearChildren, el } from "./dom";
+import { checkAuthAndPromptIfNeeded, openTokenLoginModal } from "./shell/auth-gate";
 import { createCommandPalette } from "./shell/palette";
 import { parseRoute, SECTION_TITLES, type NavSection, type RouteMatch } from "./shell/router";
 import { createStopGateModal } from "./shell/stop-gate";
@@ -84,6 +86,11 @@ export interface ConsoleAppMountOptions {
   readonly clients?: NervClients;
   readonly v1alpha1?: NervV1Alpha1Clients;
   readonly disableStreams?: boolean;
+  /** 嵌入 Tauri 桌面外壳时启用：按父容器高度铺满，不强占 100vh。 */
+  readonly embedded?: boolean;
+  /** 仅在内存维护 SPA 路由，不改写浏览器地址栏（适合 Tauri WebView 宿主）。 */
+  readonly useMemoryRouter?: boolean;
+  readonly initialPath?: string;
 }
 
 export function mountConsoleApp(
@@ -93,8 +100,11 @@ export function mountConsoleApp(
   const root = rootOverride ?? document.getElementById("app-root");
   if (!root) return undefined;
 
-  let currentRoute: RouteMatch = parseRoute(window.location.pathname, window.location.search);
+  let currentRoute: RouteMatch = opts.useMemoryRouter
+    ? parseRoute(opts.initialPath ?? "/overview", "")
+    : parseRoute(window.location.pathname, window.location.search);
   let activeChatSwarmId = currentRoute.section === "chat" ? currentRoute.param || "" : "";
+  let authNeedsLogin = false;
   let cleanupView: (() => void) | undefined;
   let updateView: (() => void) | undefined;
   let cleanupDrawer: (() => void) | undefined;
@@ -114,7 +124,7 @@ export function mountConsoleApp(
   let beaconsReconnectTimer = 0;
 
   // 壳层 DOM 骨架
-  const shell = el("div", { class: "shell" });
+  const shell = el("div", { class: opts.embedded ? "shell shell-embedded" : "shell" });
   const rail = el("nav", { class: "rail", "aria-label": "主导航" });
   const topbar = el("header", { class: "topbar" });
   const resyncSlot = el("div");
@@ -194,10 +204,15 @@ export function mountConsoleApp(
   };
 
   const navigate = (path: string) => {
-    if (window.location.pathname + window.location.search !== path) {
+    const qIdx = path.indexOf("?");
+    const pathname = qIdx >= 0 ? path.slice(0, qIdx) : path;
+    const search = qIdx >= 0 ? path.slice(qIdx) : "";
+    if (!opts.useMemoryRouter && window.location.pathname + window.location.search !== path) {
       window.history.pushState({}, "", path);
     }
-    currentRoute = parseRoute(window.location.pathname, window.location.search);
+    currentRoute = opts.useMemoryRouter
+      ? parseRoute(pathname, search)
+      : parseRoute(window.location.pathname, window.location.search);
     activeChatSwarmId = currentRoute.section === "chat" ? currentRoute.param || "" : "";
     if (!drawerPinned) closeDrawer(true);
     renderChrome();
@@ -210,10 +225,10 @@ export function mountConsoleApp(
     if (!nextSwarmId) return;
     activeChatSwarmId = nextSwarmId;
     const nextPath = buildChatRoutePath(nextSwarmId, dmPeer);
-    if (window.location.pathname + window.location.search !== nextPath) {
+    if (!opts.useMemoryRouter && window.location.pathname + window.location.search !== nextPath) {
       window.history.replaceState({}, "", nextPath);
     }
-    currentRoute = parseRoute(nextPath, window.location.search);
+    currentRoute = parseRoute(nextPath, opts.useMemoryRouter ? "" : window.location.search);
     renderTopbar();
   };
 
@@ -453,6 +468,21 @@ export function mountConsoleApp(
             ? "○ 连接中"
             : "✕ 已断开（STOP/撤权仍可用）";
 
+    const loginBtn = authNeedsLogin
+      ? (() => {
+          const b = el("button", { type: "button", class: "btn btn-signal btn-sm" }, "令牌登录");
+          b.addEventListener("click", () => {
+            void openTokenLoginModal(ctx, {
+              onAuthStateChange: (needs) => {
+                authNeedsLogin = needs;
+                renderStatusbar();
+              },
+            });
+          });
+          return b;
+        })()
+      : null;
+
     statusbar.append(
       el(
         "div",
@@ -465,6 +495,7 @@ export function mountConsoleApp(
       el(
         "div",
         { class: "statusbar-group" },
+        loginBtn,
         el("span", { class: "statusbar-item" }, st.protocolVersion),
         st.localTrustOnly ? el("span", { class: "trust-pill" }, "⚠ LOCAL_TRUST_ONLY") : null,
       ),
@@ -553,9 +584,9 @@ export function mountConsoleApp(
     }
   });
 
-  // 全局快捷键（IME 组字期间全部禁用）
-  window.addEventListener("keydown", (ev) => {
-    if (ev.isComposing) return;
+  // 全局快捷键（IME 组字期间与模态框开启期间安全守卫）
+  const onKeydown = (ev: KeyboardEvent) => {
+    if (ev.isComposing || hasOpenModal()) return;
     const tag = (ev.target as HTMLElement | null)?.tagName;
     const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
@@ -612,14 +643,18 @@ export function mountConsoleApp(
         navigate(map[ev.key]);
       }
     }
-  });
+  };
+  window.addEventListener("keydown", onKeydown);
 
-  window.addEventListener("popstate", () => {
+  const onPopstate = () => {
     currentRoute = parseRoute(window.location.pathname, window.location.search);
     activeChatSwarmId = currentRoute.section === "chat" ? currentRoute.param || "" : "";
     renderChrome();
     mountActiveRoute();
-  });
+  };
+  if (!opts.useMemoryRouter) {
+    window.addEventListener("popstate", onPopstate);
+  }
 
   const syncInboxSnapshot = () => {
     if (appDisposed) return;
@@ -782,6 +817,13 @@ export function mountConsoleApp(
     startSummaryStream();
     startBeaconsStream();
     void ctx.refreshAll();
+    void checkAuthAndPromptIfNeeded(ctx, {
+      onAuthStateChange: (needs) => {
+        if (appDisposed) return;
+        authNeedsLogin = needs;
+        renderStatusbar();
+      },
+    });
   }
   void EvidenceLevel;
 
@@ -789,6 +831,10 @@ export function mountConsoleApp(
     ctx,
     destroy: () => {
       appDisposed = true;
+      window.removeEventListener("keydown", onKeydown);
+      if (!opts.useMemoryRouter) {
+        window.removeEventListener("popstate", onPopstate);
+      }
       cleanupView?.();
       cleanupDrawer?.();
       stopGate.destroy();
@@ -805,11 +851,14 @@ export function mountConsoleApp(
 }
 
 if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+  const autoMount = () => {
+    const elRoot = document.getElementById("app-root");
+    if (!elRoot || elRoot.getAttribute?.("data-desktop-shell") === "true") return;
+    mountConsoleApp(elRoot);
+  };
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", () => {
-      mountConsoleApp();
-    });
+    document.addEventListener("DOMContentLoaded", autoMount);
   } else {
-    mountConsoleApp();
+    autoMount();
   }
 }

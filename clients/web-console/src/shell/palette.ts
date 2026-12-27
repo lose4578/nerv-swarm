@@ -102,6 +102,7 @@ export function createCommandPalette(ctx: AppContext): {
       ["多签提案 Proposals", "/governance/proposals", NERVCTL_NAV_COMMANDS.proposals],
       ["节点委托 Delegations", "/governance/delegations", NERVCTL_NAV_COMMANDS.delegations],
       ["联邦对端 Peers", "/governance/peers", NERVCTL_NAV_COMMANDS.peers],
+      ["设备与安全密钥 Devices & Passkeys", "/governance/devices", "nervctl device list"],
       ["操作查账 Operations", "/governance/operations", NERVCTL_NAV_COMMANDS.operations],
     ];
 

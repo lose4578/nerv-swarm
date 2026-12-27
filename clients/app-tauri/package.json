@@ -16,7 +16,8 @@
   "dependencies": {
     "@bufbuild/protobuf": "^2.17.0",
     "@nerv/sdk-ts": "workspace:*",
-    "@nerv/ui-core": "workspace:*"
+    "@nerv/ui-core": "workspace:*",
+    "@nerv/web-console": "workspace:*"
   },
   "devDependencies": {
     "typescript": "^5.8.0"

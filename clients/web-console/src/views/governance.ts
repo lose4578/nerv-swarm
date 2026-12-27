@@ -21,6 +21,11 @@ import {
 } from "@nerv/ui-core";
 import { icon } from "../components/icons";
 import {
+  openConfirmModal,
+  openDangerTypeConfirmModal,
+  openFormModal,
+} from "../components/modal";
+import {
   renderEmptyState,
   renderEvidenceLadder,
   renderIdChip,
@@ -29,8 +34,9 @@ import {
 } from "../components/primitives";
 import type { AppContext } from "../context";
 import { clearChildren, el } from "../dom";
+import { mountDevicesSection, type DevicesSectionHandle } from "./devices";
 
-type GovTab = "proposals" | "delegations" | "peers" | "operations";
+type GovTab = "proposals" | "delegations" | "peers" | "devices" | "operations";
 
 /**
  * S2-P0-03：严格按当前 changeId 精确查找服务端返回的个人签字卡 ID（my_card_ids[changeId]），
@@ -53,10 +59,14 @@ export function mountGovernanceView(
   initialTab = "proposals",
 ): { update: () => void } {
   let tab: GovTab =
-    initialTab === "delegations" || initialTab === "peers" || initialTab === "operations"
+    initialTab === "delegations" ||
+    initialTab === "peers" ||
+    initialTab === "devices" ||
+    initialTab === "operations"
       ? initialTab
       : "proposals";
 
+  let devicesHandle: DevicesSectionHandle | undefined;
   const root = el("div", { class: "view-container" });
   const tabsBar = el("div", { class: "tabs" });
   const contentSlot = el("div", { class: "form-stack" });
@@ -67,6 +77,7 @@ export function mountGovernanceView(
       ["proposals", "多签提案"],
       ["delegations", "节点委托"],
       ["peers", "联邦对端与撤权"],
+      ["devices", "设备与安全密钥"],
       ["operations", "操作回执查账"],
     ] as const) {
       const b = el("button", { type: "button", class: tab === k ? "tab-btn active" : "tab-btn" }, label);
@@ -201,18 +212,33 @@ export function mountGovernanceView(
                 // G-25：撤回未提交提案（仅具备本人活跃签字/治理关系时渲染）
                 const withdrawBtn = el("button", { type: "button", class: "btn btn-ghost btn-sm" }, "撤回");
                 withdrawBtn.addEventListener("click", () => {
-                  const reason = window.prompt(`确认撤回提案 ${p.changeId}？可填写撤回原因：`, "withdrawn by proposer");
-                  if (reason === null) return;
-                  const opKey = ctx.makeOpKey(p.changeId);
-                  void ctx
-                    .executeOp(`撤回提案 ${p.changeId}`, opKey, () =>
-                      ctx.clients.federation.withdrawProposal({
-                        opKey,
-                        changeId: p.changeId,
-                        reason: reason.trim() || "withdrawn from web-console",
-                      }),
-                    )
-                    .then(() => void ctx.refreshAll());
+                  void (async () => {
+                    const vals = await openFormModal({
+                      title: `撤回多签提案 ${p.changeId}`,
+                      badge: "WITHDRAW PROPOSAL",
+                      confirmLabel: "确认撤回",
+                      tone: "danger",
+                      fields: [
+                        {
+                          name: "reason",
+                          label: "撤回原因",
+                          value: "withdrawn by proposer",
+                          required: true,
+                        },
+                      ],
+                    });
+                    if (!vals) return;
+                    const opKey = ctx.makeOpKey(p.changeId);
+                    void ctx
+                      .executeOp(`撤回提案 ${p.changeId}`, opKey, () =>
+                        ctx.clients.federation.withdrawProposal({
+                          opKey,
+                          changeId: p.changeId,
+                          reason: vals.reason.trim() || "withdrawn from web-console",
+                        }),
+                      )
+                      .then(() => void ctx.refreshAll());
+                  })();
                 });
                 actions.appendChild(withdrawBtn);
                 return actions;
@@ -342,17 +368,26 @@ export function mountGovernanceView(
     for (const d of st.delegations) {
       const revBtn = el("button", { type: "button", class: "btn btn-danger btn-sm" }, "撤销");
       revBtn.addEventListener("click", () => {
-        if (!window.confirm(`确认立即撤销委托 ${d.delegationId}？（收紧权限，无需主权签字）`)) return;
-        const opKey = ctx.makeOpKey(d.delegationId);
-        void ctx
-          .executeOp(`撤销委托 ${d.delegationId}`, opKey, () =>
-            ctx.clients.federation.revokeDelegation({
-              opKey,
-              delegationId: d.delegationId,
-              reason: "web-console revoke",
-            }),
-          )
-          .then(() => void ctx.refreshAll());
+        void (async () => {
+          const ok = await openConfirmModal({
+            title: `撤销节点委托 ${d.delegationId}`,
+            badge: "REVOKE DELEGATION",
+            message: "收紧权限将立即生效，无需额外主权签字，确认撤销？",
+            confirmLabel: "立即撤销",
+            tone: "danger",
+          });
+          if (!ok) return;
+          const opKey = ctx.makeOpKey(d.delegationId);
+          void ctx
+            .executeOp(`撤销委托 ${d.delegationId}`, opKey, () =>
+              ctx.clients.federation.revokeDelegation({
+                opKey,
+                delegationId: d.delegationId,
+                reason: "web-console revoke",
+              }),
+            )
+            .then(() => void ctx.refreshAll());
+        })();
       });
 
       tbody.appendChild(
@@ -410,18 +445,28 @@ export function mountGovernanceView(
     for (const peer of st.peers) {
       const revokeBtn = el("button", { type: "button", class: "btn btn-danger btn-sm" }, "撤权 (RevokePeer)");
       revokeBtn.addEventListener("click", () => {
-        if (window.prompt(`请输入对端 Owner ID (${peer.peerOwnerId}) 确认原子撤权：`) !== peer.peerOwnerId) return;
-        const opKey = ctx.makeOpKey(peer.peerOwnerId);
-        void ctx
-          .executeOp(`撤权对端 ${peer.peerOwnerId}`, opKey, () =>
-            ctx.clients.federation.revokePeer({
-              opKey,
-              peerOwnerId: peer.peerOwnerId,
-              expectedAuthEpoch: peer.authEpoch,
-              reason: "web-console revoke peer",
-            }),
-          )
-          .then(() => void ctx.refreshAll());
+        void (async () => {
+          const ok = await openDangerTypeConfirmModal({
+            title: `原子撤权联邦对端 ${peer.peerOwnerId}`,
+            badge: "DANGER · REVOKE PEER",
+            message: "将立即切断对端准入并进入清理验真阶段。",
+            expectedText: peer.peerOwnerId,
+            inputLabel: `请输入对端 Owner ID（${peer.peerOwnerId}）确认撤权`,
+            confirmLabel: "确认撤权",
+          });
+          if (!ok) return;
+          const opKey = ctx.makeOpKey(peer.peerOwnerId);
+          void ctx
+            .executeOp(`撤权对端 ${peer.peerOwnerId}`, opKey, () =>
+              ctx.clients.federation.revokePeer({
+                opKey,
+                peerOwnerId: peer.peerOwnerId,
+                expectedAuthEpoch: peer.authEpoch,
+                reason: "web-console revoke peer",
+              }),
+            )
+            .then(() => void ctx.refreshAll());
+        })();
       });
 
       const phaseSteps = [
@@ -597,6 +642,15 @@ export function mountGovernanceView(
   };
 
   const renderContent = () => {
+    if (tab === "devices") {
+      if (!devicesHandle) {
+        devicesHandle = mountDevicesSection(contentSlot, ctx);
+      } else {
+        devicesHandle.render();
+      }
+      return;
+    }
+    devicesHandle = undefined;
     clearChildren(contentSlot);
     if (tab === "delegations") renderDelegations();
     else if (tab === "peers") renderPeers();

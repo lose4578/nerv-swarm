@@ -223,8 +223,8 @@ test("Go↔TS↔Rust action_digest 黄金向量一致与 Tauri 原生 Keychain I
     kind: BlockedKind.SOVEREIGN_SIGNOFF,
     sovereignClass: SovereignActionClass.APPROVE_NODE,
     ownerId: "owner-alice",
-    authorityId: "hub-cs8000d",
-    authorityName: "CS8000D Hub",
+    authorityId: "hub-example",
+    authorityName: "Example Hub",
     actionType: "approve_node",
     actionDigest: digest,
     resourceRev: 1n,
@@ -261,7 +261,7 @@ test("Go↔TS↔Rust action_digest 黄金向量一致与 Tauri 原生 Keychain I
   try {
     const tcbWin = new TauriTcbWindowController(
       {
-        baseUrl: "http://100.126.211.29:7420",
+        baseUrl: "http://100.64.0.10:7420",
         fetch: async () =>
           new Response(JSON.stringify({ cardState: CardState.DECIDED, newCardRev: "4" }), {
             status: 200,
@@ -651,7 +651,9 @@ test("桌面端 TCB 窗口静态源码与构建产物红线审计（零偏好、
     for (const rel of [
       "index.html",
       "assets/app.js",
+      "assets/tokens.css",
       "assets/styles.css",
+      "assets/favicon/idle.svg",
       "tcb.html",
       "tcb/confirm/index.html",
       "tcb/assets/tcb.js",
@@ -687,8 +689,8 @@ test("桌面端 TCB 窗口运行时渲染：跨 Owner 永久禁 SESSION_ONLY、�
     kind: BlockedKind.SOVEREIGN_SIGNOFF,
     sovereignClass: SovereignActionClass.ACCEPT_FEDERATION,
     ownerId: "owner-alice",
-    authorityId: "hub-cs8000d",
-    authorityName: "CS8000D Hub",
+    authorityId: "hub-example",
+    authorityName: "Example Hub",
     actionType: "accept_federation",
     actionDigest: digest,
     resourceRev: 1n,
@@ -723,11 +725,11 @@ test("桌面端 TCB 窗口运行时渲染：跨 Owner 永久禁 SESSION_ONLY、�
   const view = renderDesktopTcbCard(
     host as unknown as HTMLElement,
     crossCard,
-    "http://100.126.211.29:7420",
+    "http://100.64.0.10:7420",
     {
       enrolledDevices: [
         {
-          deviceId: "macbook-air-tr",
+          deviceId: "device-laptop-1",
           publicKeyHex: "ab".repeat(32),
           publicKeyBase64: "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=",
           backend: "macos-keychain",
@@ -751,4 +753,185 @@ test("桌面端 TCB 窗口运行时渲染：跨 Owner 永久禁 SESSION_ONLY、�
   const firstOption = selectNode.findAll((n) => n.tagName === "option")[0];
   assert.equal(firstOption?.attrs["value"], "", "多选项首项必须为空占位，绝不预选第一个决策");
   assert.equal(host.findAll((n) => n.attrs["data-tcb-banner"] === "LOCAL_TRUST_ONLY").length, 1);
+});
+
+
+test("Tauri 桌面端零开发者私网硬编码审计（src/ 与 src-tauri/src/）", () => {
+  const forbidden = ["100.126.211.29", "cs8000d", "macbook-air-tr"];
+  const scanDirs = [path.join(rootDir, "src"), path.join(rootDir, "src-tauri", "src")];
+  for (const dir of scanDirs) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      if (!entry.name.endsWith(".ts") && !entry.name.endsWith(".rs")) continue;
+      const full = path.join(dir, entry.name);
+      const text = fs.readFileSync(full, "utf8");
+      for (const bad of forbidden) {
+        assert.equal(
+          text.includes(bad),
+          false,
+          `${path.relative(rootDir, full)} 不得包含开发者私网硬编码 ${bad}`,
+        );
+      }
+    }
+  }
+});
+
+test("DesktopShell 复用 @nerv/web-console 并在切换端点时原子销毁重建与联动原生 configure_endpoint", async () => {
+  const prevDoc = (globalThis as unknown as { document?: unknown }).document;
+  const prevWin = (globalThis as unknown as { window?: unknown }).window;
+  const prevTauri = (globalThis as unknown as { __TAURI__?: unknown }).__TAURI__;
+
+  class RichNode extends FakeNode {
+    style = { setProperty: () => {} };
+    get classList() {
+      const self = this;
+      return {
+        add: (c: string) => {
+          const set = new Set((self.attrs.class || "").split(/\s+/).filter(Boolean));
+          set.add(c);
+          self.attrs.class = Array.from(set).join(" ");
+        },
+        remove: (c: string) => {
+          const set = new Set((self.attrs.class || "").split(/\s+/).filter(Boolean));
+          set.delete(c);
+          self.attrs.class = Array.from(set).join(" ");
+        },
+        toggle: (c: string, force?: boolean) => {
+          const set = new Set((self.attrs.class || "").split(/\s+/).filter(Boolean));
+          const add = force ?? !set.has(c);
+          if (add) set.add(c);
+          else set.delete(c);
+          self.attrs.class = Array.from(set).join(" ");
+        },
+      };
+    }
+    append(...nodes: Array<FakeNode | string>) {
+      for (const n of nodes) this.appendChild(n);
+    }
+    getAttribute(k: string): string | null {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    }
+    querySelectorAll() {
+      return [];
+    }
+  }
+
+  const htmlRoot = new RichNode("html");
+  const appRoot = new RichNode("div");
+  appRoot.setAttribute("data-desktop-shell", "true");
+
+  (globalThis as unknown as { document: unknown }).document = {
+    readyState: "complete",
+    documentElement: htmlRoot,
+    title: "",
+    activeElement: null,
+    getElementById: (id: string) => (id === "app-root" ? appRoot : null),
+    querySelector: () => null,
+    createElement: (tag: string) => new RichNode(tag),
+    createElementNS: (_ns: string, tag: string) => new RichNode(tag),
+    createTextNode: (text: string) => text,
+    createDocumentFragment: () => new RichNode("#fragment"),
+    addEventListener: () => {},
+  };
+  (globalThis as unknown as { window: unknown }).window = {
+    location: { origin: "http://tauri.localhost", pathname: "/", search: "" },
+    history: { pushState: () => {}, replaceState: () => {} },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+
+  const configuredUrls: string[] = [];
+  (globalThis as unknown as { __TAURI__: unknown }).__TAURI__ = {
+    core: {
+      invoke: async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "get_desktop_status") {
+          return {
+            os: "macos",
+            arch: "aarch64",
+            keychainBackend: "macos-keychain",
+            keychainError: null,
+            endpoint: {
+              endpointUrl: "http://127.0.0.1:7420",
+              endpointEpoch: 1,
+              committedSeq: 1,
+              mode: "local-nervd",
+              isHttps: false,
+              isTailscaleIp: false,
+              localTrustOnly: true,
+              recommendedPresenceTier: "LOCAL_TRUST_ONLY",
+              presenceReason: "local",
+            },
+            remoteHubHint: "",
+            enrolledDevices: [],
+          };
+        }
+        if (cmd === "configure_endpoint") {
+          const url = String(args?.endpointUrl || "");
+          configuredUrls.push(url);
+          return {
+            endpointUrl: url,
+            endpointEpoch: Number(args?.switchEpoch || 2),
+            committedSeq: 2,
+            mode: "remote-tailscale-hub",
+            isHttps: false,
+            isTailscaleIp: true,
+            localTrustOnly: true,
+            recommendedPresenceTier: "DEVICE_BOUND",
+            presenceReason: "tailscale",
+          };
+        }
+        if (cmd === "probe_daemon") {
+          return {
+            endpointUrl: String(args?.endpointUrl || ""),
+            reachable: true,
+            latencyMs: 9,
+            swarmsCount: 2,
+            pendingCardsTotal: 0,
+            serverLocalTrustOnly: false,
+            error: null,
+          };
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
+      },
+    },
+    event: {
+      listen: async () => () => {},
+    },
+  };
+
+  try {
+    const { mountDesktopShell } = await import("../src/desktop-shell");
+    const createdEndpoints: string[] = [];
+    const shell = await mountDesktopShell({
+      root: appRoot as unknown as HTMLElement,
+      disableStreams: true,
+      createClients: (baseUrl) => {
+        createdEndpoints.push(baseUrl);
+        return { transport: {} } as unknown as NervClients;
+      },
+      createV1Alpha1: () => ({}) as never,
+    });
+    assert.ok(shell, "应成功挂载 DesktopShell");
+    const firstConsole = shell.getConsoleHandle();
+    assert.ok(firstConsole, "应挂载 @nerv/web-console 实例");
+    assert.equal(firstConsole.ctx.origin, "http://127.0.0.1:7420");
+
+    const ok = await shell.switchEndpoint("http://100.64.0.10:7420");
+    assert.equal(ok, true);
+    assert.deepEqual(configuredUrls, ["http://100.64.0.10:7420"]);
+    assert.deepEqual(createdEndpoints, ["http://127.0.0.1:7420", "http://100.64.0.10:7420"]);
+    const secondConsole = shell.getConsoleHandle();
+    assert.ok(secondConsole && secondConsole !== firstConsole, "切换端点后必须原子销毁并重建新控制台实例");
+    assert.equal(secondConsole.ctx.origin, "http://100.64.0.10:7420");
+
+    shell.destroy();
+  } finally {
+    (globalThis as unknown as { document?: unknown }).document = prevDoc;
+    (globalThis as unknown as { window?: unknown }).window = prevWin;
+    (globalThis as unknown as { __TAURI__?: unknown }).__TAURI__ = prevTauri;
+  }
 });

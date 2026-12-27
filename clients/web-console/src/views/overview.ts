@@ -222,7 +222,10 @@ export function renderOverviewView(container: HTMLElement, ctx: AppContext): voi
       totalUsdMicros = (totalUsdMicros ?? 0n) + s.estimatedUsdMicros;
     }
   }
-  const usdSeries = st.cacheMetrics.map((m) => Number(m.estimatedUsdMicros ?? 0n) / 1_000_000);
+  const usdSeries = st.cacheMetrics
+    .filter((m) => m.estimatedUsdMicros !== undefined)
+    .map((m) => Number(m.estimatedUsdMicros!) / 1_000_000);
+  const hasSpendTelemetry = totalUsdMicros !== undefined || usdSeries.length > 0;
 
   root.appendChild(
     el(
@@ -256,15 +259,15 @@ export function renderOverviewView(container: HTMLElement, ctx: AppContext): voi
       ),
       el(
         "div",
-        { class: "vital-tile" },
+        { class: "vital-tile", "data-vital-tile": "spend" },
         el("span", { class: "caps" }, "EST. SPEND"),
         el(
           "div",
           { class: "vital-num-row" },
-          el("span", { class: "vital-num" }, formatUsd(totalUsdMicros)),
-          renderSparkline(usdSeries),
+          el("span", { class: "vital-num" }, hasSpendTelemetry ? formatUsd(totalUsdMicros) : "—"),
+          usdSeries.length >= 2 ? renderSparkline(usdSeries) : null,
         ),
-        el("span", { class: "vital-sub" }, "未观测字段诚实显示 —"),
+        el("span", { class: "vital-sub" }, hasSpendTelemetry ? "已接入计费遥测" : "未接入计费遥测"),
       ),
     ),
   );
