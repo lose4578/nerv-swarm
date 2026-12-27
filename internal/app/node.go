@@ -544,6 +544,8 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		AllowUDSNativeReply:  cfg.AllowUDSNativeReply,
 		WebDistDir:           cfg.WebDistDir,
 		TCBDistDir:           cfg.TCBDistDir,
+		WebDistFS:            cfg.WebDistFS,
+		TCBDistFS:            cfg.TCBDistFS,
 		TCBOrigin:            cfg.TCBOrigin,
 		ConsoleOrigin:        cfg.ConsoleOrigin,
 		AllowedHosts:         cfg.AllowedHosts,
@@ -1205,6 +1207,7 @@ func RunNodeArgs(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	logDaemonReady(RoleNode, inst.ListenURL, inst.TCBListenURL, cfg.UDSPath, cfg.ConfigFile)
 	<-ctx.Done()
 	return inst.Close(context.Background())
 }
@@ -1219,6 +1222,7 @@ func RunStandaloneArgs(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	logDaemonReady(RoleStandalone, inst.ListenURL, inst.TCBListenURL, cfg.UDSPath, cfg.ConfigFile)
 	<-ctx.Done()
 	return inst.Close(context.Background())
 }

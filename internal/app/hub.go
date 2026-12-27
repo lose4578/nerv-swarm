@@ -201,6 +201,8 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		AllowUDSNativeReply:  cfg.AllowUDSNativeReply,
 		WebDistDir:           cfg.WebDistDir,
 		TCBDistDir:           cfg.TCBDistDir,
+		WebDistFS:            cfg.WebDistFS,
+		TCBDistFS:            cfg.TCBDistFS,
 		TCBOrigin:            cfg.TCBOrigin,
 		ConsoleOrigin:        cfg.ConsoleOrigin,
 		AllowedHosts:         cfg.AllowedHosts,
@@ -334,6 +336,7 @@ func RunHubArgs(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	logDaemonReady(RoleHub, inst.ListenURL, inst.TCBListenURL, cfg.UDSPath, cfg.ConfigFile)
 	<-ctx.Done()
 	return inst.Close(context.Background())
 }

@@ -185,4 +185,19 @@ for (const sym of CONSOLE_FORBIDDEN) {
 
 fs.cpSync(tcbRootDir, isolatedTcbDir, { recursive: true });
 
-console.log(`web-console 构建完成：WebDistDir=${consoleDir} · TCBDistDir=${tcbRootDir}`);
+// 全部安全门禁通过后，将物理隔离的双目录产物同步镜像至 Go go:embed 嵌入目录（保留 .gitkeep）
+const embedRoot = path.resolve(rootDir, "..", "..", "internal", "gateway", "webembed");
+const embedConsoleDir = path.join(embedRoot, "console");
+const embedTcbDir = path.join(embedRoot, "tcb");
+
+function mirrorEmbeddedDir(srcDir, dstDir) {
+  fs.rmSync(dstDir, { recursive: true, force: true });
+  fs.mkdirSync(dstDir, { recursive: true });
+  fs.writeFileSync(path.join(dstDir, ".gitkeep"), "", "utf8");
+  fs.cpSync(srcDir, dstDir, { recursive: true });
+}
+
+mirrorEmbeddedDir(consoleDir, embedConsoleDir);
+mirrorEmbeddedDir(tcbRootDir, embedTcbDir);
+
+console.log(`web-console 构建完成：WebDistDir=${consoleDir} · TCBDistDir=${tcbRootDir} · Embedded=${embedRoot}`);

@@ -1,5 +1,8 @@
 # nerv Monorepo 构建与契约验证入口
-.PHONY: proto proto-lint proto-gen test-go typecheck-ts clean-sdk
+BIN_DIR ?= bin
+PREFIX ?= $(HOME)/.local/bin
+
+.PHONY: proto proto-lint proto-gen build-web build-go build install test-go test-all typecheck-ts clean-sdk
 
 proto: proto-lint proto-gen
 
@@ -9,11 +12,35 @@ proto-lint:
 proto-gen:
 	buf generate
 
+build-web:
+	pnpm --filter @nerv/web-console build
+
+build-go:
+	@mkdir -p $(BIN_DIR)
+	go build -o $(BIN_DIR)/nervd ./cmd/nervd
+	go build -o $(BIN_DIR)/nervhub ./cmd/nervhub
+	go build -o $(BIN_DIR)/nervctl ./cmd/nervctl
+
+build: build-web build-go
+
+install: build
+	@mkdir -p $(PREFIX)
+	install -m 755 $(BIN_DIR)/nervd $(PREFIX)/nervd
+	install -m 755 $(BIN_DIR)/nervhub $(PREFIX)/nervhub
+	install -m 755 $(BIN_DIR)/nervctl $(PREFIX)/nervctl
+
 test-go:
 	go test ./...
 
 typecheck-ts:
 	pnpm --filter @nerv/sdk-ts typecheck
+
+test-all:
+	go test -race ./...
+	pnpm --filter @nerv/sdk-ts typecheck
+	pnpm --filter @nerv/ui-core test
+	pnpm --filter @nerv/web-console typecheck
+	pnpm --filter @nerv/web-console test
 
 clean-sdk:
 	rm -rf sdk/go sdk/ts/src/gen

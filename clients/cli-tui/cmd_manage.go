@@ -129,7 +129,7 @@ func (a *App) runAgentSpawn(ctx context.Context, g *GlobalConfig, args []string)
 	var swarmID, nodeID, harness, model, role, name, task, profileName, expectedDigest string
 	fs.StringVar(&swarmID, "swarm", "", "目标 Swarm ID（必填）")
 	fs.StringVar(&nodeID, "node", "", "目标执行节点 ID")
-	fs.StringVar(&harness, "harness", "sdk", "驱动名称（claude/codex/agy/opencode/pi/dsh/sdk）")
+	fs.StringVar(&harness, "harness", "sdk", "驱动名称（claude/codex/antigravity(agy)/opencode/acp/pi/dsh/sdk）")
 	fs.StringVar(&model, "model", "", "模型名称")
 	fs.StringVar(&role, "role", "worker", "角色名称")
 	fs.StringVar(&name, "name", "", "Agent 展示名")
@@ -142,6 +142,7 @@ func (a *App) runAgentSpawn(ctx context.Context, g *GlobalConfig, args []string)
 	if strings.TrimSpace(swarmID) == "" {
 		return NewCLIError(ExitInvalidArgument, "invalid_argument", "agent spawn 缺少 --swarm", "用法: nervctl agent spawn --swarm <id> [--node <n>] [--harness <h>] [--role <r>]", "")
 	}
+	harness = normalizeHarnessName(harness)
 	opKey, err := g.NewOpKey(fmt.Sprintf("%s/swarm/%s", g.Issuer, swarmID))
 	if err != nil {
 		return err
@@ -175,6 +176,14 @@ func (a *App) runAgentSpawn(ctx context.Context, g *GlobalConfig, args []string)
 		{"节点", resp.Msg.GetAgent().GetNodeId()},
 		{"角色", resp.Msg.GetAgent().GetRole()},
 	})
+}
+
+func normalizeHarnessName(raw string) string {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	if h == "agy" {
+		return "antigravity"
+	}
+	return h
 }
 
 // runRoomList 实现 `nervctl room list` -> CollabService.ListRooms。

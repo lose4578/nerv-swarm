@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,43 +21,75 @@ import (
 
 const localTrustOnlyNotice = "LOCAL_TRUST_ONLY：单机 standalone 模式对本机同 UID Agent 无防护，仅提供流程级隔离"
 
-// defaultLaunchStandaloneDaemon 以 setsid 后台脱离方式拉起本机 standalone nervd。
+// defaultLaunchStandaloneDaemon 以 setsid 后台脱离方式拉起本机 standalone nervd，
+// 固定监听 127.0.0.1:7420 与 UDS（不降级为随机端口 :0），日志落盘 ~/.nerv/logs/nervd.log 并写入 ~/.nerv/nervd.pid。
 func defaultLaunchStandaloneDaemon(_ context.Context, bin, endpoint string) error {
-	if bin == "" {
-		bin = strings.TrimSpace(os.Getenv("NERVD_BIN"))
-	}
-	if bin == "" {
-		bin = "nervd"
-	}
-	resolved, err := exec.LookPath(bin)
+	resolved, err := resolveNervdBinary(bin)
 	if err != nil {
+		target := bin
+		if target == "" {
+			target = "nervd"
+		}
 		return NewCLIError(
 			ExitPreconditionFailed,
 			"precondition_failed",
-			fmt.Sprintf("未找到守护进程可执行文件 %q: %v", bin, err),
+			fmt.Sprintf("未找到守护进程可执行文件 %q: %v", target, err),
 			"请先安装/构建 nervd，或通过 --nervd-bin / NERVD_BIN 指定路径",
 			"",
 		)
 	}
-	if strings.HasPrefix(endpoint, "unix://") {
-		sockDir := filepath.Dir(strings.TrimPrefix(endpoint, "unix://"))
-		if err := os.MkdirAll(sockDir, 0o700); err != nil {
+
+	var args []string
+	switch {
+	case strings.HasPrefix(endpoint, "unix://"):
+		sockPath := strings.TrimPrefix(endpoint, "unix://")
+		if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
 			return fmt.Errorf("创建套接字目录失败: %w", err)
 		}
+		args = []string{"standalone", "--listen", defaultStandaloneListenAddr, "--uds", sockPath}
+	case strings.HasPrefix(endpoint, "http://"), strings.HasPrefix(endpoint, "https://"):
+		u, parseErr := url.Parse(endpoint)
+		if parseErr != nil || u.Host == "" {
+			return NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("非法 endpoint %q", endpoint), "示例: http://127.0.0.1:7420 或 unix:///path/nervd.sock", "")
+		}
+		args = []string{"standalone", "--listen", u.Host}
+		if sockPath := defaultDaemonSockPath(); sockPath != "" && len(sockPath) < 100 {
+			if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+				return fmt.Errorf("创建套接字目录失败: %w", err)
+			}
+			args = append(args, "--uds", sockPath)
+		}
+	default:
+		args = []string{"standalone", "--endpoint", endpoint}
 	}
-	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
 	defer devNull.Close()
 
-	cmd := exec.Command(resolved, "standalone", "--endpoint", endpoint)
+	logPath := defaultDaemonLogPath()
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+		return fmt.Errorf("创建日志目录失败: %w", err)
+	}
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("打开守护进程日志文件失败: %w", err)
+	}
+	defer logFile.Close()
+
+	cmd := exec.Command(resolved, args...)
 	cmd.Stdin = devNull
-	cmd.Stdout = devNull
-	cmd.Stderr = devNull
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
 	cmd.SysProcAttr = detachSysProcAttr()
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("拉起 nervd standalone 失败: %w", err)
+	}
+	if err := writeDaemonPID(defaultDaemonPIDPath(), cmd.Process.Pid); err != nil {
+		_ = cmd.Process.Kill()
+		return err
 	}
 	return cmd.Process.Release()
 }
@@ -88,6 +121,9 @@ func (a *App) runUp(ctx context.Context, g *GlobalConfig, args []string) error {
 		Status          string   `json:"status"`
 		Started         bool     `json:"started"`
 		Endpoint        string   `json:"endpoint"`
+		WebURL          string   `json:"web_url"`
+		TCBURL          string   `json:"tcb_url,omitempty"`
+		LogPath         string   `json:"log_path"`
 		ProtocolVersion string   `json:"protocol_version"`
 		Services        []string `json:"services,omitempty"`
 		LocalTrustOnly  bool     `json:"local_trust_only"`
@@ -99,6 +135,9 @@ func (a *App) runUp(ctx context.Context, g *GlobalConfig, args []string) error {
 			Status:          status,
 			Started:         started,
 			Endpoint:        g.Endpoint,
+			WebURL:          deriveWebURL(g.Endpoint),
+			TCBURL:          deriveTCBURL(caps),
+			LogPath:         defaultDaemonLogPath(),
 			ProtocolVersion: caps.GetProtocolVersion(),
 			Services:        caps.GetServices(),
 			LocalTrustOnly:  true,
@@ -107,14 +146,22 @@ func (a *App) runUp(ctx context.Context, g *GlobalConfig, args []string) error {
 		if ResolveFormat(*g, a.IO) == FormatJSON {
 			return WriteJSON(a.IO.Out, out)
 		}
-		return WriteKV(a.IO.Out, [][2]string{
+		pairs := [][2]string{
 			{"状态", out.Status},
 			{"本次拉起", strconv.FormatBool(out.Started)},
 			{"端点", out.Endpoint},
-			{"协议版本", out.ProtocolVersion},
-			{"信任模式", "LOCAL_TRUST_ONLY"},
-			{"安全提示", out.TrustNotice},
-		})
+			{"Web 控制台", out.WebURL},
+		}
+		if out.TCBURL != "" {
+			pairs = append(pairs, [2]string{"TCB 确认页", out.TCBURL})
+		}
+		pairs = append(pairs,
+			[2]string{"日志文件", out.LogPath},
+			[2]string{"协议版本", out.ProtocolVersion},
+			[2]string{"信任模式", "LOCAL_TRUST_ONLY"},
+			[2]string{"安全提示", out.TrustNotice},
+		)
+		return WriteKV(a.IO.Out, pairs)
 	}
 
 	// 1. 幂等探测：若已在运行直接复用

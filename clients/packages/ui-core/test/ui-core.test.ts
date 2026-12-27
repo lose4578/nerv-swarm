@@ -547,14 +547,20 @@ test("RFC-0003 format / op 三态账本 / markdown XSS 阻断 / DM v2 / console 
   // 单源 nervctl 等价命令注册表校验
   const {
     cliAgentAction,
+    cliFederationPropose,
     cliInboxAnswer,
     cliStopCommand,
     cliStopCommandsForNodes,
     NERVCTL_NAV_COMMANDS,
   } = await import("../src/cli-equivalents");
   assert.equal(NERVCTL_NAV_COMMANDS.proposals, "nervctl proposal list");
+  assert.equal(NERVCTL_NAV_COMMANDS.delegations, "nervctl federation status --delegations");
   assert.equal(NERVCTL_NAV_COMMANDS.peers, "nervctl peer list");
   assert.equal(NERVCTL_NAV_COMMANDS.operations, "nervctl operation list");
+  assert.equal(
+    cliFederationPropose("swarm_brief", "sw-1"),
+    "nervctl federation propose --kind swarm_brief --resource-key sw-1",
+  );
   assert.equal(cliStopCommand({ swarm: "sw-1" }), "nervctl stop --swarm sw-1");
   assert.equal(
     cliStopCommandsForNodes(["node-a", "node-b"]),

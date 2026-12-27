@@ -144,6 +144,18 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return ExitOK
 	case "up":
 		err = a.runUp(ctx, &g, subArgs)
+	case "down":
+		err = a.runDown(ctx, &g, subArgs)
+	case "status":
+		err = a.runStatus(ctx, &g, subArgs)
+	case "logs":
+		err = a.runLogs(ctx, &g, subArgs)
+	case "doctor":
+		err = a.runDoctor(ctx, &g, subArgs)
+	case "init":
+		err = a.runInit(ctx, &g, subArgs)
+	case "resume":
+		err = a.runResume(ctx, &g, subArgs)
 	case "node":
 		err = a.runNode(ctx, &g, subArgs)
 	case "swarm":
@@ -210,6 +222,12 @@ func (a *App) printHelp() {
 
 常用子命令:
   up                                幂等探测或拉起本机 standalone nervd（LOCAL_TRUST_ONLY）
+  down                              停止本机 nervd 守护进程（读 ~/.nerv/nervd.pid）
+  status                            查看本机守护进程、端点、TCB 与 Swarm 概览状态
+  logs [-n N] [-f]                  查看或实时追踪守护进程日志（~/.nerv/logs/nervd.log）
+  doctor                            自检二进制、配置、UDS、网关、TCB 隔离与本机 Harness
+  init                              交互或参数化生成 nervd.toml 声明式配置
+  resume                            急停后显式授权解除停止锁（SwarmService.ResumeAfterStop）
   node list                         列出集群节点与在线/Harness 状态
   swarm start|list                  一键启动或列出 Swarm
   chat <swarm> post|read|tail       群体直聊、读取、尾随与 draft_wait 状态上报
