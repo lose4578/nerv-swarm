@@ -2,8 +2,10 @@
 // @generated from file nerv/v1alpha1/agent_lifecycle.proto (package nerv.v1alpha1, syntax proto3)
 /* eslint-disable */
 
-import type { GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
-import { fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
+import type { GenEnum, GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
+import { enumDesc, fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
+import type { Timestamp } from "@bufbuild/protobuf/wkt";
+import { file_google_protobuf_timestamp } from "@bufbuild/protobuf/wkt";
 import type { OpKey, OpResult, WorkspaceBinding } from "../v1/envelope_pb";
 import { file_nerv_v1_envelope } from "../v1/envelope_pb";
 import type { Agent, PromptMode } from "../v1/swarm_pb";
@@ -14,7 +16,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file nerv/v1alpha1/agent_lifecycle.proto.
  */
 export const file_nerv_v1alpha1_agent_lifecycle: GenFile = /*@__PURE__*/
-  fileDesc("CiNuZXJ2L3YxYWxwaGExL2FnZW50X2xpZmVjeWNsZS5wcm90bxINbmVydi52MWFscGhhMSKFAwoRU3RhcnRBZ2VudFJlcXVlc3QSHgoGb3Bfa2V5GAEgASgLMg4ubmVydi52MS5PcEtleRIQCghzd2FybV9pZBgCIAEoCRIPCgdub2RlX2lkGAMgASgJEg8KB2hhcm5lc3MYBCABKAkSDQoFbW9kZWwYBSABKAkSDAoEcm9sZRgGIAEoCRISCgpyb2xlX2ZsYWdzGAcgAygJEhQKDHByb2ZpbGVfbmFtZRgIIAEoCRIoCgtwcm9tcHRfbW9kZRgJIAEoDjITLm5lcnYudjEuUHJvbXB0TW9kZRI0ChF3b3Jrc3BhY2VfYmluZGluZxgKIAEoCzIZLm5lcnYudjEuV29ya3NwYWNlQmluZGluZxIMCgRuYW1lGAsgASgJEhkKEWluaXRpYWxfdGFza19ib2R5GAwgASgJEhAKCHJlZl91cmlzGA0gAygJEhkKEXJlcXVpcmVkX2ZlYXR1cmVzGA4gAygJEh8KF2V4cGVjdGVkX3Byb2ZpbGVfZGlnZXN0GA8gASgJIo4BChJTdGFydEFnZW50UmVzcG9uc2USIQoGcmVzdWx0GAEgASgLMhEubmVydi52MS5PcFJlc3VsdBIdCgVhZ2VudBgCIAEoCzIOLm5lcnYudjEuQWdlbnQSFwoPcGVuZGluZ19jYXJkX2lkGAMgASgJEh0KFWVmZmVjdGl2ZV9wbGFuX2RpZ2VzdBgEIAEoDCJnCgxSb2xlVGVtcGxhdGUSDAoEcm9sZRgBIAEoCRISCgpyb2xlX2ZsYWdzGAIgAygJEg8KB2hhcm5lc3MYAyABKAkSDQoFbW9kZWwYBCABKAkSFQoNbm9kZV9zZWxlY3RvchgFIAEoCSKlAQoOUHJvZmlsZVN1bW1hcnkSFAoMcHJvZmlsZV9uYW1lGAEgASgJEhYKDnByb2ZpbGVfZGlnZXN0GAIgASgJEigKC3Byb21wdF9tb2RlGAMgASgOMhMubmVydi52MS5Qcm9tcHRNb2RlEioKBXJvbGVzGAQgAygLMhsubmVydi52MWFscGhhMS5Sb2xlVGVtcGxhdGUSDwoHYnVpbHRpbhgFIAEoCCIVChNMaXN0UHJvZmlsZXNSZXF1ZXN0IkcKFExpc3RQcm9maWxlc1Jlc3BvbnNlEi8KCHByb2ZpbGVzGAEgAygLMh0ubmVydi52MWFscGhhMS5Qcm9maWxlU3VtbWFyeTLDAQoVQWdlbnRMaWZlY3ljbGVTZXJ2aWNlElEKClN0YXJ0QWdlbnQSIC5uZXJ2LnYxYWxwaGExLlN0YXJ0QWdlbnRSZXF1ZXN0GiEubmVydi52MWFscGhhMS5TdGFydEFnZW50UmVzcG9uc2USVwoMTGlzdFByb2ZpbGVzEiIubmVydi52MWFscGhhMS5MaXN0UHJvZmlsZXNSZXF1ZXN0GiMubmVydi52MWFscGhhMS5MaXN0UHJvZmlsZXNSZXNwb25zZULBAQoRY29tLm5lcnYudjFhbHBoYTFCE0FnZW50TGlmZWN5Y2xlUHJvdG9QAVpCZ2l0aHViLmNvbS9uZXJ2LXByb2plY3QvbmVydi9wa2cvbmVydnBiL25lcnYvdjFhbHBoYTE7bmVydnYxYWxwaGExogIDTlhYqgINTmVydi5WMWFscGhhMcoCDU5lcnZcVjFhbHBoYTHiAhlOZXJ2XFYxYWxwaGExXEdQQk1ldGFkYXRh6gIOTmVydjo6VjFhbHBoYTFiBnByb3RvMw", [file_nerv_v1_envelope, file_nerv_v1_swarm]);
+  fileDesc("CiNuZXJ2L3YxYWxwaGExL2FnZW50X2xpZmVjeWNsZS5wcm90bxINbmVydi52MWFscGhhMSLfAwoRU3RhcnRBZ2VudFJlcXVlc3QSHgoGb3Bfa2V5GAEgASgLMg4ubmVydi52MS5PcEtleRIQCghzd2FybV9pZBgCIAEoCRIPCgdub2RlX2lkGAMgASgJEg8KB2hhcm5lc3MYBCABKAkSDQoFbW9kZWwYBSABKAkSDAoEcm9sZRgGIAEoCRISCgpyb2xlX2ZsYWdzGAcgAygJEhQKDHByb2ZpbGVfbmFtZRgIIAEoCRIoCgtwcm9tcHRfbW9kZRgJIAEoDjITLm5lcnYudjEuUHJvbXB0TW9kZRI0ChF3b3Jrc3BhY2VfYmluZGluZxgKIAEoCzIZLm5lcnYudjEuV29ya3NwYWNlQmluZGluZxIMCgRuYW1lGAsgASgJEhkKEWluaXRpYWxfdGFza19ib2R5GAwgASgJEhAKCHJlZl91cmlzGA0gAygJEhkKEXJlcXVpcmVkX2ZlYXR1cmVzGA4gAygJEh8KF2V4cGVjdGVkX3Byb2ZpbGVfZGlnZXN0GA8gASgJEhAKCHdvcmtfZGlyGBAgASgJEjYKD3Blcm1pc3Npb25fbW9kZRgRIAEoDjIdLm5lcnYudjFhbHBoYTEuUGVybWlzc2lvbk1vZGUSDgoGZWZmb3J0GBIgASgJIo4BChJTdGFydEFnZW50UmVzcG9uc2USIQoGcmVzdWx0GAEgASgLMhEubmVydi52MS5PcFJlc3VsdBIdCgVhZ2VudBgCIAEoCzIOLm5lcnYudjEuQWdlbnQSFwoPcGVuZGluZ19jYXJkX2lkGAMgASgJEh0KFWVmZmVjdGl2ZV9wbGFuX2RpZ2VzdBgEIAEoDCJ3CgxSb2xlVGVtcGxhdGUSDAoEcm9sZRgBIAEoCRISCgpyb2xlX2ZsYWdzGAIgAygJEg8KB2hhcm5lc3MYAyABKAkSDQoFbW9kZWwYBCABKAkSFQoNbm9kZV9zZWxlY3RvchgFIAEoCRIOCgZlZmZvcnQYBiABKAkipQEKDlByb2ZpbGVTdW1tYXJ5EhQKDHByb2ZpbGVfbmFtZRgBIAEoCRIWCg5wcm9maWxlX2RpZ2VzdBgCIAEoCRIoCgtwcm9tcHRfbW9kZRgDIAEoDjITLm5lcnYudjEuUHJvbXB0TW9kZRIqCgVyb2xlcxgEIAMoCzIbLm5lcnYudjFhbHBoYTEuUm9sZVRlbXBsYXRlEg8KB2J1aWx0aW4YBSABKAgiFQoTTGlzdFByb2ZpbGVzUmVxdWVzdCJHChRMaXN0UHJvZmlsZXNSZXNwb25zZRIvCghwcm9maWxlcxgBIAMoCzIdLm5lcnYudjFhbHBoYTEuUHJvZmlsZVN1bW1hcnkiQQoORGlyZWN0b3J5RW50cnkSDAoEbmFtZRgBIAEoCRIMCgRwYXRoGAIgASgJEhMKC2lzX2dpdF9yZXBvGAMgASgIIlIKHEJyb3dzZU5vZGVEaXJlY3Rvcmllc1JlcXVlc3QSDwoHbm9kZV9pZBgBIAEoCRIMCgRwYXRoGAIgASgJEhMKC3Nob3dfaGlkZGVuGAMgASgIIuUBCh1Ccm93c2VOb2RlRGlyZWN0b3JpZXNSZXNwb25zZRIPCgdub2RlX2lkGAEgASgJEhAKCGhvbWVfZGlyGAIgASgJEhUKDXJlc29sdmVkX3BhdGgYAyABKAkSEwoLcGFyZW50X3BhdGgYBCABKAkSMgoLcmVjb21tZW5kZWQYBSADKAsyHS5uZXJ2LnYxYWxwaGExLkRpcmVjdG9yeUVudHJ5Ei4KB2VudHJpZXMYBiADKAsyHS5uZXJ2LnYxYWxwaGExLkRpcmVjdG9yeUVudHJ5EhEKCXRydW5jYXRlZBgHIAEoCCJwCgtNb2RlbE9wdGlvbhIKCgJpZBgBIAEoCRIUCgxkaXNwbGF5X25hbWUYAiABKAkSEAoIcHJvdmlkZXIYAyABKAkSFQoNZWZmb3J0X2xldmVscxgEIAMoCRIWCg5kZWZhdWx0X2VmZm9ydBgFIAEoCSLUAQoTSGFybmVzc01vZGVsQ2F0YWxvZxIPCgdoYXJuZXNzGAEgASgJEhEKCWluc3RhbGxlZBgCIAEoCBIPCgd2ZXJzaW9uGAMgASgJEhUKDWRlZmF1bHRfbW9kZWwYBCABKAkSFgoOZGVmYXVsdF9lZmZvcnQYBSABKAkSKgoGbW9kZWxzGAYgAygLMhoubmVydi52MWFscGhhMS5Nb2RlbE9wdGlvbhItCglwcm9iZWRfYXQYByABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wIkAKHExpc3ROb2RlSGFybmVzc01vZGVsc1JlcXVlc3QSDwoHbm9kZV9pZBgBIAEoCRIPCgdyZWZyZXNoGAIgASgIImcKHUxpc3ROb2RlSGFybmVzc01vZGVsc1Jlc3BvbnNlEg8KB25vZGVfaWQYASABKAkSNQoJaGFybmVzc2VzGAIgAygLMiIubmVydi52MWFscGhhMS5IYXJuZXNzTW9kZWxDYXRhbG9nKqwBCg5QZXJtaXNzaW9uTW9kZRIfChtQRVJNSVNTSU9OX01PREVfVU5TUEVDSUZJRUQQABIdChlQRVJNSVNTSU9OX01PREVfUkVBRF9PTkxZEAESFwoTUEVSTUlTU0lPTl9NT0RFX0FTSxACEiIKHlBFUk1JU1NJT05fTU9ERV9BVVRPX1dPUktTUEFDRRADEh0KGVBFUk1JU1NJT05fTU9ERV9GVUxMX0FVVE8QBDKrAwoVQWdlbnRMaWZlY3ljbGVTZXJ2aWNlElEKClN0YXJ0QWdlbnQSIC5uZXJ2LnYxYWxwaGExLlN0YXJ0QWdlbnRSZXF1ZXN0GiEubmVydi52MWFscGhhMS5TdGFydEFnZW50UmVzcG9uc2USVwoMTGlzdFByb2ZpbGVzEiIubmVydi52MWFscGhhMS5MaXN0UHJvZmlsZXNSZXF1ZXN0GiMubmVydi52MWFscGhhMS5MaXN0UHJvZmlsZXNSZXNwb25zZRJyChVCcm93c2VOb2RlRGlyZWN0b3JpZXMSKy5uZXJ2LnYxYWxwaGExLkJyb3dzZU5vZGVEaXJlY3Rvcmllc1JlcXVlc3QaLC5uZXJ2LnYxYWxwaGExLkJyb3dzZU5vZGVEaXJlY3Rvcmllc1Jlc3BvbnNlEnIKFUxpc3ROb2RlSGFybmVzc01vZGVscxIrLm5lcnYudjFhbHBoYTEuTGlzdE5vZGVIYXJuZXNzTW9kZWxzUmVxdWVzdBosLm5lcnYudjFhbHBoYTEuTGlzdE5vZGVIYXJuZXNzTW9kZWxzUmVzcG9uc2VCwQEKEWNvbS5uZXJ2LnYxYWxwaGExQhNBZ2VudExpZmVjeWNsZVByb3RvUAFaQmdpdGh1Yi5jb20vbmVydi1wcm9qZWN0L25lcnYvcGtnL25lcnZwYi9uZXJ2L3YxYWxwaGExO25lcnZ2MWFscGhhMaICA05YWKoCDU5lcnYuVjFhbHBoYTHKAg1OZXJ2XFYxYWxwaGEx4gIZTmVydlxWMWFscGhhMVxHUEJNZXRhZGF0YeoCDk5lcnY6OlYxYWxwaGExYgZwcm90bzM", [file_google_protobuf_timestamp, file_nerv_v1_envelope, file_nerv_v1_swarm]);
 
 /**
  * G-29：将尚在演进期的 Agent 出生计划展开与 Profile 查询收归 v1alpha1，避免过早冻结在 v1。
@@ -98,6 +100,27 @@ export type StartAgentRequest = Message<"nerv.v1alpha1.StartAgentRequest"> & {
    * @generated from field: string expected_profile_digest = 15;
    */
   expectedProfileDigest: string;
+
+  /**
+   * 目标节点上的工作目录（支持 ~ 展开；留空沿用驱动默认工作目录）。
+   *
+   * @generated from field: string work_dir = 16;
+   */
+  workDir: string;
+
+  /**
+   * Agent 权限档位（映射至各驱动原生沙箱/审批参数）。
+   *
+   * @generated from field: nerv.v1alpha1.PermissionMode permission_mode = 17;
+   */
+  permissionMode: PermissionMode;
+
+  /**
+   * 推理强度档位（如 low/medium/high/xhigh/max，具体取值以节点探测目录为准）。
+   *
+   * @generated from field: string effort = 18;
+   */
+  effort: string;
 };
 
 /**
@@ -171,6 +194,11 @@ export type RoleTemplate = Message<"nerv.v1alpha1.RoleTemplate"> & {
    * @generated from field: string node_selector = 5;
    */
   nodeSelector: string;
+
+  /**
+   * @generated from field: string effort = 6;
+   */
+  effort: string;
 };
 
 /**
@@ -248,6 +276,279 @@ export const ListProfilesResponseSchema: GenMessage<ListProfilesResponse> = /*@_
   messageDesc(file_nerv_v1alpha1_agent_lifecycle, 5);
 
 /**
+ * 远端节点目录浏览条目。
+ *
+ * @generated from message nerv.v1alpha1.DirectoryEntry
+ */
+export type DirectoryEntry = Message<"nerv.v1alpha1.DirectoryEntry"> & {
+  /**
+   * @generated from field: string name = 1;
+   */
+  name: string;
+
+  /**
+   * @generated from field: string path = 2;
+   */
+  path: string;
+
+  /**
+   * @generated from field: bool is_git_repo = 3;
+   */
+  isGitRepo: boolean;
+};
+
+/**
+ * Describes the message nerv.v1alpha1.DirectoryEntry.
+ * Use `create(DirectoryEntrySchema)` to create a new message.
+ */
+export const DirectoryEntrySchema: GenMessage<DirectoryEntry> = /*@__PURE__*/
+  messageDesc(file_nerv_v1alpha1_agent_lifecycle, 6);
+
+/**
+ * @generated from message nerv.v1alpha1.BrowseNodeDirectoriesRequest
+ */
+export type BrowseNodeDirectoriesRequest = Message<"nerv.v1alpha1.BrowseNodeDirectoriesRequest"> & {
+  /**
+   * @generated from field: string node_id = 1;
+   */
+  nodeId: string;
+
+  /**
+   * @generated from field: string path = 2;
+   */
+  path: string;
+
+  /**
+   * @generated from field: bool show_hidden = 3;
+   */
+  showHidden: boolean;
+};
+
+/**
+ * Describes the message nerv.v1alpha1.BrowseNodeDirectoriesRequest.
+ * Use `create(BrowseNodeDirectoriesRequestSchema)` to create a new message.
+ */
+export const BrowseNodeDirectoriesRequestSchema: GenMessage<BrowseNodeDirectoriesRequest> = /*@__PURE__*/
+  messageDesc(file_nerv_v1alpha1_agent_lifecycle, 7);
+
+/**
+ * @generated from message nerv.v1alpha1.BrowseNodeDirectoriesResponse
+ */
+export type BrowseNodeDirectoriesResponse = Message<"nerv.v1alpha1.BrowseNodeDirectoriesResponse"> & {
+  /**
+   * @generated from field: string node_id = 1;
+   */
+  nodeId: string;
+
+  /**
+   * @generated from field: string home_dir = 2;
+   */
+  homeDir: string;
+
+  /**
+   * @generated from field: string resolved_path = 3;
+   */
+  resolvedPath: string;
+
+  /**
+   * @generated from field: string parent_path = 4;
+   */
+  parentPath: string;
+
+  /**
+   * @generated from field: repeated nerv.v1alpha1.DirectoryEntry recommended = 5;
+   */
+  recommended: DirectoryEntry[];
+
+  /**
+   * @generated from field: repeated nerv.v1alpha1.DirectoryEntry entries = 6;
+   */
+  entries: DirectoryEntry[];
+
+  /**
+   * @generated from field: bool truncated = 7;
+   */
+  truncated: boolean;
+};
+
+/**
+ * Describes the message nerv.v1alpha1.BrowseNodeDirectoriesResponse.
+ * Use `create(BrowseNodeDirectoriesResponseSchema)` to create a new message.
+ */
+export const BrowseNodeDirectoriesResponseSchema: GenMessage<BrowseNodeDirectoriesResponse> = /*@__PURE__*/
+  messageDesc(file_nerv_v1alpha1_agent_lifecycle, 8);
+
+/**
+ * 单个可用模型及其支持的推理强度档位。
+ *
+ * @generated from message nerv.v1alpha1.ModelOption
+ */
+export type ModelOption = Message<"nerv.v1alpha1.ModelOption"> & {
+  /**
+   * @generated from field: string id = 1;
+   */
+  id: string;
+
+  /**
+   * @generated from field: string display_name = 2;
+   */
+  displayName: string;
+
+  /**
+   * @generated from field: string provider = 3;
+   */
+  provider: string;
+
+  /**
+   * @generated from field: repeated string effort_levels = 4;
+   */
+  effortLevels: string[];
+
+  /**
+   * @generated from field: string default_effort = 5;
+   */
+  defaultEffort: string;
+};
+
+/**
+ * Describes the message nerv.v1alpha1.ModelOption.
+ * Use `create(ModelOptionSchema)` to create a new message.
+ */
+export const ModelOptionSchema: GenMessage<ModelOption> = /*@__PURE__*/
+  messageDesc(file_nerv_v1alpha1_agent_lifecycle, 9);
+
+/**
+ * 单个驱动在目标节点上探测到的模型与默认配置目录。
+ *
+ * @generated from message nerv.v1alpha1.HarnessModelCatalog
+ */
+export type HarnessModelCatalog = Message<"nerv.v1alpha1.HarnessModelCatalog"> & {
+  /**
+   * @generated from field: string harness = 1;
+   */
+  harness: string;
+
+  /**
+   * @generated from field: bool installed = 2;
+   */
+  installed: boolean;
+
+  /**
+   * @generated from field: string version = 3;
+   */
+  version: string;
+
+  /**
+   * @generated from field: string default_model = 4;
+   */
+  defaultModel: string;
+
+  /**
+   * @generated from field: string default_effort = 5;
+   */
+  defaultEffort: string;
+
+  /**
+   * @generated from field: repeated nerv.v1alpha1.ModelOption models = 6;
+   */
+  models: ModelOption[];
+
+  /**
+   * @generated from field: google.protobuf.Timestamp probed_at = 7;
+   */
+  probedAt?: Timestamp | undefined;
+};
+
+/**
+ * Describes the message nerv.v1alpha1.HarnessModelCatalog.
+ * Use `create(HarnessModelCatalogSchema)` to create a new message.
+ */
+export const HarnessModelCatalogSchema: GenMessage<HarnessModelCatalog> = /*@__PURE__*/
+  messageDesc(file_nerv_v1alpha1_agent_lifecycle, 10);
+
+/**
+ * @generated from message nerv.v1alpha1.ListNodeHarnessModelsRequest
+ */
+export type ListNodeHarnessModelsRequest = Message<"nerv.v1alpha1.ListNodeHarnessModelsRequest"> & {
+  /**
+   * @generated from field: string node_id = 1;
+   */
+  nodeId: string;
+
+  /**
+   * @generated from field: bool refresh = 2;
+   */
+  refresh: boolean;
+};
+
+/**
+ * Describes the message nerv.v1alpha1.ListNodeHarnessModelsRequest.
+ * Use `create(ListNodeHarnessModelsRequestSchema)` to create a new message.
+ */
+export const ListNodeHarnessModelsRequestSchema: GenMessage<ListNodeHarnessModelsRequest> = /*@__PURE__*/
+  messageDesc(file_nerv_v1alpha1_agent_lifecycle, 11);
+
+/**
+ * @generated from message nerv.v1alpha1.ListNodeHarnessModelsResponse
+ */
+export type ListNodeHarnessModelsResponse = Message<"nerv.v1alpha1.ListNodeHarnessModelsResponse"> & {
+  /**
+   * @generated from field: string node_id = 1;
+   */
+  nodeId: string;
+
+  /**
+   * @generated from field: repeated nerv.v1alpha1.HarnessModelCatalog harnesses = 2;
+   */
+  harnesses: HarnessModelCatalog[];
+};
+
+/**
+ * Describes the message nerv.v1alpha1.ListNodeHarnessModelsResponse.
+ * Use `create(ListNodeHarnessModelsResponseSchema)` to create a new message.
+ */
+export const ListNodeHarnessModelsResponseSchema: GenMessage<ListNodeHarnessModelsResponse> = /*@__PURE__*/
+  messageDesc(file_nerv_v1alpha1_agent_lifecycle, 12);
+
+/**
+ * Agent 运行时权限档位（由各驱动映射为原生沙箱与审批模式；UNSPECIFIED 保持驱动原有默认行为）。
+ *
+ * @generated from enum nerv.v1alpha1.PermissionMode
+ */
+export enum PermissionMode {
+  /**
+   * @generated from enum value: PERMISSION_MODE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: PERMISSION_MODE_READ_ONLY = 1;
+   */
+  READ_ONLY = 1,
+
+  /**
+   * @generated from enum value: PERMISSION_MODE_ASK = 2;
+   */
+  ASK = 2,
+
+  /**
+   * @generated from enum value: PERMISSION_MODE_AUTO_WORKSPACE = 3;
+   */
+  AUTO_WORKSPACE = 3,
+
+  /**
+   * @generated from enum value: PERMISSION_MODE_FULL_AUTO = 4;
+   */
+  FULL_AUTO = 4,
+}
+
+/**
+ * Describes the enum nerv.v1alpha1.PermissionMode.
+ */
+export const PermissionModeSchema: GenEnum<PermissionMode> = /*@__PURE__*/
+  enumDesc(file_nerv_v1alpha1_agent_lifecycle, 0);
+
+/**
  * @generated from service nerv.v1alpha1.AgentLifecycleService
  */
 export const AgentLifecycleService: GenService<{
@@ -266,6 +567,22 @@ export const AgentLifecycleService: GenService<{
     methodKind: "unary";
     input: typeof ListProfilesRequestSchema;
     output: typeof ListProfilesResponseSchema;
+  },
+  /**
+   * @generated from rpc nerv.v1alpha1.AgentLifecycleService.BrowseNodeDirectories
+   */
+  browseNodeDirectories: {
+    methodKind: "unary";
+    input: typeof BrowseNodeDirectoriesRequestSchema;
+    output: typeof BrowseNodeDirectoriesResponseSchema;
+  },
+  /**
+   * @generated from rpc nerv.v1alpha1.AgentLifecycleService.ListNodeHarnessModels
+   */
+  listNodeHarnessModels: {
+    methodKind: "unary";
+    input: typeof ListNodeHarnessModelsRequestSchema;
+    output: typeof ListNodeHarnessModelsResponseSchema;
   },
 }> = /*@__PURE__*/
   serviceDesc(file_nerv_v1alpha1_agent_lifecycle, 0);

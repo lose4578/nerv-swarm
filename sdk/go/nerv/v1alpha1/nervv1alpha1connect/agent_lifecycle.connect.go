@@ -39,12 +39,20 @@ const (
 	// AgentLifecycleServiceListProfilesProcedure is the fully-qualified name of the
 	// AgentLifecycleService's ListProfiles RPC.
 	AgentLifecycleServiceListProfilesProcedure = "/nerv.v1alpha1.AgentLifecycleService/ListProfiles"
+	// AgentLifecycleServiceBrowseNodeDirectoriesProcedure is the fully-qualified name of the
+	// AgentLifecycleService's BrowseNodeDirectories RPC.
+	AgentLifecycleServiceBrowseNodeDirectoriesProcedure = "/nerv.v1alpha1.AgentLifecycleService/BrowseNodeDirectories"
+	// AgentLifecycleServiceListNodeHarnessModelsProcedure is the fully-qualified name of the
+	// AgentLifecycleService's ListNodeHarnessModels RPC.
+	AgentLifecycleServiceListNodeHarnessModelsProcedure = "/nerv.v1alpha1.AgentLifecycleService/ListNodeHarnessModels"
 )
 
 // AgentLifecycleServiceClient is a client for the nerv.v1alpha1.AgentLifecycleService service.
 type AgentLifecycleServiceClient interface {
 	StartAgent(context.Context, *connect.Request[v1alpha1.StartAgentRequest]) (*connect.Response[v1alpha1.StartAgentResponse], error)
 	ListProfiles(context.Context, *connect.Request[v1alpha1.ListProfilesRequest]) (*connect.Response[v1alpha1.ListProfilesResponse], error)
+	BrowseNodeDirectories(context.Context, *connect.Request[v1alpha1.BrowseNodeDirectoriesRequest]) (*connect.Response[v1alpha1.BrowseNodeDirectoriesResponse], error)
+	ListNodeHarnessModels(context.Context, *connect.Request[v1alpha1.ListNodeHarnessModelsRequest]) (*connect.Response[v1alpha1.ListNodeHarnessModelsResponse], error)
 }
 
 // NewAgentLifecycleServiceClient constructs a client for the nerv.v1alpha1.AgentLifecycleService
@@ -70,13 +78,27 @@ func NewAgentLifecycleServiceClient(httpClient connect.HTTPClient, baseURL strin
 			connect.WithSchema(agentLifecycleServiceMethods.ByName("ListProfiles")),
 			connect.WithClientOptions(opts...),
 		),
+		browseNodeDirectories: connect.NewClient[v1alpha1.BrowseNodeDirectoriesRequest, v1alpha1.BrowseNodeDirectoriesResponse](
+			httpClient,
+			baseURL+AgentLifecycleServiceBrowseNodeDirectoriesProcedure,
+			connect.WithSchema(agentLifecycleServiceMethods.ByName("BrowseNodeDirectories")),
+			connect.WithClientOptions(opts...),
+		),
+		listNodeHarnessModels: connect.NewClient[v1alpha1.ListNodeHarnessModelsRequest, v1alpha1.ListNodeHarnessModelsResponse](
+			httpClient,
+			baseURL+AgentLifecycleServiceListNodeHarnessModelsProcedure,
+			connect.WithSchema(agentLifecycleServiceMethods.ByName("ListNodeHarnessModels")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // agentLifecycleServiceClient implements AgentLifecycleServiceClient.
 type agentLifecycleServiceClient struct {
-	startAgent   *connect.Client[v1alpha1.StartAgentRequest, v1alpha1.StartAgentResponse]
-	listProfiles *connect.Client[v1alpha1.ListProfilesRequest, v1alpha1.ListProfilesResponse]
+	startAgent            *connect.Client[v1alpha1.StartAgentRequest, v1alpha1.StartAgentResponse]
+	listProfiles          *connect.Client[v1alpha1.ListProfilesRequest, v1alpha1.ListProfilesResponse]
+	browseNodeDirectories *connect.Client[v1alpha1.BrowseNodeDirectoriesRequest, v1alpha1.BrowseNodeDirectoriesResponse]
+	listNodeHarnessModels *connect.Client[v1alpha1.ListNodeHarnessModelsRequest, v1alpha1.ListNodeHarnessModelsResponse]
 }
 
 // StartAgent calls nerv.v1alpha1.AgentLifecycleService.StartAgent.
@@ -89,11 +111,23 @@ func (c *agentLifecycleServiceClient) ListProfiles(ctx context.Context, req *con
 	return c.listProfiles.CallUnary(ctx, req)
 }
 
+// BrowseNodeDirectories calls nerv.v1alpha1.AgentLifecycleService.BrowseNodeDirectories.
+func (c *agentLifecycleServiceClient) BrowseNodeDirectories(ctx context.Context, req *connect.Request[v1alpha1.BrowseNodeDirectoriesRequest]) (*connect.Response[v1alpha1.BrowseNodeDirectoriesResponse], error) {
+	return c.browseNodeDirectories.CallUnary(ctx, req)
+}
+
+// ListNodeHarnessModels calls nerv.v1alpha1.AgentLifecycleService.ListNodeHarnessModels.
+func (c *agentLifecycleServiceClient) ListNodeHarnessModels(ctx context.Context, req *connect.Request[v1alpha1.ListNodeHarnessModelsRequest]) (*connect.Response[v1alpha1.ListNodeHarnessModelsResponse], error) {
+	return c.listNodeHarnessModels.CallUnary(ctx, req)
+}
+
 // AgentLifecycleServiceHandler is an implementation of the nerv.v1alpha1.AgentLifecycleService
 // service.
 type AgentLifecycleServiceHandler interface {
 	StartAgent(context.Context, *connect.Request[v1alpha1.StartAgentRequest]) (*connect.Response[v1alpha1.StartAgentResponse], error)
 	ListProfiles(context.Context, *connect.Request[v1alpha1.ListProfilesRequest]) (*connect.Response[v1alpha1.ListProfilesResponse], error)
+	BrowseNodeDirectories(context.Context, *connect.Request[v1alpha1.BrowseNodeDirectoriesRequest]) (*connect.Response[v1alpha1.BrowseNodeDirectoriesResponse], error)
+	ListNodeHarnessModels(context.Context, *connect.Request[v1alpha1.ListNodeHarnessModelsRequest]) (*connect.Response[v1alpha1.ListNodeHarnessModelsResponse], error)
 }
 
 // NewAgentLifecycleServiceHandler builds an HTTP handler from the service implementation. It
@@ -115,12 +149,28 @@ func NewAgentLifecycleServiceHandler(svc AgentLifecycleServiceHandler, opts ...c
 		connect.WithSchema(agentLifecycleServiceMethods.ByName("ListProfiles")),
 		connect.WithHandlerOptions(opts...),
 	)
+	agentLifecycleServiceBrowseNodeDirectoriesHandler := connect.NewUnaryHandler(
+		AgentLifecycleServiceBrowseNodeDirectoriesProcedure,
+		svc.BrowseNodeDirectories,
+		connect.WithSchema(agentLifecycleServiceMethods.ByName("BrowseNodeDirectories")),
+		connect.WithHandlerOptions(opts...),
+	)
+	agentLifecycleServiceListNodeHarnessModelsHandler := connect.NewUnaryHandler(
+		AgentLifecycleServiceListNodeHarnessModelsProcedure,
+		svc.ListNodeHarnessModels,
+		connect.WithSchema(agentLifecycleServiceMethods.ByName("ListNodeHarnessModels")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/nerv.v1alpha1.AgentLifecycleService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case AgentLifecycleServiceStartAgentProcedure:
 			agentLifecycleServiceStartAgentHandler.ServeHTTP(w, r)
 		case AgentLifecycleServiceListProfilesProcedure:
 			agentLifecycleServiceListProfilesHandler.ServeHTTP(w, r)
+		case AgentLifecycleServiceBrowseNodeDirectoriesProcedure:
+			agentLifecycleServiceBrowseNodeDirectoriesHandler.ServeHTTP(w, r)
+		case AgentLifecycleServiceListNodeHarnessModelsProcedure:
+			agentLifecycleServiceListNodeHarnessModelsHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -136,4 +186,12 @@ func (UnimplementedAgentLifecycleServiceHandler) StartAgent(context.Context, *co
 
 func (UnimplementedAgentLifecycleServiceHandler) ListProfiles(context.Context, *connect.Request[v1alpha1.ListProfilesRequest]) (*connect.Response[v1alpha1.ListProfilesResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nerv.v1alpha1.AgentLifecycleService.ListProfiles is not implemented"))
+}
+
+func (UnimplementedAgentLifecycleServiceHandler) BrowseNodeDirectories(context.Context, *connect.Request[v1alpha1.BrowseNodeDirectoriesRequest]) (*connect.Response[v1alpha1.BrowseNodeDirectoriesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nerv.v1alpha1.AgentLifecycleService.BrowseNodeDirectories is not implemented"))
+}
+
+func (UnimplementedAgentLifecycleServiceHandler) ListNodeHarnessModels(context.Context, *connect.Request[v1alpha1.ListNodeHarnessModelsRequest]) (*connect.Response[v1alpha1.ListNodeHarnessModelsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nerv.v1alpha1.AgentLifecycleService.ListNodeHarnessModels is not implemented"))
 }

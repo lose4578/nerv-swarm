@@ -10,6 +10,7 @@ import (
 	v1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -21,6 +22,62 @@ const (
 	// Verify that runtime/protoimpl is sufficiently up-to-date.
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
+
+// Agent 运行时权限档位（由各驱动映射为原生沙箱与审批模式；UNSPECIFIED 保持驱动原有默认行为）。
+type PermissionMode int32
+
+const (
+	PermissionMode_PERMISSION_MODE_UNSPECIFIED    PermissionMode = 0
+	PermissionMode_PERMISSION_MODE_READ_ONLY      PermissionMode = 1
+	PermissionMode_PERMISSION_MODE_ASK            PermissionMode = 2
+	PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE PermissionMode = 3
+	PermissionMode_PERMISSION_MODE_FULL_AUTO      PermissionMode = 4
+)
+
+// Enum value maps for PermissionMode.
+var (
+	PermissionMode_name = map[int32]string{
+		0: "PERMISSION_MODE_UNSPECIFIED",
+		1: "PERMISSION_MODE_READ_ONLY",
+		2: "PERMISSION_MODE_ASK",
+		3: "PERMISSION_MODE_AUTO_WORKSPACE",
+		4: "PERMISSION_MODE_FULL_AUTO",
+	}
+	PermissionMode_value = map[string]int32{
+		"PERMISSION_MODE_UNSPECIFIED":    0,
+		"PERMISSION_MODE_READ_ONLY":      1,
+		"PERMISSION_MODE_ASK":            2,
+		"PERMISSION_MODE_AUTO_WORKSPACE": 3,
+		"PERMISSION_MODE_FULL_AUTO":      4,
+	}
+)
+
+func (x PermissionMode) Enum() *PermissionMode {
+	p := new(PermissionMode)
+	*p = x
+	return p
+}
+
+func (x PermissionMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (PermissionMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_nerv_v1alpha1_agent_lifecycle_proto_enumTypes[0].Descriptor()
+}
+
+func (PermissionMode) Type() protoreflect.EnumType {
+	return &file_nerv_v1alpha1_agent_lifecycle_proto_enumTypes[0]
+}
+
+func (x PermissionMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use PermissionMode.Descriptor instead.
+func (PermissionMode) EnumDescriptor() ([]byte, []int) {
+	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{0}
+}
 
 // G-29：将尚在演进期的 Agent 出生计划展开与 Profile 查询收归 v1alpha1，避免过早冻结在 v1。
 type StartAgentRequest struct {
@@ -41,8 +98,14 @@ type StartAgentRequest struct {
 	RequiredFeatures []string               `protobuf:"bytes,14,rep,name=required_features,json=requiredFeatures,proto3" json:"required_features,omitempty"`
 	// 与 ListProfiles 同口径的 profile_digest；非空且不匹配时服务端硬拒。
 	ExpectedProfileDigest string `protobuf:"bytes,15,opt,name=expected_profile_digest,json=expectedProfileDigest,proto3" json:"expected_profile_digest,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// 目标节点上的工作目录（支持 ~ 展开；留空沿用驱动默认工作目录）。
+	WorkDir string `protobuf:"bytes,16,opt,name=work_dir,json=workDir,proto3" json:"work_dir,omitempty"`
+	// Agent 权限档位（映射至各驱动原生沙箱/审批参数）。
+	PermissionMode PermissionMode `protobuf:"varint,17,opt,name=permission_mode,json=permissionMode,proto3,enum=nerv.v1alpha1.PermissionMode" json:"permission_mode,omitempty"`
+	// 推理强度档位（如 low/medium/high/xhigh/max，具体取值以节点探测目录为准）。
+	Effort        string `protobuf:"bytes,18,opt,name=effort,proto3" json:"effort,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StartAgentRequest) Reset() {
@@ -180,6 +243,27 @@ func (x *StartAgentRequest) GetExpectedProfileDigest() string {
 	return ""
 }
 
+func (x *StartAgentRequest) GetWorkDir() string {
+	if x != nil {
+		return x.WorkDir
+	}
+	return ""
+}
+
+func (x *StartAgentRequest) GetPermissionMode() PermissionMode {
+	if x != nil {
+		return x.PermissionMode
+	}
+	return PermissionMode_PERMISSION_MODE_UNSPECIFIED
+}
+
+func (x *StartAgentRequest) GetEffort() string {
+	if x != nil {
+		return x.Effort
+	}
+	return ""
+}
+
 type StartAgentResponse struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Result *v1.OpResult           `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"`
@@ -257,6 +341,7 @@ type RoleTemplate struct {
 	Harness       string                 `protobuf:"bytes,3,opt,name=harness,proto3" json:"harness,omitempty"`
 	Model         string                 `protobuf:"bytes,4,opt,name=model,proto3" json:"model,omitempty"`
 	NodeSelector  string                 `protobuf:"bytes,5,opt,name=node_selector,json=nodeSelector,proto3" json:"node_selector,omitempty"`
+	Effort        string                 `protobuf:"bytes,6,opt,name=effort,proto3" json:"effort,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -322,6 +407,13 @@ func (x *RoleTemplate) GetModel() string {
 func (x *RoleTemplate) GetNodeSelector() string {
 	if x != nil {
 		return x.NodeSelector
+	}
+	return ""
+}
+
+func (x *RoleTemplate) GetEffort() string {
+	if x != nil {
+		return x.Effort
 	}
 	return ""
 }
@@ -482,11 +574,498 @@ func (x *ListProfilesResponse) GetProfiles() []*ProfileSummary {
 	return nil
 }
 
+// 远端节点目录浏览条目。
+type DirectoryEntry struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	IsGitRepo     bool                   `protobuf:"varint,3,opt,name=is_git_repo,json=isGitRepo,proto3" json:"is_git_repo,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DirectoryEntry) Reset() {
+	*x = DirectoryEntry{}
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DirectoryEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DirectoryEntry) ProtoMessage() {}
+
+func (x *DirectoryEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DirectoryEntry.ProtoReflect.Descriptor instead.
+func (*DirectoryEntry) Descriptor() ([]byte, []int) {
+	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *DirectoryEntry) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *DirectoryEntry) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *DirectoryEntry) GetIsGitRepo() bool {
+	if x != nil {
+		return x.IsGitRepo
+	}
+	return false
+}
+
+type BrowseNodeDirectoriesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	ShowHidden    bool                   `protobuf:"varint,3,opt,name=show_hidden,json=showHidden,proto3" json:"show_hidden,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BrowseNodeDirectoriesRequest) Reset() {
+	*x = BrowseNodeDirectoriesRequest{}
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BrowseNodeDirectoriesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BrowseNodeDirectoriesRequest) ProtoMessage() {}
+
+func (x *BrowseNodeDirectoriesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BrowseNodeDirectoriesRequest.ProtoReflect.Descriptor instead.
+func (*BrowseNodeDirectoriesRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *BrowseNodeDirectoriesRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *BrowseNodeDirectoriesRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *BrowseNodeDirectoriesRequest) GetShowHidden() bool {
+	if x != nil {
+		return x.ShowHidden
+	}
+	return false
+}
+
+type BrowseNodeDirectoriesResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	HomeDir       string                 `protobuf:"bytes,2,opt,name=home_dir,json=homeDir,proto3" json:"home_dir,omitempty"`
+	ResolvedPath  string                 `protobuf:"bytes,3,opt,name=resolved_path,json=resolvedPath,proto3" json:"resolved_path,omitempty"`
+	ParentPath    string                 `protobuf:"bytes,4,opt,name=parent_path,json=parentPath,proto3" json:"parent_path,omitempty"`
+	Recommended   []*DirectoryEntry      `protobuf:"bytes,5,rep,name=recommended,proto3" json:"recommended,omitempty"`
+	Entries       []*DirectoryEntry      `protobuf:"bytes,6,rep,name=entries,proto3" json:"entries,omitempty"`
+	Truncated     bool                   `protobuf:"varint,7,opt,name=truncated,proto3" json:"truncated,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BrowseNodeDirectoriesResponse) Reset() {
+	*x = BrowseNodeDirectoriesResponse{}
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BrowseNodeDirectoriesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BrowseNodeDirectoriesResponse) ProtoMessage() {}
+
+func (x *BrowseNodeDirectoriesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BrowseNodeDirectoriesResponse.ProtoReflect.Descriptor instead.
+func (*BrowseNodeDirectoriesResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *BrowseNodeDirectoriesResponse) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *BrowseNodeDirectoriesResponse) GetHomeDir() string {
+	if x != nil {
+		return x.HomeDir
+	}
+	return ""
+}
+
+func (x *BrowseNodeDirectoriesResponse) GetResolvedPath() string {
+	if x != nil {
+		return x.ResolvedPath
+	}
+	return ""
+}
+
+func (x *BrowseNodeDirectoriesResponse) GetParentPath() string {
+	if x != nil {
+		return x.ParentPath
+	}
+	return ""
+}
+
+func (x *BrowseNodeDirectoriesResponse) GetRecommended() []*DirectoryEntry {
+	if x != nil {
+		return x.Recommended
+	}
+	return nil
+}
+
+func (x *BrowseNodeDirectoriesResponse) GetEntries() []*DirectoryEntry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
+func (x *BrowseNodeDirectoriesResponse) GetTruncated() bool {
+	if x != nil {
+		return x.Truncated
+	}
+	return false
+}
+
+// 单个可用模型及其支持的推理强度档位。
+type ModelOption struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	DisplayName   string                 `protobuf:"bytes,2,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`
+	Provider      string                 `protobuf:"bytes,3,opt,name=provider,proto3" json:"provider,omitempty"`
+	EffortLevels  []string               `protobuf:"bytes,4,rep,name=effort_levels,json=effortLevels,proto3" json:"effort_levels,omitempty"`
+	DefaultEffort string                 `protobuf:"bytes,5,opt,name=default_effort,json=defaultEffort,proto3" json:"default_effort,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ModelOption) Reset() {
+	*x = ModelOption{}
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ModelOption) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ModelOption) ProtoMessage() {}
+
+func (x *ModelOption) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ModelOption.ProtoReflect.Descriptor instead.
+func (*ModelOption) Descriptor() ([]byte, []int) {
+	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ModelOption) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *ModelOption) GetDisplayName() string {
+	if x != nil {
+		return x.DisplayName
+	}
+	return ""
+}
+
+func (x *ModelOption) GetProvider() string {
+	if x != nil {
+		return x.Provider
+	}
+	return ""
+}
+
+func (x *ModelOption) GetEffortLevels() []string {
+	if x != nil {
+		return x.EffortLevels
+	}
+	return nil
+}
+
+func (x *ModelOption) GetDefaultEffort() string {
+	if x != nil {
+		return x.DefaultEffort
+	}
+	return ""
+}
+
+// 单个驱动在目标节点上探测到的模型与默认配置目录。
+type HarnessModelCatalog struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Harness       string                 `protobuf:"bytes,1,opt,name=harness,proto3" json:"harness,omitempty"`
+	Installed     bool                   `protobuf:"varint,2,opt,name=installed,proto3" json:"installed,omitempty"`
+	Version       string                 `protobuf:"bytes,3,opt,name=version,proto3" json:"version,omitempty"`
+	DefaultModel  string                 `protobuf:"bytes,4,opt,name=default_model,json=defaultModel,proto3" json:"default_model,omitempty"`
+	DefaultEffort string                 `protobuf:"bytes,5,opt,name=default_effort,json=defaultEffort,proto3" json:"default_effort,omitempty"`
+	Models        []*ModelOption         `protobuf:"bytes,6,rep,name=models,proto3" json:"models,omitempty"`
+	ProbedAt      *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=probed_at,json=probedAt,proto3" json:"probed_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HarnessModelCatalog) Reset() {
+	*x = HarnessModelCatalog{}
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HarnessModelCatalog) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HarnessModelCatalog) ProtoMessage() {}
+
+func (x *HarnessModelCatalog) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HarnessModelCatalog.ProtoReflect.Descriptor instead.
+func (*HarnessModelCatalog) Descriptor() ([]byte, []int) {
+	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *HarnessModelCatalog) GetHarness() string {
+	if x != nil {
+		return x.Harness
+	}
+	return ""
+}
+
+func (x *HarnessModelCatalog) GetInstalled() bool {
+	if x != nil {
+		return x.Installed
+	}
+	return false
+}
+
+func (x *HarnessModelCatalog) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+func (x *HarnessModelCatalog) GetDefaultModel() string {
+	if x != nil {
+		return x.DefaultModel
+	}
+	return ""
+}
+
+func (x *HarnessModelCatalog) GetDefaultEffort() string {
+	if x != nil {
+		return x.DefaultEffort
+	}
+	return ""
+}
+
+func (x *HarnessModelCatalog) GetModels() []*ModelOption {
+	if x != nil {
+		return x.Models
+	}
+	return nil
+}
+
+func (x *HarnessModelCatalog) GetProbedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ProbedAt
+	}
+	return nil
+}
+
+type ListNodeHarnessModelsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Refresh       bool                   `protobuf:"varint,2,opt,name=refresh,proto3" json:"refresh,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListNodeHarnessModelsRequest) Reset() {
+	*x = ListNodeHarnessModelsRequest{}
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListNodeHarnessModelsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListNodeHarnessModelsRequest) ProtoMessage() {}
+
+func (x *ListNodeHarnessModelsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListNodeHarnessModelsRequest.ProtoReflect.Descriptor instead.
+func (*ListNodeHarnessModelsRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *ListNodeHarnessModelsRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *ListNodeHarnessModelsRequest) GetRefresh() bool {
+	if x != nil {
+		return x.Refresh
+	}
+	return false
+}
+
+type ListNodeHarnessModelsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Harnesses     []*HarnessModelCatalog `protobuf:"bytes,2,rep,name=harnesses,proto3" json:"harnesses,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListNodeHarnessModelsResponse) Reset() {
+	*x = ListNodeHarnessModelsResponse{}
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListNodeHarnessModelsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListNodeHarnessModelsResponse) ProtoMessage() {}
+
+func (x *ListNodeHarnessModelsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListNodeHarnessModelsResponse.ProtoReflect.Descriptor instead.
+func (*ListNodeHarnessModelsResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ListNodeHarnessModelsResponse) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *ListNodeHarnessModelsResponse) GetHarnesses() []*HarnessModelCatalog {
+	if x != nil {
+		return x.Harnesses
+	}
+	return nil
+}
+
 var File_nerv_v1alpha1_agent_lifecycle_proto protoreflect.FileDescriptor
 
 const file_nerv_v1alpha1_agent_lifecycle_proto_rawDesc = "" +
 	"\n" +
-	"#nerv/v1alpha1/agent_lifecycle.proto\x12\rnerv.v1alpha1\x1a\x16nerv/v1/envelope.proto\x1a\x13nerv/v1/swarm.proto\"\xb2\x04\n" +
+	"#nerv/v1alpha1/agent_lifecycle.proto\x12\rnerv.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\x1a\x13nerv/v1/swarm.proto\"\xad\x05\n" +
 	"\x11StartAgentRequest\x12%\n" +
 	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n" +
 	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12\x17\n" +
@@ -505,19 +1084,23 @@ const file_nerv_v1alpha1_agent_lifecycle_proto_rawDesc = "" +
 	"\x11initial_task_body\x18\f \x01(\tR\x0finitialTaskBody\x12\x19\n" +
 	"\bref_uris\x18\r \x03(\tR\arefUris\x12+\n" +
 	"\x11required_features\x18\x0e \x03(\tR\x10requiredFeatures\x126\n" +
-	"\x17expected_profile_digest\x18\x0f \x01(\tR\x15expectedProfileDigest\"\xc1\x01\n" +
+	"\x17expected_profile_digest\x18\x0f \x01(\tR\x15expectedProfileDigest\x12\x19\n" +
+	"\bwork_dir\x18\x10 \x01(\tR\aworkDir\x12F\n" +
+	"\x0fpermission_mode\x18\x11 \x01(\x0e2\x1d.nerv.v1alpha1.PermissionModeR\x0epermissionMode\x12\x16\n" +
+	"\x06effort\x18\x12 \x01(\tR\x06effort\"\xc1\x01\n" +
 	"\x12StartAgentResponse\x12)\n" +
 	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12$\n" +
 	"\x05agent\x18\x02 \x01(\v2\x0e.nerv.v1.AgentR\x05agent\x12&\n" +
 	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\x122\n" +
-	"\x15effective_plan_digest\x18\x04 \x01(\fR\x13effectivePlanDigest\"\x96\x01\n" +
+	"\x15effective_plan_digest\x18\x04 \x01(\fR\x13effectivePlanDigest\"\xae\x01\n" +
 	"\fRoleTemplate\x12\x12\n" +
 	"\x04role\x18\x01 \x01(\tR\x04role\x12\x1d\n" +
 	"\n" +
 	"role_flags\x18\x02 \x03(\tR\troleFlags\x12\x18\n" +
 	"\aharness\x18\x03 \x01(\tR\aharness\x12\x14\n" +
 	"\x05model\x18\x04 \x01(\tR\x05model\x12#\n" +
-	"\rnode_selector\x18\x05 \x01(\tR\fnodeSelector\"\xdd\x01\n" +
+	"\rnode_selector\x18\x05 \x01(\tR\fnodeSelector\x12\x16\n" +
+	"\x06effort\x18\x06 \x01(\tR\x06effort\"\xdd\x01\n" +
 	"\x0eProfileSummary\x12!\n" +
 	"\fprofile_name\x18\x01 \x01(\tR\vprofileName\x12%\n" +
 	"\x0eprofile_digest\x18\x02 \x01(\tR\rprofileDigest\x124\n" +
@@ -527,11 +1110,57 @@ const file_nerv_v1alpha1_agent_lifecycle_proto_rawDesc = "" +
 	"\abuiltin\x18\x05 \x01(\bR\abuiltin\"\x15\n" +
 	"\x13ListProfilesRequest\"Q\n" +
 	"\x14ListProfilesResponse\x129\n" +
-	"\bprofiles\x18\x01 \x03(\v2\x1d.nerv.v1alpha1.ProfileSummaryR\bprofiles2\xc3\x01\n" +
+	"\bprofiles\x18\x01 \x03(\v2\x1d.nerv.v1alpha1.ProfileSummaryR\bprofiles\"X\n" +
+	"\x0eDirectoryEntry\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1e\n" +
+	"\vis_git_repo\x18\x03 \x01(\bR\tisGitRepo\"l\n" +
+	"\x1cBrowseNodeDirectoriesRequest\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1f\n" +
+	"\vshow_hidden\x18\x03 \x01(\bR\n" +
+	"showHidden\"\xb1\x02\n" +
+	"\x1dBrowseNodeDirectoriesResponse\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x19\n" +
+	"\bhome_dir\x18\x02 \x01(\tR\ahomeDir\x12#\n" +
+	"\rresolved_path\x18\x03 \x01(\tR\fresolvedPath\x12\x1f\n" +
+	"\vparent_path\x18\x04 \x01(\tR\n" +
+	"parentPath\x12?\n" +
+	"\vrecommended\x18\x05 \x03(\v2\x1d.nerv.v1alpha1.DirectoryEntryR\vrecommended\x127\n" +
+	"\aentries\x18\x06 \x03(\v2\x1d.nerv.v1alpha1.DirectoryEntryR\aentries\x12\x1c\n" +
+	"\ttruncated\x18\a \x01(\bR\ttruncated\"\xa8\x01\n" +
+	"\vModelOption\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12!\n" +
+	"\fdisplay_name\x18\x02 \x01(\tR\vdisplayName\x12\x1a\n" +
+	"\bprovider\x18\x03 \x01(\tR\bprovider\x12#\n" +
+	"\reffort_levels\x18\x04 \x03(\tR\feffortLevels\x12%\n" +
+	"\x0edefault_effort\x18\x05 \x01(\tR\rdefaultEffort\"\xa0\x02\n" +
+	"\x13HarnessModelCatalog\x12\x18\n" +
+	"\aharness\x18\x01 \x01(\tR\aharness\x12\x1c\n" +
+	"\tinstalled\x18\x02 \x01(\bR\tinstalled\x12\x18\n" +
+	"\aversion\x18\x03 \x01(\tR\aversion\x12#\n" +
+	"\rdefault_model\x18\x04 \x01(\tR\fdefaultModel\x12%\n" +
+	"\x0edefault_effort\x18\x05 \x01(\tR\rdefaultEffort\x122\n" +
+	"\x06models\x18\x06 \x03(\v2\x1a.nerv.v1alpha1.ModelOptionR\x06models\x127\n" +
+	"\tprobed_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\bprobedAt\"Q\n" +
+	"\x1cListNodeHarnessModelsRequest\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
+	"\arefresh\x18\x02 \x01(\bR\arefresh\"z\n" +
+	"\x1dListNodeHarnessModelsResponse\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12@\n" +
+	"\tharnesses\x18\x02 \x03(\v2\".nerv.v1alpha1.HarnessModelCatalogR\tharnesses*\xac\x01\n" +
+	"\x0ePermissionMode\x12\x1f\n" +
+	"\x1bPERMISSION_MODE_UNSPECIFIED\x10\x00\x12\x1d\n" +
+	"\x19PERMISSION_MODE_READ_ONLY\x10\x01\x12\x17\n" +
+	"\x13PERMISSION_MODE_ASK\x10\x02\x12\"\n" +
+	"\x1ePERMISSION_MODE_AUTO_WORKSPACE\x10\x03\x12\x1d\n" +
+	"\x19PERMISSION_MODE_FULL_AUTO\x10\x042\xab\x03\n" +
 	"\x15AgentLifecycleService\x12Q\n" +
 	"\n" +
 	"StartAgent\x12 .nerv.v1alpha1.StartAgentRequest\x1a!.nerv.v1alpha1.StartAgentResponse\x12W\n" +
-	"\fListProfiles\x12\".nerv.v1alpha1.ListProfilesRequest\x1a#.nerv.v1alpha1.ListProfilesResponseB\xc1\x01\n" +
+	"\fListProfiles\x12\".nerv.v1alpha1.ListProfilesRequest\x1a#.nerv.v1alpha1.ListProfilesResponse\x12r\n" +
+	"\x15BrowseNodeDirectories\x12+.nerv.v1alpha1.BrowseNodeDirectoriesRequest\x1a,.nerv.v1alpha1.BrowseNodeDirectoriesResponse\x12r\n" +
+	"\x15ListNodeHarnessModels\x12+.nerv.v1alpha1.ListNodeHarnessModelsRequest\x1a,.nerv.v1alpha1.ListNodeHarnessModelsResponseB\xc1\x01\n" +
 	"\x11com.nerv.v1alpha1B\x13AgentLifecycleProtoP\x01ZBgithub.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
 
 var (
@@ -546,38 +1175,58 @@ func file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP() []byte {
 	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescData
 }
 
-var file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
+var file_nerv_v1alpha1_agent_lifecycle_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_nerv_v1alpha1_agent_lifecycle_proto_goTypes = []any{
-	(*StartAgentRequest)(nil),    // 0: nerv.v1alpha1.StartAgentRequest
-	(*StartAgentResponse)(nil),   // 1: nerv.v1alpha1.StartAgentResponse
-	(*RoleTemplate)(nil),         // 2: nerv.v1alpha1.RoleTemplate
-	(*ProfileSummary)(nil),       // 3: nerv.v1alpha1.ProfileSummary
-	(*ListProfilesRequest)(nil),  // 4: nerv.v1alpha1.ListProfilesRequest
-	(*ListProfilesResponse)(nil), // 5: nerv.v1alpha1.ListProfilesResponse
-	(*v1.OpKey)(nil),             // 6: nerv.v1.OpKey
-	(v1.PromptMode)(0),           // 7: nerv.v1.PromptMode
-	(*v1.WorkspaceBinding)(nil),  // 8: nerv.v1.WorkspaceBinding
-	(*v1.OpResult)(nil),          // 9: nerv.v1.OpResult
-	(*v1.Agent)(nil),             // 10: nerv.v1.Agent
+	(PermissionMode)(0),                   // 0: nerv.v1alpha1.PermissionMode
+	(*StartAgentRequest)(nil),             // 1: nerv.v1alpha1.StartAgentRequest
+	(*StartAgentResponse)(nil),            // 2: nerv.v1alpha1.StartAgentResponse
+	(*RoleTemplate)(nil),                  // 3: nerv.v1alpha1.RoleTemplate
+	(*ProfileSummary)(nil),                // 4: nerv.v1alpha1.ProfileSummary
+	(*ListProfilesRequest)(nil),           // 5: nerv.v1alpha1.ListProfilesRequest
+	(*ListProfilesResponse)(nil),          // 6: nerv.v1alpha1.ListProfilesResponse
+	(*DirectoryEntry)(nil),                // 7: nerv.v1alpha1.DirectoryEntry
+	(*BrowseNodeDirectoriesRequest)(nil),  // 8: nerv.v1alpha1.BrowseNodeDirectoriesRequest
+	(*BrowseNodeDirectoriesResponse)(nil), // 9: nerv.v1alpha1.BrowseNodeDirectoriesResponse
+	(*ModelOption)(nil),                   // 10: nerv.v1alpha1.ModelOption
+	(*HarnessModelCatalog)(nil),           // 11: nerv.v1alpha1.HarnessModelCatalog
+	(*ListNodeHarnessModelsRequest)(nil),  // 12: nerv.v1alpha1.ListNodeHarnessModelsRequest
+	(*ListNodeHarnessModelsResponse)(nil), // 13: nerv.v1alpha1.ListNodeHarnessModelsResponse
+	(*v1.OpKey)(nil),                      // 14: nerv.v1.OpKey
+	(v1.PromptMode)(0),                    // 15: nerv.v1.PromptMode
+	(*v1.WorkspaceBinding)(nil),           // 16: nerv.v1.WorkspaceBinding
+	(*v1.OpResult)(nil),                   // 17: nerv.v1.OpResult
+	(*v1.Agent)(nil),                      // 18: nerv.v1.Agent
+	(*timestamppb.Timestamp)(nil),         // 19: google.protobuf.Timestamp
 }
 var file_nerv_v1alpha1_agent_lifecycle_proto_depIdxs = []int32{
-	6,  // 0: nerv.v1alpha1.StartAgentRequest.op_key:type_name -> nerv.v1.OpKey
-	7,  // 1: nerv.v1alpha1.StartAgentRequest.prompt_mode:type_name -> nerv.v1.PromptMode
-	8,  // 2: nerv.v1alpha1.StartAgentRequest.workspace_binding:type_name -> nerv.v1.WorkspaceBinding
-	9,  // 3: nerv.v1alpha1.StartAgentResponse.result:type_name -> nerv.v1.OpResult
-	10, // 4: nerv.v1alpha1.StartAgentResponse.agent:type_name -> nerv.v1.Agent
-	7,  // 5: nerv.v1alpha1.ProfileSummary.prompt_mode:type_name -> nerv.v1.PromptMode
-	2,  // 6: nerv.v1alpha1.ProfileSummary.roles:type_name -> nerv.v1alpha1.RoleTemplate
-	3,  // 7: nerv.v1alpha1.ListProfilesResponse.profiles:type_name -> nerv.v1alpha1.ProfileSummary
-	0,  // 8: nerv.v1alpha1.AgentLifecycleService.StartAgent:input_type -> nerv.v1alpha1.StartAgentRequest
-	4,  // 9: nerv.v1alpha1.AgentLifecycleService.ListProfiles:input_type -> nerv.v1alpha1.ListProfilesRequest
-	1,  // 10: nerv.v1alpha1.AgentLifecycleService.StartAgent:output_type -> nerv.v1alpha1.StartAgentResponse
-	5,  // 11: nerv.v1alpha1.AgentLifecycleService.ListProfiles:output_type -> nerv.v1alpha1.ListProfilesResponse
-	10, // [10:12] is the sub-list for method output_type
-	8,  // [8:10] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	14, // 0: nerv.v1alpha1.StartAgentRequest.op_key:type_name -> nerv.v1.OpKey
+	15, // 1: nerv.v1alpha1.StartAgentRequest.prompt_mode:type_name -> nerv.v1.PromptMode
+	16, // 2: nerv.v1alpha1.StartAgentRequest.workspace_binding:type_name -> nerv.v1.WorkspaceBinding
+	0,  // 3: nerv.v1alpha1.StartAgentRequest.permission_mode:type_name -> nerv.v1alpha1.PermissionMode
+	17, // 4: nerv.v1alpha1.StartAgentResponse.result:type_name -> nerv.v1.OpResult
+	18, // 5: nerv.v1alpha1.StartAgentResponse.agent:type_name -> nerv.v1.Agent
+	15, // 6: nerv.v1alpha1.ProfileSummary.prompt_mode:type_name -> nerv.v1.PromptMode
+	3,  // 7: nerv.v1alpha1.ProfileSummary.roles:type_name -> nerv.v1alpha1.RoleTemplate
+	4,  // 8: nerv.v1alpha1.ListProfilesResponse.profiles:type_name -> nerv.v1alpha1.ProfileSummary
+	7,  // 9: nerv.v1alpha1.BrowseNodeDirectoriesResponse.recommended:type_name -> nerv.v1alpha1.DirectoryEntry
+	7,  // 10: nerv.v1alpha1.BrowseNodeDirectoriesResponse.entries:type_name -> nerv.v1alpha1.DirectoryEntry
+	10, // 11: nerv.v1alpha1.HarnessModelCatalog.models:type_name -> nerv.v1alpha1.ModelOption
+	19, // 12: nerv.v1alpha1.HarnessModelCatalog.probed_at:type_name -> google.protobuf.Timestamp
+	11, // 13: nerv.v1alpha1.ListNodeHarnessModelsResponse.harnesses:type_name -> nerv.v1alpha1.HarnessModelCatalog
+	1,  // 14: nerv.v1alpha1.AgentLifecycleService.StartAgent:input_type -> nerv.v1alpha1.StartAgentRequest
+	5,  // 15: nerv.v1alpha1.AgentLifecycleService.ListProfiles:input_type -> nerv.v1alpha1.ListProfilesRequest
+	8,  // 16: nerv.v1alpha1.AgentLifecycleService.BrowseNodeDirectories:input_type -> nerv.v1alpha1.BrowseNodeDirectoriesRequest
+	12, // 17: nerv.v1alpha1.AgentLifecycleService.ListNodeHarnessModels:input_type -> nerv.v1alpha1.ListNodeHarnessModelsRequest
+	2,  // 18: nerv.v1alpha1.AgentLifecycleService.StartAgent:output_type -> nerv.v1alpha1.StartAgentResponse
+	6,  // 19: nerv.v1alpha1.AgentLifecycleService.ListProfiles:output_type -> nerv.v1alpha1.ListProfilesResponse
+	9,  // 20: nerv.v1alpha1.AgentLifecycleService.BrowseNodeDirectories:output_type -> nerv.v1alpha1.BrowseNodeDirectoriesResponse
+	13, // 21: nerv.v1alpha1.AgentLifecycleService.ListNodeHarnessModels:output_type -> nerv.v1alpha1.ListNodeHarnessModelsResponse
+	18, // [18:22] is the sub-list for method output_type
+	14, // [14:18] is the sub-list for method input_type
+	14, // [14:14] is the sub-list for extension type_name
+	14, // [14:14] is the sub-list for extension extendee
+	0,  // [0:14] is the sub-list for field type_name
 }
 
 func init() { file_nerv_v1alpha1_agent_lifecycle_proto_init() }
@@ -590,13 +1239,14 @@ func file_nerv_v1alpha1_agent_lifecycle_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nerv_v1alpha1_agent_lifecycle_proto_rawDesc), len(file_nerv_v1alpha1_agent_lifecycle_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   6,
+			NumEnums:      1,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_nerv_v1alpha1_agent_lifecycle_proto_goTypes,
 		DependencyIndexes: file_nerv_v1alpha1_agent_lifecycle_proto_depIdxs,
+		EnumInfos:         file_nerv_v1alpha1_agent_lifecycle_proto_enumTypes,
 		MessageInfos:      file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes,
 	}.Build()
 	File_nerv_v1alpha1_agent_lifecycle_proto = out.File

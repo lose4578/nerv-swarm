@@ -342,7 +342,7 @@ test("ConnectRPC 客户端工厂可经自定义 fetch 发起一元调用", async
 });
 
 test("Wave 2 v1alpha1 独立模块与新增 v1 G-01..G-30 客户端可正常发起调用", async () => {
-  const { createV1Alpha1Clients } = await import("../src/v1alpha1");
+  const { createV1Alpha1Clients, PermissionMode } = await import("../src/v1alpha1");
   const calledUrls: string[] = [];
   const mockFetch: typeof globalThis.fetch = async (input) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -366,7 +366,17 @@ test("Wave 2 v1alpha1 独立模块与新增 v1 G-01..G-30 客户端可正常发�
 
   const v1a = createV1Alpha1Clients(v1.transport);
   await v1a.agentLifecycle.listProfiles({});
-  await v1a.agentLifecycle.startAgent({ swarmId: "sw-1", nodeId: "node-1", harness: "codex", role: "worker" });
+  await v1a.agentLifecycle.startAgent({
+    swarmId: "sw-1",
+    nodeId: "node-1",
+    harness: "codex",
+    role: "worker",
+    workDir: "~/workspace/nerv",
+    permissionMode: PermissionMode.AUTO_WORKSPACE,
+    effort: "high",
+  });
+  await v1a.agentLifecycle.browseNodeDirectories({ nodeId: "node-1", path: "~", showHidden: false });
+  await v1a.agentLifecycle.listNodeHarnessModels({ nodeId: "node-1", refresh: false });
   await v1a.preference.getUserPreferenceDoc({ ownerId: "owner-a" });
   await v1a.surfaceDetail.updateSurfaceInterest({
     subscriptionId: "sub-1",
@@ -409,6 +419,8 @@ test("Wave 2 v1alpha1 独立模块与新增 v1 G-01..G-30 客户端可正常发�
     "https://hub.example.ts.net/nerv.v1.DiagnosticService/ListOperations",
     "https://hub.example.ts.net/nerv.v1alpha1.AgentLifecycleService/ListProfiles",
     "https://hub.example.ts.net/nerv.v1alpha1.AgentLifecycleService/StartAgent",
+    "https://hub.example.ts.net/nerv.v1alpha1.AgentLifecycleService/BrowseNodeDirectories",
+    "https://hub.example.ts.net/nerv.v1alpha1.AgentLifecycleService/ListNodeHarnessModels",
     "https://hub.example.ts.net/nerv.v1alpha1.PreferenceService/GetUserPreferenceDoc",
     "https://hub.example.ts.net/nerv.v1alpha1.SurfaceDetailService/UpdateSurfaceInterest",
     "https://hub.example.ts.net/nerv.v1alpha1.GlobalForumService/BrowseGlobalForum",

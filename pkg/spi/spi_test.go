@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 )
 
 // TestHarnessDriverExact16Methods 验证 HarnessDriver 严格拥有 16 个规范方法且绝无已删旧方法。
@@ -666,5 +667,22 @@ func TestVerifyEventChainAtTailAndEventRef(t *testing.T) {
 	forkedTail := &nervv1.EventRef{StreamKey: sk, Seq: 3, EventDigest: bytes.Repeat([]byte{0xff}, 32)}
 	if _, err := VerifyEventChainAtTail(sk, genesis, 1, chain, forkedTail); ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_RECOVERY_REQUIRED {
 		t.Fatalf("分叉流尾必须触发 RECOVERY_REQUIRED，实际: %v", err)
+	}
+}
+
+// TestSpawnSpecAndModelCatalogProberContract 验证 SpawnSpec 权限档位/Effort 扩展与可选 ModelCatalogProber 接口签名。
+func TestSpawnSpecAndModelCatalogProberContract(t *testing.T) {
+	spec := SpawnSpec{
+		WorkDir:        "/workspace/project",
+		PermissionMode: nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE,
+		Effort:         "high",
+	}
+	if spec.PermissionMode != nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE || spec.Effort != "high" {
+		t.Fatalf("SpawnSpec 扩展字段异常: %+v", spec)
+	}
+
+	proberType := reflect.TypeOf((*ModelCatalogProber)(nil)).Elem()
+	if proberType.NumMethod() != 1 || proberType.Method(0).Name != "ProbeModels" {
+		t.Fatalf("ModelCatalogProber 必须精确包含 1 个 ProbeModels 方法，实际: %d", proberType.NumMethod())
 	}
 }

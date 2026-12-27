@@ -6,6 +6,7 @@ import (
 
 	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 )
 
 // EventOffset 表示 nerv-holder 下行帧对齐环形日志中的单调事件偏移。
@@ -55,6 +56,8 @@ type SpawnSpec struct {
 	UseHolder       bool
 	HolderSpec      *holderv1.HolderSpawnSpec
 	SecurityProfile nervv1.TrustMode
+	PermissionMode  nervv1alpha1.PermissionMode
+	Effort          string
 }
 
 // Endpoint 描述待纳管外部多客户端服务端（典型如 opencode serve）。
@@ -256,6 +259,12 @@ type HarnessDriver interface {
 	FactStreamDriver
 	ObservationDriver
 	EffectAuthority
+}
+
+// ModelCatalogProber 为驱动可选能力接口，用于探测节点上该驱动实装的可用模型与 Effort 档位目录。
+// 端口分类：inproc（独立于 HarnessDriver 16 项规范方法，由节点按需探测并缓存）。
+type ModelCatalogProber interface {
+	ProbeModels(ctx context.Context) (*nervv1alpha1.HarnessModelCatalog, error)
 }
 
 // DriverRegistry 管理 M5 各零互赖子驱动的注册与查找。
