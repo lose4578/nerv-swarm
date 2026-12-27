@@ -24,8 +24,14 @@ type NervdTOMLConfig struct {
 	BeaconInterval string             `toml:"beacon_interval"`
 	Server         ServerTOMLConfig   `toml:"server"`
 	NATS           NATSTOMLConfig     `toml:"nats"`
-	Security       SecurityTOMLConfig `toml:"security"`
-	Federation     FedTOMLConfig      `toml:"federation"`
+	Security       SecurityTOMLConfig        `toml:"security"`
+	Federation     FedTOMLConfig             `toml:"federation"`
+	Drivers        map[string]toml.Primitive `toml:"drivers"`
+}
+
+// DriverOverrideTOMLConfig 定义 [drivers.<harness>] 子表，支持按驱动注入专属环境变量（[drivers.<harness>.env]）。
+type DriverOverrideTOMLConfig struct {
+	Env map[string]string `toml:"env"`
 }
 
 // ServerTOMLConfig 定义 HTTP/UDS/Web/TCB 监听与静态资源配置段。
@@ -123,6 +129,11 @@ func mergeTOMLConfig(cfg *CommonFlags, role Role, explicitFlags map[string]bool)
 	if err != nil {
 		return fmt.Errorf("解析配置文件 %s 失败: %w", path, err)
 	}
+	// 先解码动态 [drivers.env] 与 [drivers.<harness>.env] 子表，再统一检查未识别配置项。
+	driverGlobalEnv, driverEnv, err := decodeDriversTOML(&md, doc.Drivers)
+	if err != nil {
+		return fmt.Errorf("解析配置文件 %s [drivers] 段失败: %w", path, err)
+	}
 	if undecoded := md.Undecoded(); len(undecoded) > 0 {
 		return fmt.Errorf("配置文件 %s 含未识别配置项: %v", path, undecoded)
 	}
@@ -212,7 +223,130 @@ func mergeTOMLConfig(cfg *CommonFlags, role Role, explicitFlags map[string]bool)
 	setPath("federation-mtls-key", &cfg.FederationMTLSKeyFile, doc.Federation.MTLSKey)
 	setPath("federation-mtls-client-ca", &cfg.FederationMTLSClientCAFile, doc.Federation.MTLSClientCA)
 
+	if len(driverGlobalEnv) > 0 {
+		cfg.DriverGlobalEnv = driverGlobalEnv
+	}
+	if len(driverEnv) > 0 {
+		cfg.DriverEnv = driverEnv
+	}
+
 	return nil
+}
+
+// decodeDriversTOML 解析 [drivers.env]（全局驱动环境变量）与 [drivers.<harness>.env]（单驱动覆写）。
+func decodeDriversTOML(md *toml.MetaData, raw map[string]toml.Primitive) (map[string]string, map[string]map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil, nil
+	}
+	var globalEnv map[string]string
+	var perDriver map[string]map[string]string
+	for key, prim := range raw {
+		norm := strings.ToLower(strings.TrimSpace(key))
+		if norm == "" {
+			continue
+		}
+		if norm == "env" {
+			var envMap map[string]string
+			if err := md.PrimitiveDecode(prim, &envMap); err != nil {
+				return nil, nil, fmt.Errorf("[drivers.env] 必须为 string 键值表: %w", err)
+			}
+			if len(envMap) > 0 {
+				globalEnv = cleanEnvMap(envMap)
+			}
+			continue
+		}
+		var ov DriverOverrideTOMLConfig
+		if err := md.PrimitiveDecode(prim, &ov); err != nil {
+			return nil, nil, fmt.Errorf("[drivers.%s] 解析失败: %w", key, err)
+		}
+		if len(ov.Env) > 0 {
+			if perDriver == nil {
+				perDriver = make(map[string]map[string]string)
+			}
+			perDriver[norm] = cleanEnvMap(ov.Env)
+		}
+	}
+	return globalEnv, perDriver, nil
+}
+
+func cleanEnvMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		if tk := strings.TrimSpace(k); tk != "" {
+			out[tk] = v
+		}
+	}
+	return out
+}
+
+// resolveDriverExtraEnv 合并 [drivers.env] 与 [drivers.<harness>.env] 写入 SpawnSpec.ExtraEnv；
+// 若结果含任一非空 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY（大小写不敏感），自动保底 NO_PROXY 与 no_proxy 含本机回环，
+// 防止受管驱动回连本机 MCP 能力端点时被代理劫持。
+func resolveDriverExtraEnv(cfg CommonFlags, harness string) map[string]string {
+	merged := make(map[string]string)
+	for k, v := range cfg.DriverGlobalEnv {
+		if tk := strings.TrimSpace(k); tk != "" {
+			merged[tk] = v
+		}
+	}
+	if h := strings.ToLower(strings.TrimSpace(harness)); h != "" && len(cfg.DriverEnv) > 0 {
+		for drvKey, drvEnv := range cfg.DriverEnv {
+			if strings.ToLower(strings.TrimSpace(drvKey)) != h {
+				continue
+			}
+			for k, v := range drvEnv {
+				if tk := strings.TrimSpace(k); tk != "" {
+					merged[tk] = v
+				}
+			}
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	ensureLoopbackNoProxy(merged)
+	return merged
+}
+
+func ensureLoopbackNoProxy(env map[string]string) {
+	hasProxy := false
+	for k, v := range env {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(k)) {
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY":
+			hasProxy = true
+		}
+	}
+	if !hasProxy {
+		return
+	}
+
+	seen := make(map[string]struct{})
+	var entries []string
+	addCSV := func(raw string) {
+		for _, part := range strings.Split(raw, ",") {
+			item := strings.TrimSpace(part)
+			if item == "" {
+				continue
+			}
+			lower := strings.ToLower(item)
+			if _, ok := seen[lower]; ok {
+				continue
+			}
+			seen[lower] = struct{}{}
+			entries = append(entries, item)
+		}
+	}
+	addCSV(env["NO_PROXY"])
+	addCSV(env["no_proxy"])
+	for _, required := range []string{"127.0.0.1", "localhost", "::1"} {
+		addCSV(required)
+	}
+	joined := strings.Join(entries, ",")
+	env["NO_PROXY"] = joined
+	env["no_proxy"] = joined
 }
 
 // applyEnvConfig 将环境变量覆盖到配置中（在 TOML 之后、CLI 显式 flag 之下执行，实现 CLI > 环境变量 > TOML > 默认值）。

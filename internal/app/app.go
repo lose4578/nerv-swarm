@@ -91,6 +91,9 @@ type CommonFlags struct {
 	FederationMTLSKeyFile      string
 	FederationMTLSClientCAFile string
 	FederationMTLSServerTLS    *tls.Config
+	// DriverGlobalEnv 与 DriverEnv 承载 node.toml [drivers.env] 与 [drivers.<harness>.env] 声明式驱动环境变量。
+	DriverGlobalEnv map[string]string
+	DriverEnv       map[string]map[string]string
 }
 
 // Run 按首个子命令分派 nervd 多角色入口（hub | node | standalone | holder | connect | sdk-worker）。

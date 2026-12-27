@@ -42,6 +42,7 @@ type HubInstance struct {
 	DeviceAuth        *DeviceRegistryStore
 	fedMTLSServer     *http.Server
 	unsubQuery        func() error
+	unsubSurface      func() error
 	backend           *appBackend
 }
 
@@ -213,6 +214,14 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		_ = tr.Close(ctx)
 		return nil, fmt.Errorf("注册 Hub 只读查询入口失败: %w", err)
 	}
+	unsubSurface, err := backend.registerHubSurfaceBridgeIngress(tr.ConcreteControlBus(), cfg.AuthorityID)
+	if err != nil {
+		_ = unsubQuery()
+		_ = projDB.Close()
+		_ = localDB.Close()
+		_ = tr.Close(ctx)
+		return nil, fmt.Errorf("注册 Hub SurfaceDetail 桥接入口失败: %w", err)
+	}
 
 	var defPrincipal *nervv1.Principal
 	if cfg.LocalTrustOnly || cfg.TrustIdentityHeaders {
@@ -259,6 +268,8 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		DefaultPrincipal: defPrincipal,
 	})
 	if err := backend.StartHubControlLoop(ctx); err != nil {
+		_ = unsubSurface()
+		_ = unsubQuery()
 		_ = projDB.Close()
 		_ = localDB.Close()
 		_ = tr.Close(ctx)
@@ -341,6 +352,7 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		DeviceAuth:        devRegistry,
 		fedMTLSServer:     fedMTLSSrv,
 		unsubQuery:        unsubQuery,
+		unsubSurface:      unsubSurface,
 		backend:           backend,
 	}, nil
 }
@@ -356,6 +368,9 @@ func (h *HubInstance) EmitSurfaceDetailChunk(ownerID string, chunk *nervv1alpha1
 func (h *HubInstance) Close(ctx context.Context) error {
 	if h.backend != nil {
 		h.backend.stopControlLoops()
+	}
+	if h.unsubSurface != nil {
+		_ = h.unsubSurface()
 	}
 	if h.unsubQuery != nil {
 		_ = h.unsubQuery()
