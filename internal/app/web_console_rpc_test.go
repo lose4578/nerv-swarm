@@ -135,8 +135,8 @@ func TestWebConsoleFirstClassRPCsG01ToG30AndSecurityBlockers(t *testing.T) {
 		SwarmId:               swarmID,
 		NodeId:                "node-remote-unreachable",
 		ExpectedProfileDigest: localDigest,
-	}), "hub-web", "human:alice", "owner_alice")); connect.CodeOf(err) != connect.CodeUnimplemented {
-		t.Fatalf("B-14 远端未接通节点 StartAgent 必须返回 Unimplemented 拒绝假成功，实际: %v", err)
+	}), "hub-web", "human:alice", "owner_alice")); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("B-14 未登记远端节点 StartAgent 必须返回 NotFound 拒绝假成功，实际: %v", err)
 	}
 
 	// 登记一个归属 Alice 的 Agent 用于测试 G-01/G-30/S-03/G-13/B-07
@@ -164,13 +164,13 @@ func TestWebConsoleFirstClassRPCsG01ToG30AndSecurityBlockers(t *testing.T) {
 		t.Fatalf("S-03 跨 Owner ExplainAgent 应返回 PermissionDenied，实际: %v", err)
 	}
 
-	// B-07：ControlAgent(RESPAWN_FROM_HANDOFF) 在无可执行路径时拒绝假成功
+	// B-07：ControlAgent(RESPAWN_FROM_HANDOFF) 对未在 Runner 运行的 Agent 必须返回 NotFound 拒绝假成功
 	if _, err := swarmCli.ControlAgent(ctx, withIdentity(connect.NewRequest(&nervv1.ControlAgentRequest{
 		OpKey:   &nervv1.OpKey{Issuer: "hub-web", SubjectId: "human:alice", TargetScope: "hub-web/swarm/" + swarmID, OpId: "op-respawn-1"},
 		AgentId: "ag-web-alice",
 		Action:  nervv1.AgentControlAction_AGENT_CONTROL_ACTION_RESPAWN_FROM_HANDOFF,
-	}), "hub-web", "human:alice", "owner_alice")); connect.CodeOf(err) != connect.CodeUnimplemented {
-		t.Fatalf("B-07 RESPAWN_FROM_HANDOFF 应返回 Unimplemented 拒绝假成功，实际: %v", err)
+	}), "hub-web", "human:alice", "owner_alice")); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("B-07 未在 Runner 运行的 Agent 执行 RESPAWN_FROM_HANDOFF 应返回 NotFound 拒绝假成功，实际: %v", err)
 	}
 
 	// G-13 + G-16 + G-17

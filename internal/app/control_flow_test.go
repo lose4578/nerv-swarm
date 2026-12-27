@@ -737,7 +737,7 @@ func TestControlFlow_HubStopResumeAndSummaryStream(t *testing.T) {
 		t.Fatalf("解停后节点 STOP 锁应解除，实际: found=%v st=%+v err=%v", foundAfter, stAfter, err)
 	}
 
-	// 5. Hub 无本地 Runner 时 ControlAgent(RETIRE) 必须返回 Unimplemented
+	// 5. Hub 经远端节点执行 ControlAgent(RETIRE)：目标节点不存在该 Agent 时必须返回 NotFound，严禁将 KV 投影伪标为 DEAD（S2-P1-07）
 	_ = hub.backend.putProtoKV(ctx, kvBucketAgents, "ag-hub-retire", &nervv1.Agent{
 		AgentId:      "ag-hub-retire",
 		OwnerId:      "owner_alice",
@@ -748,7 +748,12 @@ func TestControlFlow_HubStopResumeAndSummaryStream(t *testing.T) {
 		OpKey:   &nervv1.OpKey{Issuer: "hub-cf-dual", SubjectId: "human:alice", TargetScope: "hub-cf-dual/agent/ag-hub-retire", OpId: "op-hub-retire"},
 		AgentId: "ag-hub-retire",
 		Action:  nervv1.AgentControlAction_AGENT_CONTROL_ACTION_RETIRE,
-	}), "hub-cf-dual", "human:alice", "owner_alice")); connect.CodeOf(err) != connect.CodeUnimplemented {
-		t.Fatalf("Hub 无本地 Runner 时 RETIRE 必须返回 Unimplemented，实际: %v", err)
+	}), "hub-cf-dual", "human:alice", "owner_alice")); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("目标节点未托管该 Agent 时 RETIRE 必须返回 NotFound 拒绝假成功，实际: %v", err)
+	}
+	var agAfter nervv1.Agent
+	if err := hub.backend.getProtoKV(ctx, kvBucketAgents, "ag-hub-retire", &agAfter); err != nil ||
+		agAfter.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_WAITING {
+		t.Fatalf("S2-P1-07 违例：未获节点真实确认时 KV 投影绝不可改为 DEAD，实际 state=%s err=%v", agAfter.GetRuntimeState(), err)
 	}
 }

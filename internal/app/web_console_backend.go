@@ -188,10 +188,9 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 		nodeID = b.cfg.NodeID
 	}
 
-	// 远端节点拉起尚未接通跨节点派发，拒绝伪造 ACCEPTED 回执。
+	// Hub（rt==nil）或目标非本机时经 ControlBus 派发至远端执行节点。
 	if b.rt == nil || b.rt.Runner == nil || nodeID != b.cfg.NodeID {
-		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE,
-			"远端节点 %q 拉起 Agent 尚未接通跨节点派发，拒绝返回假成功回执", nodeID)
+		return b.dispatchRemoteStartAgent(ctx, caller, req)
 	}
 
 	promptMode := req.GetPromptMode()
