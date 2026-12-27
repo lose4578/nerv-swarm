@@ -11,6 +11,7 @@ import {
 } from "@nerv/ui-core";
 import type { AppContext } from "../context";
 import { clearChildren, el } from "../dom";
+import { openQuickStartDrawer } from "../views/quick-start";
 
 interface PaletteItem {
   readonly group: "导航" | "动作" | "引用";
@@ -120,6 +121,15 @@ export function createCommandPalette(ctx: AppContext): {
 
     // 快捷动作
     out.push(
+      {
+        group: "动作",
+        title: "一键开干（领路 Agent 启动）",
+        cliHint: "quick-start · coordinator",
+        run: () => {
+          close();
+          openQuickStartDrawer(ctx);
+        },
+      },
       {
         group: "动作",
         title: "打开主控快捷对话",

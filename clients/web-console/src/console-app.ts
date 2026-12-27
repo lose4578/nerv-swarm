@@ -43,18 +43,47 @@ import { mountGovernanceView } from "./views/governance";
 import { mountInboxView, renderInboxPrimaryAction } from "./views/inbox";
 import { mountNodesView } from "./views/nodes";
 import { renderOverviewView } from "./views/overview";
+import { openQuickStartDrawer } from "./views/quick-start";
 import { mountRoomsView } from "./views/rooms";
 
-const NAV_ITEMS: ReadonlyArray<{ section: NavSection; path: string; label: string; icon: IconName }> = [
-  { section: "overview", path: "/overview", label: "总览", icon: "overview" },
-  { section: "chat", path: "/chat", label: "对话", icon: "chat" },
-  { section: "agents", path: "/agents", label: "Agent", icon: "agents" },
-  { section: "rooms", path: "/rooms", label: "会议室", icon: "rooms" },
-  { section: "forums", path: "/forums/global", label: "论坛", icon: "forums" },
-  { section: "nodes", path: "/nodes", label: "节点", icon: "nodes" },
-  { section: "inbox", path: "/inbox", label: "收件箱", icon: "inbox" },
-  { section: "governance", path: "/governance/proposals", label: "治理", icon: "governance" },
+export interface NavItemDef {
+  readonly section: NavSection;
+  readonly path: string;
+  readonly label: string;
+  readonly icon: IconName;
+}
+
+export interface NavGroupDef {
+  readonly id: "workspace" | "cluster";
+  readonly title: string;
+  readonly items: readonly NavItemDef[];
+}
+
+/** 侧栏视觉分组：工作台（高频协作）+ 集群与治理（基础设施与主权治理），完整保留全部 8 条路由与快捷键。 */
+export const NAV_GROUPS: readonly NavGroupDef[] = [
+  {
+    id: "workspace",
+    title: "工作台",
+    items: [
+      { section: "overview", path: "/overview", label: "总览", icon: "overview" },
+      { section: "chat", path: "/chat", label: "对话", icon: "chat" },
+      { section: "agents", path: "/agents", label: "Agents", icon: "agents" },
+      { section: "inbox", path: "/inbox", label: "收件箱", icon: "inbox" },
+    ],
+  },
+  {
+    id: "cluster",
+    title: "集群与治理",
+    items: [
+      { section: "nodes", path: "/nodes", label: "节点", icon: "nodes" },
+      { section: "rooms", path: "/rooms", label: "会议室", icon: "rooms" },
+      { section: "forums", path: "/forums/global", label: "论坛", icon: "forums" },
+      { section: "governance", path: "/governance/proposals", label: "治理", icon: "governance" },
+    ],
+  },
 ];
+
+const NAV_ITEMS: readonly NavItemDef[] = NAV_GROUPS.flatMap((g) => g.items);
 
 /** 构造对话视图规范路径，确保侧栏切群后 URL、面包屑与顶栏 STOP 单源同步。 */
 export function buildChatRoutePath(swarmId: string, dmPeer = ""): string {
@@ -341,27 +370,37 @@ export function mountConsoleApp(
 
     const nav = el("div", { class: "rail-nav" });
     const pendingProposals = countPendingMyProposals(st);
+    void NAV_ITEMS;
 
-    for (const item of NAV_ITEMS) {
-      const badgeCount =
-        item.section === "inbox"
-          ? st.dashboard.pendingCardsTotal
-          : item.section === "governance"
-            ? pendingProposals
-            : 0;
-      const btn = el(
-        "button",
-        {
-          type: "button",
-          class: currentRoute.section === item.section ? "rail-item active" : "rail-item",
-          title: item.label,
-        },
-        icon(item.icon, 16),
-        el("span", { class: "rail-label" }, item.label),
-        badgeCount > 0 ? el("span", { class: "rail-badge" }, String(badgeCount)) : null,
+    for (const group of NAV_GROUPS) {
+      const groupEl = el(
+        "div",
+        { class: "rail-group", "data-rail-group": group.id },
+        el("div", { class: "rail-group-title", title: group.title }, group.title),
       );
-      btn.addEventListener("click", () => navigate(item.path));
-      nav.appendChild(btn);
+      for (const item of group.items) {
+        const badgeCount =
+          item.section === "inbox"
+            ? st.dashboard.pendingCardsTotal
+            : item.section === "governance"
+              ? pendingProposals
+              : 0;
+        const btn = el(
+          "button",
+          {
+            type: "button",
+            class: currentRoute.section === item.section ? "rail-item active" : "rail-item",
+            title: item.label,
+            "data-rail-section": item.section,
+          },
+          icon(item.icon, 16),
+          el("span", { class: "rail-label" }, item.label),
+          badgeCount > 0 ? el("span", { class: "rail-badge" }, String(badgeCount)) : null,
+        );
+        btn.addEventListener("click", () => navigate(item.path));
+        groupEl.appendChild(btn);
+      }
+      nav.appendChild(groupEl);
     }
 
     const themeBtn = el(
@@ -410,6 +449,19 @@ export function mountConsoleApp(
     );
     pulseBox.addEventListener("click", () => navigate("/overview"));
 
+    const quickStartBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "btn btn-primary btn-sm",
+        title: "一键开干：启动领路 Agent 并直接进入对话",
+        "data-topbar-action": "quick-start",
+      },
+      icon("launch", 13),
+      "一键开干",
+    );
+    quickStartBtn.addEventListener("click", () => openQuickStartDrawer(ctx));
+
     const cmdBtn = el(
       "button",
       { type: "button", class: "cmd-trigger" },
@@ -452,7 +504,7 @@ export function mountConsoleApp(
     topbar.append(
       el("div", { class: "topbar-left" }, crumb),
       el("div", { class: "topbar-center" }, pulseBox),
-      el("div", { class: "topbar-right" }, cmdBtn, opBtn, stopBtn),
+      el("div", { class: "topbar-right" }, quickStartBtn, cmdBtn, opBtn, stopBtn),
     );
   };
 
