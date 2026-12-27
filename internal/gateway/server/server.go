@@ -60,6 +60,7 @@ type Deps struct {
 	Operator         gateway.OperatorBackend
 	HomePlacement    gateway.HomePlacementBackend
 	AgentLifecycle   gateway.AgentLifecycleBackend
+	NodeJoin         gateway.NodeJoinBackend
 	ScopeReplayer    gateway.ScopeReplayer
 	Barriers         streaming.BarrierProvider
 	Streams          *streaming.Hub
@@ -114,6 +115,7 @@ func New(cfg gateway.Config, deps Deps) *Server {
 		nervv1alpha1connect.OperatorServiceName,
 		nervv1alpha1connect.HomePlacementServiceName,
 		nervv1alpha1connect.AgentLifecycleServiceName,
+		nervv1alpha1connect.NodeJoinServiceName,
 	}
 
 	seenStore := prefs.NewSeenStore(deps.KV)
@@ -156,6 +158,7 @@ func New(cfg gateway.Config, deps Deps) *Server {
 	mount(nervv1alpha1connect.NewOperatorServiceHandler(handlers.NewOperatorHandler(deps.Operator), handlerOpts...))
 	mount(nervv1alpha1connect.NewHomePlacementServiceHandler(handlers.NewHomePlacementHandler(deps.HomePlacement), handlerOpts...))
 	mount(nervv1alpha1connect.NewAgentLifecycleServiceHandler(handlers.NewAgentLifecycleHandler(deps.AgentLifecycle), handlerOpts...))
+	mount(nervv1alpha1connect.NewNodeJoinServiceHandler(handlers.NewNodeJoinHandler(deps.NodeJoin), handlerOpts...))
 
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.Handle("/tcb/", s.tcbStaticHandler())

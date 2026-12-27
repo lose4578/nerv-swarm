@@ -53,7 +53,7 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		cfg.OwnerID = "owner_local"
 	}
 
-	_, hubPriv, err := ed25519.GenerateKey(rand.Reader)
+	hubPub, hubPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("生成 Hub 签名密钥失败: %w", err)
 	}
@@ -221,6 +221,7 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		Operator:         backend,
 		HomePlacement:    backend,
 		AgentLifecycle:   backend,
+		NodeJoin:         backend,
 		ScopeReplayer:    backend,
 		DefaultPrincipal: defPrincipal,
 	})
@@ -259,6 +260,8 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		return nil, fmt.Errorf("Hub 网关监听 %s 失败: %w", cfg.ListenAddr, err)
 	}
 
+	listenURL := "http://" + ln.Addr().String()
+	backend.setHubJoinMeta(hubPub, leafHost, seqUser, seqPass, listenURL)
 	go func() {
 		_ = gw.Serve(ctx, ln)
 	}()

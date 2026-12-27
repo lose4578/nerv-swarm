@@ -215,6 +215,14 @@ type AgentLifecycleBackend interface {
 	ListProfiles(ctx context.Context, req *nervv1alpha1.ListProfilesRequest) (*nervv1alpha1.ListProfilesResponse, error)
 }
 
+// NodeJoinBackend 定义节点一键入网与 Join Token 生命周期管理端口（严禁挂载至 TCB 监听器）。
+type NodeJoinBackend interface {
+	CreateJoinToken(ctx context.Context, req *nervv1alpha1.CreateJoinTokenRequest) (*nervv1alpha1.CreateJoinTokenResponse, error)
+	ListJoinTokens(ctx context.Context, req *nervv1alpha1.ListJoinTokensRequest) (*nervv1alpha1.ListJoinTokensResponse, error)
+	RevokeJoinToken(ctx context.Context, req *nervv1alpha1.RevokeJoinTokenRequest) (*nervv1alpha1.RevokeJoinTokenResponse, error)
+	ExchangeJoinToken(ctx context.Context, req *nervv1alpha1.ExchangeJoinTokenRequest) (*nervv1alpha1.ExchangeJoinTokenResponse, error)
+}
+
 // ToConnectError 将规范 spi.SPIError 或普通错误映射为标准 ConnectRPC 错误码，
 // 并在错误消息前缀保留规范 ErrorCode 名称供客户端做确定性退出码映射。
 func ToConnectError(err error) error {

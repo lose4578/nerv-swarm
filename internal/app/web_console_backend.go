@@ -1710,28 +1710,7 @@ func (b *appBackend) ReplayScopeAfter(ctx context.Context, viewer *nervv1.Princi
 // ---------------- G-10 / G-14 DiagnosticService 扩展 ----------------
 
 func (b *appBackend) ListCapabilityEvidence(ctx context.Context, req *nervv1.ListCapabilityEvidenceRequest) (*nervv1.ListCapabilityEvidenceResponse, error) {
-	var items []*nervv1.NodeCapabilityEvidence
-	nodesResp, err := b.ListNodes(ctx, &nervv1.ListNodesRequest{})
-	if err == nil {
-		for _, n := range nodesResp.GetNodes() {
-			if req.GetNodeId() != "" && n.GetNodeId() != req.GetNodeId() {
-				continue
-			}
-			for _, h := range n.GetBeacon().GetHarnesses() {
-				if req.GetBinary() != "" && h != req.GetBinary() {
-					continue
-				}
-				items = append(items, &nervv1.NodeCapabilityEvidence{
-					NodeId: n.GetNodeId(),
-					Evidence: &nervv1.CapabilityEvidence{
-						Binary:   h,
-						ProbedAt: n.GetBeacon().GetReportedAt(),
-					},
-				})
-			}
-		}
-	}
-	return &nervv1.ListCapabilityEvidenceResponse{Items: items}, nil
+	return b.listCapabilityEvidenceMerged(ctx, req)
 }
 
 func (b *appBackend) ListOperations(ctx context.Context, viewer *nervv1.Principal, req *nervv1.ListOperationsRequest) (*nervv1.ListOperationsResponse, error) {
