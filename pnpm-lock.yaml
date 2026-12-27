@@ -17,6 +17,9 @@ importers:
       '@nerv/ui-core':
         specifier: workspace:*
         version: link:../packages/ui-core
+      '@nerv/web-console':
+        specifier: workspace:*
+        version: link:../web-console
     devDependencies:
       typescript:
         specifier: ^5.8.0

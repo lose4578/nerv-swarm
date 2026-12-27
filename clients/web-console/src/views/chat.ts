@@ -38,6 +38,7 @@ import {
   stableScopeFromURI,
 } from "@nerv/ui-core";
 import { icon } from "../components/icons";
+import { openFormModal } from "../components/modal";
 import {
   renderEmptyState,
   renderEvidenceTicks,
@@ -666,48 +667,68 @@ export function mountChatView(
       });
       const newChanBtn = el("button", { type: "button", class: "btn btn-sm" }, "+ 频道");
       newChanBtn.addEventListener("click", () => {
-        const name = window.prompt("新建频道名（如 arch、impl）：")?.trim();
-        if (!name || !activeSwarmId) return;
-        if (name.startsWith("dm.")) {
-          ctx.pushToast({ title: "公开频道名不可使用 dm. 前缀", tone: "warn" });
-          return;
-        }
-        const createdSwarmId = activeSwarmId;
-        // R8-P1-02 + R9-P1-02：每次新发起频道创建均分配独立单调 createChanSeq 并递增 userNavEpoch，
-        // 使仍在途的旧创建回包彻底失效（逆序晚到绝不抢回频道）；权威重挂不递增二者，仍保持 R8-P1-02 生效。
-        const myCreateSeq = ++createChanSeq;
-        userNavEpoch += 1;
-        const createdNavEpoch = userNavEpoch;
-        const opKey = ctx.makeOpKey(createdSwarmId);
-        void ctx
-          .executeOp(`创建频道 #${name}`, opKey, () =>
-            ctx.clients.collab.manageChannel({
-              opKey,
-              swarmId: createdSwarmId,
-              channel: name,
-              action: ChannelAction.CREATE,
-            }),
-          )
-          .then((res) => {
-            if (disposed || activeSwarmId !== createdSwarmId) return;
-            if (!res || res.result?.status === OutcomeStatus.REJECTED) return;
-            // R6-P1-01：后端创建成功即并入频道列表，即使该回包已过期不再抢焦点也便于手工切换
-            const added = !channels.some((c) => c.channel === name);
-            if (added) {
-              channels = [
-                ...channels,
-                create(ChannelInfoSchema, { channel: name, kind: ChannelKind.TOPIC }),
-              ];
-            }
-            if (myCreateSeq !== createChanSeq || userNavEpoch !== createdNavEpoch) {
-              if (added && mode === "channel") renderHeader();
-              return;
-            }
-            userNavEpoch += 1;
-            mode = "channel";
-            activeChannel = name;
-            void loadScope();
+        void (async () => {
+          if (!activeSwarmId) return;
+          const vals = await openFormModal({
+            title: "新建公开频道",
+            badge: "CREATE CHANNEL",
+            confirmLabel: "创建频道",
+            fields: [
+              {
+                name: "channel",
+                label: "频道名称",
+                placeholder: "例如 arch、impl、qa",
+                required: true,
+                mono: true,
+                hint: "公开频道名不可使用 dm. 前缀（保留给私信通道）。",
+              },
+            ],
+            validate: (v) => {
+              const trimmed = v.channel.trim();
+              if (!trimmed) return "请输入频道名称";
+              if (trimmed.startsWith("dm.")) return "公开频道名不可使用 dm. 前缀";
+              return null;
+            },
           });
+          if (!vals || disposed || !activeSwarmId) return;
+          const name = vals.channel.trim();
+          const createdSwarmId = activeSwarmId;
+          // R8-P1-02 + R9-P1-02：每次新发起频道创建均分配独立单调 createChanSeq 并递增 userNavEpoch，
+          // 使仍在途的旧创建回包彻底失效（逆序晚到绝不抢回频道）；权威重挂不递增二者，仍保持 R8-P1-02 生效。
+          const myCreateSeq = ++createChanSeq;
+          userNavEpoch += 1;
+          const createdNavEpoch = userNavEpoch;
+          const opKey = ctx.makeOpKey(createdSwarmId);
+          void ctx
+            .executeOp(`创建频道 #${name}`, opKey, () =>
+              ctx.clients.collab.manageChannel({
+                opKey,
+                swarmId: createdSwarmId,
+                channel: name,
+                action: ChannelAction.CREATE,
+              }),
+            )
+            .then((res) => {
+              if (disposed || activeSwarmId !== createdSwarmId) return;
+              if (!res || res.result?.status === OutcomeStatus.REJECTED) return;
+              // R6-P1-01：后端创建成功即并入频道列表，即使该回包已过期不再抢焦点也便于手工切换
+              const added = !channels.some((c) => c.channel === name);
+              if (added) {
+                channels = [
+                  ...channels,
+                  create(ChannelInfoSchema, { channel: name, kind: ChannelKind.TOPIC }),
+                ];
+              }
+              if (myCreateSeq !== createChanSeq || userNavEpoch !== createdNavEpoch) {
+                if (added && mode === "channel") renderHeader();
+                return;
+              }
+              userNavEpoch += 1;
+              mode = "channel";
+              activeChannel = name;
+              void loadScope();
+            });
+        })();
       });
       chanControls.append(sel, newChanBtn);
     }

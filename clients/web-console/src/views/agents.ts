@@ -24,6 +24,7 @@ import {
   isOwnedByPrincipal,
 } from "@nerv/ui-core";
 import { icon } from "../components/icons";
+import { openConfirmModal, openDangerTypeConfirmModal } from "../components/modal";
 import {
   renderEmptyState,
   renderIdChip,
@@ -273,11 +274,20 @@ export function openAgentDetailDrawer(ctx: AppContext, agent: Agent): void {
       if (owned) {
         const cancelBtn = el("button", { type: "button", class: "btn btn-sm" }, "Cancel");
         cancelBtn.addEventListener("click", () => {
-          if (!window.confirm(`确认中止 ${agent.agentId} 当前回合 (CancelTurn)？`)) return;
-          const opKey = ctx.makeOpKey(agent.agentId);
-          void ctx.executeOp(`CancelTurn ${agent.agentId}`, opKey, () =>
-            ctx.clients.swarm.cancelTurn({ opKey, agentId: agent.agentId, reason: "web-console cancel" }),
-          );
+          void (async () => {
+            const ok = await openConfirmModal({
+              title: "中止当前回合 (CancelTurn)",
+              badge: "CANCEL TURN",
+              message: `确认中止 ${agent.agentId} 当前回合？`,
+              confirmLabel: "中止回合",
+              tone: "signal",
+            });
+            if (!ok) return;
+            const opKey = ctx.makeOpKey(agent.agentId);
+            void ctx.executeOp(`CancelTurn ${agent.agentId}`, opKey, () =>
+              ctx.clients.swarm.cancelTurn({ opKey, agentId: agent.agentId, reason: "web-console cancel" }),
+            );
+          })();
         });
 
         const steerBtn = el("button", { type: "button", class: "btn btn-sm" }, "Steer");
@@ -309,36 +319,54 @@ export function openAgentDetailDrawer(ctx: AppContext, agent: Agent): void {
 
         const killBtn = el("button", { type: "button", class: "btn btn-danger btn-sm" }, "Kill");
         killBtn.addEventListener("click", () => {
-          const tail = (agent.name || agent.agentId).slice(-4);
-          const typed = window.prompt(`危险操作：请输入 Agent 名尾 4 位（${tail}）确认 Kill：`);
-          if (typed !== tail) return;
-          const opKey = ctx.makeOpKey(agent.agentId);
-          void ctx
-            .executeOp(`Kill ${agent.agentId}`, opKey, () =>
-              ctx.clients.swarm.controlAgent({
-                opKey,
-                agentId: agent.agentId,
-                action: AgentControlAction.KILL,
-                reason: "web-console kill",
-              }),
-            )
-            .then(() => void ctx.refreshAll());
+          void (async () => {
+            const tail = (agent.name || agent.agentId).slice(-4);
+            const ok = await openDangerTypeConfirmModal({
+              title: `终止 Agent (${agent.name || agent.agentId})`,
+              badge: "DANGER · KILL",
+              message: "将立即终止目标 Agent 进程并将其状态置为 DEAD。",
+              expectedText: tail,
+              inputLabel: `请输入 Agent 名称尾 4 位（${tail}）确认 Kill`,
+              confirmLabel: "确认 Kill",
+            });
+            if (!ok) return;
+            const opKey = ctx.makeOpKey(agent.agentId);
+            void ctx
+              .executeOp(`Kill ${agent.agentId}`, opKey, () =>
+                ctx.clients.swarm.controlAgent({
+                  opKey,
+                  agentId: agent.agentId,
+                  action: AgentControlAction.KILL,
+                  reason: "web-console kill",
+                }),
+              )
+              .then(() => void ctx.refreshAll());
+          })();
         });
 
         const respawnBtn = el("button", { type: "button", class: "btn btn-sm" }, "Respawn");
         respawnBtn.addEventListener("click", () => {
-          if (!window.confirm(`确认基于最新 Handoff 重生 ${agent.agentId} (--from-handoff)？`)) return;
-          const opKey = ctx.makeOpKey(agent.agentId);
-          void ctx
-            .executeOp(`Respawn ${agent.agentId}`, opKey, () =>
-              ctx.clients.swarm.controlAgent({
-                opKey,
-                agentId: agent.agentId,
-                action: AgentControlAction.RESPAWN_FROM_HANDOFF,
-                reason: "web-console respawn",
-              }),
-            )
-            .then(() => void ctx.refreshAll());
+          void (async () => {
+            const ok = await openConfirmModal({
+              title: "基于 Handoff 重生 Agent",
+              badge: "RESPAWN",
+              message: `确认基于最新 Handoff 快照重生 ${agent.agentId} (--from-handoff)？`,
+              confirmLabel: "确认 Respawn",
+              tone: "primary",
+            });
+            if (!ok) return;
+            const opKey = ctx.makeOpKey(agent.agentId);
+            void ctx
+              .executeOp(`Respawn ${agent.agentId}`, opKey, () =>
+                ctx.clients.swarm.controlAgent({
+                  opKey,
+                  agentId: agent.agentId,
+                  action: AgentControlAction.RESPAWN_FROM_HANDOFF,
+                  reason: "web-console respawn",
+                }),
+              )
+              .then(() => void ctx.refreshAll());
+          })();
         });
 
         controlBar.append(cancelBtn, steerBtn, killBtn, respawnBtn);

@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::daemon::{
-    classify_endpoint_with_epoch, DaemonProbeResult, EmergencyStopReceipt, EmergencyStopTarget,
-    EndpointStatus, DEFAULT_REMOTE_HUB_HINT,
+    classify_endpoint_with_epoch, default_remote_hub_hint, DaemonProbeResult, EmergencyStopReceipt,
+    EmergencyStopTarget, EndpointStatus,
 };
 use crate::keychain::{compute_action_digest, DeviceBoundProof, EnrolledDeviceInfo};
 use crate::tcb_window::{
@@ -80,7 +80,7 @@ pub fn get_desktop_status(state: State<'_, AppState>) -> Result<DesktopStatus, S
         keychain_backend: state.key_manager.backend_name().to_string(),
         keychain_error,
         endpoint,
-        remote_hub_hint: DEFAULT_REMOTE_HUB_HINT.to_string(),
+        remote_hub_hint: default_remote_hub_hint(),
         enrolled_devices: devices,
     })
 }

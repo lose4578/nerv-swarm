@@ -7,6 +7,12 @@ import {
   NODE_STATE_SEMANTICS,
   NODE_TRACK_LABELS,
 } from "@nerv/ui-core";
+import { icon } from "../components/icons";
+import {
+  openConfirmModal,
+  openDangerTypeConfirmModal,
+  openFormModal,
+} from "../components/modal";
 import {
   renderEmptyState,
   renderStatusCode,
@@ -14,6 +20,7 @@ import {
 } from "../components/primitives";
 import type { AppContext } from "../context";
 import { clearChildren, el, svgEl } from "../dom";
+import { openNodeJoinWizardDrawer } from "./node-join-wizard";
 
 export function openNodeDetailDrawer(ctx: AppContext, node: NervNode): void {
   const st = ctx.store.get();
@@ -66,30 +73,77 @@ export function openNodeDetailDrawer(ctx: AppContext, node: NervNode): void {
       if (node.state === NodeLifecycleState.PENDING) {
         const approveBtn = el("button", { type: "button", class: "btn btn-signal btn-sm" }, "批准接入 (Approve)");
         approveBtn.addEventListener("click", () => {
-          let resourceOwner = node.resourceOwner;
-          let billingPayer = node.billingPayer;
-          if (node.track === NodeTrack.TAGGED && (!resourceOwner || !billingPayer)) {
-            resourceOwner = window.prompt("TAGGED 共享节点必填 resource_owner：", resourceOwner || "")?.trim() || "";
-            billingPayer = window.prompt("TAGGED 共享节点必填 billing_payer：", billingPayer || "")?.trim() || "";
-            if (!resourceOwner || !billingPayer) return;
-          }
-          updateState("批准节点接入", NodeLifecycleState.ACTIVE, { resourceOwner, billingPayer });
+          void (async () => {
+            let resourceOwner = node.resourceOwner;
+            let billingPayer = node.billingPayer;
+            if (node.track === NodeTrack.TAGGED && (!resourceOwner || !billingPayer)) {
+              const vals = await openFormModal({
+                title: `批准共享节点 ${node.nodeId}`,
+                badge: "TAGGED NODE",
+                description: "TAGGED 共享节点上线前必须指定资源归属方与计费承担方。",
+                confirmLabel: "批准接入",
+                tone: "signal",
+                fields: [
+                  {
+                    name: "resourceOwner",
+                    label: "资源归属方 (resource_owner)",
+                    value: resourceOwner || "",
+                    placeholder: "例如 owner-team-a",
+                    required: true,
+                    mono: true,
+                  },
+                  {
+                    name: "billingPayer",
+                    label: "计费承担方 (billing_payer)",
+                    value: billingPayer || "",
+                    placeholder: "例如 payer-team-a",
+                    required: true,
+                    mono: true,
+                  },
+                ],
+              });
+              if (!vals) return;
+              resourceOwner = vals.resourceOwner.trim();
+              billingPayer = vals.billingPayer.trim();
+              if (!resourceOwner || !billingPayer) return;
+            }
+            updateState("批准节点接入", NodeLifecycleState.ACTIVE, { resourceOwner, billingPayer });
+          })();
         });
         actions.appendChild(approveBtn);
       }
       if (node.state !== NodeLifecycleState.QUARANTINED && node.state !== NodeLifecycleState.REVOKED) {
         const qBtn = el("button", { type: "button", class: "btn btn-sm" }, "隔离 (Quarantine)");
         qBtn.addEventListener("click", () => {
-          if (!window.confirm(`确认隔离节点 ${node.nodeId}？`)) return;
-          updateState("隔离节点", NodeLifecycleState.QUARANTINED);
+          void (async () => {
+            const ok = await openConfirmModal({
+              title: `隔离节点 ${node.nodeId}`,
+              badge: "QUARANTINE",
+              message: `确认将节点 ${node.nodeId} 置为 QUARANTINED？隔离后将停止向该节点派发新任务。`,
+              confirmLabel: "确认隔离",
+              tone: "signal",
+            });
+            if (!ok) return;
+            updateState("隔离节点", NodeLifecycleState.QUARANTINED);
+          })();
         });
         actions.appendChild(qBtn);
       }
       if (node.state !== NodeLifecycleState.REVOKED) {
         const revBtn = el("button", { type: "button", class: "btn btn-danger btn-sm" }, "吊销 (Revoke)");
         revBtn.addEventListener("click", () => {
-          if (window.prompt(`请输入节点 ID (${node.nodeId}) 确认永久吊销：`) !== node.nodeId) return;
-          updateState("吊销节点", NodeLifecycleState.REVOKED);
+          void (async () => {
+            const ok = await openDangerTypeConfirmModal({
+              title: `永久吊销节点 ${node.nodeId}`,
+              badge: "DANGER · REVOKE",
+              message: "吊销后该节点凭证将永久失效，无法恢复接入。",
+              expectedText: node.nodeId,
+              inputLabel: `请输入节点 ID（${node.nodeId}）以确认吊销`,
+              confirmLabel: "永久吊销",
+            });
+            if (!ok) return;
+            updateState("吊销节点", NodeLifecycleState.REVOKED);
+          })();
         });
         actions.appendChild(revBtn);
       }
@@ -237,20 +291,44 @@ export function mountNodesView(
 
   const renderTopology = () => {
     const st = ctx.store.get();
-    if (st.nodes.length === 0) {
+    if (st.nodes.length === 0 && st.topologyEdges.length === 0) {
       contentSlot.appendChild(renderEmptyState("暂无拓扑节点数据。"));
       return;
     }
-    // 确定性三列布局（零力导向图库依赖）
+
+    // 识别边引用的 Hub 端点（Hub 节点可能因 rt=nil 不在工作节点列表中），置于顶部中心确保全部拓扑边完整可见
+    const workerIds = new Set(st.nodes.map((n) => n.nodeId));
+    const hubIds: string[] = [];
+    const seenHub = new Set<string>();
+    for (const edge of st.topologyEdges) {
+      for (const candidate of [edge.fromNodeId, edge.toNodeId]) {
+        if (candidate && !workerIds.has(candidate) && !seenHub.has(candidate)) {
+          seenHub.add(candidate);
+          hubIds.push(candidate);
+        }
+      }
+    }
+    if (hubIds.length === 0 && st.authorityId && !workerIds.has(st.authorityId)) {
+      hubIds.push(st.authorityId);
+    }
+
     const w = 780;
-    const h = Math.max(260, Math.ceil(st.nodes.length / 3) * 110 + 60);
-    const svg = svgEl("svg", { class: "topo-svg", viewBox: `0 0 ${w} ${h}` });
+    const hasHubRow = hubIds.length > 0;
+    const workerTopY = hasHubRow ? 170 : 60;
+    const workerRows = Math.max(1, Math.ceil(st.nodes.length / 3));
+    const h = Math.max(280, workerTopY + workerRows * 110);
+    const svg = svgEl("svg", { class: "topo-svg", viewBox: `0 0 ${w} ${h}`, "data-topo-svg": "true" });
     const pos = new Map<string, { x: number; y: number }>();
+
+    hubIds.forEach((hid, idx) => {
+      const span = w / (hubIds.length + 1);
+      pos.set(hid, { x: Math.round(span * (idx + 1)), y: 56 });
+    });
 
     st.nodes.forEach((n, idx) => {
       const col = idx % 3;
       const row = Math.floor(idx / 3);
-      pos.set(n.nodeId, { x: 130 + col * 260, y: 60 + row * 110 });
+      pos.set(n.nodeId, { x: 130 + col * 260, y: workerTopY + row * 110 });
     });
 
     for (const edge of st.topologyEdges) {
@@ -263,9 +341,10 @@ export function mountNodesView(
           y1: a.y,
           x2: b.x,
           y2: b.y,
-          stroke: "var(--line-3)",
-          "stroke-width": edge.direct ? 1.5 : 1.2,
+          stroke: edge.direct ? "var(--fg-2)" : "var(--warn)",
+          "stroke-width": edge.direct ? 1.5 : 1.25,
           "stroke-dasharray": edge.direct ? undefined : "4 4",
+          "data-topo-edge": `${edge.fromNodeId}->${edge.toNodeId}`,
         }),
       );
       const mx = (a.x + b.x) / 2;
@@ -277,6 +356,27 @@ export function mountNodesView(
           edge.direct ? `${edge.latencyMs}ms` : `relay:${edge.relayRegion || "?"} ${edge.latencyMs}ms`,
         ),
       );
+    }
+
+    for (const hid of hubIds) {
+      const p = pos.get(hid)!;
+      const g = svgEl("g", { "data-topo-hub": hid });
+      g.append(
+        svgEl("rect", {
+          x: p.x - 84,
+          y: p.y - 28,
+          width: 168,
+          height: 56,
+          rx: 4,
+          fill: "var(--bg-3)",
+          stroke: "var(--fg-2)",
+          "stroke-width": 1.5,
+        }),
+        svgEl("rect", { x: p.x - 84, y: p.y - 28, width: 4, height: 56, fill: "var(--info)" }),
+        svgEl("text", { x: p.x - 70, y: p.y - 6, fill: "var(--fg-1)", "font-size": 12, "font-family": "var(--font-mono)", "font-weight": 600 }, `HUB · ${hid.slice(0, 14)}`),
+        svgEl("text", { x: p.x - 70, y: p.y + 14, fill: "var(--fg-3)", "font-size": 10, "font-family": "var(--font-mono)" }, st.authorityName || "控制面权威 Hub"),
+      );
+      svg.appendChild(g);
     }
 
     for (const n of st.nodes) {
@@ -292,7 +392,7 @@ export function mountNodesView(
               : sem.tone === "warn"
                 ? "var(--warn)"
                 : "var(--danger)";
-      const g = svgEl("g", { class: "cursor-pointer" });
+      const g = svgEl("g", { class: "cursor-pointer", "data-topo-node": n.nodeId });
       g.append(
         svgEl("rect", {
           x: p.x - 68,
@@ -312,11 +412,28 @@ export function mountNodesView(
       svg.appendChild(g);
     }
 
+    const legend = el(
+      "div",
+      { class: "topo-legend", "data-topo-legend": "true" },
+      el("span", { class: "topo-legend-item" }, el("span", { class: "topo-legend-swatch swatch-hub" }), "控制面 Hub"),
+      el("span", { class: "topo-legend-item" }, el("span", { class: "topo-legend-line" }), "直连链路 (Direct)"),
+      el("span", { class: "topo-legend-item" }, el("span", { class: "topo-legend-line topo-legend-line-dashed" }), "中继链路 (Relay)"),
+      el("span", { class: "topo-legend-item" }, el("span", { class: "topo-legend-swatch swatch-active" }), "ACTIVE"),
+      el("span", { class: "topo-legend-item" }, el("span", { class: "topo-legend-swatch swatch-pending" }), "PENDING"),
+      el("span", { class: "topo-legend-item" }, el("span", { class: "topo-legend-swatch swatch-warn" }), "QUARANTINED"),
+      el("span", { class: "topo-legend-item" }, el("span", { class: "topo-legend-swatch swatch-danger" }), "REVOKED"),
+    );
+
     contentSlot.appendChild(
       el(
         "section",
         { class: "panel" },
-        el("div", { class: "panel-head" }, el("span", { class: "caps" }, `TOPOLOGY · ${st.nodes.length} NODES / ${st.topologyEdges.length} EDGES`)),
+        el(
+          "div",
+          { class: "panel-head" },
+          el("span", { class: "caps" }, `TOPOLOGY · ${st.nodes.length} NODES / ${st.topologyEdges.length} EDGES`),
+          legend,
+        ),
         el("div", { class: "panel-body" }, svg),
       ),
     );
@@ -339,7 +456,7 @@ export function mountNodesView(
       tbody.appendChild(
         el(
           "tr",
-          undefined,
+          { "data-matrix-row": `${item.nodeId}:${ev?.binary || "unknown"}` },
           el(
             "td",
             { class: "mono" },
@@ -349,9 +466,15 @@ export function mountNodesView(
           ...allCaps.map((cap) => {
             const entry = byCap.get(cap);
             const sem = entry ? CAPABILITY_STATUS_SEMANTICS[entry.status] : CAPABILITY_STATUS_SEMANTICS[0];
+            const toneCls =
+              sem.tone === "ok"
+                ? "cap-cell-ok"
+                : sem.tone === "warn"
+                  ? "cap-cell-warn"
+                  : "muted";
             return el(
               "td",
-              { class: "mono text-center", title: entry?.evidenceTraceRef || sem.label },
+              { class: `mono text-center ${toneCls}`, title: entry?.note || entry?.evidenceTraceRef || sem.label },
               sem.symbol,
             );
           }),
@@ -362,16 +485,26 @@ export function mountNodesView(
     contentSlot.appendChild(
       el(
         "section",
-        { class: "panel matrix-wrap" },
+        { class: "panel" },
         el(
-          "table",
-          { class: "data-table" },
+          "div",
+          { class: "panel-head" },
+          el("span", { class: "caps" }, `CAPABILITY MATRIX · ${st.capabilities.length} PROBES`),
+          el("span", { class: "matrix-legend mono text-11 muted" }, "✓ 已实测验证 · ✕ 实测不支持 · ? 未经实测 · — 无证据"),
+        ),
+        el(
+          "div",
+          { class: "matrix-wrap" },
           el(
-            "thead",
-            undefined,
-            el("tr", undefined, el("th", undefined, "NODE × HARNESS"), ...allCaps.map((c) => el("th", undefined, c))),
+            "table",
+            { class: "data-table" },
+            el(
+              "thead",
+              undefined,
+              el("tr", undefined, el("th", undefined, "NODE × HARNESS"), ...allCaps.map((c) => el("th", undefined, c))),
+            ),
+            tbody,
           ),
-          tbody,
         ),
       ),
     );
@@ -384,8 +517,25 @@ export function mountNodesView(
     else renderList();
   };
 
+  const addNodeBtn = el(
+    "button",
+    { type: "button", class: "btn btn-primary", "data-nodes-action": "open-join-wizard" },
+    icon("plus", 14),
+    "添加节点",
+  );
+  addNodeBtn.addEventListener("click", () =>
+    openNodeJoinWizardDrawer(ctx, {
+      onApproveNode: (node) => openNodeDetailDrawer(ctx, node),
+    }),
+  );
+
   root.append(
-    el("div", { class: "view-header" }, el("h1", { class: "view-title" }, "多节点集群与能力矩阵"), tabs),
+    el(
+      "div",
+      { class: "view-header" },
+      el("h1", { class: "view-title" }, "多节点集群与能力矩阵"),
+      el("div", { class: "inline-bar" }, tabs, addNodeBtn),
+    ),
     contentSlot,
   );
   renderTabs();

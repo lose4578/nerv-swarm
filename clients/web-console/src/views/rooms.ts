@@ -7,6 +7,7 @@ import {
   BlindRoundOpenSpecSchema,
   BlindRoundPhase,
   EarlyRevealPolicy,
+  formatScopeRef,
   IntentKind,
   MembershipMode,
   RoomControlAction,
@@ -33,6 +34,7 @@ import {
   stableScopeFromURI,
 } from "@nerv/ui-core";
 import { icon } from "../components/icons";
+import { openConfirmModal, openFormModal } from "../components/modal";
 import {
   renderEmptyState,
   renderMarkdown,
@@ -134,6 +136,55 @@ export function setPreferredRoomQuorum(roomScopeRef: string, quorum: number): vo
 
 export function getPreferredRoomQuorum(roomScopeRef: string): number | undefined {
   return preferredQuorumByRoom.get(roomScopeRef);
+}
+
+/** 构造会议室「毕业 → 看板」下拉目标选项（基于已有 Swarm，无需用户手抄 URI）。 */
+export function buildBoardGraduationOptions(ctx: AppContext): Array<{ value: string; label: string }> {
+  const st = ctx.store.get();
+  const auth = st.authorityId || "local";
+  const seen = new Set<string>();
+  const out: Array<{ value: string; label: string }> = [];
+
+  for (const sw of st.swarms) {
+    if (!sw.swarmId || seen.has(sw.swarmId)) continue;
+    seen.add(sw.swarmId);
+    let uri = `board://${auth}/${sw.swarmId}/1`;
+    if (sw.homeStream) {
+      try {
+        uri = formatScopeRef(sw.homeStream);
+      } catch {
+        // 退回默认 home_epoch=1
+      }
+    }
+    out.push({
+      value: uri,
+      label: sw.brief?.title ? `${sw.swarmId} · ${sw.brief.title}` : sw.swarmId,
+    });
+  }
+  for (const sw of st.dashboard.swarms) {
+    if (!sw.swarmId || seen.has(sw.swarmId)) continue;
+    seen.add(sw.swarmId);
+    out.push({
+      value: `board://${auth}/${sw.swarmId}/1`,
+      label: sw.projectId ? `${sw.swarmId} (${sw.projectId})` : sw.swarmId,
+    });
+  }
+  return out;
+}
+
+/** 构造会议室「毕业 → 论坛」下拉目标选项（基于已有 Project 与 Global Forum，无需用户手抄 URI）。 */
+export function buildForumGraduationOptions(ctx: AppContext): Array<{ value: string; label: string }> {
+  const st = ctx.store.get();
+  const auth = st.authorityId || "local";
+  const out: Array<{ value: string; label: string }> = st.projects.map((p) => ({
+    value: `forum://${auth}/project.${p.projectId}/1`,
+    label: `Project: ${p.name} (${p.projectId})`,
+  }));
+  out.push({
+    value: `forum://${auth}/global/1`,
+    label: "Global Forum（全局广场）",
+  });
+  return out;
 }
 
 export interface RoomsViewHandle {
@@ -356,28 +407,94 @@ export function mountRoomsView(
     if (perms.promoteToBoard) {
       const b = el("button", { type: "button", class: "btn btn-sm", "data-room-action": "promote_to_board" }, "毕业 → 看板");
       b.addEventListener("click", () => {
-        const target = window.prompt("目标看板 scope_ref（如 board://hub-a/sw-1/1）：")?.trim();
-        if (!target) return;
-        const title = window.prompt("毕业结论标题：")?.trim() || "会议室毕业结论";
-        runControl("毕业至看板", RoomControlAction.PROMOTE_TO_BOARD, {
-          targetScopeRef: target,
-          summaryTitle: title,
-          summaryBody: activeRoom?.config?.topic || title,
-        });
+        void (async () => {
+          const options = buildBoardGraduationOptions(ctx);
+          if (options.length === 0) {
+            ctx.pushToast({ title: "暂无可毕业的目标 Swarm，请先新建 Swarm", tone: "warn" });
+            return;
+          }
+          const vals = await openFormModal({
+            title: "会议室毕业 → 蜂群看板",
+            badge: "PROMOTE TO BOARD",
+            description: "选择目标 Swarm 后将自动把本会议室结论沉淀至其看板。",
+            confirmLabel: "毕业至看板",
+            tone: "primary",
+            fields: [
+              {
+                name: "targetScopeRef",
+                label: "目标 Swarm 看板",
+                type: "select",
+                value: options[0].value,
+                options,
+                required: true,
+              },
+              {
+                name: "title",
+                label: "毕业结论标题",
+                value: activeRoom?.config?.topic || "会议室毕业结论",
+                required: true,
+              },
+              {
+                name: "body",
+                label: "毕业摘要（可选）",
+                type: "textarea",
+                value: activeRoom?.config?.topic || "",
+              },
+            ],
+          });
+          if (!vals) return;
+          const title = vals.title.trim() || "会议室毕业结论";
+          runControl("毕业至看板", RoomControlAction.PROMOTE_TO_BOARD, {
+            targetScopeRef: vals.targetScopeRef.trim(),
+            summaryTitle: title,
+            summaryBody: vals.body.trim() || title,
+          });
+        })();
       });
       actionBar.appendChild(b);
     }
     if (perms.promoteToForum) {
       const b = el("button", { type: "button", class: "btn btn-sm", "data-room-action": "promote_to_forum" }, "毕业 → 论坛");
       b.addEventListener("click", () => {
-        const target = window.prompt("目标论坛 scope_ref（如 forum://hub-a/project.core/1）：")?.trim();
-        if (!target) return;
-        const title = window.prompt("毕业帖标题：")?.trim() || "盲评毕业结论";
-        runControl("毕业至论坛", RoomControlAction.PROMOTE_TO_FORUM, {
-          targetScopeRef: target,
-          summaryTitle: title,
-          summaryBody: activeRoom?.config?.topic || title,
-        });
+        void (async () => {
+          const options = buildForumGraduationOptions(ctx);
+          const vals = await openFormModal({
+            title: "会议室毕业 → 论坛沉淀",
+            badge: "PROMOTE TO FORUM",
+            description: "选择目标 Project 论坛或全局广场，自动沉淀带来源追溯的毕业帖。",
+            confirmLabel: "毕业至论坛",
+            tone: "primary",
+            fields: [
+              {
+                name: "targetScopeRef",
+                label: "目标论坛",
+                type: "select",
+                value: options[0]?.value ?? "",
+                options,
+                required: true,
+              },
+              {
+                name: "title",
+                label: "毕业帖标题",
+                value: activeRoom?.config?.topic || "盲评毕业结论",
+                required: true,
+              },
+              {
+                name: "body",
+                label: "毕业摘要（可选）",
+                type: "textarea",
+                value: activeRoom?.config?.topic || "",
+              },
+            ],
+          });
+          if (!vals) return;
+          const title = vals.title.trim() || "盲评毕业结论";
+          runControl("毕业至论坛", RoomControlAction.PROMOTE_TO_FORUM, {
+            targetScopeRef: vals.targetScopeRef.trim(),
+            summaryTitle: title,
+            summaryBody: vals.body.trim() || title,
+          });
+        })();
       });
       actionBar.appendChild(b);
     }
@@ -524,25 +641,36 @@ export function mountRoomsView(
         isBlind ? "承诺提交（首交即定）" : "发送发言",
       );
       btn.addEventListener("click", () => {
-        const text = ta.value.trim();
-        if (!text) return;
-        if (isBlind && !window.confirm("盲评严格首交即定，提交后不可修改，确认提交？")) return;
-        // R2-P1-01：OpKey.target_scope 严格使用不含 home_epoch 的稳定作用域
-        const opKey = ctx.makeOpKey(stableScopeFromURI(activeRef));
-        void ctx
-          .executeOp(isBlind ? "提交盲评承诺" : "发送会议室发言", opKey, () =>
-            ctx.clients.collab.postMessage({
-              opKey,
-              scopeRef: activeRef,
-              intent: isBlind ? IntentKind.ROUND_ENTRY : IntentKind.MESSAGE,
-              round: isBlind ? (header?.round || 1) : 0,
-              body: text,
-            }),
-          )
-          .then(() => {
-            ta.value = "";
-            void loadRoomDetail();
-          });
+        void (async () => {
+          const text = ta.value.trim();
+          if (!text) return;
+          if (isBlind) {
+            const ok = await openConfirmModal({
+              title: "提交盲评承诺",
+              badge: "BLIND COMMIT",
+              message: "盲评严格遵循首交即定原则，提交后在本轮结束前不可修改或撤回，确认提交？",
+              confirmLabel: "确认提交",
+              tone: "signal",
+            });
+            if (!ok) return;
+          }
+          // R2-P1-01：OpKey.target_scope 严格使用不含 home_epoch 的稳定作用域
+          const opKey = ctx.makeOpKey(stableScopeFromURI(activeRef));
+          void ctx
+            .executeOp(isBlind ? "提交盲评承诺" : "发送会议室发言", opKey, () =>
+              ctx.clients.collab.postMessage({
+                opKey,
+                scopeRef: activeRef,
+                intent: isBlind ? IntentKind.ROUND_ENTRY : IntentKind.MESSAGE,
+                round: isBlind ? (header?.round || 1) : 0,
+                body: text,
+              }),
+            )
+            .then(() => {
+              ta.value = "";
+              void loadRoomDetail();
+            });
+        })();
       });
       submitBox.append(
         ta,
