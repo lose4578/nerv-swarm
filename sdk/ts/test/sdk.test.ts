@@ -378,6 +378,23 @@ test("Wave 2 v1alpha1 独立模块与新增 v1 G-01..G-30 客户端可正常发�
   await v1a.federationAdmin.listPeers({});
   await v1a.operator.getOperatorSession({});
   await v1a.homePlacement.listSwarmHomes({});
+  await v1a.nodeJoin.createJoinToken({ ownerId: "owner-a", ttlSeconds: 900n });
+  await v1a.nodeJoin.listJoinTokens({});
+  await v1a.nodeJoin.revokeJoinToken({ tokenId: "tok-1" });
+  await v1a.nodeJoin.exchangeJoinToken({ joinToken: "njt_test", nodeId: "node-2" });
+  await v1a.deviceAuth.enrollDevice({ deviceId: "dev-1", publicKey: new Uint8Array(32) });
+  await v1a.deviceAuth.listDevices({});
+  await v1a.deviceAuth.revokeDevice({ deviceId: "dev-1" });
+  await v1a.deviceAuth.beginWebAuthnRegister({ origin: "https://tcb.example.ts.net" });
+  await v1a.deviceAuth.finishWebAuthnRegister({
+    challengeId: "chg-1",
+    credentialId: "cred-1",
+    publicKeySpkiDer: new Uint8Array([1, 2, 3]),
+    clientDataJson: encoder.encode("{}"),
+    label: "Touch ID",
+  });
+  await v1a.deviceAuth.listWebAuthnCredentials({});
+  await v1a.deviceAuth.revokeWebAuthnCredential({ credentialId: "cred-1" });
 
   assert.deepEqual(calledUrls, [
     "https://hub.example.ts.net/nerv.v1.SwarmService/ListSwarms",
@@ -398,5 +415,51 @@ test("Wave 2 v1alpha1 独立模块与新增 v1 G-01..G-30 客户端可正常发�
     "https://hub.example.ts.net/nerv.v1alpha1.FederationAdminService/ListPeers",
     "https://hub.example.ts.net/nerv.v1alpha1.OperatorService/GetOperatorSession",
     "https://hub.example.ts.net/nerv.v1alpha1.HomePlacementService/ListSwarmHomes",
+    "https://hub.example.ts.net/nerv.v1alpha1.NodeJoinService/CreateJoinToken",
+    "https://hub.example.ts.net/nerv.v1alpha1.NodeJoinService/ListJoinTokens",
+    "https://hub.example.ts.net/nerv.v1alpha1.NodeJoinService/RevokeJoinToken",
+    "https://hub.example.ts.net/nerv.v1alpha1.NodeJoinService/ExchangeJoinToken",
+    "https://hub.example.ts.net/nerv.v1alpha1.DeviceAuthService/EnrollDevice",
+    "https://hub.example.ts.net/nerv.v1alpha1.DeviceAuthService/ListDevices",
+    "https://hub.example.ts.net/nerv.v1alpha1.DeviceAuthService/RevokeDevice",
+    "https://hub.example.ts.net/nerv.v1alpha1.DeviceAuthService/BeginWebAuthnRegister",
+    "https://hub.example.ts.net/nerv.v1alpha1.DeviceAuthService/FinishWebAuthnRegister",
+    "https://hub.example.ts.net/nerv.v1alpha1.DeviceAuthService/ListWebAuthnCredentials",
+    "https://hub.example.ts.net/nerv.v1alpha1.DeviceAuthService/RevokeWebAuthnCredential",
+  ]);
+});
+
+test("TCB 最小 WebAuthn 注册导出物理裁剪至 Begin/Finish 两个 RPC 且零 v1alpha1 管理面依赖", async () => {
+  const { createTcbWebAuthnClient } = await import("../src/tcb_webauthn");
+  const calledUrls: string[] = [];
+  const mockFetch: typeof globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    calledUrls.push(url);
+    return new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const tcbWebAuthn = createTcbWebAuthnClient({
+    baseUrl: "https://tcb.example.ts.net",
+    fetch: mockFetch,
+  });
+  assert.deepEqual(Object.keys(tcbWebAuthn).sort(), [
+    "beginWebAuthnRegister",
+    "finishWebAuthnRegister",
+  ]);
+
+  await tcbWebAuthn.beginWebAuthnRegister({ origin: "https://tcb.example.ts.net" });
+  await tcbWebAuthn.finishWebAuthnRegister({
+    challengeId: "chg-tcb-1",
+    credentialId: "cred-tcb-1",
+    publicKeySpkiDer: new Uint8Array([0x30, 0x59]),
+    clientDataJson: encoder.encode('{"type":"webauthn.create"}'),
+    label: "YubiKey",
+  });
+  assert.deepEqual(calledUrls, [
+    "https://tcb.example.ts.net/nerv.v1alpha1.DeviceAuthService/BeginWebAuthnRegister",
+    "https://tcb.example.ts.net/nerv.v1alpha1.DeviceAuthService/FinishWebAuthnRegister",
   ]);
 });

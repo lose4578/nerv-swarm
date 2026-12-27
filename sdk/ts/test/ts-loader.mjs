@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const WORKSPACE_MAP = {
   "@nerv/sdk-ts": path.resolve(process.cwd(), "sdk/ts/src/index.ts"),
   "@nerv/sdk-ts/v1alpha1": path.resolve(process.cwd(), "sdk/ts/src/v1alpha1.ts"),
+  "@nerv/sdk-ts/tcb-webauthn": path.resolve(process.cwd(), "sdk/ts/src/tcb_webauthn.ts"),
   "@nerv/ui-core": path.resolve(process.cwd(), "clients/packages/ui-core/src/index.ts"),
   "@nerv/ui-core/tcb": path.resolve(process.cwd(), "clients/packages/ui-core/src/tcb-entry.ts"),
 };
