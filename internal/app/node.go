@@ -58,6 +58,7 @@ type NodeInstance struct {
 	deliverySub spi.ControlSubscription
 	unsubCancel func() error
 	unsubResume func() error
+	unsubAgent  func() error
 	bgCancel    context.CancelFunc
 	backend     *appBackend
 }
@@ -483,6 +484,20 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		return nil, fmt.Errorf("注册节点 ResumeAfterStop 入口失败: %w", err)
 	}
 
+	// Epic 3：注册 Node 侧远程 Agent 启动与管控入口（start_agent / control_agent）。
+	unsubAgent, err := registerNodeAgentIngressHandlers(tr.ConcreteControlBus(), cfg.AuthorityID, cfg.NodeID, rt)
+	if err != nil {
+		bgCancel()
+		_ = unsubResume()
+		_ = unsubCancel()
+		_ = bcastSub.Close()
+		_ = rt.Close()
+		_ = projDB.Close()
+		_ = localDB.Close()
+		_ = tr.Close(ctx)
+		return nil, fmt.Errorf("注册节点 Agent 远程管控入口失败: %w", err)
+	}
+
 	// NEW-P1-02：生产级权威流 -> Runner.EnqueueEventWithMeta 自动投递泵（Standalone 与双进程 Hub+Node 通用，零测试轮询器）。
 	deliverySub, err := tr.ControlBus().SubscribeControl(
 		ctx,
@@ -491,6 +506,8 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 	)
 	if err != nil {
 		bgCancel()
+		_ = unsubAgent()
+		_ = unsubResume()
 		_ = unsubCancel()
 		_ = bcastSub.Close()
 		_ = rt.Close()
@@ -515,6 +532,8 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 			localDB.CloseAdmission()
 			bgCancel()
 			_ = deliverySub.Close()
+			_ = unsubAgent()
+			_ = unsubResume()
 			_ = unsubCancel()
 			_ = bcastSub.Close()
 			_ = rt.Close()
@@ -573,6 +592,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		if err := backend.StartHubControlLoop(ctx); err != nil {
 			bgCancel()
 			_ = deliverySub.Close()
+			_ = unsubAgent()
 			_ = unsubResume()
 			_ = unsubCancel()
 			_ = bcastSub.Close()
@@ -596,6 +616,8 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 	if err != nil {
 		bgCancel()
 		_ = deliverySub.Close()
+		_ = unsubAgent()
+		_ = unsubResume()
 		_ = unsubCancel()
 		_ = bcastSub.Close()
 		_ = rt.Close()
@@ -617,6 +639,8 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		_ = mcpSrv.Close()
 		bgCancel()
 		_ = deliverySub.Close()
+		_ = unsubAgent()
+		_ = unsubResume()
 		_ = unsubCancel()
 		_ = bcastSub.Close()
 		_ = rt.Close()
@@ -636,6 +660,8 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 			_ = mcpSrv.Close()
 			bgCancel()
 			_ = deliverySub.Close()
+			_ = unsubAgent()
+			_ = unsubResume()
 			_ = unsubCancel()
 			_ = bcastSub.Close()
 			_ = rt.Close()
@@ -674,6 +700,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		deliverySub:  deliverySub,
 		unsubCancel:  unsubCancel,
 		unsubResume:  unsubResume,
+		unsubAgent:   unsubAgent,
 		bgCancel:     bgCancel,
 		backend:     backend,
 	}, nil
@@ -703,6 +730,9 @@ func (n *NodeInstance) Close(ctx context.Context) error {
 	}
 	if n.unsubResume != nil {
 		_ = n.unsubResume()
+	}
+	if n.unsubAgent != nil {
+		_ = n.unsubAgent()
 	}
 	if n.deliverySub != nil {
 		_ = n.deliverySub.Close()

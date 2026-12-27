@@ -2066,6 +2066,7 @@ type storedControlOp struct {
 	StopResponsePB            []byte   `json:"stop_response_pb,omitempty"`
 	IssuedByHub               bool     `json:"issued_by_hub,omitempty"`
 	StartAgentRespPB          []byte   `json:"start_agent_resp_pb,omitempty"`
+	ControlAgentRespPB        []byte   `json:"control_agent_resp_pb,omitempty"`
 	ResumeRespPB              []byte   `json:"resume_resp_pb,omitempty"`
 	ProposeRespPB             []byte   `json:"propose_resp_pb,omitempty"`
 	SignProposalRespPB        []byte   `json:"sign_proposal_resp_pb,omitempty"`
@@ -3347,72 +3348,29 @@ func (b *appBackend) PromoteSession(ctx context.Context, req *nervv1.PromoteSess
 }
 
 func (b *appBackend) ControlAgent(ctx context.Context, req *nervv1.ControlAgentRequest) (*nervv1.ControlAgentResponse, error) {
-	if b.rt != nil {
-		switch req.GetAction() {
-		case nervv1.AgentControlAction_AGENT_CONTROL_ACTION_CANCEL_TURN:
-			res, err := b.rt.Runner.CancelTurn(ctx, req.GetOpKey(), req.GetAgentId(), spi.TurnID(req.GetTurnId()))
+	caller := b.principalFor(ctx, req.GetOpKey())
+	if b.rt != nil && b.rt.Runner != nil {
+		localTarget := true
+		if _, err := b.rt.Runner.GetAgent(ctx, req.GetAgentId()); err != nil {
+			var kvAg nervv1.Agent
+			if gErr := b.getProtoKV(ctx, kvBucketAgents, req.GetAgentId(), &kvAg); gErr == nil &&
+				kvAg.GetNodeId() != "" && kvAg.GetNodeId() != b.cfg.NodeID {
+				localTarget = false
+			}
+		}
+		if localTarget {
+			res, ag, err := execLocalControlAgent(ctx, b.rt, caller, req)
 			if err != nil {
 				return nil, err
 			}
-			return &nervv1.ControlAgentResponse{Result: res}, nil
-		case nervv1.AgentControlAction_AGENT_CONTROL_ACTION_STEER:
-			frame := &nervv1.DeliveryFrame{
-				FrameVersion:   "v1",
-				AuthorityClass: nervv1.AuthorityClass_AUTHORITY_CLASS_OWNER,
-				From:           b.principalFor(ctx, req.GetOpKey()).GetSubjectId(),
-				OwnerId:        b.principalFor(ctx, req.GetOpKey()).GetOwnerId(),
-				Payload:        []byte(req.GetSteerBody()),
-			}
-			res, err := b.rt.Runner.Steer(ctx, req.GetOpKey(), req.GetAgentId(), frame)
+			synced, err := b.syncControlledAgentProjection(ctx, req.GetAction(), res, ag, req.GetAgentId())
 			if err != nil {
 				return nil, err
 			}
-			return &nervv1.ControlAgentResponse{Result: res}, nil
-		case nervv1.AgentControlAction_AGENT_CONTROL_ACTION_KILL,
-			nervv1.AgentControlAction_AGENT_CONTROL_ACTION_RETIRE:
-			// S2-P1-07：RETIRE 与 KILL 必须先经本地 Runner.KillAgent 真实终止且业务回执为 ACCEPTED 才允许更新投影为 DEAD！
-			res, err := b.rt.Runner.KillAgent(ctx, req.GetOpKey(), req.GetAgentId(), spi.CloseTerminateOwned)
-			if err != nil {
-				return nil, err
-			}
-			if res == nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
-				var curAg *nervv1.Agent
-				if rec, gErr := b.rt.Runner.GetAgent(ctx, req.GetAgentId()); gErr == nil && rec != nil && rec.Agent != nil {
-					curAg = proto.Clone(rec.Agent).(*nervv1.Agent)
-				} else {
-					var ag nervv1.Agent
-					if gErr := b.getProtoKV(ctx, kvBucketAgents, req.GetAgentId(), &ag); gErr == nil {
-						curAg = &ag
-					}
-				}
-				return &nervv1.ControlAgentResponse{Result: res, Agent: curAg}, nil
-			}
-			var ag nervv1.Agent
-			if gErr := b.getProtoKV(ctx, kvBucketAgents, req.GetAgentId(), &ag); gErr == nil {
-				ag.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_DEAD
-				_ = b.putProtoKV(ctx, kvBucketAgents, ag.GetAgentId(), &ag)
-				return &nervv1.ControlAgentResponse{Result: res, Agent: &ag}, nil
-			}
-			if rec, gErr := b.rt.Runner.GetAgent(ctx, req.GetAgentId()); gErr == nil && rec != nil && rec.Agent != nil {
-				return &nervv1.ControlAgentResponse{Result: res, Agent: proto.Clone(rec.Agent).(*nervv1.Agent)}, nil
-			}
-			return &nervv1.ControlAgentResponse{Result: res}, nil
-		case nervv1.AgentControlAction_AGENT_CONTROL_ACTION_DETACH:
-			res, err := b.rt.Runner.KillAgent(ctx, req.GetOpKey(), req.GetAgentId(), spi.CloseDetach)
-			if err != nil {
-				return nil, err
-			}
-			return &nervv1.ControlAgentResponse{Result: res}, nil
+			return &nervv1.ControlAgentResponse{Result: res, Agent: synced}, nil
 		}
 	}
-
-	// B-07 + S2-P1-07：无本地 Runner 时严禁直接改写 KV 投影为 DEAD 或伪造 ACCEPTED！
-	var ag nervv1.Agent
-	if err := b.getProtoKV(ctx, kvBucketAgents, req.GetAgentId(), &ag); err != nil {
-		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "Agent %s 不存在", req.GetAgentId())
-	}
-	return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE,
-		"当前角色无本地 Runner，动作 %s 尚未接通跨节点真实执行确认，拒绝返回假成功回执", req.GetAction())
+	return b.dispatchRemoteControlAgent(ctx, caller, req)
 }
 
 func (b *appBackend) CancelTurn(ctx context.Context, req *nervv1.CancelTurnRequest) (*nervv1.CancelTurnResponse, error) {
