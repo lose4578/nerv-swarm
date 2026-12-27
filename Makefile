@@ -2,7 +2,7 @@
 BIN_DIR ?= bin
 PREFIX ?= $(HOME)/.local/bin
 
-.PHONY: proto proto-lint proto-gen build-web build-go build install test-go test-all typecheck-ts clean-sdk
+.PHONY: proto proto-lint proto-gen build-web build-go build install test-go test-scenarios test-all typecheck-ts clean-sdk
 
 proto: proto-lint proto-gen
 
@@ -32,11 +32,15 @@ install: build
 test-go:
 	go test ./...
 
+test-scenarios:
+	go test -race -count=1 -v -run '^TestScenario' ./internal/app
+
 typecheck-ts:
 	pnpm --filter @nerv/sdk-ts typecheck
 
 test-all:
 	go test -race ./...
+	$(MAKE) test-scenarios
 	pnpm --filter @nerv/sdk-ts typecheck
 	pnpm --filter @nerv/ui-core test
 	pnpm --filter @nerv/web-console typecheck

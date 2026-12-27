@@ -256,6 +256,16 @@ func (rl *RingLog) Append(channel holderv1.OutputChannel, mode holderv1.FramingM
 	return frame, evictedGap, nil
 }
 
+// LastOffset 返回环形日志当前已写入的最大帧偏移（空环返回 0）。
+func (rl *RingLog) LastOffset() uint64 {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if rl.nextOffset <= 1 {
+		return 0
+	}
+	return rl.nextOffset - 1
+}
+
 // Ack 推进消费端在 local-state.db 同事务落完导出事实后确认的偏移。
 func (rl *RingLog) Ack(offset uint64) uint64 {
 	rl.mu.Lock()

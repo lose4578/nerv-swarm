@@ -15,8 +15,11 @@ import (
 
 const driverName = "acp"
 
-// 编译期断言：完整实现 16 方法 spi.HarnessDriver 契约。
-var _ spi.HarnessDriver = (*Driver)(nil)
+// 编译期断言：完整实现 16 方法 spi.HarnessDriver 契约与可选重启接管接口。
+var (
+	_ spi.HarnessDriver    = (*Driver)(nil)
+	_ spi.HolderReattacher = (*Driver)(nil)
+)
 
 // Option 配置通用 ACP 驱动的默认行为。
 type Option func(*options)
@@ -274,4 +277,9 @@ func (d *Driver) Close(ctx context.Context, h spi.Handle, key *nervv1.OpKey, mod
 // Lookup 全域统一幂等核对（不依赖存活 Handle）。
 func (d *Driver) Lookup(ctx context.Context, key *nervv1.OpKey) (*nervv1.OpResult, error) {
 	return d.engine.Lookup(ctx, key)
+}
+
+// Reattach 实现 spi.HolderReattacher，委托底层 ACP Engine 重附着存活的 holder.sock。
+func (d *Driver) Reattach(ctx context.Context, h spi.Handle, lastOffset spi.EventOffset) error {
+	return d.engine.Reattach(ctx, h, lastOffset)
 }

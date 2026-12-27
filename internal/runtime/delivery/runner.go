@@ -2341,6 +2341,96 @@ func (r *Runner) ListAgents(ctx context.Context) ([]*AgentRecord, error) {
 	return out, err
 }
 
+// ReattachOutcome 表示启动恢复阶段对持有 HolderUDS 的 Agent 执行驱动重附着的结果。
+type ReattachOutcome int
+
+const (
+	// ReattachNotApplicable 表示无需重附着（无 HolderUDS、已终结或驱动未实现 HolderReattacher）。
+	ReattachNotApplicable ReattachOutcome = iota
+	// ReattachSucceeded 表示成功重连存活 holder.sock 并恢复内存句柄。
+	ReattachSucceeded
+	// ReattachMarkedDead 表示 holder.sock 不可达或受管子进程已退出，已诚实落 DEAD。
+	ReattachMarkedDead
+)
+
+// ReattachAgent 在启动恢复阶段尝试重连非 DEAD 且持有 HolderUDS 的受管 Agent：
+// 若驱动实现 spi.HolderReattacher 且重连成功，缓存 L2 元数据并返回 ReattachSucceeded；
+// 若 holder.sock 已失效或子进程已退出，诚实将记录置 DEAD（blocked_reason="holder_gone_after_restart"），绝不残留半活幽灵。
+func (r *Runner) ReattachAgent(ctx context.Context, rec *AgentRecord) (ReattachOutcome, error) {
+	if rec == nil || rec.Agent == nil {
+		return ReattachNotApplicable, nil
+	}
+	state := rec.Agent.GetRuntimeState()
+	if state == nervv1.RuntimeState_RUNTIME_STATE_DEAD || state == nervv1.RuntimeState_RUNTIME_STATE_SUSPENDED {
+		return ReattachNotApplicable, nil
+	}
+	holderUDS := strings.TrimSpace(rec.HolderUDS)
+	if holderUDS == "" {
+		holderUDS = strings.TrimSpace(rec.Handle.HolderUDS)
+	}
+	if holderUDS == "" {
+		return ReattachNotApplicable, nil
+	}
+	driver, err := r.resolveDriver(rec.DriverName)
+	if err != nil {
+		return ReattachNotApplicable, nil
+	}
+	reattacher, ok := driver.(spi.HolderReattacher)
+	if !ok {
+		return ReattachNotApplicable, nil
+	}
+
+	handle := rec.Handle
+	if handle.DriverName == "" {
+		handle.DriverName = rec.DriverName
+	}
+	if handle.InstanceID == "" {
+		handle.InstanceID = rec.Agent.GetInstanceId()
+	}
+	if handle.RunEpoch == 0 {
+		handle.RunEpoch = rec.Agent.GetRunEpoch()
+	}
+	if handle.Ownership == nervv1.OwnershipMode_OWNERSHIP_MODE_UNSPECIFIED {
+		handle.Ownership = rec.Agent.GetOwnership()
+	}
+	handle.HolderUDS = holderUDS
+
+	if err := reattacher.Reattach(ctx, handle, spi.EventOffset(rec.LastDriverOffset)); err != nil {
+		if mErr := r.markHolderGoneAfterRestart(ctx, rec.Agent.GetAgentId()); mErr != nil {
+			return ReattachMarkedDead, mErr
+		}
+		return ReattachMarkedDead, nil
+	}
+
+	r.cacheAgentSurfaceMeta(rec.Agent.GetAgentId(), rec.Agent.GetOwnerId(), rec.Agent.GetSwarmId())
+	return ReattachSucceeded, nil
+}
+
+func (r *Runner) markHolderGoneAfterRestart(ctx context.Context, agentID string) error {
+	now := r.now()
+	err := r.scoped.ControlTx(ctx, func(tx *localstore.ScopedTx) error {
+		cur, err := loadAgentTx(ctx, tx, agentID)
+		if err != nil {
+			return err
+		}
+		cur.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_DEAD
+		cur.Agent.TurnOpen = false
+		cur.CurrentTurnID = ""
+		cur.ActiveDeliveryID = ""
+		cur.Agent.QuiesceState = nervv1.QuiesceState_QUIESCE_STATE_QUIESCENT
+		cur.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_RUNTIME_BLOCKED
+		cur.Agent.BlockedReason = "holder_gone_after_restart"
+		cur.LiveChildPIDs = nil
+		return saveAgentTx(ctx, tx, cur, now)
+	})
+	if err == nil {
+		r.clearAgentTurnTracks(agentID)
+		r.StopFactPump(agentID)
+		r.emitState(agentID, nervv1.RuntimeState_RUNTIME_STATE_DEAD)
+	}
+	return err
+}
+
 // UpdateAgentBlockState 在控制事务内更新 Agent 的运行态与阻塞原因。
 func (r *Runner) UpdateAgentBlockState(ctx context.Context, agentID string, state nervv1.RuntimeState, kind nervv1.BlockedKind, reason string) error {
 	now := r.now()

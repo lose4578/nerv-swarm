@@ -324,12 +324,52 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		_ = tr.Close(ctx)
 		return nil, fmt.Errorf("初始化 %s Runtime 失败: %w", role, err)
 	}
+	// 提前监听本地静态 MCP 端点池并恢复持久化令牌映射，保障重启期存活 Agent 持续可调通 MCP，
+	// 同时确保 StartAgent 始终可注入真实 McpBaseURL。
+	mcpLn, err := listenPersistentMCP(cfg.DataDir, cfg.MCPListenAddr)
+	if err != nil {
+		_ = rt.Close()
+		_ = projDB.Close()
+		_ = localDB.Close()
+		_ = tr.Close(ctx)
+		return nil, fmt.Errorf("监听 MCP 端点池 %s 失败: %w", cfg.MCPListenAddr, err)
+	}
+	mcpURL := "http://" + mcpLn.Addr().String()
+	mcpTokenFile := ""
+	if strings.TrimSpace(cfg.DataDir) != "" {
+		mcpTokenFile = filepath.Join(cfg.DataDir, "mcp-tokens.json")
+	}
+	mcpProxy := newMCPCapabilityProxy(mcpURL, rt.MCPPool, mcpTokenFile)
+	mcpSrv := &http.Server{
+		Handler:           mcpProxy,
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	go func() {
+		_ = mcpSrv.Serve(mcpLn)
+	}()
+
 	if err := rt.Start(ctx); err != nil {
+		_ = mcpSrv.Close()
 		_ = rt.Close()
 		_ = projDB.Close()
 		_ = localDB.Close()
 		_ = tr.Close(ctx)
 		return nil, fmt.Errorf("启动 %s Runtime 失败: %w", role, err)
+	}
+	// 启动对账完成后清理已退出或已失联 Agent 的过期 MCP 能力令牌。
+	if agents, lErr := rt.Runner.ListAgents(ctx); lErr == nil {
+		live := make(map[string]mcpAgentBinding, len(agents))
+		for _, rec := range agents {
+			if rec == nil || rec.Agent == nil || rec.Agent.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+				continue
+			}
+			live[rec.Agent.GetAgentId()] = mcpAgentBinding{
+				AgentID:    rec.Agent.GetAgentId(),
+				InstanceID: rec.Agent.GetInstanceId(),
+				RunEpoch:   rec.Agent.GetRunEpoch(),
+			}
+		}
+		mcpProxy.PruneExcept(live)
 	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
@@ -341,6 +381,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 	bcastSub, err := tr.ControlBus().SubscribeControl(ctx, "nerv-bcast-stop-"+sanitizeSegment(cfg.NodeID), "nerv.ctl.broadcast.emergency_stop")
 	if err != nil {
 		bgCancel()
+		_ = mcpSrv.Close()
 		_ = rt.Close()
 		_ = projDB.Close()
 		_ = localDB.Close()
@@ -440,6 +481,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 	})
 	if err != nil {
 		bgCancel()
+		_ = mcpSrv.Close()
 		_ = bcastSub.Close()
 		_ = rt.Close()
 		_ = projDB.Close()
@@ -503,6 +545,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 	})
 	if err != nil {
 		bgCancel()
+		_ = mcpSrv.Close()
 		_ = unsubCancel()
 		_ = bcastSub.Close()
 		_ = rt.Close()
@@ -511,33 +554,6 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		_ = tr.Close(ctx)
 		return nil, fmt.Errorf("注册节点 ResumeAfterStop 入口失败: %w", err)
 	}
-
-	// 提前监听本地静态 MCP 端点池并包裹 per-agent 能力路径代理，确保 StartAgent 始终可注入真实 McpBaseURL。
-	mcpAddr := cfg.MCPListenAddr
-	if mcpAddr == "" {
-		mcpAddr = "127.0.0.1:0"
-	}
-	mcpLn, err := net.Listen("tcp", mcpAddr)
-	if err != nil {
-		bgCancel()
-		_ = unsubResume()
-		_ = unsubCancel()
-		_ = bcastSub.Close()
-		_ = rt.Close()
-		_ = projDB.Close()
-		_ = localDB.Close()
-		_ = tr.Close(ctx)
-		return nil, fmt.Errorf("监听 MCP 端点池 %s 失败: %w", mcpAddr, err)
-	}
-	mcpURL := "http://" + mcpLn.Addr().String()
-	mcpProxy := newMCPCapabilityProxy(mcpURL, rt.MCPPool)
-	mcpSrv := &http.Server{
-		Handler:           mcpProxy,
-		ReadHeaderTimeout: 15 * time.Second,
-	}
-	go func() {
-		_ = mcpSrv.Serve(mcpLn)
-	}()
 
 	modelCache := newNodeModelCache()
 
@@ -624,6 +640,15 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		return nil, fmt.Errorf("订阅权威消息自动投递泵失败: %w", err)
 	}
 	agentSyncer := newNodeAgentStateSyncer(cfg, tr, rt, &backendRef)
+	rt.SetOnAgentStateChanged(func(agentID string) {
+		agentSyncer.Trigger()
+		if mcpProxy.HasAgent(agentID) {
+			if rec, gErr := rt.Runner.GetAgent(bgCtx, agentID); gErr == nil && rec != nil && rec.Agent != nil &&
+				rec.Agent.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+				mcpProxy.RevokeInstance(agentID, rec.Agent.GetInstanceId(), rec.Agent.GetRunEpoch())
+			}
+		}
+	})
 	go runNodeScopeDeliveryPump(bgCtx, deliverySub, rt)
 	go agentSyncer.Run(bgCtx)
 	go runNodeAuthorityVersionWatch(bgCtx, cfg, tr.KVStore(), rt)

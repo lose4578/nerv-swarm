@@ -269,6 +269,12 @@ type ModelCatalogProber interface {
 	ProbeModels(ctx context.Context) (*nervv1alpha1.HarnessModelCatalog, error)
 }
 
+// HolderReattacher 为持有独立 nerv-holder 的驱动提供的可选重启接管接口，
+// 供节点重启后重连存活的 holder.sock 并从 lastOffset 续读事件环（独立于 HarnessDriver 16 项规范方法）。
+type HolderReattacher interface {
+	Reattach(ctx context.Context, handle Handle, lastOffset EventOffset) error
+}
+
 // DriverRegistry 管理 M5 各零互赖子驱动的注册与查找。
 // 端口分类：inproc。
 type DriverRegistry interface {

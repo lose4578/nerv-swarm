@@ -44,6 +44,14 @@ func NewFactBroadcaster() *FactBroadcaster {
 	return NewBoundedFactBroadcaster(0)
 }
 
+// NewFactBroadcasterFrom 创建以指定已消费偏移为起点的事实广播器（供重启 Reattach 续读使用，确保新事实偏移严格单调递增）。
+func NewFactBroadcasterFrom(after spi.EventOffset) *FactBroadcaster {
+	return &FactBroadcaster{
+		lastOffset: after,
+		subs:       make(map[*losslessFactStream]struct{}),
+	}
+}
+
 // NewBoundedFactBroadcaster 创建带可选历史窗口上限的事实广播器（maxHistory <= 0 表示无界）。
 func NewBoundedFactBroadcaster(maxHistory int) *FactBroadcaster {
 	return &FactBroadcaster{
@@ -148,7 +156,7 @@ func (s *losslessFactStream) pump(after spi.EventOffset) {
 			first := s.b.history[0]
 			if !initialized {
 				initialized = true
-				if after > 0 && uint64(after)+1 < uint64(first.Offset) {
+				if s.b.baseIdx > 0 && after > 0 && uint64(after)+1 < uint64(first.Offset) {
 					batch = append(batch, spi.DriverFact{
 						Offset:     first.Offset - 1,
 						Kind:       spi.FactGap,

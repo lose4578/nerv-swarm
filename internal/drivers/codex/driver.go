@@ -25,7 +25,16 @@ const (
 	DefaultMode = "app-server"
 )
 
-var _ spi.HarnessDriver = (*Driver)(nil)
+var (
+	_ spi.HarnessDriver    = (*Driver)(nil)
+	_ spi.HolderReattacher = (*Driver)(nil)
+)
+
+type codexReattachMeta struct {
+	ThreadID  string `json:"thread_id"`
+	Effort    string `json:"effort,omitempty"`
+	HandoffID string `json:"handoff_id,omitempty"`
+}
 
 // Option 配置 Codex Driver。
 type Option func(*Driver)
@@ -356,6 +365,12 @@ func (d *Driver) startSession(ctx context.Context, key *nervv1.OpKey, digest []b
 		})
 		ev.DetailBytes = meta
 	}
+
+	d.saveReattachMeta(spec.InstanceID, runEpoch, codexReattachMeta{
+		ThreadID:  sess.threadID,
+		Effort:    sess.effort,
+		HandoffID: sess.handoffID,
+	})
 
 	d.mu.Lock()
 	d.sessions[spec.InstanceID] = sess
@@ -845,6 +860,7 @@ func (d *Driver) Close(ctx context.Context, h spi.Handle, key *nervv1.OpKey, mod
 		d.mu.Lock()
 		delete(d.sessions, h.InstanceID)
 		d.mu.Unlock()
+		_ = os.Remove(d.reattachMetaPath(h.InstanceID, h.RunEpoch))
 		report.OutcomeNote = "受管进程组已彻底终止清零"
 
 	default:
@@ -897,6 +913,67 @@ func (d *Driver) Lookup(ctx context.Context, key *nervv1.OpKey) (*nervv1.OpResul
 		}
 	}
 	return res, nil
+}
+
+// Reattach 实现 spi.HolderReattacher：重连存活的 codex holder.sock、恢复 threadID 与内存会话并从 lastOffset 续读事件环。
+func (d *Driver) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi.EventOffset) error {
+	runEpoch := handle.RunEpoch
+	if runEpoch == 0 {
+		runEpoch = 1
+	}
+	cli, _, err := holder.ReattachLive(ctx, handle.HolderUDS, handle.InstanceID, handle.ControlRev, uint64(lastOffset), "driver-codex")
+	if err != nil {
+		return err
+	}
+	meta, err := d.loadReattachMeta(handle.InstanceID, runEpoch)
+	if err != nil || strings.TrimSpace(meta.ThreadID) == "" {
+		_ = cli.Close()
+		return fmt.Errorf("缺少持久化 codex thread_id，无法重附着实例 %s: %w", handle.InstanceID, err)
+	}
+	udsPath := holder.NormalizeUDSPath(handle.HolderUDS)
+	sess := newCodexSessionFrom(d.ownerID, d.nodeID, handle.InstanceID, runEpoch, udsPath, nil, cli, lastOffset)
+	sess.threadID = meta.ThreadID
+	sess.effort = meta.Effort
+	sess.handoffID = meta.HandoffID
+
+	d.mu.Lock()
+	old := d.sessions[handle.InstanceID]
+	d.sessions[handle.InstanceID] = sess
+	d.knownUDS[handle.InstanceID] = udsPath
+	d.mu.Unlock()
+	if old != nil && old.client != nil {
+		_ = old.client.Close()
+	}
+	return nil
+}
+
+func (d *Driver) reattachMetaPath(instanceID string, runEpoch uint64) string {
+	if runEpoch == 0 {
+		runEpoch = 1
+	}
+	return filepath.Join(d.stateRootDir, fmt.Sprintf("reattach-%s-%d.json", sanitizePathSeg(instanceID), runEpoch))
+}
+
+func (d *Driver) saveReattachMeta(instanceID string, runEpoch uint64, meta codexReattachMeta) {
+	if d.stateRootDir == "" || meta.ThreadID == "" {
+		return
+	}
+	_ = os.MkdirAll(d.stateRootDir, 0o700)
+	if raw, err := json.Marshal(meta); err == nil {
+		_ = os.WriteFile(d.reattachMetaPath(instanceID, runEpoch), raw, 0o600)
+	}
+}
+
+func (d *Driver) loadReattachMeta(instanceID string, runEpoch uint64) (codexReattachMeta, error) {
+	raw, err := os.ReadFile(d.reattachMetaPath(instanceID, runEpoch))
+	if err != nil {
+		return codexReattachMeta{}, err
+	}
+	var meta codexReattachMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return codexReattachMeta{}, err
+	}
+	return meta, nil
 }
 
 func (d *Driver) getSession(instanceID string) *codexSession {

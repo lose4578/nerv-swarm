@@ -171,6 +171,20 @@ func runMockACPClientServer() {
 			rec.FinalMode, _ = msg.Params["modeId"].(string)
 			flushRec()
 			send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
+		case "session/prompt":
+			sid, _ := msg.Params["sessionId"].(string)
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": sid,
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "acp-reattach-ok:" + sid},
+					},
+				},
+			})
+			send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"stopReason": "end_turn"}})
 		}
 	}
 }
@@ -366,4 +380,94 @@ func TestEngine_WorkDirHolderSpecAndModelBeforeEffortOrdering(t *testing.T) {
 		t.Fatalf("UNSPECIFIED 且未设模型/effort 时不应发送多余 RPC，实际: %+v", rec3.Calls)
 	}
 	_ = fmt.Sprintf("%v", rec3.FinalMode)
+}
+
+func TestACPClient_ReattachLiveAndDeadHolder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	eng1 := NewEngine(Config{
+		DriverName:   "acp",
+		StateRootDir: stateRoot,
+		OwnerID:      "owner-r",
+		NodeID:       "node-r",
+	})
+	h, res, err := eng1.Spawn(ctx, testOpKey("acp-r-spawn"), spi.SpawnSpec{
+		InstanceID: "acp-reattach-1",
+		RunEpoch:   1,
+		Binary:     exe,
+		WorkDir:    workDir,
+		ExtraEnv:   map[string]string{"NERV_MOCK_ACPCLIENT_HELPER": "1"},
+	})
+	if err != nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("Spawn 失败: res=%+v err=%v", res, err)
+	}
+	if _, err := eng1.Close(ctx, h, testOpKey("acp-r-det"), spi.CloseDetach); err != nil {
+		t.Fatalf("CloseDetach 失败: %v", err)
+	}
+
+	eng2 := NewEngine(Config{
+		DriverName:   "acp",
+		StateRootDir: stateRoot,
+		OwnerID:      "owner-r",
+		NodeID:       "node-r",
+	})
+	if err := eng2.Reattach(ctx, h, 0); err != nil {
+		t.Fatalf("Reattach 活 ACP holder 失败: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = eng2.Close(context.Background(), h, testOpKey("acp-r-clean"), spi.CloseTerminateOwned)
+	})
+
+	stream, err := eng2.StreamEvents(ctx, h, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+
+	if sub, err := eng2.SubmitTurn(ctx, h, testOpKey("acp-r-turn"), &nervv1.DeliveryFrame{
+		DeliveryId: "d-acp-r1",
+		Payload:    []byte("hello-after-reattach"),
+	}); err != nil || sub.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("Reattach 后 SubmitTurn 失败: res=%+v err=%v", sub, err)
+	}
+
+	sawText := false
+	dl := time.After(5 * time.Second)
+	for {
+		select {
+		case f := <-stream.Events():
+			if f.Kind == spi.FactSurfaceChunk && string(f.SurfacePayload) == "acp-reattach-ok:acp-test-sess-1" {
+				sawText = true
+			}
+			if f.Kind == spi.FactTurnClosed {
+				if f.CloseReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED || !sawText {
+					t.Fatalf("Reattach 后 ACP 回合结果不符: reason=%v sawText=%v", f.CloseReason, sawText)
+				}
+				goto term
+			}
+		case <-dl:
+			t.Fatal("等待 Reattach 后 ACP TurnClosed 超时")
+		}
+	}
+
+term:
+	clRes, clErr := eng2.Close(ctx, h, testOpKey("acp-r-term"), spi.CloseTerminateOwned)
+	if clErr != nil || clRes.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("Reattach 后 TerminateOwned 失败: res=%+v err=%v", clRes, clErr)
+	}
+
+	eng3 := NewEngine(Config{DriverName: "acp", StateRootDir: stateRoot, OwnerID: "owner-r", NodeID: "node-r"})
+	deadHandle := h
+	deadHandle.HolderUDS = filepath.Join(t.TempDir(), "missing-holder.sock")
+	if err := eng3.Reattach(ctx, deadHandle, 0); err == nil {
+		t.Fatal("不可达 holder.sock 的 ACP Reattach 必须报错")
+	}
 }

@@ -4,8 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,32 +41,121 @@ const (
 	effectDetailTypeAppliedThrough = "nerv.v1.EventRef"
 )
 
-// ---------------- 1. per-agent 能力路径 MCP 代理 ----------------
+// ---------------- 1. per-agent 能力路径 MCP 代理与端口持久化 ----------------
 
 type mcpAgentBinding struct {
-	AgentID    string
-	InstanceID string
-	RunEpoch   uint64
+	AgentID    string `json:"agent_id"`
+	InstanceID string `json:"instance_id,omitempty"`
+	RunEpoch   uint64 `json:"run_epoch,omitempty"`
+}
+
+type persistedMCPTokens struct {
+	Tokens map[string]mcpAgentBinding `json:"tokens"`
+}
+
+// listenPersistentMCP 监听本地静态 MCP 端点池：
+// 当配置为随机端口（如默认 127.0.0.1:0）且 dataDir 非空时，优先复用 <data-dir>/mcp-listen.addr 保存的上次监听地址；
+// 若该端口已被外部占用则回退配置地址并原子更新持久地址文件，保障重启后存活 Agent 继续调通 MCP。
+func listenPersistentMCP(dataDir, configuredAddr string) (net.Listener, error) {
+	addr := strings.TrimSpace(configuredAddr)
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
+	host, port, splitErr := net.SplitHostPort(addr)
+	isEphemeral := splitErr == nil && (port == "0" || port == "")
+	addrFile := ""
+	if isEphemeral && strings.TrimSpace(dataDir) != "" {
+		addrFile = filepath.Join(dataDir, "mcp-listen.addr")
+		if raw, err := os.ReadFile(addrFile); err == nil {
+			if saved := strings.TrimSpace(string(raw)); saved != "" {
+				if savedHost, savedPort, sErr := net.SplitHostPort(saved); sErr == nil && savedPort != "" && savedPort != "0" && (host == "" || savedHost == host) {
+					if ln, lErr := net.Listen("tcp", saved); lErr == nil {
+						return ln, nil
+					}
+				}
+			}
+		}
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if addrFile != "" {
+		_ = os.MkdirAll(filepath.Dir(addrFile), 0o700)
+		_ = writeFileAtomic0600(addrFile, []byte(ln.Addr().String()+"\n"))
+	}
+	return ln, nil
 }
 
 // mcpCapabilityProxy 包装静态 MCP 端点池，提供 /a/<token>/mcp/v1/<role> 能力路径：
-// 校验随机令牌后强制注入不可伪造的 X-Nerv-Agent-Id / Instance-Id / Run-Epoch 再转发 rt.MCPPool。
+// 校验随机令牌后强制注入不可伪造的 X-Nerv-Agent-Id / Instance-Id / Run-Epoch 再转发 rt.MCPPool，
+// 并以 0600 权限原子持久化至 <data-dir>/mcp-tokens.json 支持节点重启自动恢复。
 type mcpCapabilityProxy struct {
-	baseURL string
-	pool    *mcp.Pool
+	baseURL   string
+	pool      *mcp.Pool
+	tokenFile string
 
 	mu      sync.RWMutex
 	tokens  map[string]mcpAgentBinding
 	byAgent map[string]string
+	saveMu  sync.Mutex
 }
 
-func newMCPCapabilityProxy(baseURL string, pool *mcp.Pool) *mcpCapabilityProxy {
-	return &mcpCapabilityProxy{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		pool:    pool,
-		tokens:  make(map[string]mcpAgentBinding),
-		byAgent: make(map[string]string),
+func newMCPCapabilityProxy(baseURL string, pool *mcp.Pool, tokenFile string) *mcpCapabilityProxy {
+	p := &mcpCapabilityProxy{
+		baseURL:   strings.TrimRight(baseURL, "/"),
+		pool:      pool,
+		tokenFile: strings.TrimSpace(tokenFile),
+		tokens:    make(map[string]mcpAgentBinding),
+		byAgent:   make(map[string]string),
 	}
+	p.loadPersisted()
+	return p
+}
+
+func (p *mcpCapabilityProxy) loadPersisted() {
+	if p.tokenFile == "" {
+		return
+	}
+	raw, err := os.ReadFile(p.tokenFile)
+	if err != nil {
+		return
+	}
+	var stored persistedMCPTokens
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		return
+	}
+	for tok, binding := range stored.Tokens {
+		tok = strings.TrimSpace(tok)
+		binding.AgentID = strings.TrimSpace(binding.AgentID)
+		if tok == "" || binding.AgentID == "" {
+			continue
+		}
+		p.tokens[tok] = binding
+		p.byAgent[binding.AgentID] = tok
+	}
+}
+
+func (p *mcpCapabilityProxy) persist() {
+	if p == nil || p.tokenFile == "" {
+		return
+	}
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
+
+	p.mu.RLock()
+	snap := make(map[string]mcpAgentBinding, len(p.tokens))
+	for tok, b := range p.tokens {
+		snap[tok] = b
+	}
+	p.mu.RUnlock()
+
+	raw, err := json.MarshalIndent(persistedMCPTokens{Tokens: snap}, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(p.tokenFile), 0o700)
+	_ = writeFileAtomic0600(p.tokenFile, raw)
 }
 
 // IssueBaseURL 为指定 Agent 实例签发独占能力路径前缀（形如 http://127.0.0.1:<port>/a/<token>）。
@@ -90,7 +183,85 @@ func (p *mcpCapabilityProxy) bindToken(token, agentID, instanceID string, runEpo
 	}
 	p.byAgent[agentID] = token
 	p.mu.Unlock()
+	p.persist()
 	return p.baseURL + "/a/" + token
+}
+
+// HasAgent 返回指定 Agent 当前是否持有已签发的 MCP 能力令牌。
+func (p *mcpCapabilityProxy) HasAgent(agentID string) bool {
+	if p == nil || agentID == "" {
+		return false
+	}
+	p.mu.RLock()
+	_, ok := p.byAgent[agentID]
+	p.mu.RUnlock()
+	return ok
+}
+
+// RevokeAgent 立即吊销指定 Agent 的 MCP 能力令牌并更新持久化文件。
+func (p *mcpCapabilityProxy) RevokeAgent(agentID string) {
+	if p == nil || agentID == "" {
+		return
+	}
+	p.mu.Lock()
+	tok, ok := p.byAgent[agentID]
+	if ok {
+		delete(p.byAgent, agentID)
+		delete(p.tokens, tok)
+	}
+	p.mu.Unlock()
+	if ok {
+		p.persist()
+	}
+}
+
+// RevokeInstance 仅当当前令牌仍绑定于目标 (instanceID, runEpoch) 时才吊销，避免 RespawnFromHandoff 误删新代令牌。
+func (p *mcpCapabilityProxy) RevokeInstance(agentID, instanceID string, runEpoch uint64) {
+	if p == nil || agentID == "" {
+		return
+	}
+	p.mu.Lock()
+	tok, ok := p.byAgent[agentID]
+	removed := false
+	if ok {
+		b := p.tokens[tok]
+		sameInst := instanceID == "" || b.InstanceID == "" || b.InstanceID == instanceID
+		sameEpoch := runEpoch == 0 || b.RunEpoch == 0 || b.RunEpoch == runEpoch
+		if sameInst && sameEpoch {
+			delete(p.byAgent, agentID)
+			delete(p.tokens, tok)
+			removed = true
+		}
+	}
+	p.mu.Unlock()
+	if removed {
+		p.persist()
+	}
+}
+
+// PruneExcept 清理不在存活集合中或实例代次已过期的历史 MCP 能力令牌并同步落盘。
+func (p *mcpCapabilityProxy) PruneExcept(live map[string]mcpAgentBinding) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	changed := false
+	for tok, b := range p.tokens {
+		cur, ok := live[b.AgentID]
+		if !ok ||
+			(cur.InstanceID != "" && b.InstanceID != "" && cur.InstanceID != b.InstanceID) ||
+			(cur.RunEpoch > 0 && b.RunEpoch > 0 && cur.RunEpoch != b.RunEpoch) {
+			delete(p.tokens, tok)
+			if p.byAgent[b.AgentID] == tok {
+				delete(p.byAgent, b.AgentID)
+			}
+			changed = true
+		}
+	}
+	p.mu.Unlock()
+	if changed {
+		p.persist()
+	}
 }
 
 func (p *mcpCapabilityProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {

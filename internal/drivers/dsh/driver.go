@@ -22,8 +22,11 @@ const (
 	traceRef      = "testdata/traces/harnesses/dsh/linux-amd64/not-installed/acp/20261225T201518Z-cs8000d.jsonl"
 )
 
-// 编译期断言：完整实现 16 方法 spi.HarnessDriver 契约。
-var _ spi.HarnessDriver = (*Driver)(nil)
+// 编译期断言：完整实现 16 方法 spi.HarnessDriver 契约与可选重启接管接口。
+var (
+	_ spi.HarnessDriver    = (*Driver)(nil)
+	_ spi.HolderReattacher = (*Driver)(nil)
+)
 
 // Option 配置 dsh 驱动参数。
 type Option func(*options)
@@ -464,6 +467,14 @@ func (d *Driver) Lookup(ctx context.Context, key *nervv1.OpKey) (*nervv1.OpResul
 		return res, nil
 	}
 	return d.engine.Lookup(ctx, key)
+}
+
+// Reattach 实现 spi.HolderReattacher：仅对 ACP 受管会话委托重附着存活 holder.sock。
+func (d *Driver) Reattach(ctx context.Context, h spi.Handle, lastOffset spi.EventOffset) error {
+	if d.isBridged(h) {
+		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "dsh Cordis Bridged 客座会话不支持 holder Reattach")
+	}
+	return d.engine.Reattach(ctx, h, lastOffset)
 }
 
 func (d *Driver) isBridged(h spi.Handle) bool {

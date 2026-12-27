@@ -97,6 +97,12 @@ type Engine struct {
 	holderPaths map[string]string
 }
 
+var _ spi.HolderReattacher = (*Engine)(nil)
+
+type acpReattachMeta struct {
+	NativeSessionID string `json:"native_session_id"`
+}
+
 // NewEngine 创建标准 ACP 驱动引擎。
 func NewEngine(cfg Config) *Engine {
 	if cfg.OwnerID == "" {
@@ -225,10 +231,7 @@ func (e *Engine) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 	envMap["NERV_INSTANCE_ID"] = spec.InstanceID
 	envMap["NERV_RUN_EPOCH"] = fmt.Sprintf("%d", spec.RunEpoch)
 
-	stateRoot := e.cfg.StateRootDir
-	if stateRoot == "" {
-		stateRoot = filepath.Join(os.TempDir(), "nerv-acp-holders")
-	}
+	stateRoot := e.stateRoot()
 	stateDir := filepath.Join(stateRoot, fmt.Sprintf("%s-%d-%d", spec.InstanceID, spec.RunEpoch, time.Now().UnixNano()))
 	udsPath := filepath.Join(stateDir, "holder.sock")
 
@@ -405,6 +408,10 @@ func (e *Engine) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 		e.cleanupFailedSession(sess)
 		return spi.Handle{}, nil, err
 	}
+
+	e.saveReattachMeta(spec.InstanceID, spec.RunEpoch, acpReattachMeta{
+		NativeSessionID: sess.nativeSessionID,
+	})
 
 	e.mu.Lock()
 	e.sessions[spec.InstanceID] = sess
@@ -886,6 +893,7 @@ func (e *Engine) Close(ctx context.Context, h spi.Handle, key *nervv1.OpKey, mod
 	e.mu.Lock()
 	delete(e.sessions, h.InstanceID)
 	e.mu.Unlock()
+	_ = os.Remove(e.reattachMetaPath(h.InstanceID, h.RunEpoch))
 	report.OutcomeNote = "已向受管进程组与后代树发送清理信号并核验退出"
 
 	res := shared.NewAcceptedResult(key, nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED, &nervv1.EffectEvidence{
@@ -897,8 +905,130 @@ func (e *Engine) Close(ctx context.Context, h spi.Handle, key *nervv1.OpKey, mod
 }
 
 // Lookup 全域统一副作用核对（不依赖存活 Handle）。
-func (e *Engine) Lookup(_ context.Context, key *nervv1.OpKey) (*nervv1.OpResult, error) {
-	return e.ops.Lookup(key)
+func (e *Engine) Lookup(ctx context.Context, key *nervv1.OpKey) (*nervv1.OpResult, error) {
+	res, err := e.ops.Lookup(key)
+	if err != nil {
+		return nil, err
+	}
+	if res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_REJECTED ||
+		res.GetErrorCode() != nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+		return res, nil
+	}
+	e.mu.RLock()
+	udsList := make([]string, 0, len(e.holderPaths))
+	for _, uds := range e.holderPaths {
+		udsList = append(udsList, uds)
+	}
+	e.mu.RUnlock()
+	for _, uds := range udsList {
+		look, lErr := holder.LookupUpstreamOnce(ctx, uds, key)
+		if lErr != nil {
+			continue
+		}
+		switch look.GetState() {
+		case holderv1.UpstreamWriteState_UPSTREAM_WRITE_STATE_WRITTEN:
+			return shared.NewAcceptedResult(key, nervv1.EvidenceLevel_EVIDENCE_LEVEL_DELIVERED, &nervv1.EffectEvidence{
+				EvidenceLevel:  nervv1.EvidenceLevel_EVIDENCE_LEVEL_DELIVERED,
+				HolderUpOffset: look.GetUpOffset(),
+			}), nil
+		case holderv1.UpstreamWriteState_UPSTREAM_WRITE_STATE_PARTIAL_STREAM_ISOLATED,
+			holderv1.UpstreamWriteState_UPSTREAM_WRITE_STATE_UNKNOWN:
+			return shared.NewUnknownResult(key, look.GetDetail()), nil
+		}
+	}
+	return res, nil
+}
+
+// Reattach 实现 spi.HolderReattacher：重连存活的 ACP holder.sock、恢复 nativeSessionID 与内存会话并从 lastOffset 续读事件环。
+func (e *Engine) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi.EventOffset) error {
+	if strings.TrimSpace(handle.HolderUDS) == "" {
+		return errors.New("ACP 会话缺少有效 HolderUDS，无法重附着")
+	}
+	runEpoch := handle.RunEpoch
+	if runEpoch == 0 {
+		runEpoch = 1
+	}
+	cli, attachResp, err := holder.ReattachLive(ctx, handle.HolderUDS, handle.InstanceID, handle.ControlRev, uint64(lastOffset), e.cfg.DriverName)
+	if err != nil {
+		return err
+	}
+	meta, err := e.loadReattachMeta(handle.InstanceID, runEpoch)
+	if err != nil || strings.TrimSpace(meta.NativeSessionID) == "" {
+		_ = cli.Close()
+		return fmt.Errorf("缺少持久化 ACP native_session_id，无法重附着实例 %s: %w", handle.InstanceID, err)
+	}
+	udsPath := holder.NormalizeUDSPath(handle.HolderUDS)
+	h := spi.Handle{
+		DriverName: e.cfg.DriverName,
+		InstanceID: handle.InstanceID,
+		RunEpoch:   runEpoch,
+		ConnEpoch:  attachResp.GetConnEpoch(),
+		ControlRev: attachResp.GetGrantedControlRev(),
+		Ownership:  nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED,
+		HolderUDS:  udsPath,
+	}
+	sess := &acpSession{
+		handle:          h,
+		nativeSessionID: meta.NativeSessionID,
+		client:          cli,
+		pendingRPC:      make(map[string]chan rpcEnvelope),
+		pendingPerms:    make(map[string]*pendingPermEntry),
+		facts:           shared.NewFactBroadcasterFrom(lastOffset),
+	}
+	baseSeq := attachResp.GetGrantedControlRev() * 100000
+	sess.rpcSeq.Store(int64(baseSeq))
+	sess.turnSeq.Store(baseSeq)
+	sess.reqGen.Store(baseSeq)
+
+	e.mu.Lock()
+	old := e.sessions[handle.InstanceID]
+	e.sessions[handle.InstanceID] = sess
+	e.holderPaths[handle.InstanceID] = udsPath
+	e.mu.Unlock()
+	if old != nil && old.client != nil {
+		_ = old.client.Close()
+	}
+
+	go sess.pumpEvents(e.cfg.OwnerID, e.cfg.NodeID)
+	return nil
+}
+
+func (e *Engine) stateRoot() string {
+	if e.cfg.StateRootDir != "" {
+		return e.cfg.StateRootDir
+	}
+	return filepath.Join(os.TempDir(), "nerv-acp-holders")
+}
+
+func (e *Engine) reattachMetaPath(instanceID string, runEpoch uint64) string {
+	if runEpoch == 0 {
+		runEpoch = 1
+	}
+	r := strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_")
+	return filepath.Join(e.stateRoot(), fmt.Sprintf("reattach-%s-%d.json", r.Replace(instanceID), runEpoch))
+}
+
+func (e *Engine) saveReattachMeta(instanceID string, runEpoch uint64, meta acpReattachMeta) {
+	if meta.NativeSessionID == "" {
+		return
+	}
+	root := e.stateRoot()
+	_ = os.MkdirAll(root, 0o700)
+	if raw, err := json.Marshal(meta); err == nil {
+		_ = os.WriteFile(e.reattachMetaPath(instanceID, runEpoch), raw, 0o600)
+	}
+}
+
+func (e *Engine) loadReattachMeta(instanceID string, runEpoch uint64) (acpReattachMeta, error) {
+	raw, err := os.ReadFile(e.reattachMetaPath(instanceID, runEpoch))
+	if err != nil {
+		return acpReattachMeta{}, err
+	}
+	var meta acpReattachMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return acpReattachMeta{}, err
+	}
+	return meta, nil
 }
 
 func (e *Engine) getSession(h spi.Handle) (*acpSession, error) {

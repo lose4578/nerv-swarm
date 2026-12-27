@@ -650,7 +650,13 @@ func (s *Server) handleAttach(conn net.Conn, req *holderv1.AttachRequest) (*atta
 	}
 
 	sess := newAttachedSession(conn, newRev)
-	sess.lastQueuedOffset = req.GetLastEventOffset()
+	// lastQueuedOffset 上限不得超过环形日志当前最大写入偏移，防止驱动合成偏移高于环尾导致后续真实帧被误丢弃。
+	ringHead := s.ring.LastOffset()
+	if req.GetLastEventOffset() < ringHead {
+		sess.lastQueuedOffset = req.GetLastEventOffset()
+	} else {
+		sess.lastQueuedOffset = ringHead
+	}
 	if len(replayFrames) > 0 {
 		sess.lastQueuedOffset = replayFrames[len(replayFrames)-1].GetOffset()
 	}

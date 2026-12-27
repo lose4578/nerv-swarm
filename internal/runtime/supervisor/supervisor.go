@@ -384,7 +384,7 @@ func (s *Supervisor) ReconcileOnStartup(ctx context.Context) error {
 		}
 	}
 
-	// 2. 扫描全部非终结 Agent 实例，核对 STOP 持久锁与原回合真实状态。
+	// 2. 扫描全部非终结 Agent 实例，先对持有 HolderUDS 的实例重附着活 holder，再核对 STOP 持久锁与原回合真实状态。
 	agents, err := s.runner.ListAgents(ctx)
 	if err != nil {
 		return err
@@ -395,12 +395,24 @@ func (s *Supervisor) ReconcileOnStartup(ctx context.Context) error {
 			continue
 		}
 
+		// 重启恢复持有 HolderUDS 的受管 Agent：活 holder 恢复内存句柄，失联/已退出诚实落 DEAD，绝不留半活幽灵。
+		reattachOutcome, err := s.runner.ReattachAgent(ctx, rec)
+		if err != nil {
+			return err
+		}
+		if reattachOutcome == delivery.ReattachMarkedDead {
+			continue
+		}
+
 		// 检查持久 STOP 锁（node / swarm / agent）：命中即强封锁，严禁复活。
 		if stopped, stopEpoch, reason, err := s.checkAgentStopped(ctx, rec.Agent); err != nil {
 			return err
 		} else if stopped {
 			if _, err := s.runner.StopScope(ctx, stopScopeForAgent(rec.Agent, stopEpoch, ctx, s.store), stopEpoch, reason); err != nil {
 				return err
+			}
+			if reattachOutcome == delivery.ReattachSucceeded {
+				s.runner.EnsureFactPump(rec.Agent.GetAgentId(), rec.DriverName, rec.Handle, spi.EventOffset(rec.LastDriverOffset))
 			}
 			continue
 		}
@@ -415,7 +427,8 @@ func (s *Supervisor) ReconcileOnStartup(ctx context.Context) error {
 				return err
 			}
 		case nervv1.RuntimeState_RUNTIME_STATE_WAITING:
-			// WAITING 且未 STOP 的实例在启动后立即扫描滞留待件，不依赖下一条新消息才解卡。
+			// WAITING 且未 STOP 的实例先挂起事实流泵再扫描滞留待件，不漏首条开轮/输出/结束事实。
+			s.runner.EnsureFactPump(rec.Agent.GetAgentId(), rec.DriverName, rec.Handle, spi.EventOffset(rec.LastDriverOffset))
 			if !s.store.AdmissionClosed() {
 				_ = s.runner.TryDispatchPending(ctx, rec.Agent.GetAgentId())
 			}

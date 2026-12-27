@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -89,6 +91,48 @@ func DialAndAttach(ctx context.Context, udsPath string, req *holderv1.AttachRequ
 	c.seqGen.Store(1)
 	go c.readLoop()
 	return c, attachResp, nil
+}
+
+// ReattachLive 重连既有的存活 nerv-holder UDS，协商控制代次、从 lastOffset 续读并核验受管根子进程仍存活。
+// 若 socket 不可达、Attach 被拒或受管根子进程已退出，必须返回真实错误，绝不假成功。
+func ReattachLive(ctx context.Context, udsPath, instanceID string, expectedControlRev, lastOffset uint64, callerID string) (*Client, *holderv1.AttachResponse, error) {
+	udsPath = strings.TrimSpace(udsPath)
+	if udsPath == "" || strings.TrimSpace(instanceID) == "" {
+		return nil, nil, errors.New("重附着 holder 缺少有效的 udsPath 或 instanceID")
+	}
+	req := &holderv1.AttachRequest{
+		InstanceId:         instanceID,
+		ExpectedControlRev: expectedControlRev,
+		LastEventOffset:    lastOffset,
+		CallerId:           callerID,
+	}
+	cli, resp, err := DialAndAttach(ctx, udsPath, req)
+	if err != nil && resp != nil && !resp.GetAccepted() && resp.GetGrantedControlRev() > expectedControlRev {
+		// 节点多次重启导致持久化 control_rev 落后于 holder 当前代次时，对齐 holder 最新 control_rev 再次接管。
+		req.ExpectedControlRev = resp.GetGrantedControlRev()
+		cli, resp, err = DialAndAttach(ctx, udsPath, req)
+	}
+	if err != nil {
+		return nil, resp, err
+	}
+	pgResp, pgErr := cli.QueryProcessGroup(ctx)
+	if pgErr != nil {
+		_ = cli.Close()
+		return nil, nil, fmt.Errorf("重附着后核验受管进程组失败: %w", pgErr)
+	}
+	if pgResp.GetObservable() {
+		livePIDs := pgResp.GetLiveChildPids()
+		rootPID := cli.SelfCheck().GetChildPid()
+		rootAlive := len(livePIDs) > 0
+		if rootPID > 0 {
+			rootAlive = slices.Contains(livePIDs, rootPID)
+		}
+		if !rootAlive {
+			_ = cli.Close()
+			return nil, nil, fmt.Errorf("受管子进程 (pid=%d) 已退出，拒绝重附着", rootPID)
+		}
+	}
+	return cli, resp, nil
 }
 
 // LookupUpstreamOnce 通过独立无附着短连接直接核对 holder 上行写日志（不抢占 control_rev，支撑无 Handle Lookup）。

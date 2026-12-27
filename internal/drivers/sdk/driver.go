@@ -20,7 +20,10 @@ import (
 	"github.com/nerv-project/nerv/pkg/spi"
 )
 
-var _ spi.HarnessDriver = (*Driver)(nil)
+var (
+	_ spi.HarnessDriver    = (*Driver)(nil)
+	_ spi.HolderReattacher = (*Driver)(nil)
+)
 
 // Option 配置 sdk.Driver 实例。
 type Option func(*Driver)
@@ -902,8 +905,88 @@ func (d *Driver) Close(ctx context.Context, h spi.Handle, key *nervv1.OpKey, mod
 }
 
 // 16. Lookup
-func (d *Driver) Lookup(_ context.Context, key *nervv1.OpKey) (*nervv1.OpResult, error) {
-	return d.ops.Lookup(key)
+func (d *Driver) Lookup(ctx context.Context, key *nervv1.OpKey) (*nervv1.OpResult, error) {
+	res, err := d.ops.Lookup(key)
+	if err != nil {
+		return nil, err
+	}
+	if res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_REJECTED ||
+		res.GetErrorCode() != nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+		return res, nil
+	}
+	d.mu.RLock()
+	udsList := make([]string, 0, len(d.holderPaths))
+	for _, uds := range d.holderPaths {
+		udsList = append(udsList, uds)
+	}
+	d.mu.RUnlock()
+	for _, uds := range udsList {
+		look, lErr := holder.LookupUpstreamOnce(ctx, uds, key)
+		if lErr != nil {
+			continue
+		}
+		switch look.GetState() {
+		case holderv1.UpstreamWriteState_UPSTREAM_WRITE_STATE_WRITTEN:
+			return shared.NewAcceptedResult(key, nervv1.EvidenceLevel_EVIDENCE_LEVEL_DELIVERED, &nervv1.EffectEvidence{
+				EvidenceLevel:  nervv1.EvidenceLevel_EVIDENCE_LEVEL_DELIVERED,
+				HolderUpOffset: look.GetUpOffset(),
+			}), nil
+		case holderv1.UpstreamWriteState_UPSTREAM_WRITE_STATE_PARTIAL_STREAM_ISOLATED,
+			holderv1.UpstreamWriteState_UPSTREAM_WRITE_STATE_UNKNOWN:
+			return shared.NewUnknownResult(key, look.GetDetail()), nil
+		}
+	}
+	return res, nil
+}
+
+// Reattach 实现 spi.HolderReattacher：重连存活的 SDK holder.sock、恢复内存会话并从 lastOffset 续读事件环。
+func (d *Driver) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi.EventOffset) error {
+	if handle.Ownership == nervv1.OwnershipMode_OWNERSHIP_MODE_BRIDGED || strings.TrimSpace(handle.HolderUDS) == "" {
+		return errors.New("SDK 会话缺少有效 HolderUDS，无法重附着")
+	}
+	cli, attachResp, err := holder.ReattachLive(ctx, handle.HolderUDS, handle.InstanceID, handle.ControlRev, uint64(lastOffset), "sdk-driver")
+	if err != nil {
+		return err
+	}
+	runEpoch := handle.RunEpoch
+	if runEpoch == 0 {
+		runEpoch = 1
+	}
+	udsPath := holder.NormalizeUDSPath(handle.HolderUDS)
+	h := spi.Handle{
+		DriverName: "sdk",
+		InstanceID: handle.InstanceID,
+		RunEpoch:   runEpoch,
+		ConnEpoch:  attachResp.GetConnEpoch(),
+		ControlRev: attachResp.GetGrantedControlRev(),
+		Ownership:  nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED,
+		HolderUDS:  udsPath,
+	}
+	sess := &sdkSession{
+		handle:        h,
+		client:        cli,
+		readyCh:       make(chan string, 1),
+		doneCh:        make(chan struct{}),
+		permAckWaiter: make(map[string]chan UpMsg),
+		cancelWaiter:  make(map[string]chan UpMsg),
+		pendingPerms:  make(map[string]spi.PendingNativeRequest),
+		facts:         shared.NewFactBroadcasterFrom(lastOffset),
+	}
+	baseSeq := attachResp.GetGrantedControlRev() * 100000
+	sess.turnSeq.Store(baseSeq)
+	sess.reqGen.Store(baseSeq)
+
+	d.mu.Lock()
+	old := d.sessions[handle.InstanceID]
+	d.sessions[handle.InstanceID] = sess
+	d.holderPaths[handle.InstanceID] = udsPath
+	d.mu.Unlock()
+	if old != nil && old.client != nil {
+		_ = old.client.Close()
+	}
+
+	go sess.pumpEvents(d.ownerID, d.nodeID)
+	return nil
 }
 
 func (d *Driver) getSession(id string) (*sdkSession, error) {

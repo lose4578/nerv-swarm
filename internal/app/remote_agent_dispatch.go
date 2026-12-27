@@ -124,7 +124,11 @@ func execLocalControlAgent(
 		if err != nil {
 			return nil, nil, err
 		}
-		return res, runnerAgentSnapshot(ctx, rt, agentID), nil
+		ag := runnerAgentSnapshot(ctx, rt, agentID)
+		if mcpProxy != nil && ag != nil && ag.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+			mcpProxy.RevokeInstance(agentID, ag.GetInstanceId(), ag.GetRunEpoch())
+		}
+		return res, ag, nil
 
 	case nervv1.AgentControlAction_AGENT_CONTROL_ACTION_DETACH:
 		res, err := rt.Runner.KillAgent(ctx, req.GetOpKey(), agentID, spi.CloseDetach)

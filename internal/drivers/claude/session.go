@@ -99,6 +99,10 @@ type claudeSession struct {
 }
 
 func newClaudeSession(ownerID, nodeID, instanceID string, runEpoch uint64, mcpConfigPath, udsPath string, srv *holder.Server, cli *holder.Client) *claudeSession {
+	return newClaudeSessionFrom(ownerID, nodeID, instanceID, runEpoch, mcpConfigPath, udsPath, srv, cli, 0)
+}
+
+func newClaudeSessionFrom(ownerID, nodeID, instanceID string, runEpoch uint64, mcpConfigPath, udsPath string, srv *holder.Server, cli *holder.Client, lastOffset spi.EventOffset) *claudeSession {
 	s := &claudeSession{
 		ownerID:       ownerID,
 		nodeID:        nodeID,
@@ -113,8 +117,17 @@ func newClaudeSession(ownerID, nodeID, instanceID string, runEpoch uint64, mcpCo
 		initCh:        make(chan initOutcome, 1),
 		ctrlWaiters:   make(map[string]chan controlResponseBody),
 		pending:       make(map[string]*pendingPermission),
-		facts:         shared.NewFactBroadcaster(),
+		facts:         shared.NewFactBroadcasterFrom(lastOffset),
 		doneCh:        make(chan struct{}),
+	}
+	if lastOffset > 0 {
+		s.factSeq.Store(uint64(lastOffset))
+	}
+	if cli.ControlRev() > 1 {
+		baseSeq := cli.ControlRev() * 100000
+		s.ctrlSeq.Store(baseSeq)
+		s.turnSeq.Store(baseSeq)
+		s.reqGen.Store(baseSeq)
 	}
 	go s.readLoop()
 	return s

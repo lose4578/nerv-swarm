@@ -79,6 +79,10 @@ type codexSession struct {
 }
 
 func newCodexSession(ownerID, nodeID, instanceID string, runEpoch uint64, udsPath string, srv *holder.Server, cli *holder.Client) *codexSession {
+	return newCodexSessionFrom(ownerID, nodeID, instanceID, runEpoch, udsPath, srv, cli, 0)
+}
+
+func newCodexSessionFrom(ownerID, nodeID, instanceID string, runEpoch uint64, udsPath string, srv *holder.Server, cli *holder.Client, lastOffset spi.EventOffset) *codexSession {
 	s := &codexSession{
 		ownerID:         ownerID,
 		nodeID:          nodeID,
@@ -93,8 +97,16 @@ func newCodexSession(ownerID, nodeID, instanceID string, runEpoch uint64, udsPat
 		openedTurns:     make(map[spi.TurnID]bool),
 		pending:         make(map[string]*pendingApproval),
 		resolvedWaiters: make(map[string]chan struct{}),
-		facts:           shared.NewFactBroadcaster(),
+		facts:           shared.NewFactBroadcasterFrom(lastOffset),
 		doneCh:          make(chan struct{}),
+	}
+	if lastOffset > 0 {
+		s.factSeq.Store(uint64(lastOffset))
+	}
+	if cli.ControlRev() > 1 {
+		baseSeq := cli.ControlRev() * 100000
+		s.rpcSeq.Store(baseSeq)
+		s.reqGen.Store(baseSeq)
 	}
 	go s.readLoop()
 	return s
