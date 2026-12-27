@@ -14,3 +14,9 @@ coverage.out
 *.test
 *.out
 .DS_Store
+
+# 内嵌隔离前端构建产物（仅追踪 .gitkeep 占位）
+internal/gateway/webembed/console/*
+!internal/gateway/webembed/console/.gitkeep
+internal/gateway/webembed/tcb/*
+!internal/gateway/webembed/tcb/.gitkeep

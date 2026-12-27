@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -35,6 +36,8 @@ const (
 
 // CommonFlags 汇总多角色共用的基础运行参数。
 type CommonFlags struct {
+	ConfigFile          string
+	NoWeb               bool
 	DataDir             string
 	ListenAddr          string
 	MCPListenAddr       string
@@ -43,17 +46,19 @@ type CommonFlags struct {
 	NATSUser            string
 	NATSPass            string
 	LeafListenAddr      string
-	HubNATSURL           string
-	HubJetStreamDomain   string
-	Socks5ProxyURL       string
-	EnrolledDevicesFile  string
-	EnrolledDevices      map[string]policy.EnrolledDevice
-	AuthorityID          string
-	AuthorityName        string
-	NodeID               string
-	OwnerID              string
-	WebDistDir           string
-	TCBDistDir           string
+	HubNATSURL          string
+	HubJetStreamDomain  string
+	Socks5ProxyURL      string
+	EnrolledDevicesFile string
+	EnrolledDevices     map[string]policy.EnrolledDevice
+	AuthorityID         string
+	AuthorityName       string
+	NodeID              string
+	OwnerID             string
+	WebDistDir          string
+	TCBDistDir          string
+	WebDistFS           fs.FS
+	TCBDistFS           fs.FS
 	AllowUDSNativeReply        bool
 	LocalTrustOnly             bool
 	TrustIdentityHeaders       bool
@@ -125,6 +130,8 @@ func parseRoleFlags(role Role, args []string) (CommonFlags, error) {
 	}
 
 	var endpoint string
+	fs.StringVar(&cfg.ConfigFile, "config", "", "声明式 TOML 配置文件路径（默认自动探测 ~/.config/nerv/{<role>,nervd}.toml）")
+	fs.BoolVar(&cfg.NoWeb, "no-web", false, "禁用 Web Console 与 TCB 静态页面托管")
 	fs.StringVar(&endpoint, "endpoint", "", "统一端点地址（http://host:port 或 unix:///path.sock），自动映射到 --listen / --uds")
 	fs.StringVar(&cfg.DataDir, "data-dir", defaultDataDir(role), "持久化数据目录")
 	fs.StringVar(&cfg.ListenAddr, "listen", defaultAddr, "HTTP/h2c ConnectRPC 监听地址")
@@ -136,7 +143,7 @@ func parseRoleFlags(role Role, args []string) (CommonFlags, error) {
 	fs.StringVar(&cfg.LeafListenAddr, "leaf-listen", "127.0.0.1:0", "Hub 侧 NATS LeafNode 监听地址（仅 hub）")
 	fs.StringVar(&cfg.HubNATSURL, "hub-nats", "", "Node 角色连接 Hub 的 NATS Leaf 地址")
 	fs.StringVar(&cfg.HubJetStreamDomain, "hub-js-domain", "", "Node 角色对接 Hub 的 JetStream 域（默认按 authority-id 推导）")
-	fs.StringVar(&cfg.Socks5ProxyURL, "socks5", strings.TrimSpace(os.Getenv("NERV_SOCKS5_PROXY")), "可选 SOCKS5 代理地址（如 127.0.0.1:1055 或 socks5://127.0.0.1:1055，默认读 NERV_SOCKS5_PROXY）")
+	fs.StringVar(&cfg.Socks5ProxyURL, "socks5", "", "可选 SOCKS5 代理地址（如 127.0.0.1:1055 或 socks5://127.0.0.1:1055，默认读 NERV_SOCKS5_PROXY）")
 	fs.StringVar(&cfg.EnrolledDevicesFile, "enrolled-devices", "", "已登记独立设备 JSON 文件路径（[{device_id, owner_id, node_id, public_key_hex}]）")
 	fs.StringVar(&cfg.AuthorityID, "authority-id", "hub-local", "权威域不可变标识")
 	fs.StringVar(&cfg.AuthorityName, "authority-name", "Nerv Local Authority", "权威域展示名")
@@ -192,6 +199,14 @@ func parseRoleFlags(role Role, args []string) (CommonFlags, error) {
 		explicitFlags[f.Name] = true
 	})
 
+	// 优先级：CLI flag > 环境变量 > TOML > 默认值
+	if err := mergeTOMLConfig(&cfg, role, explicitFlags); err != nil {
+		return CommonFlags{}, err
+	}
+	if err := applyEnvConfig(&cfg, explicitFlags); err != nil {
+		return CommonFlags{}, err
+	}
+
 	if ep := strings.TrimSpace(endpoint); ep != "" {
 		switch {
 		case strings.HasPrefix(ep, "unix://"):
@@ -216,12 +231,9 @@ func parseRoleFlags(role Role, args []string) (CommonFlags, error) {
 		}
 	}
 
-	if cfg.UDSPath == "" && cfg.DataDir != "" {
-		cand := filepath.Join(cfg.DataDir, "nervd.sock")
-		if len(cand) < 100 {
-			cfg.UDSPath = cand
-		}
-	}
+	mountEmbeddedWeb(&cfg)
+	applySmartOriginDefaults(&cfg)
+	resolveDefaultUDSPath(role, &cfg)
 	return cfg, nil
 }
 

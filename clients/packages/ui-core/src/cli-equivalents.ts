@@ -11,7 +11,7 @@ export const NERVCTL_NAV_COMMANDS = {
   nodes: "nervctl node list",
   inbox: "nervctl inbox list",
   proposals: "nervctl proposal list",
-  delegations: "nervctl federation status",
+  delegations: "nervctl federation status --delegations",
   peers: "nervctl peer list",
   operations: "nervctl operation list",
   apiSchema: "nervctl api schema",
@@ -106,7 +106,7 @@ export function cliInboxAnswer(cardIdOrShortCode: string, answer?: string): stri
 export function cliFederationPropose(kind: string, resourceKey: string): string {
   return buildCliEquivalent("federation propose", {
     kind,
-    key: resourceKey || undefined,
+    "resource-key": resourceKey || undefined,
   });
 }
 

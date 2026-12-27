@@ -5,6 +5,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"net/http"
 	"strings"
 
@@ -72,6 +73,8 @@ type Config struct {
 	AllowUDSNativeReply  bool // FA-6：默认 false，仅显式 SESSION_ONLY 时放开本机 UDS 应答原生弹窗
 	WebDistDir           string
 	TCBDistDir           string
+	WebDistFS            fs.FS    // 可选内嵌主控台只读文件系统（当 WebDistDir 为空时启用）
+	TCBDistFS            fs.FS    // 可选物理隔离内嵌 TCB 只读文件系统（当 TCBDistDir 为空时启用）
 	TCBOrigin            string   // S-04：独立 TCB 监听器的公开 origin（如 http://127.0.0.1:7421 或 https://tcb.example.com）
 	ConsoleOrigin        string   // S-04：主控台公开 origin（供 TCB 监听器根路径重定向回主控台）
 	AllowedHosts         []string // S2-P1-14：显式允许的服务端 Host 白名单（与 AllowedOrigins 独立校验）

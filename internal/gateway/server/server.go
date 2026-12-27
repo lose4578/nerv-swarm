@@ -7,12 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -583,8 +581,8 @@ func (s *Server) tcbStaticHandler() http.Handler {
 			return
 		}
 
-		// NEW-P1-01：严禁在缺失独立 TCBDistDir 或与普通 WebDistDir 同路径/包含 WebDistDir 时开放确认页（fail-closed）。
-		distDir, isolated := resolveIsolatedTCBDir(s.cfg.TCBDistDir, s.cfg.WebDistDir)
+		// NEW-P1-01：严禁在缺失独立 TCB 静态源或与普通 WebDistDir 物理路径未隔离时开放确认页（fail-closed）。
+		tcbFS, isolated := resolveTCBFS(s.cfg)
 		if !isolated {
 			w.Header().Set("X-Nerv-TCB-Isolated", "false")
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -593,77 +591,8 @@ func (s *Server) tcbStaticHandler() http.Handler {
 			return
 		}
 		w.Header().Set("X-Nerv-TCB-Isolated", "true")
-		serveTCBStatic(w, r, distDir)
+		serveTCBFromFS(w, r, tcbFS)
 	})
-}
-
-func canonicalDirPath(dir string) string {
-	d := strings.TrimSpace(dir)
-	if d == "" {
-		return ""
-	}
-	abs, err := filepath.Abs(d)
-	if err != nil {
-		return filepath.Clean(d)
-	}
-	if real, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(real)
-	}
-	return filepath.Clean(abs)
-}
-
-// resolveIsolatedTCBDir 核验 TCBDistDir 已配置且与 WebDistDir 在规范化真实路径下完全物理分离（严禁同路径或双向父子重叠）。
-func resolveIsolatedTCBDir(tcbDir, webDir string) (string, bool) {
-	tcbCanon := canonicalDirPath(tcbDir)
-	if tcbCanon == "" {
-		return "", false
-	}
-	webCanon := canonicalDirPath(webDir)
-	if webCanon != "" {
-		if tcbCanon == webCanon {
-			return "", false
-		}
-		sep := string(filepath.Separator)
-		// 双向父子重叠均拒收：既禁 WebDistDir 位于 TCBDistDir 内部，也禁 TCBDistDir 位于 WebDistDir 子目录内！
-		if strings.HasPrefix(webCanon, tcbCanon+sep) || strings.HasPrefix(tcbCanon, webCanon+sep) {
-			return "", false
-		}
-	}
-	return tcbCanon, true
-}
-
-// serveTCBStatic 严守 NEW-P1-01 TCB 物理路由隔离：
-// /tcb/confirm 与 /tcb/assets/* 100% 仅由独立 TCBDistDir 独占托管，绝不回落至普通 WebDistDir 或主控 index.html。
-func serveTCBStatic(w http.ResponseWriter, r *http.Request, rootDir string) {
-	cleaned := path.Clean("/" + r.URL.Path)
-	rel := strings.TrimPrefix(cleaned, "/")
-	rootFS := os.DirFS(rootDir)
-
-	stripped := strings.TrimPrefix(rel, "tcb/")
-	stripped = strings.TrimPrefix(stripped, "tcb")
-	stripped = strings.TrimPrefix(stripped, "/")
-
-	var candidates []string
-	// 静态资源路径 /tcb/assets/* 绝不回落至 HTML，缺失即 404。
-	if strings.HasPrefix(stripped, "assets/") {
-		candidates = append(candidates, rel, stripped)
-	} else {
-		if stripped != "" {
-			candidates = append(candidates, rel, stripped, path.Join(rel, "index.html"), path.Join(stripped, "index.html"))
-		}
-		candidates = append(candidates, "tcb/confirm/index.html", "confirm/index.html")
-	}
-
-	for _, c := range candidates {
-		if c == "" {
-			continue
-		}
-		if info, err := fs.Stat(rootFS, c); err == nil && !info.IsDir() {
-			http.ServeFileFS(w, r, rootFS, c)
-			return
-		}
-	}
-	http.NotFound(w, r)
 }
 
 // webConsoleStaticHandler 静态托管常规 Web Console（主路由 /），与 /tcb/* 物理隔离。
@@ -676,36 +605,13 @@ func (s *Server) webConsoleStaticHandler() http.Handler {
 		if ac, ok := gateway.AuthFromContext(r.Context()); (ok && ac.LocalTrustOnly) || s.cfg.LocalTrustOnly {
 			w.Header().Set("X-Nerv-Trust-Notice", "LOCAL_TRUST_ONLY")
 		}
-		if s.cfg.WebDistDir == "" {
+		webFS, ok := resolveWebFS(s.cfg)
+		if !ok {
 			http.NotFound(w, r)
 			return
 		}
-		serveSPAStatic(w, r, s.cfg.WebDistDir, r.URL.Path)
+		serveSPAFromFS(w, r, webFS, r.URL.Path)
 	})
-}
-
-func serveSPAStatic(w http.ResponseWriter, r *http.Request, rootDir, reqPath string) {
-	cleaned := path.Clean("/" + reqPath)
-	rel := strings.TrimPrefix(cleaned, "/")
-	if rel == "" {
-		rel = "index.html"
-	}
-
-	rootFS := os.DirFS(rootDir)
-	if info, err := fs.Stat(rootFS, rel); err == nil && !info.IsDir() {
-		http.ServeFileFS(w, r, rootFS, rel)
-		return
-	}
-	// 静态构建资源缺失返回 404，避免误将 HTML 当作 JS/CSS 下发。
-	if strings.HasPrefix(rel, "assets/") {
-		http.NotFound(w, r)
-		return
-	}
-	if _, err := fs.Stat(rootFS, "index.html"); err == nil {
-		http.ServeFileFS(w, r, rootFS, "index.html")
-		return
-	}
-	http.NotFound(w, r)
 }
 
 func (s *Server) handleTCBRootRedirect(w http.ResponseWriter, r *http.Request) {
