@@ -370,12 +370,191 @@ export async function registerPasskeyInTcb(params: {
   });
 }
 
+export interface TcbAuthProbeResult {
+  readonly authenticated: boolean;
+  readonly localTrustOnly: boolean;
+}
+
+export interface TcbMountOptions {
+  readonly root?: HTMLElement;
+  readonly origin?: string;
+  readonly search?: string;
+  readonly fetch?: typeof globalThis.fetch;
+  readonly inbox?: ReturnType<typeof createTcbInboxClient>;
+  readonly webauthn?: TcbWebAuthnClient;
+  readonly credentials?: WebAuthnCreateProvider;
+}
+
+/** 判定 RPC 失败是否源于当前独立 TCB 域未认证或会话 Cookie 已失效。 */
+export function isTcbAuthError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === 16 || code === "unauthenticated") return true;
+  const msg = err instanceof Error ? err.message : String((err as { message?: unknown }).message ?? "");
+  return /未认证|仅已认证|认证凭据|unauthenticated|error_code_auth_denied/i.test(msg);
+}
+
+/** 探测当前独立 TCB 域 GET /auth/me 会话状态（同源携带 Cookie，绝不跨源）。 */
+export async function probeTcbAuth(
+  origin: string,
+  fetchOverride?: typeof globalThis.fetch,
+): Promise<TcbAuthProbeResult> {
+  const fetchImpl =
+    fetchOverride ??
+    (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : undefined);
+  if (!fetchImpl || !origin) {
+    return { authenticated: true, localTrustOnly: false };
+  }
+  try {
+    const res = await fetchImpl(`${origin.replace(/\/+$/, "")}/auth/me`, {
+      method: "GET",
+      credentials: "same-origin",
+      headers: { accept: "application/json" },
+    });
+    if (res.status === 404) {
+      return { authenticated: true, localTrustOnly: false };
+    }
+    let payload: { authenticated?: boolean; local_trust_only?: boolean; localTrustOnly?: boolean } | null = null;
+    try {
+      payload = (await res.json()) as {
+        authenticated?: boolean;
+        local_trust_only?: boolean;
+        localTrustOnly?: boolean;
+      };
+    } catch {
+      payload = null;
+    }
+    const localTrustOnly = Boolean(payload?.local_trust_only ?? payload?.localTrustOnly);
+    if (localTrustOnly) {
+      return { authenticated: true, localTrustOnly: true };
+    }
+    if (res.status === 401 || res.status === 403 || (res.ok && payload?.authenticated === false)) {
+      return { authenticated: false, localTrustOnly: false };
+    }
+    return { authenticated: true, localTrustOnly: false };
+  } catch {
+    return { authenticated: true, localTrustOnly: false };
+  }
+}
+
+/**
+ * 渲染独立 TCB 域极简纯 DOM 令牌登录框（零 innerHTML、零内联 style、零本地存储）：
+ * 用户提交令牌后调用同源 POST /auth/login 换取当前 TCB 域专属 HttpOnly; Secure; SameSite=Strict Cookie，
+ * 成功后立即清空输入并自动继续原定流程（拉取待签卡或进入 Passkey 注册）。
+ */
+export function renderTcbTokenLoginSection(
+  container: HTMLElement,
+  origin: string,
+  opts: {
+    readonly fetch?: typeof globalThis.fetch;
+    readonly reason?: string;
+    readonly onAuthenticated: () => Promise<void> | void;
+  },
+): void {
+  clearChildren(container);
+
+  const tokenInput = el("input", {
+    id: "tcb-auth-token-input",
+    class: "input mono",
+    type: "password",
+    autocomplete: "off",
+    placeholder: "输入引导令牌 (nbt_…) 或个人访问令牌 (npt_…)",
+    "data-tcb-auth-token": "true",
+  }) as HTMLInputElement;
+
+  const submitBtn = el(
+    "button",
+    { type: "submit", class: "btn btn-primary", "data-tcb-action": "tcb-login" },
+    "登录并继续",
+  ) as HTMLButtonElement;
+
+  const statusBox = el(
+    "div",
+    { class: "status-box", role: "status", "data-tcb-auth-status": "true" },
+    opts.reason || "当前独立 TCB 域尚未建立认证会话，请输入访问令牌。",
+  );
+
+  const form = el(
+    "form",
+    { class: "lookup-form", "data-tcb-auth-form": "true" },
+    el("label", { for: "tcb-auth-token-input" }, "访问令牌"),
+    tokenInput,
+    submitBtn,
+  );
+
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    void (async () => {
+      const token = tokenInput.value.trim();
+      if (!token) {
+        statusBox.textContent = "请输入引导令牌 (nbt_…) 或个人访问令牌 (npt_…)。";
+        return;
+      }
+      const fetchImpl =
+        opts.fetch ??
+        (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : undefined);
+      if (!fetchImpl) {
+        statusBox.textContent = "当前运行环境不支持 fetch 登录请求。";
+        return;
+      }
+
+      submitBtn.disabled = true;
+      statusBox.textContent = "正在向当前 TCB 域验证令牌并建立会话…";
+      try {
+        const res = await fetchImpl(`${origin.replace(/\/+$/, "")}/auth/login`, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body: JSON.stringify({ token }),
+        });
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const errBody = (await res.json()) as { message?: string };
+            if (errBody?.message) detail = errBody.message;
+          } catch {
+            // 非 JSON 错误体保留 HTTP 状态码即可
+          }
+          statusBox.textContent = `认证登录失败：${detail}`;
+          submitBtn.disabled = false;
+          return;
+        }
+        tokenInput.value = "";
+        clearChildren(container);
+        await opts.onAuthenticated();
+      } catch (err) {
+        statusBox.textContent = `认证登录失败：${err instanceof Error ? err.message : String(err)}`;
+        submitBtn.disabled = false;
+      }
+    })();
+  });
+
+  container.appendChild(
+    el(
+      "section",
+      { class: "panel", "data-tcb-auth-section": "true" },
+      el("h2", undefined, "独立 TCB 域认证登录"),
+      el(
+        "p",
+        { class: "muted" },
+        `为防止会话跨子域泄露，签字源 ${origin} 与主控台严格隔离 Cookie。请在此输入访问令牌，仅向当前源换取专属 HttpOnly 会话。`,
+      ),
+      form,
+      statusBox,
+    ),
+  );
+}
+
 /** 渲染 TCB 独立 Origin 内的 Passkey 注册视图（零偏好、零未签名主文，导出供单测验证）。 */
 export function renderTcbPasskeyRegisterSection(
   container: HTMLElement,
   origin: string,
   webauthn: TcbWebAuthnClient,
-  opts?: { readonly credentials?: WebAuthnCreateProvider; readonly enforceVerifiedHttpsOrigin?: boolean },
+  opts?: {
+    readonly credentials?: WebAuthnCreateProvider;
+    readonly enforceVerifiedHttpsOrigin?: boolean;
+    readonly onAuthRequired?: (retry: () => Promise<void>) => void;
+  },
 ): void {
   clearChildren(container);
   const isLocalOrigin = detectLocalTrustOnly(origin, false);
@@ -418,44 +597,51 @@ export function renderTcbPasskeyRegisterSection(
     submitBtn,
   );
 
+  const runRegister = async (): Promise<void> => {
+    submitBtn.disabled = true;
+    statusBox.textContent = "正在请求注册挑战并唤醒物理认证器 (UV=required)…";
+    clearChildren(resultSlot);
+    try {
+      const res = await registerPasskeyInTcb({
+        webauthn,
+        origin,
+        label: labelInput.value,
+        credentials: opts?.credentials,
+        enforceVerifiedHttpsOrigin: opts?.enforceVerifiedHttpsOrigin,
+      });
+      const cred = res.credential;
+      statusBox.textContent = cred
+        ? `Passkey 注册成功：${cred.label || cred.credentialId} (${cred.algorithm || "WebAuthn"})`
+        : "Passkey 注册已提交并生效。";
+      if (cred) {
+        resultSlot.appendChild(
+          el(
+            "dl",
+            { class: "kv-grid", "data-tcb-passkey-result": cred.credentialId },
+            el("dt", undefined, "凭证 ID"),
+            el("dd", { class: "mono" }, cred.credentialId),
+            el("dt", undefined, "算法 / RP ID"),
+            el("dd", { class: "mono" }, `${cred.algorithm || "—"} · ${cred.rpId || "—"}`),
+            el("dt", undefined, "公钥指纹"),
+            el("dd", { class: "mono" }, cred.publicKeyFingerprint || "—"),
+          ),
+        );
+      }
+    } catch (err) {
+      if (opts?.onAuthRequired && isTcbAuthError(err)) {
+        statusBox.textContent = "当前 TCB 域未认证或会话已过期，请先完成令牌登录。";
+        opts.onAuthRequired(runRegister);
+        return;
+      }
+      statusBox.textContent = `Passkey 注册失败：${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      submitBtn.disabled = isLocalOrigin && opts?.enforceVerifiedHttpsOrigin !== false;
+    }
+  };
+
   form.addEventListener("submit", (ev) => {
     ev.preventDefault();
-    void (async () => {
-      submitBtn.disabled = true;
-      statusBox.textContent = "正在请求注册挑战并唤醒物理认证器 (UV=required)…";
-      clearChildren(resultSlot);
-      try {
-        const res = await registerPasskeyInTcb({
-          webauthn,
-          origin,
-          label: labelInput.value,
-          credentials: opts?.credentials,
-          enforceVerifiedHttpsOrigin: opts?.enforceVerifiedHttpsOrigin,
-        });
-        const cred = res.credential;
-        statusBox.textContent = cred
-          ? `Passkey 注册成功：${cred.label || cred.credentialId} (${cred.algorithm || "WebAuthn"})`
-          : "Passkey 注册已提交并生效。";
-        if (cred) {
-          resultSlot.appendChild(
-            el(
-              "dl",
-              { class: "kv-grid", "data-tcb-passkey-result": cred.credentialId },
-              el("dt", undefined, "凭证 ID"),
-              el("dd", { class: "mono" }, cred.credentialId),
-              el("dt", undefined, "算法 / RP ID"),
-              el("dd", { class: "mono" }, `${cred.algorithm || "—"} · ${cred.rpId || "—"}`),
-              el("dt", undefined, "公钥指纹"),
-              el("dd", { class: "mono" }, cred.publicKeyFingerprint || "—"),
-            ),
-          );
-        }
-      } catch (err) {
-        statusBox.textContent = `Passkey 注册失败：${err instanceof Error ? err.message : String(err)}`;
-      } finally {
-        submitBtn.disabled = isLocalOrigin && opts?.enforceVerifiedHttpsOrigin !== false;
-      }
-    })();
+    void runRegister();
   });
 
   container.appendChild(
@@ -475,13 +661,15 @@ export function renderTcbPasskeyRegisterSection(
   );
 }
 
-function mountTcbApp(): void {
-  const root = document.getElementById("tcb-root");
+/** 挂载独立 TCB 页面（含 /auth/me 探活与跨源令牌认证闭环，导出供单测验证）。 */
+export async function mountTcbApp(opts?: TcbMountOptions): Promise<void> {
+  const root = opts?.root ?? document.getElementById("tcb-root");
   if (!root) return;
 
-  const origin = window.location.origin;
-  const mode = readTcbModeFromSearch(window.location.search);
-  const inbox = createTcbInboxClient({ baseUrl: origin });
+  const origin = opts?.origin ?? window.location.origin;
+  const search = opts?.search ?? window.location.search;
+  const fetchImpl = opts?.fetch;
+  const mode = readTcbModeFromSearch(search);
   const isLocalOrigin = detectLocalTrustOnly(origin, false);
 
   const headerBanner = isLocalOrigin
@@ -492,10 +680,27 @@ function mountTcbApp(): void {
       )
     : el("div", { class: "banner-ok" }, `可信绑定权威源：${origin}（HTTPS）`);
 
+  const authSlot = el("div", { id: "tcb-auth-slot" });
+  const showLoginBox = (reason: string, onAuthenticated: () => Promise<void> | void) => {
+    renderTcbTokenLoginSection(authSlot, origin, {
+      fetch: fetchImpl,
+      reason,
+      onAuthenticated,
+    });
+  };
+
   if (mode === "register_passkey") {
-    const webauthn = createTcbWebAuthnClient({ baseUrl: origin });
+    const webauthn = opts?.webauthn ?? createTcbWebAuthnClient({ baseUrl: origin, fetch: fetchImpl });
     const registerSlot = el("div", { id: "tcb-passkey-slot" });
-    renderTcbPasskeyRegisterSection(registerSlot, origin, webauthn);
+
+    const mountPasskeyWorkspace = () => {
+      renderTcbPasskeyRegisterSection(registerSlot, origin, webauthn, {
+        credentials: opts?.credentials,
+        onAuthRequired: (retry) => {
+          showLoginBox("当前 TCB 域会话已失效，请输入访问令牌后自动继续注册 Passkey。", retry);
+        },
+      });
+    };
 
     clearChildren(root);
     root.appendChild(
@@ -509,12 +714,23 @@ function mountTcbApp(): void {
           el("a", { href: "/tcb/confirm", class: "nav-link" }, "前往主权签字确认"),
         ),
         headerBanner,
+        authSlot,
         registerSlot,
       ),
     );
+
+    const authState = await probeTcbAuth(origin, fetchImpl);
+    if (!authState.authenticated) {
+      showLoginBox("请先在当前独立 TCB 域完成访问令牌登录，通过后自动进入 Passkey 注册。", () => {
+        mountPasskeyWorkspace();
+      });
+      return;
+    }
+    mountPasskeyWorkspace();
     return;
   }
 
+  const inbox = opts?.inbox ?? createTcbInboxClient({ baseUrl: origin, fetch: fetchImpl });
   const codeInput = el("input", {
     id: "tcb-lookup-input",
     class: "input mono",
@@ -525,8 +741,10 @@ function mountTcbApp(): void {
   const lookupBtn = el("button", { type: "submit", class: "btn btn-primary" }, "拉取待确认卡");
   const statusBox = el("div", { class: "status-box", role: "status" }, "请核对权威源并输入短码。");
   const cardSlot = el("div", { id: "tcb-card-slot" });
+  const workSlot = el("div", { id: "tcb-work-slot" });
 
   let activeCard: PendingConfirmationCard | undefined;
+  let workspaceMounted = false;
 
   async function loadCard(query: string): Promise<void> {
     const trimmed = query.trim();
@@ -572,6 +790,13 @@ function mountTcbApp(): void {
         },
       });
     } catch (err) {
+      if (isTcbAuthError(err)) {
+        statusBox.textContent = "当前 TCB 域未认证或会话已失效，请先完成令牌登录。";
+        showLoginBox("拉取待确认卡片需要当前 TCB 域认证，请输入访问令牌后自动重试。", async () => {
+          await loadCard(trimmed);
+        });
+        return;
+      }
       statusBox.textContent = `拉取卡片失败：${err instanceof Error ? err.message : String(err)}`;
     }
   }
@@ -598,6 +823,13 @@ function mountTcbApp(): void {
       });
       statusBox.textContent = `已提交签字回执：card_state=${CardState[res.cardState] ?? res.cardState} · new_card_rev=${res.newCardRev.toString()}`;
     } catch (err) {
+      if (isTcbAuthError(err)) {
+        statusBox.textContent = "当前 TCB 域会话已失效，请重新登录后再次签字。";
+        showLoginBox("提交签字需要有效的 TCB 域会话，请输入访问令牌后重新加载待签卡片。", async () => {
+          await loadCard(card.cardId);
+        });
+        return;
+      }
       statusBox.textContent = `提交签字失败：${err instanceof Error ? err.message : String(err)}`;
     }
   }
@@ -614,6 +846,19 @@ function mountTcbApp(): void {
     void loadCard(codeInput.value);
   });
 
+  const mountConfirmWorkspace = async (autoCardId: string) => {
+    if (!workspaceMounted) {
+      workspaceMounted = true;
+      workSlot.appendChild(form);
+      workSlot.appendChild(statusBox);
+      workSlot.appendChild(cardSlot);
+    }
+    if (autoCardId) {
+      codeInput.value = autoCardId;
+      await loadCard(autoCardId);
+    }
+  };
+
   clearChildren(root);
   root.appendChild(
     el(
@@ -626,24 +871,34 @@ function mountTcbApp(): void {
         el("a", { href: "/", class: "nav-link" }, "返回 L1 看板"),
       ),
       headerBanner,
-      form,
-      statusBox,
-      cardSlot,
+      authSlot,
+      workSlot,
     ),
   );
 
   // S2-P1-04：URL 严格仅读 card_id；严禁从 URL 读取 short_code、权威地址或展示元数据（short_code 仅限人工键入）
-  const initialCardId = readTcbCardIdFromSearch(window.location.search);
-  if (initialCardId) {
-    codeInput.value = initialCardId;
-    void loadCard(initialCardId);
+  const initialCardId = readTcbCardIdFromSearch(search);
+  const authState = await probeTcbAuth(origin, fetchImpl);
+  if (!authState.authenticated) {
+    showLoginBox(
+      initialCardId
+        ? "当前独立 TCB 域尚未登录，请输入访问令牌后自动加载待签卡片。"
+        : "当前独立 TCB 域尚未登录，请输入访问令牌以建立本域会话。",
+      async () => {
+        await mountConfirmWorkspace(initialCardId);
+      },
+    );
+    return;
   }
+  await mountConfirmWorkspace(initialCardId);
 }
 
 if (typeof document !== "undefined") {
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", mountTcbApp);
+    document.addEventListener("DOMContentLoaded", () => {
+      void mountTcbApp();
+    });
   } else {
-    mountTcbApp();
+    void mountTcbApp();
   }
 }

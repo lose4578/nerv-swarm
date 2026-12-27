@@ -76,6 +76,7 @@ type Server struct {
 	hub               *streaming.Hub
 	mux               *http.ServeMux
 	tcbMux            *http.ServeMux
+	loginLimiter      *loginRateLimiter
 	supportedFeatures map[string]struct{}
 	services          []string
 	mu                sync.Mutex
@@ -140,6 +141,7 @@ func New(cfg gateway.Config, deps Deps) *Server {
 		hub:               hub,
 		mux:               mux,
 		tcbMux:            tcbMux,
+		loginLimiter:      newLoginRateLimiter(loginRateLimitWindow, loginRateLimitMax),
 		supportedFeatures: featSet,
 		services:          services,
 	}
@@ -175,7 +177,8 @@ func New(cfg gateway.Config, deps Deps) *Server {
 	mux.Handle("/tcb", http.RedirectHandler("/tcb/confirm", http.StatusTemporaryRedirect))
 	mux.Handle("/", s.webConsoleStaticHandler())
 
-	// S-04：独立 TCB 监听器仅挂载 /tcb/*、签字所需最小 RPC，以及 WebAuthn 注册双 RPC（绝不放行设备管理/查询/吊销或 /auth/*）。
+	// S-04：独立 TCB 监听器仅挂载 /tcb/*、最小会话自检/登录（GET /auth/me 与 POST /auth/login）、
+	// 签字所需最小 RPC 与 WebAuthn 注册双 RPC（严禁放行 /auth/tokens*、设备管理/查询/吊销或其余业务接口）。
 	inboxPath, inboxHTTP := nervv1connect.NewInboxServiceHandler(inboxHandler, handlerOpts...)
 	tcbMux.Handle(inboxPath, tcbAllowedMethodsOnly(inboxHTTP, map[string]bool{
 		nervv1connect.InboxServiceGetCardProcedure:          true,
@@ -191,6 +194,7 @@ func New(cfg gateway.Config, deps Deps) *Server {
 		nervv1alpha1connect.DeviceAuthServiceBeginWebAuthnRegisterProcedure:  true,
 		nervv1alpha1connect.DeviceAuthServiceFinishWebAuthnRegisterProcedure: true,
 	}))
+	s.registerTCBAuthHTTPRoutes(tcbMux)
 	tcbMux.Handle("/tcb/", s.tcbStaticHandler())
 	tcbMux.Handle("/tcb", http.RedirectHandler("/tcb/confirm", http.StatusTemporaryRedirect))
 	tcbMux.HandleFunc("/", s.handleTCBRootRedirect)
@@ -439,8 +443,8 @@ func (s *Server) wrapHandler(viaUDS, viaTCB bool) http.Handler {
 
 		principal, authErr := s.resolvePrincipal(r, viaUDS)
 		if authErr != nil {
-			// /auth/login 与 /auth/logout 允许在携带已过期/已吊销旧 Cookie 时重新登录或清会话
-			if viaTCB || !isAuthPublicBootstrapPath(r.URL.Path) {
+			// /auth/login（主 mux 与 tcbMux）、主 mux /auth/logout 及静态 /tcb/* 允许携带失效旧 Cookie 重新登录或加载页面
+			if !isAuthBootstrapAllowed(r, viaTCB) {
 				writeConnectError(w, connect.CodePermissionDenied, authErr)
 				return
 			}
@@ -637,9 +641,12 @@ func (s *Server) webConsoleStaticHandler() http.Handler {
 }
 
 func (s *Server) handleTCBRootRedirect(w http.ResponseWriter, r *http.Request) {
-	if co := strings.TrimSpace(s.cfg.ConsoleOrigin); co != "" {
-		http.Redirect(w, r, co, http.StatusTemporaryRedirect)
-		return
+	// 仅根路径重定向回主控台；未挂载的 /auth/tokens* 等其余路径一律严格返回 404。
+	if r.URL.Path == "/" {
+		if co := strings.TrimSpace(s.cfg.ConsoleOrigin); co != "" {
+			http.Redirect(w, r, co, http.StatusTemporaryRedirect)
+			return
+		}
 	}
 	http.NotFound(w, r)
 }

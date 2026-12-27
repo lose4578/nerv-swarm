@@ -3,8 +3,12 @@ package server
 import (
 	"encoding/json"
 	"io"
+	"math"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nerv-project/nerv/internal/gateway"
@@ -16,6 +20,10 @@ const (
 	defaultSessionTTL = 24 * time.Hour
 	minSessionTTL     = 60 * time.Second
 	maxSessionTTL     = 30 * 24 * time.Hour
+
+	loginRateLimitWindow = time.Minute
+	loginRateLimitMax    = 10
+	loginRateLimitMaxIPs = 4096
 )
 
 type authPrincipalView struct {
@@ -53,15 +61,135 @@ type authRevokeTokenRequest struct {
 	TokenID string `json:"token_id"`
 }
 
-func isAuthPublicBootstrapPath(path string) bool {
+// loginRateLimiter 为公开暴露的 POST /auth/login 提供轻量按 IP 滑动窗口防爆破限流。
+type loginRateLimiter struct {
+	mu      sync.Mutex
+	window  time.Duration
+	limit   int
+	nowFn   func() time.Time
+	buckets map[string][]time.Time
+}
+
+func newLoginRateLimiter(window time.Duration, limit int) *loginRateLimiter {
+	return &loginRateLimiter{
+		window:  window,
+		limit:   limit,
+		nowFn:   time.Now,
+		buckets: make(map[string][]time.Time),
+	}
+}
+
+func (l *loginRateLimiter) allow(ip string) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := l.nowFn()
+	cutoff := now.Add(-l.window)
+
+	ts := trimExpiredTimestamps(l.buckets[ip], cutoff)
+	if len(ts) >= l.limit {
+		l.buckets[ip] = ts
+		retryAfter := ts[0].Add(l.window).Sub(now)
+		if retryAfter < time.Second {
+			retryAfter = time.Second
+		}
+		return false, retryAfter
+	}
+
+	if _, exists := l.buckets[ip]; !exists && len(l.buckets) >= loginRateLimitMaxIPs {
+		for k, v := range l.buckets {
+			kept := trimExpiredTimestamps(v, cutoff)
+			if len(kept) == 0 {
+				delete(l.buckets, k)
+			} else {
+				l.buckets[k] = kept
+			}
+		}
+		if len(l.buckets) >= loginRateLimitMaxIPs {
+			return false, l.window
+		}
+	}
+
+	l.buckets[ip] = append(ts, now)
+	return true, 0
+}
+
+func trimExpiredTimestamps(ts []time.Time, cutoff time.Time) []time.Time {
+	keep := 0
+	for keep < len(ts) && !ts[keep].After(cutoff) {
+		keep++
+	}
+	if keep == 0 {
+		return ts
+	}
+	if keep == len(ts) {
+		return nil
+	}
+	return append([]time.Time(nil), ts[keep:]...)
+}
+
+// loginClientIP 提取限流键：仅当直连来源为本机或内网反代（如 Caddy / cloudflared）时信任转发 IP 头，防公网伪造绕过。
+func loginClientIP(r *http.Request) string {
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate()) {
+		if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
+			return cfIP
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			first, _, _ := strings.Cut(xff, ",")
+			if trimmed := strings.TrimSpace(first); trimmed != "" {
+				return trimmed
+			}
+		}
+		if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+			return realIP
+		}
+	}
+	if host == "" {
+		return "unknown"
+	}
+	return host
+}
+
+// isAuthBootstrapAllowed 判断请求在携带过期/已吊销旧 Cookie 时是否允许按匿名引导路径放行重新登录。
+func isAuthBootstrapAllowed(r *http.Request, viaTCB bool) bool {
+	path := r.URL.Path
+	if viaTCB {
+		if path == "/auth/login" {
+			return true
+		}
+		// 静态 TCB 页面允许携带失效旧 Cookie 加载，以便前端探活后弹出令牌登录框覆盖旧会话。
+		return (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			(path == "/tcb" || strings.HasPrefix(path, "/tcb/"))
+	}
 	return path == "/auth/login" || path == "/auth/logout"
 }
 
+// isHTTPSRequest 识别直连 TLS 以及 Caddy / Cloudflare Tunnel 等反代终止 TLS 后的 HTTPS 请求。
 func isHTTPSRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
+		first, _, _ := strings.Cut(proto, ",")
+		if strings.EqualFold(strings.TrimSpace(first), "https") {
+			return true
+		}
+	}
+	if cfVisitor := strings.TrimSpace(r.Header.Get("Cf-Visitor")); cfVisitor != "" {
+		var visitor struct {
+			Scheme string `json:"scheme"`
+		}
+		if json.Unmarshal([]byte(cfVisitor), &visitor) == nil && strings.EqualFold(strings.TrimSpace(visitor.Scheme), "https") {
+			return true
+		}
+	}
+	return false
 }
 
 func writeAuthJSON(w http.ResponseWriter, status int, payload any) {
@@ -86,6 +214,13 @@ func (s *Server) registerAuthHTTPRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/auth/tokens/", s.handleAuthTokenByID)
 }
 
+// registerTCBAuthHTTPRoutes 仅在独立 TCB 监听器挂载最小会话自检与登录接口，
+// 严禁将 /auth/tokens 管理面或 /auth/logout 等其余接口放进 tcbMux。
+func (s *Server) registerTCBAuthHTTPRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/auth/me", s.handleAuthMe)
+	mux.HandleFunc("/auth/login", s.handleAuthLogin)
+}
+
 func (s *Server) requireAuthHuman(r *http.Request) (*nervv1.Principal, int, string) {
 	ac, ok := gateway.AuthFromContext(r.Context())
 	if !ok || ac.Principal == nil || ac.Principal.GetKind() == nervv1.PrincipalKind_PRINCIPAL_KIND_UNSPECIFIED || strings.TrimSpace(ac.Principal.GetOwnerId()) == "" {
@@ -97,7 +232,7 @@ func (s *Server) requireAuthHuman(r *http.Request) (*nervv1.Principal, int, stri
 	return ac.Principal, http.StatusOK, ""
 }
 
-// handleAuthLogin 凭引导/个人令牌换取短期会话并写入 HttpOnly; SameSite=Strict Cookie（仅挂主 mux）。
+// handleAuthLogin 凭引导/个人令牌换取短期会话并写入当前域专属 HttpOnly; SameSite=Strict Cookie（Host-only，绝不设父域 Domain）。
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeAuthError(w, http.StatusMethodNotAllowed, "method_not_allowed", "仅支持 POST /auth/login")
@@ -106,6 +241,17 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if s.deps.AuthStore == nil {
 		writeAuthError(w, http.StatusNotImplemented, "unimplemented", "内置认证令牌存储未启用")
 		return
+	}
+	if s.loginLimiter != nil {
+		if allowed, retryAfter := s.loginLimiter.allow(loginClientIP(r)); !allowed {
+			secs := int(math.Ceil(retryAfter.Seconds()))
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeAuthError(w, http.StatusTooManyRequests, "rate_limited", "登录尝试过于频繁，请稍后重试")
+			return
+		}
 	}
 
 	var req authLoginRequest

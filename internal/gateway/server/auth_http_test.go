@@ -221,12 +221,19 @@ func TestAuthHTTPFlowBearerCookieTokenLifecycleAndTCBIsolation(t *testing.T) {
 	}
 
 	// 7. 严格验证 tcbMux 隔离红线：
-	//    - /auth/* 绝不挂载到 tcbMux
+	//    - tcbMux 仅最小放行 GET /auth/me 与 POST /auth/login，严禁挂载 /auth/tokens 等管理面或 /auth/logout
 	//    - tcbMux 仅放行 DeviceAuthService.BeginWebAuthnRegister 与 FinishWebAuthnRegister，绝不放行 ListDevices/EnrollDevice/RevokeDevice
 	tcbAuthRec := httptest.NewRecorder()
 	tcbHandler.ServeHTTP(tcbAuthRec, httptest.NewRequest(http.MethodGet, "http://tcb.local/auth/me", nil))
-	if tcbAuthRec.Code == http.StatusOK {
-		t.Fatalf("tcbMux 严禁挂载 /auth/me，实际 code=%d", tcbAuthRec.Code)
+	if tcbAuthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("tcbMux 匿名访问 /auth/me 应返回 401，实际 code=%d", tcbAuthRec.Code)
+	}
+	tcbTokensReq := httptest.NewRequest(http.MethodGet, "http://tcb.local/auth/tokens", nil)
+	tcbTokensReq.Header.Set("Authorization", "Bearer "+bootSecret)
+	tcbTokensRec := httptest.NewRecorder()
+	tcbHandler.ServeHTTP(tcbTokensRec, tcbTokensReq)
+	if tcbTokensRec.Code != http.StatusNotFound {
+		t.Fatalf("tcbMux 严禁挂载 /auth/tokens，期望 404，实际 code=%d", tcbTokensRec.Code)
 	}
 
 	tcbTS := httptest.NewServer(tcbHandler)
