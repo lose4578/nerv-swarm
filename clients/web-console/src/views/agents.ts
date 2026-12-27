@@ -5,8 +5,6 @@ import {
   bytesToHex,
   AgentControlAction,
   CapabilityStatus,
-  NodeLifecycleState,
-  NodeTrack,
   OwnershipMode,
   PromptMode,
   QuiesceState,
@@ -14,6 +12,7 @@ import {
   type Agent,
   type AgentExplanation,
 } from "@nerv/sdk-ts";
+import { PermissionMode } from "@nerv/sdk-ts/v1alpha1";
 import {
   CAPABILITY_STATUS_SEMANTICS,
   cliAgentSpawn,
@@ -23,6 +22,7 @@ import {
   formatUsd,
   isOwnedByPrincipal,
 } from "@nerv/ui-core";
+import { createAgentLaunchFields, type AgentLaunchValues } from "../components/agent-launch-fields";
 import { icon } from "../components/icons";
 import { openConfirmModal, openDangerTypeConfirmModal } from "../components/modal";
 import {
@@ -35,7 +35,7 @@ import {
 import type { AppContext } from "../context";
 import { clearChildren, el } from "../dom";
 
-/** 复用表单：一键拉起 Agent（StartAgent，校验 ACTIVE 节点、能力矩阵与等价 CLI）。 */
+/** 复用表单：手动拉起 Agent（复用节点/远端目录/驱动/模型/Effort/4档权限级联选择器，保留全部手动能力）。 */
 export function openSpawnAgentDrawer(ctx: AppContext, defaultSwarmId = ""): void {
   ctx.openDrawer({
     title: "拉起 Agent",
@@ -45,28 +45,18 @@ export function openSpawnAgentDrawer(ctx: AppContext, defaultSwarmId = ""): void
       const swarmIds = Array.from(
         new Set([...st.swarms.map((s) => s.swarmId), ...st.dashboard.swarms.map((s) => s.swarmId)]),
       );
+      const initialSwarm =
+        defaultSwarmId && swarmIds.includes(defaultSwarmId) ? defaultSwarmId : swarmIds[0] ?? "";
       const swarmSel = el(
         "select",
-        { class: "select" },
-        ...swarmIds.map((sid) => el("option", { value: sid, selected: sid === defaultSwarmId }, sid)),
+        { class: "select", "data-spawn-field": "swarmId" },
+        ...swarmIds.map((sid) => el("option", { value: sid, selected: sid === initialSwarm }, sid)),
       ) as HTMLSelectElement;
-
-      const activeNodes = st.nodes.filter((n) => n.state === NodeLifecycleState.ACTIVE);
-      const nodeSel = el(
-        "select",
-        { class: "select" },
-        ...(activeNodes.length > 0 ? activeNodes : st.nodes).map((n) =>
-          el(
-            "option",
-            { value: n.nodeId, disabled: n.state !== NodeLifecycleState.ACTIVE },
-            `${n.nodeId} (${n.track === NodeTrack.TEMPORARY ? "TEMP" : "ACTIVE"} · ${n.directLatencyMs || "—"}ms)`,
-          ),
-        ),
-      ) as HTMLSelectElement;
+      swarmSel.value = initialSwarm;
 
       const profileSel = el(
         "select",
-        { class: "select" },
+        { class: "select", "data-spawn-field": "profile" },
         el("option", { value: "" }, "不绑定 Profile（直接参数启动）"),
         ...st.profiles.map((pr) =>
           el(
@@ -77,73 +67,88 @@ export function openSpawnAgentDrawer(ctx: AppContext, defaultSwarmId = ""): void
         ),
       ) as HTMLSelectElement;
 
-      const harnessInput = el("input", {
-        class: "input mono",
-        type: "text",
-        value: "codex",
-        placeholder: "codex / claude / opencode / antigravity / pi / dsh",
-      }) as HTMLInputElement;
-      const modelInput = el("input", {
-        class: "input mono",
-        type: "text",
-        placeholder: "模型名（留空使用驱动默认）",
-      }) as HTMLInputElement;
       const roleSel = el(
         "select",
-        { class: "select" },
+        { class: "select", "data-spawn-field": "role" },
         ...["worker", "coordinator", "verifier", "monitor", "envoy", "doc-gardener"].map((r) =>
           el("option", { value: r }, r),
         ),
       ) as HTMLSelectElement;
+      roleSel.value = "worker";
+
       const nameInput = el("input", {
         class: "input mono",
         type: "text",
         placeholder: "Agent 名称（如 worker-api）",
+        "data-spawn-field": "name",
       }) as HTMLInputElement;
       const repoInput = el("input", {
         class: "input mono",
         type: "text",
         placeholder: "repo_id（可选 WorkspaceBinding）",
+        "data-spawn-field": "repoId",
       }) as HTMLInputElement;
       const taskInput = el("textarea", {
         class: "textarea",
         placeholder: "初始任务说明（可选）",
+        "data-spawn-field": "initialTask",
       }) as HTMLTextAreaElement;
 
       const cliLine = el("div", { class: "cli-preview" });
-      const updateCli = () => {
+      let currentLaunch: AgentLaunchValues | undefined;
+
+      const updateCli = (override?: AgentLaunchValues) => {
+        if (override) currentLaunch = override;
         cliLine.textContent = cliAgentSpawn({
           swarm: swarmSel.value || undefined,
-          node: nodeSel.value || undefined,
+          node: currentLaunch?.nodeId || undefined,
           profile: profileSel.value || undefined,
-          harness: harnessInput.value.trim() || undefined,
-          model: modelInput.value.trim() || undefined,
+          harness: currentLaunch?.harness || undefined,
+          model: currentLaunch?.model || undefined,
           role: roleSel.value,
           name: nameInput.value.trim() || undefined,
         });
       };
-      for (const n of [swarmSel, nodeSel, profileSel, harnessInput, modelInput, roleSel, nameInput]) {
-        n.addEventListener("input", updateCli);
-        n.addEventListener("change", updateCli);
+
+      const launchFields = createAgentLaunchFields(ctx, {
+        idPrefix: "spawn",
+        initialPermissionMode: PermissionMode.AUTO_WORKSPACE,
+        onChange: (vals) => updateCli(vals),
+      });
+      currentLaunch = launchFields.getValues();
+
+      for (const n of [swarmSel, profileSel, roleSel, nameInput]) {
+        n.addEventListener("input", () => updateCli());
+        n.addEventListener("change", () => updateCli());
       }
       updateCli();
 
+      const errorSlot = el("div", { class: "modal-error hidden", role: "alert", "data-spawn-error": "true" });
       const cardSlot = el("div");
-      const submitBtn = el("button", { type: "submit", class: "btn btn-primary" }, "拉起 Agent");
+      const submitBtn = el(
+        "button",
+        { type: "submit", class: "btn btn-primary", "data-spawn-action": "submit" },
+        "拉起 Agent",
+      ) as HTMLButtonElement;
+
+      const showError = (msg: string) => {
+        clearChildren(errorSlot);
+        errorSlot.appendChild(document.createTextNode(msg));
+        errorSlot.classList.remove("hidden");
+      };
 
       const form = el(
         "form",
-        { class: "form-stack" },
+        { class: "form-stack", "data-spawn-form": "true" },
         el("div", { class: "field" }, el("label", undefined, "目标 Swarm"), swarmSel),
-        el("div", { class: "field" }, el("label", undefined, "宿主节点 (仅 ACTIVE 可选)"), nodeSel),
+        launchFields.element,
         el("div", { class: "field" }, el("label", undefined, "Launch Profile（可选，携带 digest 校验）"), profileSel),
-        el("div", { class: "field" }, el("label", undefined, "Harness 驱动"), harnessInput),
-        el("div", { class: "field" }, el("label", undefined, "模型（可选）"), modelInput),
         el("div", { class: "field" }, el("label", undefined, "角色（对应 MCP 7/8/10/13 端点）"), roleSel),
         el("div", { class: "field" }, el("label", undefined, "Agent 名称"), nameInput),
         el("div", { class: "field" }, el("label", undefined, "工作区 repo_id（可选）"), repoInput),
         el("div", { class: "field" }, el("label", undefined, "初始任务"), taskInput),
         cliLine,
+        errorSlot,
         submitBtn,
         cardSlot,
       );
@@ -151,18 +156,34 @@ export function openSpawnAgentDrawer(ctx: AppContext, defaultSwarmId = ""): void
       form.addEventListener("submit", (ev) => {
         ev.preventDefault();
         void (async () => {
+          clearChildren(errorSlot);
+          errorSlot.classList.add("hidden");
+          const launch = launchFields.getValues();
+          if (!launch.nodeId) {
+            showError("请选择一个在线 ACTIVE 节点。");
+            return;
+          }
+          if (!launch.harness) {
+            showError("请选择该节点已安装的驱动。");
+            return;
+          }
           submitBtn.disabled = true;
           const swarmId = swarmSel.value;
-          const selectedProfile = st.profiles.find((pr) => pr.profileName === profileSel.value);
+          const selectedProfile = ctx.store
+            .get()
+            .profiles.find((pr) => pr.profileName === profileSel.value);
           const opKey = ctx.makeOpKey(swarmId || "agents");
-          // G-29：通过 nerv.v1alpha1.AgentLifecycleService.StartAgent 发起并传递 expected_profile_digest
+          // G-29：通过 nerv.v1alpha1.AgentLifecycleService.StartAgent 发起并传递目录/权限/Effort/digest
           const res = await ctx.executeOp("拉起 Agent", opKey, () =>
             ctx.v1alpha1.agentLifecycle.startAgent({
               opKey,
               swarmId,
-              nodeId: nodeSel.value,
-              harness: harnessInput.value.trim(),
-              model: modelInput.value.trim(),
+              nodeId: launch.nodeId,
+              harness: launch.harness,
+              model: launch.model,
+              effort: launch.effort,
+              workDir: launch.workDir,
+              permissionMode: launch.permissionMode,
               role: roleSel.value,
               profileName: selectedProfile?.profileName ?? "",
               expectedProfileDigest: selectedProfile?.profileDigest ?? "",
@@ -203,6 +224,7 @@ export function openSpawnAgentDrawer(ctx: AppContext, defaultSwarmId = ""): void
       });
 
       body.appendChild(form);
+      return () => launchFields.destroy();
     },
   });
 }

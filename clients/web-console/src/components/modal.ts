@@ -88,18 +88,23 @@ function removeNode(node: HTMLElement): void {
   }
 }
 
-function mountModalShell(opts: {
+/** 自定义内容模态框壳层句柄（复用全局 activeModalCount、ESC/IME 守卫与焦点回退）。 */
+export interface ModalShellHandle {
+  readonly backdrop: HTMLDivElement;
+  readonly box: HTMLDivElement;
+  readonly body: HTMLDivElement;
+  readonly footer: HTMLDivElement;
+  readonly close: () => void;
+}
+
+/** 挂载统一结构化模态框外壳，供复合模态组件（如远端目录浏览器）复用。 */
+export function mountModalShell(opts: {
   title: string;
   badge?: string;
+  boxClass?: string;
   container?: HTMLElement;
   onCancel: () => void;
-}): {
-  backdrop: HTMLDivElement;
-  box: HTMLDivElement;
-  body: HTMLDivElement;
-  footer: HTMLDivElement;
-  close: () => void;
-} {
+}): ModalShellHandle {
   const host = resolveModalHost(opts.container);
   const previouslyFocused = document.activeElement as HTMLElement | null;
   const titleId = `nerv-modal-title-${++modalIdSeq}`;
@@ -119,7 +124,7 @@ function mountModalShell(opts: {
   );
   const body = el("div", { class: "panel-body modal-body form-stack" });
   const footer = el("div", { class: "modal-footer inline-bar" });
-  const box = el("div", { class: "modal-box" }, header, body, footer);
+  const box = el("div", { class: opts.boxClass ? `modal-box ${opts.boxClass}` : "modal-box" }, header, body, footer);
   const backdrop = el(
     "div",
     {

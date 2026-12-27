@@ -20,7 +20,9 @@ export type IconName =
   | "close"
   | "plus"
   | "refresh"
-  | "sidebar";
+  | "sidebar"
+  | "folder"
+  | "launch";
 
 const PATHS: Record<IconName, readonly string[]> = {
   overview: ["M3 3h7v7H3z", "M14 3h7v4h-7z", "M14 11h7v10h-7z", "M3 14h7v7H3z"],
@@ -41,6 +43,8 @@ const PATHS: Record<IconName, readonly string[]> = {
   plus: ["M12 5v14", "M5 12h14"],
   refresh: ["M20 12a8 8 0 1 1-2.3-5.6", "M20 4v5h-5"],
   sidebar: ["M4 4h16v16H4z", "M9 4v16"],
+  folder: ["M3 6h6l2 2h10v11H3z"],
+  launch: ["M13 3L4 14h7l-1 7 9-11h-7l1-7z"],
 };
 
 export function icon(name: IconName, size = 16): SVGSVGElement {

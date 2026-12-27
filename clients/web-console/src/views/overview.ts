@@ -20,6 +20,7 @@ import {
 } from "../components/primitives";
 import type { AppContext } from "../context";
 import { clearChildren, el } from "../dom";
+import { openQuickStartDrawer } from "./quick-start";
 
 /** 复用表单：一键新建 Swarm（支持内联创建 Project、选择 Launch Profile、展示等价 CLI）。 */
 export function openCreateSwarmDrawer(ctx: AppContext): void {
@@ -166,8 +167,20 @@ export function renderOverviewView(container: HTMLElement, ctx: AppContext): voi
   const st = ctx.store.get();
   const root = el("div", { class: "view-container" });
 
-  // 页头
-  const newSwarmBtn = el("button", { type: "button", class: "btn btn-primary" }, icon("plus", 14), "新建 Swarm");
+  // 页头：最显眼主按钮「一键开干」+ 保留次按钮「新建 Swarm」
+  const quickStartBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn btn-primary",
+      "data-overview-action": "quick-start",
+    },
+    icon("launch", 14),
+    "一键开干",
+  );
+  quickStartBtn.addEventListener("click", () => openQuickStartDrawer(ctx));
+
+  const newSwarmBtn = el("button", { type: "button", class: "btn" }, icon("plus", 14), "新建 Swarm");
   newSwarmBtn.addEventListener("click", () => openCreateSwarmDrawer(ctx));
 
   const refreshBtn = el("button", { type: "button", class: "btn" }, icon("refresh", 14), "刷新");
@@ -178,7 +191,7 @@ export function renderOverviewView(container: HTMLElement, ctx: AppContext): voi
       "div",
       { class: "view-header" },
       el("h1", { class: "view-title" }, "总览指挥台"),
-      el("div", { class: "inline-bar" }, refreshBtn, newSwarmBtn),
+      el("div", { class: "inline-bar" }, refreshBtn, newSwarmBtn, quickStartBtn),
     ),
   );
 
@@ -286,8 +299,10 @@ export function renderOverviewView(container: HTMLElement, ctx: AppContext): voi
 
   if (st.dashboard.swarms.length === 0) {
     swarmPanel.appendChild(
-      renderEmptyState("暂无活跃 Swarm，可一键以内置 local 预设启动。", "新建 Swarm", () =>
-        openCreateSwarmDrawer(ctx),
+      renderEmptyState(
+        "暂无活跃 Swarm：点击「一键开干」快速启动领路 Agent，由它代劳拉起子 Worker 并开始协作。",
+        "一键开干",
+        () => openQuickStartDrawer(ctx),
       ),
     );
   } else {

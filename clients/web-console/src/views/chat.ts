@@ -111,6 +111,26 @@ export function resolveChatTarget(params: {
   };
 }
 
+/**
+ * 推导未显式 @ 提及时的默认自动唤醒目标 Agent（纯函数，导出供单测验证）：
+ * - mode === "dm" 恒返 undefined（100% 守住私信禁止自动预选红线）；
+ * - 存活成员 alive.length === 1 时，在 main / board / channel 下均默认 @ 该唯一 Agent；
+ * - 存活成员 alive.length > 1 时，仅在 main 模式默认 @coordinator，board / channel 不自动唤醒。
+ */
+export function resolveDefaultTargetAgent(
+  members: readonly Agent[],
+  mode: ChatViewMode,
+): Agent | undefined {
+  if (mode === "dm") return undefined;
+  const alive = members.filter((a) => a.runtimeState !== RuntimeState.DEAD);
+  if (alive.length === 0) return undefined;
+  if (alive.length === 1) return alive[0];
+  if (mode === "main") {
+    return alive.find((a) => a.role === "coordinator");
+  }
+  return undefined;
+}
+
 /** 渲染完整三栏或抽屉精简版主控对话视图，返回更新与清理句柄（取消 TailScope 流与定时器）。 */
 export function mountChatView(
   container: HTMLElement,
@@ -208,7 +228,7 @@ export function mountChatView(
     rows: "2",
     placeholder: "输入消息… @ 提及成员（结构化门铃）· # 插入引用 · / 斜杠命令 · ⏎ 发送",
   }) as HTMLTextAreaElement;
-  const wakeHint = el("span", { class: "mono" }, "不会唤醒任何 Agent");
+  const wakeHint = el("span", { class: "mono", "data-chat-wake-hint": "true" }, "不会唤醒任何 Agent");
   const cliHint = el("div", { class: "cli-preview mb-6 hidden" });
   const fileInput = el("input", { type: "file", class: "hidden" }) as HTMLInputElement;
   const attachBtn = el("button", { type: "button", class: "btn btn-ghost btn-sm" }, "+ 附件(Artifact)");
@@ -311,8 +331,15 @@ export function mountChatView(
       : "";
   };
 
-  const coordinatorAgent = (): Agent | undefined =>
-    members.find((a) => a.role === "coordinator") ?? members[0];
+  const coordinatorAgent = (): Agent | undefined => {
+    const alive = members.filter((a) => a.runtimeState !== RuntimeState.DEAD);
+    return (
+      alive.find((a) => a.role === "coordinator") ??
+      members.find((a) => a.role === "coordinator") ??
+      alive[0] ??
+      members[0]
+    );
+  };
 
   /** 将用户输入（agent_id 或 name）解析为权威 agent_id；重名时提示明确选择 ID。 */
   const resolveMemberAgentId = (raw: string): string | null => {
@@ -377,20 +404,19 @@ export function mountChatView(
     textarea.placeholder = dmBlocked
       ? "私信模式：请先在左侧选择收件人（未选收件人前禁止发送，绝不回落公开频道）"
       : "输入消息… @ 提及成员（结构化门铃）· # 插入引用 · / 斜杠命令 · ⏎ 发送";
-    const coord = coordinatorAgent();
-    const effectiveLabels =
-      dmBlocked
-        ? []
-        : mode === "dm"
-          ? [memberDisplayLabel(dmPeer)]
-          : mode === "main" && selectedMentions.length === 0 && coord
-            ? [coord.name || coord.agentId]
-            : selectedMentions.map((m) => m.label);
-    wakeHint.textContent = dmBlocked
-      ? "请先选择私信收件人"
-      : effectiveLabels.length > 0
-        ? `唤醒: ${effectiveLabels.join(", ")}`
-        : "不会唤醒任何 Agent";
+    const defaultTarget = resolveDefaultTargetAgent(members, mode);
+    if (dmBlocked) {
+      wakeHint.textContent = "请先选择私信收件人";
+    } else if (mode === "dm") {
+      wakeHint.textContent = `当前私信将发给 @${memberDisplayLabel(dmPeer)}`;
+    } else if (selectedMentions.length > 0) {
+      wakeHint.textContent = `当前消息将发给 ${selectedMentions.map((m) => `@${m.label}`).join(", ")}`;
+    } else if (defaultTarget) {
+      const targetName = defaultTarget.name || defaultTarget.agentId;
+      wakeHint.textContent = `当前消息将发给 @${targetName} · 可直接让它代劳跨节点拉 Worker，或点右侧手动管理`;
+    } else {
+      wakeHint.textContent = "不会唤醒任何 Agent（可输入 @ 提及成员）";
+    }
   };
 
   // P2 + G-23：draft_wait 是系统让位给人类，采用中性灰 + 1px 倒计时底线；仅在 deferring=true 且剩余>0 时展示
@@ -438,7 +464,8 @@ export function mountChatView(
     if (active && mode === "dm" && !dmPeer.trim()) return;
     const target = overrideTarget ?? (active ? null : activeDraftTarget) ?? {
       scope: currentScopeRef(),
-      targetAgentId: mode === "dm" ? dmPeer.trim() : coordinatorAgent()?.agentId || "",
+      targetAgentId:
+        mode === "dm" ? dmPeer.trim() : resolveDefaultTargetAgent(members, mode)?.agentId || "",
     };
     if (!target.scope) return;
     if (active && draftSentActive && Date.now() - lastDraftPingMs < 5000) return;
@@ -733,6 +760,17 @@ export function mountChatView(
       chanControls.append(sel, newChanBtn);
     }
 
+    const spawnHeaderBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "btn btn-sm",
+        "data-chat-action": "spawn-agent",
+      },
+      "+ 手动拉起 Agent",
+    );
+    spawnHeaderBtn.addEventListener("click", () => openSpawnAgentDrawer(ctx, activeSwarmId));
+
     const stopBtn = el("button", { type: "button", class: "btn btn-danger btn-sm" }, "STOP");
     stopBtn.addEventListener("click", () => ctx.openStopGate({ kind: "swarm", targetId: activeSwarmId }));
 
@@ -746,7 +784,9 @@ export function mountChatView(
         chanControls,
       ),
     );
-    if (activeSwarmId) headerSlot.appendChild(stopBtn);
+    if (activeSwarmId) {
+      headerSlot.appendChild(el("div", { class: "inline-bar" }, spawnHeaderBtn, stopBtn));
+    }
   };
 
   // 4 列因果脊线消息行：脊线 24px | 头像 28px | 正文 max-720px | 时间+证据刻度 72px
@@ -869,7 +909,9 @@ export function mountChatView(
       return;
     }
 
-    const coordName = coordinatorAgent()?.name || "coordinator";
+    const alive = members.filter((a) => a.runtimeState !== RuntimeState.DEAD);
+    const coord = coordinatorAgent();
+    const coordName = coord?.name || "coordinator";
     let workerBuf: BoardMessage[] = [];
     const flushWorkers = () => {
       if (workerBuf.length === 0) return;
@@ -888,7 +930,9 @@ export function mountChatView(
     for (const m of messages) {
       const isHumanOrCoord =
         mode !== "main" ||
+        alive.length <= 1 ||
         isHumanAuthor(m.from) ||
+        (coord?.agentId ? m.from === coord.agentId : false) ||
         m.from.includes(coordName) ||
         m.intent === IntentKind.DONE;
       if (isHumanOrCoord) {
@@ -901,7 +945,6 @@ export function mountChatView(
     flushWorkers();
 
     // 无框 LivePreview 脊线行（无角标，明确标注「预览 · 未落板」）
-    const coord = coordinatorAgent();
     if (coord && (coord.runtimeState === RuntimeState.WORKING || coord.runtimeState === RuntimeState.SUBMITTING)) {
       msgSlot.appendChild(
         el(
@@ -947,6 +990,17 @@ export function mountChatView(
       ),
     );
 
+    const spawnCtxBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "btn btn-sm",
+        "data-chat-context-action": "spawn-agent",
+      },
+      "+ 手动拉起 Agent",
+    );
+    spawnCtxBtn.addEventListener("click", () => openSpawnAgentDrawer(ctx, activeSwarmId));
+
     const memberList = el("div", { class: "form-stack mt-6" });
     for (const ag of members) {
       const btn = el(
@@ -959,7 +1013,17 @@ export function mountChatView(
       memberList.appendChild(btn);
     }
     contextSlot.appendChild(
-      el("div", undefined, el("div", { class: "caps" }, `MEMBERS · ${members.length}`), memberList),
+      el(
+        "div",
+        undefined,
+        el(
+          "div",
+          { class: "inline-bar row-between" },
+          el("div", { class: "caps" }, `MEMBERS · ${members.length}`),
+          activeSwarmId ? spawnCtxBtn : null,
+        ),
+        memberList,
+      ),
     );
 
     const recentRefs = Array.from(new Set(messages.flatMap((m) => m.refUris))).slice(-8);
@@ -1302,11 +1366,13 @@ export function mountChatView(
     const frozenChannel = activeChannel;
     const frozenDmPeer = dmPeer.trim();
     const frozenScope = currentScopeRef();
-    const frozenCoordId = coordinatorAgent()?.agentId || "";
+    const frozenDefaultTargetId = resolveDefaultTargetAgent(members, frozenMode)?.agentId || "";
     const frozenMentions =
-      frozenMode === "main" && selectedMentions.length === 0 && frozenCoordId
-        ? [frozenCoordId]
-        : selectedMentions.map((m) => m.agentId);
+      selectedMentions.length > 0
+        ? selectedMentions.map((m) => m.agentId)
+        : frozenDefaultTargetId
+          ? [frozenDefaultTargetId]
+          : [];
     const frozenRefs = attachedRefs.slice();
     const frozenDmLabel = frozenDmPeer ? memberDisplayLabel(frozenDmPeer) : "";
     // P1-01 + R6-P1-01：公开频道发送目标严禁落入 dm.* 命名空间，同时完整保留新建公开频道名
@@ -1316,7 +1382,7 @@ export function mountChatView(
         : resolvePublicChannel(frozenChannel);
     const frozenDraftTarget = {
       scope: frozenScope,
-      targetAgentId: frozenMode === "dm" ? frozenDmPeer : frozenCoordId,
+      targetAgentId: frozenMode === "dm" ? frozenDmPeer : frozenDefaultTargetId,
     };
 
     // S2-P0-02：DM 未显式选定收件人时，在斜杠命令（含 /brief）与正文派发之前统一拦截（仅允许显式 /dm <member> 选人）
