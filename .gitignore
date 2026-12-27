@@ -20,3 +20,7 @@ internal/gateway/webembed/console/*
 !internal/gateway/webembed/console/.gitkeep
 internal/gateway/webembed/tcb/*
 !internal/gateway/webembed/tcb/.gitkeep
+
+# Tauri Rust 本地构建与生成目录
+clients/app-tauri/src-tauri/target/
+clients/app-tauri/src-tauri/gen/
