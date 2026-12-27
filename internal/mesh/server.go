@@ -2,12 +2,14 @@ package mesh
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +51,7 @@ type Transport struct {
 	localNode   *nervv1.Node
 	ownerToAcct map[string]string // owner_id -> NATS Account Name
 	leafProxies []*leafProxyBridge
+	tlsState    *resolvedTLS
 	// forceLeafProxyForLoopback 仅供单元测试在 127.0.0.1 上验证完整 LeafNode->SOCKS5 转发链路。
 	forceLeafProxyForLoopback bool
 }
@@ -102,6 +105,12 @@ func (t *Transport) Start(ctx context.Context) error {
 	if err := os.MkdirAll(jsDir, 0o700); err != nil {
 		return err
 	}
+
+	tlsState, err := resolveTLSConfig(t.cfg)
+	if err != nil {
+		return err
+	}
+	t.tlsState = tlsState
 
 	opts, leafPort, leafProxies, err := t.buildServerOptions(jsDir)
 	if err != nil {
@@ -325,6 +334,12 @@ func (t *Transport) buildServerOptions(jsDir string) (*server.Options, int, []*l
 		NoSigs:          true,
 	}
 
+	if t.tlsState != nil && t.tlsState.serverTLS != nil {
+		opts.TLS = true
+		opts.TLSConfig = t.tlsState.serverTLS.Clone()
+		opts.TLSTimeout = 10
+	}
+
 	var leafPort int
 	if t.cfg.Role == RoleHub && t.cfg.LeafListenPort != 0 {
 		host := t.cfg.LeafListenHost
@@ -342,6 +357,10 @@ func (t *Transport) buildServerOptions(jsDir string) (*server.Options, int, []*l
 		}
 		opts.LeafNode.Host = host
 		opts.LeafNode.Port = port
+		if t.tlsState != nil && t.tlsState.serverTLS != nil {
+			opts.LeafNode.TLSConfig = t.tlsState.serverTLS.Clone()
+			opts.LeafNode.TLSTimeout = 10
+		}
 		leafPort = port
 	}
 
@@ -369,12 +388,14 @@ func (t *Transport) buildServerOptions(jsDir string) (*server.Options, int, []*l
 				cleanupProxies()
 				return nil, 0, nil, fmt.Errorf("解析 LeafRemote URL %q 失败: %w", r.URL, err)
 			}
+			// 在任何 SOCKS5 代理桥地址重写前捕获原始 Hub 主机名，用于固定 TLS SNI 与证书 SAN 校验。
+			origHost := u.Hostname()
 			// 当配置了 SOCKS5 代理且目标为非回环地址时，起本机 TCP->SOCKS5 桥接转发，
 			// 让嵌入式 nats-server 外拨 LeafNode 透明穿透 SOCKS5（如 l20x-2 127.0.0.1:1055）。
-			if socksDial != nil && (t.forceLeafProxyForLoopback || !isLoopbackHost(u.Hostname())) {
+			if socksDial != nil && (t.forceLeafProxyForLoopback || !isLoopbackHost(origHost)) {
 				targetHostPort := u.Host
 				if _, _, splitErr := net.SplitHostPort(targetHostPort); splitErr != nil {
-					targetHostPort = net.JoinHostPort(u.Hostname(), "7422")
+					targetHostPort = net.JoinHostPort(origHost, "7422")
 				}
 				bridge, berr := startLeafProxyBridge(targetHostPort, socksDial)
 				if berr != nil {
@@ -386,7 +407,17 @@ func (t *Transport) buildServerOptions(jsDir string) (*server.Options, int, []*l
 				rewritten.Host = bridge.Addr()
 				u = &rewritten
 			}
-			remotes = append(remotes, &server.RemoteLeafOpts{URLs: []*url.URL{u}})
+			remoteOpt := &server.RemoteLeafOpts{URLs: []*url.URL{u}}
+			if t.tlsState != nil && t.tlsState.hubRootCAs != nil {
+				remoteOpt.TLS = true
+				remoteOpt.TLSTimeout = 10
+				remoteOpt.TLSConfig = &tls.Config{
+					MinVersion: tls.VersionTLS12,
+					RootCAs:    t.tlsState.hubRootCAs,
+					ServerName: origHost,
+				}
+			}
+			remotes = append(remotes, remoteOpt)
 		}
 		opts.LeafNode.Remotes = remotes
 	}
@@ -498,19 +529,33 @@ func (t *Transport) primaryCredentials() (seqUser, seqPass, cliUser, cliPass str
 	return t.cfg.SequencerUser, t.cfg.SequencerPassword, t.cfg.ClientUser, t.cfg.ClientPassword
 }
 
-// clientDialOptions 返回可选 SOCKS5 拨号器（仅当连接远端非本机回环地址时走代理，嵌入式本机直连不受阻）。
+// clientDialOptions 返回本机 NATS 客户端连接所需的可选 TLS 与 SOCKS5 拨号选项。
 func (t *Transport) clientDialOptions() ([]nats.Option, error) {
-	if strings.TrimSpace(t.cfg.Socks5ProxyURL) == "" {
-		return nil, nil
+	var opts []nats.Option
+	if t.tlsState != nil && t.tlsState.localClientTLS != nil {
+		opts = append(opts, nats.Secure(t.tlsState.localClientTLS.Clone()))
 	}
-	dialCtx, err := buildContextDialer(t.cfg.Socks5ProxyURL, t.cfg.RequestTimeout)
-	if err != nil {
-		return nil, err
+	if strings.TrimSpace(t.cfg.Socks5ProxyURL) != "" {
+		dialCtx, err := buildContextDialer(t.cfg.Socks5ProxyURL, t.cfg.RequestTimeout)
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, nats.SetCustomDialer(&smartProxyDialer{
+			proxyDial:  dialCtx,
+			directDial: (&net.Dialer{Timeout: t.cfg.RequestTimeout}).DialContext,
+		}))
 	}
-	return []nats.Option{nats.SetCustomDialer(&smartProxyDialer{
-		proxyDial:  dialCtx,
-		directDial: (&net.Dialer{Timeout: t.cfg.RequestTimeout}).DialContext,
-	})}, nil
+	return opts, nil
+}
+
+// TLSCAPEM 返回当前节点 NATS 服务端使用的 Root CA PEM 副本（未启用 TLS 时返回 nil）。
+func (t *Transport) TLSCAPEM() []byte {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.tlsState == nil || len(t.tlsState.caPEM) == 0 {
+		return nil
+	}
+	return slices.Clone(t.tlsState.caPEM)
 }
 
 // smartProxyDialer 对 127.0.0.1/::1/localhost 直连，对远端地址经 SOCKS5 拨号（兼容 l20x-2 userspace-networking）。
@@ -744,9 +789,14 @@ func (t *Transport) DisconnectPeerSessions(_ context.Context, peerOwnerID string
 func (t *Transport) DialWithOwnerAccount(username, password string) (*nats.Conn, error) {
 	t.mu.RLock()
 	srv := t.srv
+	tlsState := t.tlsState
 	t.mu.RUnlock()
 	if srv == nil {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "MeshTransport 尚未启动")
 	}
-	return nats.Connect(srv.ClientURL(), nats.UserInfo(username, password))
+	opts := []nats.Option{nats.UserInfo(username, password)}
+	if tlsState != nil && tlsState.localClientTLS != nil {
+		opts = append(opts, nats.Secure(tlsState.localClientTLS.Clone()))
+	}
+	return nats.Connect(srv.ClientURL(), opts...)
 }

@@ -50,6 +50,14 @@ type CommonFlags struct {
 	HubNATSURL          string
 	HubJetStreamDomain  string
 	Socks5ProxyURL      string
+	NATSTLS             bool
+	NATSTLSCertFile     string
+	NATSTLSKeyFile      string
+	NATSTLSCAFile       string
+	NATSTLSSANs         []string
+	HubNATSCAFile       string
+	HubNATSCAPEM        []byte
+	BootstrapToken      string
 	EnrolledDevicesFile string
 	EnrolledDevices     map[string]policy.EnrolledDevice
 	AuthorityID         string
@@ -147,6 +155,14 @@ func parseRoleFlags(role Role, args []string) (CommonFlags, error) {
 	fs.StringVar(&cfg.HubNATSURL, "hub-nats", "", "Node 角色连接 Hub 的 NATS Leaf 地址")
 	fs.StringVar(&cfg.HubJetStreamDomain, "hub-js-domain", "", "Node 角色对接 Hub 的 JetStream 域（默认按 authority-id 推导）")
 	fs.StringVar(&cfg.Socks5ProxyURL, "socks5", "", "可选 SOCKS5 代理地址（如 127.0.0.1:1055 或 socks5://127.0.0.1:1055，默认读 NERV_SOCKS5_PROXY）")
+	var natsTLSSANsRaw string
+	fs.BoolVar(&cfg.NATSTLS, "nats-tls", false, "启用嵌入式 NATS Client/LeafNode TLS（未提供自定义证书时自动生成持久集群 CA 与服务端证书）")
+	fs.StringVar(&cfg.NATSTLSCertFile, "nats-tls-cert", "", "自定义 NATS TLS 服务端证书 PEM 路径")
+	fs.StringVar(&cfg.NATSTLSKeyFile, "nats-tls-key", "", "自定义 NATS TLS 服务端私钥 PEM 路径")
+	fs.StringVar(&cfg.NATSTLSCAFile, "nats-tls-ca", "", "自定义 NATS TLS Root CA PEM 路径")
+	fs.StringVar(&natsTLSSANsRaw, "nats-tls-san", "", "逗号分隔的 NATS TLS 附加 DNS/IP SAN 列表")
+	fs.StringVar(&cfg.HubNATSCAFile, "hub-nats-ca", "", "Node 侧连接上游加密 Hub LeafNode 所用的 Root CA PEM 路径")
+	fs.StringVar(&cfg.BootstrapToken, "bootstrap-token", "", "Hub 首次启动时使用的自定义管理员引导令牌（默认读 NERV_BOOTSTRAP_TOKEN 或自动生成 nbt_...）")
 	fs.StringVar(&cfg.EnrolledDevicesFile, "enrolled-devices", "", "已登记独立设备 JSON 文件路径（[{device_id, owner_id, node_id, public_key_hex}]）")
 	fs.StringVar(&cfg.AuthorityID, "authority-id", "hub-local", "权威域不可变标识")
 	fs.StringVar(&cfg.AuthorityName, "authority-name", "Nerv Local Authority", "权威域展示名")
@@ -174,6 +190,13 @@ func parseRoleFlags(role Role, args []string) (CommonFlags, error) {
 
 	if err := fs.Parse(args); err != nil {
 		return CommonFlags{}, err
+	}
+	if strings.TrimSpace(natsTLSSANsRaw) != "" {
+		for _, san := range strings.Split(natsTLSSANsRaw, ",") {
+			if s := strings.TrimSpace(san); s != "" {
+				cfg.NATSTLSSANs = append(cfg.NATSTLSSANs, s)
+			}
+		}
 	}
 	if strings.TrimSpace(allowedHostsRaw) != "" {
 		for _, h := range strings.Split(allowedHostsRaw, ",") {

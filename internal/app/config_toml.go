@@ -42,18 +42,25 @@ type ServerTOMLConfig struct {
 
 // NATSTOMLConfig 定义嵌入式 NATS / LeafNode 与代理配置段。
 type NATSTOMLConfig struct {
-	Listen      string `toml:"listen"`
-	User        string `toml:"user"`
-	Pass        string `toml:"pass"`
-	LeafListen  string `toml:"leaf_listen"`
-	HubNATS     string `toml:"hub_nats"`
-	HubJSDomain string `toml:"hub_js_domain"`
-	Socks5      string `toml:"socks5"`
+	Listen      string   `toml:"listen"`
+	User        string   `toml:"user"`
+	Pass        string   `toml:"pass"`
+	LeafListen  string   `toml:"leaf_listen"`
+	HubNATS     string   `toml:"hub_nats"`
+	HubJSDomain string   `toml:"hub_js_domain"`
+	Socks5      string   `toml:"socks5"`
+	TLS         *bool    `toml:"tls"`
+	TLSCert     string   `toml:"tls_cert"`
+	TLSKey      string   `toml:"tls_key"`
+	TLSCA       string   `toml:"tls_ca"`
+	TLSSAN      []string `toml:"tls_san"`
+	HubNATSCA   string   `toml:"hub_nats_ca"`
 }
 
 // SecurityTOMLConfig 定义信任模式、设备登记与 WebAuthn 安全配置段。
 type SecurityTOMLConfig struct {
 	EnrolledDevices      string   `toml:"enrolled_devices"`
+	BootstrapToken       string   `toml:"bootstrap_token"`
 	AllowUDSNativeReply  *bool    `toml:"allow_uds_native_reply"`
 	LocalTrustOnly       *bool    `toml:"local_trust_only"`
 	TrustIdentityHeaders *bool    `toml:"trust_identity_headers"`
@@ -172,8 +179,15 @@ func mergeTOMLConfig(cfg *CommonFlags, role Role, explicitFlags map[string]bool)
 	setStr("hub-nats", &cfg.HubNATSURL, doc.NATS.HubNATS)
 	setStr("hub-js-domain", &cfg.HubJetStreamDomain, doc.NATS.HubJSDomain)
 	setStr("socks5", &cfg.Socks5ProxyURL, doc.NATS.Socks5)
+	setBool("nats-tls", &cfg.NATSTLS, doc.NATS.TLS)
+	setPath("nats-tls-cert", &cfg.NATSTLSCertFile, doc.NATS.TLSCert)
+	setPath("nats-tls-key", &cfg.NATSTLSKeyFile, doc.NATS.TLSKey)
+	setPath("nats-tls-ca", &cfg.NATSTLSCAFile, doc.NATS.TLSCA)
+	setSlice("nats-tls-san", &cfg.NATSTLSSANs, doc.NATS.TLSSAN)
+	setPath("hub-nats-ca", &cfg.HubNATSCAFile, doc.NATS.HubNATSCA)
 
 	setPath("enrolled-devices", &cfg.EnrolledDevicesFile, doc.Security.EnrolledDevices)
+	setStr("bootstrap-token", &cfg.BootstrapToken, doc.Security.BootstrapToken)
 	setBool("allow-uds-native-reply", &cfg.AllowUDSNativeReply, doc.Security.AllowUDSNativeReply)
 	setBool("local-trust-only", &cfg.LocalTrustOnly, doc.Security.LocalTrustOnly)
 	setBool("trust-identity-headers", &cfg.TrustIdentityHeaders, doc.Security.TrustIdentityHeaders)
@@ -251,6 +265,12 @@ func applyEnvConfig(cfg *CommonFlags, explicitFlags map[string]bool) error {
 	envStr("NERV_HUB_NATS", "hub-nats", &cfg.HubNATSURL)
 	envStr("NERV_HUB_JS_DOMAIN", "hub-js-domain", &cfg.HubJetStreamDomain)
 	envStr("NERV_SOCKS5_PROXY", "socks5", &cfg.Socks5ProxyURL)
+	envPath("NERV_NATS_TLS_CERT", "nats-tls-cert", &cfg.NATSTLSCertFile)
+	envPath("NERV_NATS_TLS_KEY", "nats-tls-key", &cfg.NATSTLSKeyFile)
+	envPath("NERV_NATS_TLS_CA", "nats-tls-ca", &cfg.NATSTLSCAFile)
+	envCSV("NERV_NATS_TLS_SAN", "nats-tls-san", &cfg.NATSTLSSANs)
+	envPath("NERV_HUB_NATS_CA", "hub-nats-ca", &cfg.HubNATSCAFile)
+	envStr("NERV_BOOTSTRAP_TOKEN", "bootstrap-token", &cfg.BootstrapToken)
 	envPath("NERV_ENROLLED_DEVICES", "enrolled-devices", &cfg.EnrolledDevicesFile)
 	envStr("NERV_AUTHORITY_ID", "authority-id", &cfg.AuthorityID)
 	envStr("NERV_AUTHORITY_NAME", "authority-name", &cfg.AuthorityName)
@@ -276,6 +296,7 @@ func applyEnvConfig(cfg *CommonFlags, explicitFlags map[string]bool) error {
 		dst      *bool
 	}{
 		{"NERV_NO_WEB", "no-web", &cfg.NoWeb},
+		{"NERV_NATS_TLS", "nats-tls", &cfg.NATSTLS},
 		{"NERV_LOCAL_TRUST_ONLY", "local-trust-only", &cfg.LocalTrustOnly},
 		{"NERV_TRUST_IDENTITY_HEADERS", "trust-identity-headers", &cfg.TrustIdentityHeaders},
 		{"NERV_ALLOW_UDS_NATIVE_REPLY", "allow-uds-native-reply", &cfg.AllowUDSNativeReply},

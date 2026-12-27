@@ -99,6 +99,13 @@ func (a *App) Run(ctx context.Context, args []string) int {
 				return err.Code
 			}
 			g.Owner = v
+		case "token":
+			v, err := consumeNext()
+			if err != nil {
+				WriteError(a.IO, ResolveFormat(g, a.IO), err)
+				return err.Code
+			}
+			g.Token = v
 		case "json":
 			g.JSON = true
 			g.Table = false
@@ -174,6 +181,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		err = a.runAPI(ctx, &g, subArgs)
 	case "inbox":
 		err = a.runInbox(ctx, &g, subArgs)
+	case "auth":
+		err = a.runAuth(ctx, &g, subArgs)
 	case "device":
 		err = a.runDevice(ctx, &g, subArgs)
 	case "prepare", "sign-request":
@@ -218,6 +227,7 @@ func (a *App) printHelp() {
   --issuer <id>      调用方签发域（默认 NERV_ISSUER 或 local）
   --subject <id>     调用方主体标识（默认 NERV_SUBJECT）
   --owner <id>       调用方主权者 ID（默认 NERV_OWNER）
+  --token <tok>      Bearer 认证令牌（默认读 NERV_TOKEN 或 ~/.nerv/credentials.json）
   --skill            输出单源内置角色卡与 MCP 工具卫生基线
 
 常用子命令:
@@ -237,7 +247,8 @@ func (a *App) printHelp() {
   promote                           就地升格（默认 ForkFromHandoff + Link）
   api schema                        查询网关能力与支持服务清单
   inbox list|show|answer            无头 Attention Inbox 查看与答复
-  device init|sign                  Ed25519 独立设备密钥初始化与 DEVICE_BOUND 签字
+  auth login|logout|whoami|token    登录/登出、查当前主体与个人 API 令牌管理
+  device init|enroll|list|revoke|sign  Ed25519 独立设备初始化、在线热登记、吊销与签字
   prepare / sign-request            无头端发起 SSH Device-Code 签字请求（仅输出短码与权威名）
   hooks install|uninstall <harness> 显式可逆托管 Hook 安装与卸载（T15 零残留）
   federation propose|sign|delegate|revoke|status  多签治理、委托与可证伪撤权

@@ -34,6 +34,7 @@ type (
 	DLPScanner            = dlp.Scanner
 	DLPScanResult         = dlp.ScanResult
 	PresenceConfig        = presence.Config
+	DynamicRegistry       = presence.DynamicRegistry
 	EnrolledDevice        = presence.EnrolledDevice
 	WebAuthnCredential    = presence.WebAuthnCredential
 	ProofVerifier         = presence.ProofVerifier
@@ -61,6 +62,16 @@ const (
 	ProofKindMTLSSignedIntentV1 = presence.ProofKindMTLSSignedIntentV1
 	ProofKindSpiffeJWTV1        = presence.ProofKindSpiffeJWTV1
 )
+
+// NewDynamicRegistry 创建纯内存、零存储的在线设备与 WebAuthn 凭证热更新注册表。
+func NewDynamicRegistry() *DynamicRegistry {
+	return presence.NewDynamicRegistry()
+}
+
+// IsTrustedWebAuthnOrigin 校验 WebAuthn origin 是否为公信非 localhost HTTPS 源。
+func IsTrustedWebAuthnOrigin(origin string) bool {
+	return presence.IsTrustedWebAuthnOrigin(origin)
+}
 
 // NewEngine 创建零存储纯函数 spi.PolicyEngine（供 internal/app 组合根装配注入 M3/M6）。
 func NewEngine(cfg Config) *Engine {
