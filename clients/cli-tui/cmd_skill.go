@@ -48,10 +48,11 @@ func BuiltinRoleCards() []RoleCard {
 		{
 			Role: "coordinator",
 			Lines: []string{
-				"用 nerv 工具协调本群（以下仅适用于 nerv 工具）；",
-				"拆解目标为明确归属的子任务，按名派发并说明完成判据；",
-				"按引用验收产出，将长耗时编码留给 Worker；",
-				"向人类清晰汇报结果或阻塞。",
+				"角色：coordinator（领路编排；以下仅适用于 nerv 工具）",
+				"1. 用 swarm_ctl(nodes/status) 查全网节点、可用 Harness/Model/Effort 与成员。",
+				"2. 用 swarm_ctl(add/steer/cancel_turn/respawn/kill) 跨节点拉起与管控子 Worker，用 room_ctl 建群。",
+				"3. 用 board_post 派发清晰任务与完成判据，编码交 Worker 并按引用验收。",
+				"4. 空闲调用 swarm_park 休眠；向人类清晰汇报结果或阻塞。",
 			},
 		},
 		{

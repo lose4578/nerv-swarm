@@ -78,7 +78,11 @@ type appBackend struct {
 	policyEngine  *policy.Engine
 	profileLoader *policy.ProfileLoader
 	collabEngine  *collab.Engine
-	rt            *runtime.Runtime // 仅 node / standalone 非空；hub 恒为 nil
+	rt            *runtime.Runtime      // 仅 node / standalone 非空；hub 恒为 nil
+	mcpProxy      *mcpCapabilityProxy   // 仅 node / standalone 非空；提供 per-agent 能力路径代理
+	hubCollab     *hubProxyCollabEngine // 仅 RoleNode 上联 Hub 时非空
+	drivers       spi.DriverRegistry    // 仅 node / standalone 非空；hub 恒为 nil
+	modelCache    *nodeModelCache       // 仅 node / standalone 非空；5min TTL 模型探测缓存
 
 	mu                sync.RWMutex
 	streams           *streaming.Hub
@@ -3381,7 +3385,7 @@ func (b *appBackend) ControlAgent(ctx context.Context, req *nervv1.ControlAgentR
 			}
 		}
 		if localTarget {
-			res, ag, err := execLocalControlAgent(ctx, b.rt, caller, req)
+			res, ag, err := execLocalControlAgent(ctx, b.rt, b.mcpProxy, caller, req)
 			if err != nil {
 				return nil, err
 			}

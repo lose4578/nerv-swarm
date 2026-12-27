@@ -11,6 +11,7 @@ import (
 
 	"github.com/nerv-project/nerv/internal/platform/localstore"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 	"google.golang.org/protobuf/proto"
 )
@@ -29,6 +30,9 @@ type AgentRecord struct {
 	HolderVersion       string
 	HolderDraining      bool
 	HolderUDS           string
+	WorkDir             string
+	PermissionMode      nervv1alpha1.PermissionMode
+	Effort              string
 	PGID                int32
 	LiveChildPIDs       []int32
 	LastDriverOffset    uint64
@@ -107,8 +111,8 @@ INSERT INTO runtime_agents (
 	blocked_kind, blocked_reason, wait_generation, last_turn_close_reason,
 	active_delivery_id, redelivery_count, holder_version, holder_draining, holder_uds,
 	pgid, live_child_pids_json, last_driver_offset, agent_pb, handle_json, watches_json,
-	mcp_endpoint_path, tools_list_sha256, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	mcp_endpoint_path, tools_list_sha256, work_dir, permission_mode, effort, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(agent_id) DO UPDATE SET
 	swarm_id = excluded.swarm_id,
 	owner_id = excluded.owner_id,
@@ -146,6 +150,9 @@ ON CONFLICT(agent_id) DO UPDATE SET
 	watches_json = excluded.watches_json,
 	mcp_endpoint_path = excluded.mcp_endpoint_path,
 	tools_list_sha256 = excluded.tools_list_sha256,
+	work_dir = excluded.work_dir,
+	permission_mode = excluded.permission_mode,
+	effort = excluded.effort,
 	updated_at = excluded.updated_at`,
 		rec.Agent.GetAgentId(), rec.Agent.GetSwarmId(), rec.Agent.GetOwnerId(), rec.Agent.GetNodeId(),
 		rec.Agent.GetInstanceId(), rec.Agent.GetRunEpoch(), rec.Handle.ConnEpoch, rec.Handle.ControlRev,
@@ -155,7 +162,8 @@ ON CONFLICT(agent_id) DO UPDATE SET
 		int32(rec.Agent.GetQuiesceState()), int32(rec.Agent.GetBlockedKind()), rec.Agent.GetBlockedReason(),
 		rec.WaitGeneration, int32(rec.LastTurnCloseReason), rec.ActiveDeliveryID, rec.RedeliveryCount,
 		rec.HolderVersion, drainingInt, rec.HolderUDS, rec.PGID, pidsJSON, rec.LastDriverOffset,
-		agentPB, handleJSON, watchesJSON, rec.McpEndpointPath, rec.ToolsListSHA256, now.UnixNano(),
+		agentPB, handleJSON, watchesJSON, rec.McpEndpointPath, rec.ToolsListSHA256,
+		rec.WorkDir, int32(rec.PermissionMode), rec.Effort, now.UnixNano(),
 	)
 	return err
 }
@@ -164,12 +172,12 @@ const selectAgentCols = `
 SELECT driver_name, current_turn_id, last_closed_turn_id, wait_generation, last_turn_close_reason,
 	active_delivery_id, redelivery_count, holder_version, holder_draining, holder_uds,
 	pgid, live_child_pids_json, last_driver_offset, agent_pb, handle_json, watches_json,
-	mcp_endpoint_path, tools_list_sha256, updated_at
+	mcp_endpoint_path, tools_list_sha256, work_dir, permission_mode, effort, updated_at
 FROM runtime_agents`
 
 func scanAgentRecord(scan func(dest ...any) error) (*AgentRecord, error) {
 	var rec AgentRecord
-	var closeReason int32
+	var closeReason, permMode int32
 	var drainingInt int
 	var pidsJSON, agentPB, handleJSON, watchesJSON []byte
 	var updatedNS int64
@@ -177,11 +185,12 @@ func scanAgentRecord(scan func(dest ...any) error) (*AgentRecord, error) {
 		&rec.DriverName, &rec.CurrentTurnID, &rec.LastClosedTurnID, &rec.WaitGeneration, &closeReason,
 		&rec.ActiveDeliveryID, &rec.RedeliveryCount, &rec.HolderVersion, &drainingInt, &rec.HolderUDS,
 		&rec.PGID, &pidsJSON, &rec.LastDriverOffset, &agentPB, &handleJSON, &watchesJSON,
-		&rec.McpEndpointPath, &rec.ToolsListSHA256, &updatedNS,
+		&rec.McpEndpointPath, &rec.ToolsListSHA256, &rec.WorkDir, &permMode, &rec.Effort, &updatedNS,
 	); err != nil {
 		return nil, err
 	}
 	rec.LastTurnCloseReason = nervv1.TurnCloseReason(closeReason)
+	rec.PermissionMode = nervv1alpha1.PermissionMode(permMode)
 	rec.HolderDraining = drainingInt != 0
 	rec.UpdatedAt = time.Unix(0, updatedNS)
 	rec.Agent = &nervv1.Agent{}

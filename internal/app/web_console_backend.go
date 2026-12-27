@@ -119,6 +119,9 @@ func (b *appBackend) ListAgents(ctx context.Context, viewer *nervv1.Principal, r
 		if viewerOwner != "" && cp.GetOwnerId() != "" && cp.GetOwnerId() != viewerOwner {
 			cp.BlockedReason = ""
 			cp.WorkspaceBinding = nil
+			if cp.GetDisplayMeta() != nil && len(cp.GetDisplayMeta().GetTokens()) > 0 {
+				delete(cp.DisplayMeta.Tokens, "work_dir")
+			}
 			cp.Redacted = true
 		}
 		out = append(out, cp)
@@ -149,6 +152,9 @@ func startAgentRequestDigest(req *nervv1alpha1.StartAgentRequest) string {
 		req.GetName(),
 		req.GetInitialTaskBody(),
 		strings.Join(req.GetRefUris(), ","),
+		req.GetWorkDir(),
+		fmt.Sprintf("%d", req.GetPermissionMode()),
+		req.GetEffort(),
 	}, "\x00")
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
@@ -193,6 +199,13 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 		return b.dispatchRemoteStartAgent(ctx, caller, req)
 	}
 
+	// 本机执行前先展开 ~ 并校验工作目录真实存在且为目录。
+	workDir, err := resolveLocalWorkDir(req.GetWorkDir())
+	if err != nil {
+		return nil, err
+	}
+	effort := strings.TrimSpace(req.GetEffort())
+
 	promptMode := req.GetPromptMode()
 	if promptMode == nervv1.PromptMode_PROMPT_MODE_UNSPECIFIED {
 		promptMode = nervv1.PromptMode_PROMPT_MODE_DEFAULT
@@ -204,6 +217,9 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 		RoleFlags:        slices.Clone(req.GetRoleFlags()),
 		Harness:          harness,
 		Model:            req.GetModel(),
+		Effort:           effort,
+		WorkDir:          workDir,
+		PermissionMode:   req.GetPermissionMode(),
 		NodeID:           nodeID,
 		PromptMode:       promptMode,
 		WorkspaceBinding: req.GetWorkspaceBinding(),
@@ -295,6 +311,8 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 		Model:            req.GetModel(),
 		OwnerId:          caller.GetOwnerId(),
 		NodeId:           nodeID,
+		InstanceId:       fmt.Sprintf("inst-%s-1", agID),
+		RunEpoch:         1,
 		Ownership:        nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED,
 		TrustTier:        trustTier,
 		McpRole:          mcpRole,
@@ -303,12 +321,18 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 		WorkspaceBinding: req.GetWorkspaceBinding(),
 		RuntimeState:     nervv1.RuntimeState_RUNTIME_STATE_WAITING,
 	}
+	applyAgentLaunchDisplayMeta(ag, workDir, req.GetPermissionMode(), effort)
 
+	mcpBaseURL := b.mcpProxy.IssueBaseURL(ag.GetAgentId(), ag.GetInstanceId(), ag.GetRunEpoch())
 	started, opRes, err := b.rt.Runner.StartAgent(ctx, req.GetOpKey(), spi.AgentStartSpec{
-		Agent: ag,
+		Agent:      ag,
+		McpBaseURL: mcpBaseURL,
 		SpawnSpec: spi.SpawnSpec{
 			Model:           ag.GetModel(),
+			WorkDir:         workDir,
 			SecurityProfile: secProfile,
+			PermissionMode:  req.GetPermissionMode(),
+			Effort:          effort,
 		},
 	})
 	if err != nil {
@@ -371,21 +395,7 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 	}
 
 	if body := strings.TrimSpace(req.GetInitialTaskBody()); body != "" {
-		taskOpKey := &nervv1.OpKey{
-			Issuer:      req.GetOpKey().GetIssuer(),
-			SubjectId:   req.GetOpKey().GetSubjectId(),
-			TargetScope: fmt.Sprintf("%s/swarm/%s", b.cfg.AuthorityID, ag.GetSwarmId()),
-			OpId:        req.GetOpKey().GetOpId() + ":initial_task",
-		}
-		_, _ = b.PostMessage(ctx, &nervv1.PostMessageRequest{
-			OpKey:            taskOpKey,
-			ScopeRef:         scopeRef,
-			Channel:          "main",
-			Intent:           nervv1.IntentKind_INTENT_KIND_MESSAGE,
-			Body:             body,
-			ExplicitMentions: []string{ag.GetAgentId()},
-			RefUris:          req.GetRefUris(),
-		})
+		b.postInitialTaskMessage(ctx, caller, req.GetOpKey(), ag.GetSwarmId(), ag.GetAgentId(), body, req.GetRefUris())
 	}
 
 	return resp, nil
@@ -773,6 +783,21 @@ func (b *appBackend) updateRoomMetaOnControl(ctx context.Context, req *nervv1.Co
 		sum.CurrentRoundSpec = proto.Clone(req.GetRoundSpec()).(*nervv1.BlindRoundOpenSpec)
 		// S1-P1-03：开启新轮次时清空 KV 中的旧 State 缓存，统一由 M3 权威投影产出最新轮次与阶段！
 		sum.State = nil
+	case nervv1.RoomControlAction_ROOM_CONTROL_ACTION_INVITE:
+		if sum.Config == nil {
+			sum.Config = &nervv1.ScopeConfig{}
+		}
+		seen := make(map[string]bool, len(sum.Config.Participants))
+		for _, p := range sum.Config.Participants {
+			seen[p.GetParticipantId()] = true
+		}
+		for _, p := range req.GetParticipants() {
+			pid := strings.TrimSpace(p.GetParticipantId())
+			if pid != "" && !seen[pid] {
+				sum.Config.Participants = append(sum.Config.Participants, proto.Clone(p).(*nervv1.RoomParticipant))
+				seen[pid] = true
+			}
+		}
 	case nervv1.RoomControlAction_ROOM_CONTROL_ACTION_CLOSE:
 		sum.Closed = true
 	case nervv1.RoomControlAction_ROOM_CONTROL_ACTION_VOID_ROUND:

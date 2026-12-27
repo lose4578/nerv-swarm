@@ -41,6 +41,7 @@ type HubInstance struct {
 	AuthStore         *gateway.TokenAuthStore
 	DeviceAuth        *DeviceRegistryStore
 	fedMTLSServer     *http.Server
+	unsubQuery        func() error
 	backend           *appBackend
 }
 
@@ -181,18 +182,22 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 	}
 	backend.markReady()
 
-	// 恢复屏障通过后，再将 Hub 无流 ingress 注册到 M3 单写定序器，并在消息提交成功后自动扇出投递泵。
+	// 恢复屏障通过后，再将 Hub 无流 ingress 注册到 M3 单写定序器，并在消息提交成功后同步 streamHub、kvBucketRooms 与投递泵。
 	ingressSubj := fmt.Sprintf("nerv.%s.ingress.submit", cfg.AuthorityID)
 	if _, err := tr.ConcreteControlBus().RegisterIngressHandler(ingressSubj, func(hCtx context.Context, in *nervv1.SignedIntent) (*nervv1.OpResult, error) {
 		if !backend.isReady() {
 			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_RECOVERY_REQUIRED, "Hub 权威流恢复尚未完成，拒绝写入")
 		}
-		res, sErr := ce.Submit(hCtx, in)
-		if sErr == nil && res.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED && res.GetReceipt().GetEventRef() != nil {
-			var env nervv1.CanonicalEnvelope
-			if proto.Unmarshal(in.GetRawEnvelopeBytes(), &env) == nil && env.GetPayloadType() == collab.PayloadMessagePosted {
-				backend.publishScopeDeliveryFromEnvelope(hCtx, &env, res.GetReceipt().GetEventRef())
+		var env nervv1.CanonicalEnvelope
+		hasEnv := proto.Unmarshal(in.GetRawEnvelopeBytes(), &env) == nil
+		if hasEnv && env.GetTargetStream() != nil {
+			if err := backend.ensureAuthorityStream(hCtx, env.GetTargetStream()); err != nil {
+				return nil, err
 			}
+		}
+		res, sErr := ce.Submit(hCtx, in)
+		if sErr == nil && res.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED && res.GetReceipt().GetEventRef() != nil && hasEnv {
+			backend.onHubIngressCommitted(hCtx, &env, res.GetReceipt().GetEventRef())
 		}
 		return res, sErr
 	}); err != nil {
@@ -200,6 +205,13 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		_ = localDB.Close()
 		_ = tr.Close(ctx)
 		return nil, fmt.Errorf("注册 Hub ingress 处理器失败: %w", err)
+	}
+	unsubQuery, err := backend.registerHubCollabQueryIngress(tr.ConcreteControlBus(), cfg.AuthorityID)
+	if err != nil {
+		_ = projDB.Close()
+		_ = localDB.Close()
+		_ = tr.Close(ctx)
+		return nil, fmt.Errorf("注册 Hub 只读查询入口失败: %w", err)
 	}
 
 	var defPrincipal *nervv1.Principal
@@ -328,6 +340,7 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		AuthStore:         authStore,
 		DeviceAuth:        devRegistry,
 		fedMTLSServer:     fedMTLSSrv,
+		unsubQuery:        unsubQuery,
 		backend:           backend,
 	}, nil
 }
@@ -343,6 +356,9 @@ func (h *HubInstance) EmitSurfaceDetailChunk(ownerID string, chunk *nervv1alpha1
 func (h *HubInstance) Close(ctx context.Context) error {
 	if h.backend != nil {
 		h.backend.stopControlLoops()
+	}
+	if h.unsubQuery != nil {
+		_ = h.unsubQuery()
 	}
 	if h.fedMTLSServer != nil {
 		_ = h.fedMTLSServer.Shutdown(ctx)

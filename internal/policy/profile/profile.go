@@ -11,6 +11,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 )
 
@@ -45,7 +46,7 @@ func NewLoader() *Loader {
 // BuiltinRoleCards 返回 Doc 02 §3.4 锁定的 6 张极简内置单角色卡（每张严格 <= 5 行且 <= 480 字节）。
 func BuiltinRoleCards() map[string]string {
 	return map[string]string{
-		"coordinator":  "用 nerv 工具协调本群（以下仅适用于 nerv 工具）；\n拆解目标为明确归属的子任务，按名派发并说明完成判据；\n按引用验收产出，将长耗时编码留给 Worker；\n向人类清晰汇报结果或阻塞。",
+		"coordinator":  "角色：coordinator（领路编排；以下仅适用于 nerv 工具）\n1. 用 swarm_ctl(nodes/status) 查全网节点、可用 Harness/Model/Effort 与成员。\n2. 用 swarm_ctl(add/steer/cancel_turn/respawn/kill) 跨节点拉起与管控子 Worker，用 room_ctl 建群。\n3. 用 board_post 派发清晰任务与完成判据，编码交 Worker 并按引用验收。\n4. 空闲调用 swarm_park 休眠；向人类清晰汇报结果或阻塞。",
 		"worker":       "你是经 nerv 工具协作的群成员（以下仅适用于 nerv 工具）；\n专注分配给你的工作范围并完成验证；\n交付或受阻时带引用一次性回报下一位行动者。",
 		"verifier":     "独立复现并检验引用指向的变更（以下仅适用于 nerv 工具）；\n向作者提交可复现证据，不越界修改作者文件。",
 		"monitor":      "你因群停滞被唤醒（以下仅适用于 nerv 工具）；\n找出唯一能推动解卡的成员，带引用定向提醒一次；\n不分配新任务。",
@@ -664,6 +665,9 @@ type AgentLaunchSpec struct {
 	RoleFlags        []string
 	Harness          string
 	Model            string
+	Effort           string
+	WorkDir          string
+	PermissionMode   nervv1alpha1.PermissionMode
 	NodeID           string
 	PromptMode       nervv1.PromptMode
 	WorkspaceBinding *nervv1.WorkspaceBinding
@@ -764,6 +768,9 @@ func ComputeAgentLaunchPlanDigest(plan *spi.EffectiveLaunchPlan, spec AgentLaunc
 	}
 	writeString(b, spec.InitialTaskBody)
 	writeSortedStrings(b, spec.RefURIs)
+	writeString(b, strings.TrimSpace(spec.WorkDir))
+	writeUint32(b, uint32(spec.PermissionMode))
+	writeString(b, strings.TrimSpace(spec.Effort))
 	sum := sha256.Sum256(b.Bytes())
 	return append([]byte(nil), sum[:]...)
 }

@@ -1036,6 +1036,23 @@ func (e *Engine) decideControlRoomLocked(ctx context.Context, scopeRef string, e
 		voidEnv.Payload = voidBytes
 		return []*nervv1.CanonicalEnvelope{voidEnv}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
 
+	case nervv1.RoomControlAction_ROOM_CONTROL_ACTION_INVITE:
+		if rr.archived {
+			return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "会议室已归档只读，无法邀请新成员", nil
+		}
+		if len(req.GetParticipants()) == 0 {
+			return nil, nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "邀请会议室成员时 participants 不能为空", nil
+		}
+		for _, p := range req.GetParticipants() {
+			if strings.TrimSpace(p.GetParticipantId()) == "" {
+				return nil, nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "被邀请参会者的 participant_id 不能为空", nil
+			}
+		}
+		inviteEnv := proto.Clone(env).(*nervv1.CanonicalEnvelope)
+		inviteEnv.SubjectSubpath = "ctl.room_invited"
+		inviteEnv.PayloadType = PayloadRoomRevealReq
+		return []*nervv1.CanonicalEnvelope{inviteEnv}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
+
 	case nervv1.RoomControlAction_ROOM_CONTROL_ACTION_CLOSE:
 		archBytes, _ := proto.Marshal(&nervv1.RoomArchivedEvent{Reason: "closed_by_control"})
 		archEnv := proto.Clone(env).(*nervv1.CanonicalEnvelope)
@@ -1257,6 +1274,28 @@ func (e *Engine) foldMemoryLocked(ev *nervv1.CanonicalEnvelope) error {
 		if rr, ok := e.rooms[scopeRef]; ok && rr.activeRound != nil && proto.Unmarshal(ev.GetPayload(), vd) == nil {
 			rr.activeRound.phase = nervv1.BlindRoundPhase_BLIND_ROUND_PHASE_VOIDED
 			rr.completedRound[vd.GetRound()] = nervv1.BlindRoundPhase_BLIND_ROUND_PHASE_VOIDED
+		}
+
+	case PayloadRoomRevealReq:
+		ctl := &nervv1.ControlRoomRequest{}
+		if rr, ok := e.rooms[scopeRef]; ok && proto.Unmarshal(ev.GetPayload(), ctl) == nil {
+			if ctl.GetAction() == nervv1.RoomControlAction_ROOM_CONTROL_ACTION_INVITE {
+				for _, p := range ctl.GetParticipants() {
+					pid := strings.TrimSpace(p.GetParticipantId())
+					if pid == "" {
+						continue
+					}
+					cp := proto.Clone(p).(*nervv1.RoomParticipant)
+					if cp.GetRole() == nervv1.RoomRole_ROOM_ROLE_UNSPECIFIED {
+						cp.Role = nervv1.RoomRole_ROOM_ROLE_VOTER
+					}
+					_, existed := rr.participants[pid]
+					rr.participants[pid] = cp
+					if !existed && rr.config != nil {
+						rr.config.Participants = append(rr.config.Participants, cp)
+					}
+				}
+			}
 		}
 
 	case PayloadRoomArchived:

@@ -135,10 +135,13 @@ func persistNodeCapabilityEvidence(ctx context.Context, backend *appBackend, nod
 }
 
 // runNodeBeaconLoop 在 Node 启动后立即执行一次并在 BeaconInterval 周期内持续探测本机驱动能力、
-// 写入 nerv_capability_evidence 共享 KV 桶，并经 ReportNodeBeacon（内含 SendBeacon + CAS 合并）向 Hub 上报。
-func runNodeBeaconLoop(ctx context.Context, cfg CommonFlags, tr *mesh.Transport, drivers spi.DriverRegistry, backend *appBackend) {
+// 写入 nerv_capability_evidence 与 nerv_harness_models（5min TTL 缓存）共享 KV 桶，并经 ReportNodeBeacon 向 Hub 上报。
+func runNodeBeaconLoop(ctx context.Context, cfg CommonFlags, tr *mesh.Transport, drivers spi.DriverRegistry, backend *appBackend, modelCache *nodeModelCache) {
 	if tr == nil || backend == nil || strings.TrimSpace(cfg.NodeID) == "" {
 		return
+	}
+	if modelCache == nil {
+		modelCache = newNodeModelCache()
 	}
 	interval := cfg.BeaconInterval
 	if interval <= 0 {
@@ -153,6 +156,7 @@ func runNodeBeaconLoop(ctx context.Context, cfg CommonFlags, tr *mesh.Transport,
 
 		harnesses, evidences := probeLocalHarnesses(tickCtx, drivers)
 		_ = persistNodeCapabilityEvidence(tickCtx, backend, cfg.NodeID, evidences)
+		_, _ = modelCache.ProbeAndPersist(tickCtx, backend, cfg.NodeID, drivers, false)
 
 		beacon := &nervv1.NodeBeacon{
 			NodeId:                  cfg.NodeID,

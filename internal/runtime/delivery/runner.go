@@ -695,6 +695,9 @@ func (r *Runner) StartAgent(ctx context.Context, key *nervv1.OpKey, spec spi.Age
 		Handle:          handle,
 		DriverName:      handle.DriverName,
 		HolderUDS:       handle.HolderUDS,
+		WorkDir:         spawnSpec.WorkDir,
+		PermissionMode:  spawnSpec.PermissionMode,
+		Effort:          spawnSpec.Effort,
 		MentionsOnly:    true,
 		McpEndpointPath: epPath,
 		ToolsListSHA256: toolsSHA,
@@ -2016,6 +2019,18 @@ func (r *Runner) RespawnFromHandoff(ctx context.Context, key *nervv1.OpKey, agen
 	spec.Handoff = handoff
 	spec.SpawnSpec.InstanceID = nextAgent.InstanceId
 	spec.SpawnSpec.RunEpoch = nextAgent.RunEpoch
+	if spec.SpawnSpec.Model == "" {
+		spec.SpawnSpec.Model = nextAgent.GetModel()
+	}
+	if spec.SpawnSpec.WorkDir == "" {
+		spec.SpawnSpec.WorkDir = oldRec.WorkDir
+	}
+	if spec.SpawnSpec.PermissionMode == nervv1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED {
+		spec.SpawnSpec.PermissionMode = oldRec.PermissionMode
+	}
+	if spec.SpawnSpec.Effort == "" {
+		spec.SpawnSpec.Effort = oldRec.Effort
+	}
 	return r.StartAgent(ctx, key, spec)
 }
 
