@@ -14,6 +14,7 @@ import (
 	"github.com/nerv-project/nerv/internal/drivers/shared/holder"
 	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 )
 
@@ -64,8 +65,18 @@ func WithOwnerNode(ownerID, nodeID string) Option {
 	}
 }
 
+// WithBinary 指定默认 claude 可执行文件路径（默认 "claude"）。
+func WithBinary(bin string) Option {
+	return func(d *Driver) {
+		if bin != "" {
+			d.binary = bin
+		}
+	}
+}
+
 // Driver 实现基于 claude -p stream-json + nerv-holder 的 16 方法 HarnessDriver。
 type Driver struct {
+	binary       string
 	stateRootDir string
 	holderBinary string
 	matrix       *shared.CapabilityMatrix
@@ -82,6 +93,7 @@ type Driver struct {
 // New 构造 Claude HarnessDriver 实例。
 func New(opts ...Option) *Driver {
 	d := &Driver{
+		binary:       DriverName,
 		stateRootDir: filepath.Join(os.TempDir(), "nerv-claude-driver"),
 		ownerID:      "owner-local",
 		nodeID:       "node-local",
@@ -144,7 +156,14 @@ func (d *Driver) Probe(ctx context.Context, spec spi.ProbeSpec) (*nervv1.Capabil
 
 // Spawn 启动受管 claude stream-json 会话，等待 system/init（或按需发首条握手）。
 func (d *Driver) Spawn(ctx context.Context, key *nervv1.OpKey, spec spi.SpawnSpec) (spi.Handle, *nervv1.OpResult, error) {
-	digest := shared.SemanticDigest("claude.spawn", []byte(spec.InstanceID), []byte(spec.WorkDir), []byte(spec.Model), []byte(spec.McpEndpointURL))
+	digest := shared.SemanticDigest("claude.spawn",
+		[]byte(spec.InstanceID),
+		[]byte(spec.WorkDir),
+		[]byte(spec.Model),
+		[]byte(spec.McpEndpointURL),
+		[]byte(spec.PermissionMode.String()),
+		[]byte(spec.Effort),
+	)
 	if existing, found, err := d.tracker.CheckOrGet(key, digest); err != nil {
 		return spi.Handle{}, nil, err
 	} else if found {
@@ -155,7 +174,14 @@ func (d *Driver) Spawn(ctx context.Context, key *nervv1.OpKey, spec spi.SpawnSpe
 
 // Resume 经 --resume <NativeSessionID> 恢复既有 Claude 会话。
 func (d *Driver) Resume(ctx context.Context, key *nervv1.OpKey, spec spi.ResumeSpec) (spi.Handle, *nervv1.OpResult, error) {
-	digest := shared.SemanticDigest("claude.resume", []byte(spec.Spawn.InstanceID), []byte(spec.NativeSessionID), []byte(spec.Spawn.WorkDir))
+	digest := shared.SemanticDigest("claude.resume",
+		[]byte(spec.Spawn.InstanceID),
+		[]byte(spec.NativeSessionID),
+		[]byte(spec.Spawn.WorkDir),
+		[]byte(spec.Spawn.Model),
+		[]byte(spec.Spawn.PermissionMode.String()),
+		[]byte(spec.Spawn.Effort),
+	)
 	if existing, found, err := d.tracker.CheckOrGet(key, digest); err != nil {
 		return spi.Handle{}, nil, err
 	} else if found {
@@ -181,7 +207,14 @@ func (d *Driver) ForkFromHandoff(ctx context.Context, key *nervv1.OpKey, spec sp
 			forkSession = true
 		}
 	}
-	digest := shared.SemanticDigest("claude.fork_handoff", []byte(spec.Spawn.InstanceID), []byte(handoffID), []byte(resumeSource))
+	digest := shared.SemanticDigest("claude.fork_handoff",
+		[]byte(spec.Spawn.InstanceID),
+		[]byte(handoffID),
+		[]byte(resumeSource),
+		[]byte(spec.Spawn.Model),
+		[]byte(spec.Spawn.PermissionMode.String()),
+		[]byte(spec.Spawn.Effort),
+	)
 	if existing, found, err := d.tracker.CheckOrGet(key, digest); err != nil {
 		return spi.Handle{}, nil, err
 	} else if found {
@@ -784,6 +817,19 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64, mcpConfigPath, re
 	if spec.Model != "" {
 		args = append(args, "--model", spec.Model)
 	}
+	if effort := strings.TrimSpace(spec.Effort); effort != "" {
+		args = append(args, "--effort", effort)
+	}
+	switch spec.PermissionMode {
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY:
+		args = append(args, "--permission-mode", "plan")
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_ASK:
+		// 默认经 --permission-prompt-tool stdio 逐项询问，不追加模式参数以兼容全版本
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE:
+		args = append(args, "--permission-mode", "acceptEdits")
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_FULL_AUTO:
+		args = append(args, "--dangerously-skip-permissions")
+	}
 	if mcpConfigPath != "" {
 		args = append(args, "--mcp-config", mcpConfigPath, "--strict-mcp-config")
 	}
@@ -833,6 +879,11 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64, mcpConfigPath, re
 		orphanGraceMs = hs.GetOrphanGraceMs()
 	}
 
+	workDir := spec.WorkDir
+	if workDir == "" && spec.HolderSpec != nil {
+		workDir = spec.HolderSpec.GetWorkDir()
+	}
+
 	return &holderv1.HolderSpawnSpec{
 		InstanceId:          spec.InstanceID,
 		RunEpoch:            runEpoch,
@@ -845,7 +896,7 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64, mcpConfigPath, re
 		OrphanGraceMs:       orphanGraceMs,
 		Command:             bin,
 		Args:                args,
-		WorkDir:             spec.WorkDir,
+		WorkDir:             workDir,
 		InjectedEnv:         env,
 	}
 }

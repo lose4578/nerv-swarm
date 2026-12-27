@@ -11,6 +11,10 @@ type DownMsg struct {
 	Type            string `json:"type"`
 	InstanceID      string `json:"instance_id,omitempty"`
 	RunEpoch        uint64 `json:"run_epoch,omitempty"`
+	WorkDir         string `json:"work_dir,omitempty"`
+	PermissionMode  string `json:"permission_mode,omitempty"`
+	Model           string `json:"model,omitempty"`
+	Effort          string `json:"effort,omitempty"`
 	ResumeSessionID string `json:"resume_session_id,omitempty"`
 	HandoffID       string `json:"handoff_id,omitempty"`
 	HandoffNotes    string `json:"handoff_notes,omitempty"`

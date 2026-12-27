@@ -230,7 +230,13 @@ func (d *Driver) Probe(ctx context.Context, spec spi.ProbeSpec) (*nervv1.Capabil
 
 // Spawn 经 nerv-holder 启动 pi --mode rpc（NDJSON）受管会话。
 func (d *Driver) Spawn(ctx context.Context, key *nervv1.OpKey, spec spi.SpawnSpec) (spi.Handle, *nervv1.OpResult, error) {
-	digest := shared.SemanticDigest("pi.spawn", []byte(spec.InstanceID), []byte(fmt.Sprintf("%d", spec.RunEpoch)), []byte(spec.Binary), []byte(spec.WorkDir))
+	digest := shared.SemanticDigest("pi.spawn",
+		[]byte(spec.InstanceID),
+		[]byte(fmt.Sprintf("%d", spec.RunEpoch)),
+		[]byte(spec.Binary),
+		[]byte(spec.WorkDir),
+		[]byte(spec.PermissionMode.String()),
+	)
 	if existing, found, err := d.ops.CheckOrGet(key, digest); err != nil {
 		return spi.Handle{}, nil, err
 	} else if found {
@@ -280,6 +286,10 @@ func (d *Driver) spawnRPC(ctx context.Context, key *nervv1.OpKey, digest []byte,
 	if resumeSessionID != "" {
 		envMap["PI_RESUME_SESSION_ID"] = resumeSessionID
 	}
+	pmName := shared.PermissionModeName(spec.PermissionMode)
+	if pmName != "" {
+		envMap["NERV_PERMISSION_MODE"] = pmName
+	}
 	envMap["NERV_INSTANCE_ID"] = spec.InstanceID
 	envMap["NERV_RUN_EPOCH"] = fmt.Sprintf("%d", spec.RunEpoch)
 
@@ -311,6 +321,9 @@ func (d *Driver) spawnRPC(ctx context.Context, key *nervv1.OpKey, digest []byte,
 			hSpec.Command = bin
 			hSpec.Args = args
 		}
+		if hSpec.WorkDir == "" && spec.WorkDir != "" {
+			hSpec.WorkDir = spec.WorkDir
+		}
 		if hSpec.InstanceId == "" {
 			hSpec.InstanceId = spec.InstanceID
 		}
@@ -319,6 +332,14 @@ func (d *Driver) spawnRPC(ctx context.Context, key *nervv1.OpKey, digest []byte,
 		}
 		if hSpec.ConnEpoch == 0 {
 			hSpec.ConnEpoch = 1
+		}
+		if pmName != "" {
+			if hSpec.InjectedEnv == nil {
+				hSpec.InjectedEnv = make(map[string]string)
+			}
+			if _, exists := hSpec.InjectedEnv["NERV_PERMISSION_MODE"]; !exists {
+				hSpec.InjectedEnv["NERV_PERMISSION_MODE"] = pmName
+			}
 		}
 	}
 

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/nerv-project/nerv/internal/drivers/shared/holder"
 	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 )
 
@@ -160,7 +162,15 @@ func (e *Engine) Probe(ctx context.Context, spec spi.ProbeSpec) (*nervv1.Capabil
 
 // Spawn 通过 nerv-holder 拉起 ACP 子进程并完成 initialize + session/new 握手。
 func (e *Engine) Spawn(ctx context.Context, key *nervv1.OpKey, spec spi.SpawnSpec) (spi.Handle, *nervv1.OpResult, error) {
-	digest := shared.SemanticDigest("acp.spawn", []byte(spec.InstanceID), []byte(fmt.Sprintf("%d", spec.RunEpoch)), []byte(spec.Binary), []byte(spec.WorkDir))
+	digest := shared.SemanticDigest("acp.spawn",
+		[]byte(spec.InstanceID),
+		[]byte(fmt.Sprintf("%d", spec.RunEpoch)),
+		[]byte(spec.Binary),
+		[]byte(spec.WorkDir),
+		[]byte(spec.Model),
+		[]byte(spec.PermissionMode.String()),
+		[]byte(spec.Effort),
+	)
 	if existing, found, err := e.ops.CheckOrGet(key, digest); err != nil {
 		return spi.Handle{}, nil, err
 	} else if found {
@@ -207,6 +217,10 @@ func (e *Engine) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 	if spec.AgentUDS != "" {
 		envMap["NERV_AGENT_UDS"] = spec.AgentUDS
 	}
+	pmName := shared.PermissionModeName(spec.PermissionMode)
+	if pmName != "" {
+		envMap["NERV_PERMISSION_MODE"] = pmName
+	}
 	envMap["NERV_INSTANCE_ID"] = spec.InstanceID
 	envMap["NERV_RUN_EPOCH"] = fmt.Sprintf("%d", spec.RunEpoch)
 
@@ -238,6 +252,9 @@ func (e *Engine) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 			hSpec.Command = bin
 			hSpec.Args = args
 		}
+		if hSpec.WorkDir == "" && spec.WorkDir != "" {
+			hSpec.WorkDir = spec.WorkDir
+		}
 		if hSpec.InstanceId == "" {
 			hSpec.InstanceId = spec.InstanceID
 		}
@@ -246,6 +263,14 @@ func (e *Engine) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 		}
 		if hSpec.ConnEpoch == 0 {
 			hSpec.ConnEpoch = 1
+		}
+		if pmName != "" {
+			if hSpec.InjectedEnv == nil {
+				hSpec.InjectedEnv = make(map[string]string)
+			}
+			if _, exists := hSpec.InjectedEnv["NERV_PERMISSION_MODE"]; !exists {
+				hSpec.InjectedEnv["NERV_PERMISSION_MODE"] = pmName
+			}
 		}
 	}
 
@@ -312,6 +337,9 @@ func (e *Engine) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 
 	// 2. session/new 或 session/resume（零修改全局配置，单次透传 mcpServers）
 	cwd := spec.WorkDir
+	if cwd == "" && hSpec != nil {
+		cwd = hSpec.GetWorkDir()
+	}
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
@@ -360,9 +388,7 @@ func (e *Engine) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 		}
 	}
 
-	var parsed struct {
-		SessionID string `json:"sessionId"`
-	}
+	var parsed acpSessionInitResult
 	_ = json.Unmarshal(sessResp, &parsed)
 	if parsed.SessionID != "" {
 		sess.nativeSessionID = parsed.SessionID
@@ -370,6 +396,13 @@ func (e *Engine) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 		sess.nativeSessionID = resumeSessionID
 	} else {
 		sess.nativeSessionID = spec.InstanceID
+	}
+
+	// 3. 握手后按 session/new|resume 宣告的 configOptions/availableModes 严格顺序设置：
+	//    ① 模型 -> ② thought_level（必须在设模型之后，防切模型重置 effort）-> ③ 权限模式（UNSPECIFIED 时跳过）
+	if err := sess.applySessionOptions(ctx, key, parsed, spec); err != nil {
+		e.cleanupFailedSession(sess)
+		return spi.Handle{}, nil, err
 	}
 
 	e.mu.Lock()
@@ -422,7 +455,13 @@ func (e *Engine) Bridge(_ context.Context, key *nervv1.OpKey, _ spi.BridgeHandsh
 
 // ForkFromHandoff 基于厂商无关 handoff.json 派生干净的 ACP 新会话。
 func (e *Engine) ForkFromHandoff(ctx context.Context, key *nervv1.OpKey, spec spi.HandoffSpawnSpec) (spi.Handle, *nervv1.OpResult, error) {
-	digest := shared.SemanticDigest("acp.fork_handoff", []byte(spec.Spawn.InstanceID), []byte(spec.Handoff.GetHandoffId()))
+	digest := shared.SemanticDigest("acp.fork_handoff",
+		[]byte(spec.Spawn.InstanceID),
+		[]byte(spec.Handoff.GetHandoffId()),
+		[]byte(spec.Spawn.Model),
+		[]byte(spec.Spawn.PermissionMode.String()),
+		[]byte(spec.Spawn.Effort),
+	)
 	if existing, found, err := e.ops.CheckOrGet(key, digest); err != nil {
 		return spi.Handle{}, nil, err
 	} else if found {
@@ -451,7 +490,13 @@ func (e *Engine) Observe(_ context.Context, loc spi.SessionLocator) (spi.Observe
 
 // Resume 启动新 ACP 受管进程并调用 session/resume 恢复原会话。
 func (e *Engine) Resume(ctx context.Context, key *nervv1.OpKey, spec spi.ResumeSpec) (spi.Handle, *nervv1.OpResult, error) {
-	digest := shared.SemanticDigest("acp.resume", []byte(spec.Spawn.InstanceID), []byte(spec.NativeSessionID))
+	digest := shared.SemanticDigest("acp.resume",
+		[]byte(spec.Spawn.InstanceID),
+		[]byte(spec.NativeSessionID),
+		[]byte(spec.Spawn.Model),
+		[]byte(spec.Spawn.PermissionMode.String()),
+		[]byte(spec.Spawn.Effort),
+	)
 	if existing, found, err := e.ops.CheckOrGet(key, digest); err != nil {
 		return spi.Handle{}, nil, err
 	} else if found {
@@ -1139,4 +1184,157 @@ func mapACPStopReason(stopReason string) nervv1.TurnCloseReason {
 	default:
 		return nervv1.TurnCloseReason_TURN_CLOSE_REASON_UNKNOWN
 	}
+}
+
+type acpConfigOption struct {
+	ID      string `json:"id"`
+	Options []struct {
+		Value string `json:"value"`
+	} `json:"options"`
+}
+
+type acpSessionInitResult struct {
+	SessionID string `json:"sessionId"`
+	Models    *struct {
+		AvailableModels []struct {
+			ModelID string `json:"modelId"`
+		} `json:"availableModels"`
+	} `json:"models"`
+	Modes *struct {
+		AvailableModes []struct {
+			ID string `json:"id"`
+		} `json:"availableModes"`
+	} `json:"modes"`
+	ConfigOptions []acpConfigOption `json:"configOptions"`
+}
+
+func indexACPConfigOptions(opts []acpConfigOption) map[string]map[string]bool {
+	out := make(map[string]map[string]bool, len(opts))
+	for _, co := range opts {
+		if co.ID == "" {
+			continue
+		}
+		vals := make(map[string]bool, len(co.Options))
+		for _, o := range co.Options {
+			if o.Value != "" {
+				vals[o.Value] = true
+			}
+		}
+		out[co.ID] = vals
+	}
+	return out
+}
+
+func (s *acpSession) applySessionOptions(ctx context.Context, key *nervv1.OpKey, initRes acpSessionInitResult, spec spi.SpawnSpec) error {
+	model := strings.TrimSpace(spec.Model)
+	effort := strings.TrimSpace(spec.Effort)
+	if model == "" && effort == "" && spec.PermissionMode == nervv1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED {
+		return nil
+	}
+
+	configOpts := indexACPConfigOptions(initRes.ConfigOptions)
+	availModels := make(map[string]bool)
+	if initRes.Models != nil {
+		for _, m := range initRes.Models.AvailableModels {
+			if m.ModelID != "" {
+				availModels[m.ModelID] = true
+			}
+		}
+	}
+	availModes := make(map[string]bool)
+	if initRes.Modes != nil {
+		for _, m := range initRes.Modes.AvailableModes {
+			if m.ID != "" {
+				availModes[m.ID] = true
+			}
+		}
+	}
+
+	subKey := func(suffix string) *nervv1.OpKey {
+		return &nervv1.OpKey{
+			Issuer:      key.GetIssuer(),
+			SubjectId:   key.GetSubjectId(),
+			TargetScope: key.GetTargetScope(),
+			OpId:        key.GetOpId() + ":" + suffix,
+		}
+	}
+
+	// ① 先设模型：优先匹配 configOptions["model"] 走 set_config_option，带推理后缀或命中 availableModels 时走 set_model
+	if model != "" {
+		modelVals, hasModelConfig := configOpts["model"]
+		_, _, hasSuffix := SplitModelEffortSuffix(model)
+		switch {
+		case hasModelConfig && (modelVals[model] || (!availModels[model] && !hasSuffix)):
+			respRaw, err := s.callRPC(ctx, subKey("set-model"), "session/set_config_option", map[string]any{
+				"sessionId": s.nativeSessionID,
+				"configId":  "model",
+				"value":     model,
+			})
+			if err != nil {
+				return fmt.Errorf("ACP session/set_config_option(model=%s) 失败: %w", model, err)
+			}
+			// 切模型后若服务端回传更新后的 configOptions，同步刷新以感知该模型是否支持 thought_level
+			var updated struct {
+				ConfigOptions []acpConfigOption `json:"configOptions"`
+			}
+			if json.Unmarshal(respRaw, &updated) == nil && len(updated.ConfigOptions) > 0 {
+				configOpts = indexACPConfigOptions(updated.ConfigOptions)
+			}
+		case hasModelConfig || len(availModels) > 0:
+			if _, err := s.callRPC(ctx, subKey("set-model"), "session/set_model", map[string]any{
+				"sessionId": s.nativeSessionID,
+				"modelId":   model,
+			}); err != nil {
+				return fmt.Errorf("ACP session/set_model(%s) 失败: %w", model, err)
+			}
+		}
+	}
+
+	// ② 必须在设模型之后设 thought_level，防止切模型将其重置为默认值
+	if effort != "" {
+		if _, hasThought := configOpts["thought_level"]; hasThought {
+			if _, err := s.callRPC(ctx, subKey("set-effort"), "session/set_config_option", map[string]any{
+				"sessionId": s.nativeSessionID,
+				"configId":  "thought_level",
+				"value":     effort,
+			}); err != nil {
+				return fmt.Errorf("ACP session/set_config_option(thought_level=%s) 失败: %w", effort, err)
+			}
+		}
+	}
+
+	// ③ 仅在显式指定 PermissionMode 且服务端宣告 availableModes 时设置权限模式
+	if spec.PermissionMode != nervv1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED && len(availModes) > 0 {
+		if modeID := matchACPPermissionMode(spec.PermissionMode, availModes); modeID != "" {
+			if _, err := s.callRPC(ctx, subKey("set-mode"), "session/set_mode", map[string]any{
+				"sessionId": s.nativeSessionID,
+				"modeId":    modeID,
+			}); err != nil {
+				return fmt.Errorf("ACP session/set_mode(%s) 失败: %w", modeID, err)
+			}
+		}
+	}
+	return nil
+}
+
+func matchACPPermissionMode(mode nervv1alpha1.PermissionMode, available map[string]bool) string {
+	var candidates []string
+	switch mode {
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY:
+		candidates = []string{"plan"}
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_ASK:
+		candidates = []string{"default"}
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE:
+		candidates = []string{"auto", "accept-edits", "build"}
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_FULL_AUTO:
+		candidates = []string{"auto", "build"}
+	default:
+		return ""
+	}
+	for _, c := range candidates {
+		if available[c] {
+			return c
+		}
+	}
+	return ""
 }

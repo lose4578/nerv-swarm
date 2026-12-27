@@ -129,6 +129,7 @@ type ocSession struct {
 	handle          spi.Handle
 	nativeSessionID string
 	model           *modelRef
+	variant         string
 	client          *apiClient
 
 	// 仅 Spawned 自拉起本地 opencode serve 进程时非空
@@ -251,6 +252,8 @@ func (d *Driver) Spawn(ctx context.Context, key *nervv1.OpKey, spec spi.SpawnSpe
 		[]byte(spec.WorkDir),
 		[]byte(spec.Model),
 		[]byte(spec.McpEndpointURL),
+		[]byte(spec.PermissionMode.String()),
+		[]byte(spec.Effort),
 	)
 	if existing, found, err := d.ops.CheckOrGet(key, digest); err != nil {
 		return spi.Handle{}, nil, err
@@ -284,7 +287,7 @@ func (d *Driver) Spawn(ctx context.Context, key *nervv1.OpKey, spec spi.SpawnSpe
 		return spi.Handle{}, res, nil
 	}
 
-	sess, err := d.registerAndStartSession(ctx, spec.InstanceID, spec.RunEpoch, nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED, created.ID, parseModelRef(spec.Model), client, proc)
+	sess, err := d.registerAndStartSession(ctx, spec.InstanceID, spec.RunEpoch, nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED, created.ID, parseModelRef(spec.Model), strings.TrimSpace(spec.Effort), client, proc)
 	if err != nil {
 		proc.cleanup()
 		res := rejectFromErr(key, err)
@@ -351,7 +354,7 @@ func (d *Driver) Adopt(ctx context.Context, key *nervv1.OpKey, endpoint spi.Endp
 		return spi.AdoptResult{Exclusivity: spi.AdoptUnsupported, Detail: res.GetReason()}, res, nil
 	}
 
-	sess, err := d.registerAndStartSession(ctx, endpoint.SessionID, 1, nervv1.OwnershipMode_OWNERSHIP_MODE_ADOPTED, endpoint.SessionID, nil, client, nil)
+	sess, err := d.registerAndStartSession(ctx, endpoint.SessionID, 1, nervv1.OwnershipMode_OWNERSHIP_MODE_ADOPTED, endpoint.SessionID, nil, "", client, nil)
 	if err != nil {
 		res := rejectFromErr(key, err)
 		d.ops.Record(key, digest, res)
@@ -411,6 +414,8 @@ func (d *Driver) ForkFromHandoff(ctx context.Context, key *nervv1.OpKey, spec sp
 		[]byte(fmt.Sprintf("%d", spec.Spawn.RunEpoch)),
 		[]byte(sourceID),
 		[]byte(handoffID),
+		[]byte(spec.Spawn.PermissionMode.String()),
+		[]byte(spec.Spawn.Effort),
 	)
 	if existing, found, err := d.ops.CheckOrGet(key, digest); err != nil {
 		return spi.Handle{}, nil, err
@@ -455,7 +460,7 @@ func (d *Driver) ForkFromHandoff(ctx context.Context, key *nervv1.OpKey, spec sp
 		}
 	}
 
-	sess, err := d.registerAndStartSession(ctx, spec.Spawn.InstanceID, spec.Spawn.RunEpoch, nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED, target.ID, parseModelRef(spec.Spawn.Model), client, proc)
+	sess, err := d.registerAndStartSession(ctx, spec.Spawn.InstanceID, spec.Spawn.RunEpoch, nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED, target.ID, parseModelRef(spec.Spawn.Model), strings.TrimSpace(spec.Spawn.Effort), client, proc)
 	if err != nil {
 		proc.cleanup()
 		res := rejectFromErr(key, err)
@@ -514,6 +519,8 @@ func (d *Driver) Resume(ctx context.Context, key *nervv1.OpKey, spec spi.ResumeS
 		[]byte(spec.Spawn.InstanceID),
 		[]byte(fmt.Sprintf("%d", spec.Spawn.RunEpoch)),
 		[]byte(spec.NativeSessionID),
+		[]byte(spec.Spawn.PermissionMode.String()),
+		[]byte(spec.Spawn.Effort),
 	)
 	if existing, found, err := d.ops.CheckOrGet(key, digest); err != nil {
 		return spi.Handle{}, nil, err
@@ -547,7 +554,7 @@ func (d *Driver) Resume(ctx context.Context, key *nervv1.OpKey, spec spi.ResumeS
 		return spi.Handle{}, res, nil
 	}
 
-	sess, err := d.registerAndStartSession(ctx, spec.Spawn.InstanceID, spec.Spawn.RunEpoch, nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED, spec.NativeSessionID, parseModelRef(spec.Spawn.Model), client, proc)
+	sess, err := d.registerAndStartSession(ctx, spec.Spawn.InstanceID, spec.Spawn.RunEpoch, nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED, spec.NativeSessionID, parseModelRef(spec.Spawn.Model), strings.TrimSpace(spec.Spawn.Effort), client, proc)
 	if err != nil {
 		proc.cleanup()
 		res := rejectFromErr(key, err)
@@ -605,6 +612,7 @@ func (d *Driver) SubmitTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey
 	req := promptAsyncRequest{
 		MessageID: msgID,
 		Model:     sess.model,
+		Variant:   sess.variant,
 		Parts: []promptTextPart{
 			{Type: "text", Text: string(frame.GetPayload())},
 		},
@@ -1223,6 +1231,7 @@ func (d *Driver) registerAndStartSession(
 	ownership nervv1.OwnershipMode,
 	nativeSessionID string,
 	model *modelRef,
+	variant string,
 	client *apiClient,
 	proc *ownedProcess,
 ) (*ocSession, error) {
@@ -1258,6 +1267,7 @@ func (d *Driver) registerAndStartSession(
 		},
 		nativeSessionID: nativeSessionID,
 		model:           model,
+		variant:         variant,
 		client:          client,
 		sseCancel:       sseCancel,
 		sseDone:         make(chan struct{}),

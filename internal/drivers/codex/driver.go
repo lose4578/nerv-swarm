@@ -14,6 +14,7 @@ import (
 	"github.com/nerv-project/nerv/internal/drivers/shared/holder"
 	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 )
 
@@ -64,8 +65,18 @@ func WithOwnerNode(ownerID, nodeID string) Option {
 	}
 }
 
+// WithBinary 指定默认 codex 可执行文件路径（默认 "codex"）。
+func WithBinary(bin string) Option {
+	return func(d *Driver) {
+		if bin != "" {
+			d.binary = bin
+		}
+	}
+}
+
 // Driver 实现基于 codex app-server --stdio + nerv-holder 的 16 方法 HarnessDriver。
 type Driver struct {
+	binary       string
 	stateRootDir string
 	holderBinary string
 	matrix       *shared.CapabilityMatrix
@@ -82,6 +93,7 @@ type Driver struct {
 // New 构造 Codex HarnessDriver 实例。
 func New(opts ...Option) *Driver {
 	d := &Driver{
+		binary:       DriverName,
 		stateRootDir: filepath.Join(os.TempDir(), "nerv-codex-driver"),
 		ownerID:      "owner-local",
 		nodeID:       "node-local",
@@ -144,7 +156,14 @@ func (d *Driver) Probe(ctx context.Context, spec spi.ProbeSpec) (*nervv1.Capabil
 
 // Spawn 启动受管 codex app-server --stdio 会话，完成 initialize -> initialized -> thread/start 握手。
 func (d *Driver) Spawn(ctx context.Context, key *nervv1.OpKey, spec spi.SpawnSpec) (spi.Handle, *nervv1.OpResult, error) {
-	digest := shared.SemanticDigest("codex.spawn", []byte(spec.InstanceID), []byte(spec.WorkDir), []byte(spec.Model), []byte(spec.McpEndpointURL))
+	digest := shared.SemanticDigest("codex.spawn",
+		[]byte(spec.InstanceID),
+		[]byte(spec.WorkDir),
+		[]byte(spec.Model),
+		[]byte(spec.McpEndpointURL),
+		[]byte(spec.PermissionMode.String()),
+		[]byte(spec.Effort),
+	)
 	if existing, found, err := d.tracker.CheckOrGet(key, digest); err != nil {
 		return spi.Handle{}, nil, err
 	} else if found {
@@ -155,7 +174,14 @@ func (d *Driver) Spawn(ctx context.Context, key *nervv1.OpKey, spec spi.SpawnSpe
 
 // Resume 启动新受管进程并通过 thread/resume 按 NativeSessionID 恢复既有会话。
 func (d *Driver) Resume(ctx context.Context, key *nervv1.OpKey, spec spi.ResumeSpec) (spi.Handle, *nervv1.OpResult, error) {
-	digest := shared.SemanticDigest("codex.resume", []byte(spec.Spawn.InstanceID), []byte(spec.NativeSessionID), []byte(spec.Spawn.WorkDir))
+	digest := shared.SemanticDigest("codex.resume",
+		[]byte(spec.Spawn.InstanceID),
+		[]byte(spec.NativeSessionID),
+		[]byte(spec.Spawn.WorkDir),
+		[]byte(spec.Spawn.Model),
+		[]byte(spec.Spawn.PermissionMode.String()),
+		[]byte(spec.Spawn.Effort),
+	)
 	if existing, found, err := d.tracker.CheckOrGet(key, digest); err != nil {
 		return spi.Handle{}, nil, err
 	} else if found {
@@ -175,7 +201,14 @@ func (d *Driver) ForkFromHandoff(ctx context.Context, key *nervv1.OpKey, spec sp
 	if spec.Handoff != nil {
 		handoffID = spec.Handoff.GetHandoffId()
 	}
-	digest := shared.SemanticDigest("codex.fork_handoff", []byte(spec.Spawn.InstanceID), []byte(handoffID), []byte(spec.Spawn.WorkDir))
+	digest := shared.SemanticDigest("codex.fork_handoff",
+		[]byte(spec.Spawn.InstanceID),
+		[]byte(handoffID),
+		[]byte(spec.Spawn.WorkDir),
+		[]byte(spec.Spawn.Model),
+		[]byte(spec.Spawn.PermissionMode.String()),
+		[]byte(spec.Spawn.Effort),
+	)
 	if existing, found, err := d.tracker.CheckOrGet(key, digest); err != nil {
 		return spi.Handle{}, nil, err
 	} else if found {
@@ -263,10 +296,21 @@ func (d *Driver) startSession(ctx context.Context, key *nervv1.OpKey, digest []b
 	if spec.Model != "" {
 		params["model"] = spec.Model
 	}
+	if sandbox, approval, ok := mapCodexPermissionMode(spec.PermissionMode); ok {
+		params["sandbox"] = sandbox
+		params["approvalPolicy"] = approval
+	}
+	effort := strings.TrimSpace(spec.Effort)
+	if effort != "" {
+		params["config"] = map[string]any{
+			"model_reasoning_effort": effort,
+		}
+	}
 	if resumeThreadID != "" {
 		method = "thread/resume"
 		params["threadId"] = resumeThreadID
 	}
+	sess.effort = effort
 
 	threadEnv, wResp, err := sess.callRPC(ctx, subOpKey(key, "thread"), method, params)
 	if err != nil || wResp.GetState() != holderv1.UpstreamWriteState_UPSTREAM_WRITE_STATE_WRITTEN || threadEnv.Error != nil {
@@ -397,12 +441,16 @@ func (d *Driver) SubmitTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey
 	}
 
 	promptText := renderDeliveryFrame(frame)
-	env, wResp, err := sess.callRPC(ctx, key, "turn/start", map[string]any{
+	turnParams := map[string]any{
 		"threadId": sess.threadID,
 		"input": []map[string]any{
 			{"type": "text", "text": promptText},
 		},
-	})
+	}
+	if sess.effort != "" {
+		turnParams["effort"] = sess.effort
+	}
+	env, wResp, err := sess.callRPC(ctx, key, "turn/start", turnParams)
 	if res := handleUpstreamRPCOutcome(key, wResp, err); res != nil {
 		d.tracker.Record(key, digest, res)
 		return res, nil
@@ -944,6 +992,11 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64) *holderv1.HolderS
 		orphanGraceMs = hs.GetOrphanGraceMs()
 	}
 
+	workDir := spec.WorkDir
+	if workDir == "" && spec.HolderSpec != nil {
+		workDir = spec.HolderSpec.GetWorkDir()
+	}
+
 	return &holderv1.HolderSpawnSpec{
 		InstanceId:          spec.InstanceID,
 		RunEpoch:            runEpoch,
@@ -956,8 +1009,24 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64) *holderv1.HolderS
 		OrphanGraceMs:       orphanGraceMs,
 		Command:             bin,
 		Args:                args,
-		WorkDir:             spec.WorkDir,
+		WorkDir:             workDir,
 		InjectedEnv:         env,
+	}
+}
+
+// mapCodexPermissionMode 将 PermissionMode 映射为 codex app-server ThreadStartParams/ThreadResumeParams 官方字段。
+func mapCodexPermissionMode(mode nervv1alpha1.PermissionMode) (sandbox, approvalPolicy string, ok bool) {
+	switch mode {
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY:
+		return "read-only", "on-request", true
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_ASK:
+		return "workspace-write", "on-request", true
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE:
+		return "workspace-write", "never", true
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_FULL_AUTO:
+		return "danger-full-access", "never", true
+	default:
+		return "", "", false
 	}
 }
 

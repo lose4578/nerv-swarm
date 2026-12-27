@@ -28,15 +28,19 @@ type PermissionReply struct {
 
 // TurnContext 提供单回合执行期向驱动发起权限回调、发射 L2 遥测块、接收转向与取消信号的能力。
 type TurnContext struct {
-	Context       context.Context
-	TurnID        string
-	DeliveryID    string
-	From          string
-	Payload       string
-	McpURL        string
-	SteerCh       <-chan string
-	requestPermFn func(ctx context.Context, kind, reqID, summary, rawPayload string, opts []WirePermissionOption) (PermissionReply, error)
-	emitSurfaceFn func(kind string, payload []byte)
+	Context        context.Context
+	TurnID         string
+	DeliveryID     string
+	From           string
+	Payload        string
+	McpURL         string
+	WorkDir        string
+	PermissionMode string
+	Model          string
+	Effort         string
+	SteerCh        <-chan string
+	requestPermFn  func(ctx context.Context, kind, reqID, summary, rawPayload string, opts []WirePermissionOption) (PermissionReply, error)
+	emitSurfaceFn  func(kind string, payload []byte)
 }
 
 // EmitSurfaceChunk 向上发射有界 L2 实时遥测块（token_delta | tool_diff | pty_viewport），仅用于展示绝不驱动状态机。
@@ -95,6 +99,10 @@ func RunWorkerLoop(ctx context.Context, r io.Reader, w io.Writer, handler Worker
 
 	var stateMu sync.Mutex
 	mcpURL := ""
+	workDir := ""
+	permissionMode := ""
+	model := ""
+	effort := ""
 	activeCancels := make(map[string]context.CancelFunc)
 	activeSteers := make(map[string]chan string)
 	permWaiters := make(map[string]chan PermissionReply)
@@ -122,6 +130,10 @@ func RunWorkerLoop(ctx context.Context, r io.Reader, w io.Writer, handler Worker
 		case "init":
 			stateMu.Lock()
 			mcpURL = msg.McpEndpointURL
+			workDir = msg.WorkDir
+			permissionMode = msg.PermissionMode
+			model = msg.Model
+			effort = msg.Effort
 			stateMu.Unlock()
 			sid := msg.ResumeSessionID
 			if sid == "" {
@@ -136,13 +148,17 @@ func RunWorkerLoop(ctx context.Context, r io.Reader, w io.Writer, handler Worker
 
 			stateMu.Lock()
 			curMCP := mcpURL
+			curWorkDir := workDir
+			curPermMode := permissionMode
+			curModel := model
+			curEffort := effort
 			activeCancels[turnID] = cancelTurn
 			activeSteers[turnID] = steerCh
 			stateMu.Unlock()
 
 			_ = send(UpMsg{Type: "turn_opened", TurnID: turnID})
 
-			go func(m DownMsg, tctx context.Context, cancel context.CancelFunc, sch chan string, url string) {
+			go func(m DownMsg, tctx context.Context, cancel context.CancelFunc, sch chan string, url, wd, pm, mdl, eff string) {
 				defer func() {
 					cancel()
 					stateMu.Lock()
@@ -152,13 +168,17 @@ func RunWorkerLoop(ctx context.Context, r io.Reader, w io.Writer, handler Worker
 				}()
 
 				tc := &TurnContext{
-					Context:    tctx,
-					TurnID:     m.TurnID,
-					DeliveryID: m.DeliveryID,
-					From:       m.From,
-					Payload:    m.Payload,
-					McpURL:     url,
-					SteerCh:    sch,
+					Context:        tctx,
+					TurnID:         m.TurnID,
+					DeliveryID:     m.DeliveryID,
+					From:           m.From,
+					Payload:        m.Payload,
+					McpURL:         url,
+					WorkDir:        wd,
+					PermissionMode: pm,
+					Model:          mdl,
+					Effort:         eff,
+					SteerCh:        sch,
 					emitSurfaceFn: func(kind string, payload []byte) {
 						_ = send(UpMsg{
 							Type:         "surface_chunk",
@@ -219,7 +239,7 @@ func RunWorkerLoop(ctx context.Context, r io.Reader, w io.Writer, handler Worker
 					CloseReason: reason,
 					Output:      out,
 				})
-			}(msg, turnCtx, cancelTurn, steerCh, curMCP)
+			}(msg, turnCtx, cancelTurn, steerCh, curMCP, curWorkDir, curPermMode, curModel, curEffort)
 
 		case "steer":
 			stateMu.Lock()

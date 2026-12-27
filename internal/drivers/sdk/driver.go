@@ -153,7 +153,15 @@ func (d *Driver) Probe(_ context.Context, spec spi.ProbeSpec) (*nervv1.Capabilit
 
 // 2. Spawn
 func (d *Driver) Spawn(ctx context.Context, key *nervv1.OpKey, spec spi.SpawnSpec) (spi.Handle, *nervv1.OpResult, error) {
-	digest := shared.SemanticDigest("sdk.spawn", []byte(spec.InstanceID), []byte(fmt.Sprintf("%d", spec.RunEpoch)), []byte(spec.Binary))
+	digest := shared.SemanticDigest("sdk.spawn",
+		[]byte(spec.InstanceID),
+		[]byte(fmt.Sprintf("%d", spec.RunEpoch)),
+		[]byte(spec.Binary),
+		[]byte(spec.WorkDir),
+		[]byte(spec.Model),
+		[]byte(spec.PermissionMode.String()),
+		[]byte(spec.Effort),
+	)
 	if existing, found, err := d.ops.CheckOrGet(key, digest); err != nil {
 		return spi.Handle{}, nil, err
 	} else if found {
@@ -219,6 +227,10 @@ func (d *Driver) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 	if spec.AgentUDS != "" {
 		envMap["NERV_AGENT_UDS"] = spec.AgentUDS
 	}
+	pmName := shared.PermissionModeName(spec.PermissionMode)
+	if pmName != "" {
+		envMap["NERV_PERMISSION_MODE"] = pmName
+	}
 	envMap["NERV_INSTANCE_ID"] = spec.InstanceID
 	envMap["NERV_RUN_EPOCH"] = fmt.Sprintf("%d", spec.RunEpoch)
 
@@ -244,6 +256,18 @@ func (d *Driver) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 			Args:                args,
 			WorkDir:             spec.WorkDir,
 			InjectedEnv:         envMap,
+		}
+	} else {
+		if hSpec.WorkDir == "" && spec.WorkDir != "" {
+			hSpec.WorkDir = spec.WorkDir
+		}
+		if pmName != "" {
+			if hSpec.InjectedEnv == nil {
+				hSpec.InjectedEnv = make(map[string]string)
+			}
+			if _, exists := hSpec.InjectedEnv["NERV_PERMISSION_MODE"]; !exists {
+				hSpec.InjectedEnv["NERV_PERMISSION_MODE"] = pmName
+			}
 		}
 	}
 
@@ -296,10 +320,18 @@ func (d *Driver) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 	}
 	go sess.pumpEvents(d.ownerID, d.nodeID)
 
+	initWorkDir := spec.WorkDir
+	if initWorkDir == "" && hSpec != nil {
+		initWorkDir = hSpec.GetWorkDir()
+	}
 	initMsg := DownMsg{
 		Type:            "init",
 		InstanceID:      spec.InstanceID,
 		RunEpoch:        spec.RunEpoch,
+		WorkDir:         initWorkDir,
+		PermissionMode:  pmName,
+		Model:           spec.Model,
+		Effort:          strings.TrimSpace(spec.Effort),
 		ResumeSessionID: resumeID,
 		McpEndpointURL:  spec.McpEndpointURL,
 	}

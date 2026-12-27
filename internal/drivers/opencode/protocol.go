@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 )
 
@@ -52,6 +53,7 @@ type sessionInfo struct {
 type promptAsyncRequest struct {
 	MessageID string           `json:"messageID,omitempty"`
 	Model     *modelRef        `json:"model,omitempty"`
+	Variant   string           `json:"variant,omitempty"`
 	Parts     []promptTextPart `json:"parts"`
 }
 
@@ -356,7 +358,7 @@ func buildIsolatedEnv(baseEnv []string, isoRoot string, spec spi.SpawnSpec, defa
 		envMap[k] = v
 	}
 
-	// 通过 OPENCODE_CONFIG_CONTENT 单次注入 MCP 服务端配置（零全局文件改动）
+	// 通过 OPENCODE_CONFIG_CONTENT 单次注入 MCP 服务端配置与顶层 permission 策略（零全局文件改动）
 	if spec.McpEndpointURL != "" {
 		timeoutMs := defaultMCPTimeoutMs
 		if raw := spec.ExtraEnv["NERV_OPENCODE_MCP_TIMEOUT_MS"]; raw != "" {
@@ -365,6 +367,13 @@ func buildIsolatedEnv(baseEnv []string, isoRoot string, spec spi.SpawnSpec, defa
 			}
 		}
 		cfgJSON, err := mergeMCPConfigContent(envMap["OPENCODE_CONFIG_CONTENT"], spec.McpEndpointURL, timeoutMs)
+		if err != nil {
+			return nil, err
+		}
+		envMap["OPENCODE_CONFIG_CONTENT"] = cfgJSON
+	}
+	if permCfg := buildOpenCodePermissionConfig(spec.PermissionMode); permCfg != nil {
+		cfgJSON, err := mergePermissionConfigContent(envMap["OPENCODE_CONFIG_CONTENT"], permCfg)
 		if err != nil {
 			return nil, err
 		}
@@ -445,6 +454,55 @@ func mergeMCPConfigContent(existingJSON, mcpURL string, timeoutMs int) (string, 
 	raw, err := json.Marshal(root)
 	if err != nil {
 		return "", fmt.Errorf("序列化 OPENCODE_CONFIG_CONTENT 失败: %w", err)
+	}
+	return string(raw), nil
+}
+
+// buildOpenCodePermissionConfig 将 PermissionMode 映射为 opencode 原生顶层 "permission" 配置对象。
+func buildOpenCodePermissionConfig(mode nervv1alpha1.PermissionMode) map[string]any {
+	switch mode {
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY:
+		return map[string]any{
+			"*":    "deny",
+			"read": "allow",
+			"glob": "allow",
+			"grep": "allow",
+			"list": "allow",
+		}
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_ASK:
+		return map[string]any{
+			"*":    "ask",
+			"read": "allow",
+			"glob": "allow",
+			"grep": "allow",
+			"list": "allow",
+		}
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE:
+		return map[string]any{
+			"*":                  "allow",
+			"external_directory": "ask",
+		}
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_FULL_AUTO:
+		return map[string]any{
+			"*":                  "allow",
+			"external_directory": "allow",
+		}
+	default:
+		return nil
+	}
+}
+
+func mergePermissionConfigContent(existingJSON string, permCfg map[string]any) (string, error) {
+	root := make(map[string]any)
+	if strings.TrimSpace(existingJSON) != "" {
+		if err := json.Unmarshal([]byte(existingJSON), &root); err != nil {
+			return "", fmt.Errorf("解析已有 OPENCODE_CONFIG_CONTENT 失败: %w", err)
+		}
+	}
+	root["permission"] = permCfg
+	raw, err := json.Marshal(root)
+	if err != nil {
+		return "", fmt.Errorf("序列化 OPENCODE_CONFIG_CONTENT(permission) 失败: %w", err)
 	}
 	return string(raw), nil
 }

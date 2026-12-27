@@ -16,6 +16,7 @@ import (
 	"github.com/nerv-project/nerv/internal/drivers/shared"
 	"github.com/nerv-project/nerv/internal/drivers/shared/acpclient"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 )
 
@@ -178,6 +179,12 @@ func (d *Driver) buildExtraArgs(spec spi.SpawnSpec) []string {
 	seedAntigravityOAuthCreds(geminiDir)
 
 	args = append(args, "--gemini-dir", geminiDir)
+	switch spec.PermissionMode {
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY:
+		args = append(args, "--sandbox")
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_FULL_AUTO:
+		args = append(args, "--dangerously-skip-permissions")
+	}
 	return args
 }
 

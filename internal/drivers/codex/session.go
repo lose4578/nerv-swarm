@@ -54,6 +54,7 @@ type codexSession struct {
 	udsPath    string
 	threadID   string
 	handoffID  string
+	effort     string
 
 	server *holder.Server
 	client *holder.Client
