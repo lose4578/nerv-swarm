@@ -31,6 +31,7 @@ type nodeJoinCredentialsFile struct {
 	NATSUser           string   `json:"nats_user,omitempty"`
 	NATSPass           string   `json:"nats_pass,omitempty"`
 	NATSCAPEMFile      string   `json:"nats_ca_file,omitempty"`
+	Socks5ProxyURL     string   `json:"socks5_proxy_url,omitempty"`
 	HubVerifyPubKeyHex string   `json:"hub_verify_pub_key_hex,omitempty"`
 	Track              string   `json:"track,omitempty"`
 	AllowedSwarms      []string `json:"allowed_swarms,omitempty"`
@@ -253,14 +254,14 @@ func (a *App) runNodeJoin(ctx context.Context, g *GlobalConfig, args []string) e
 		return ErrorFromRPC(err, "")
 	}
 
-	joinFile, caFile, err := writeNodeJoinCredsFiles(dataDir, hubURL, resp.Msg)
+	joinFile, caFile, err := writeNodeJoinCredsFiles(dataDir, hubURL, g.Socks5, resp.Msg)
 	if err != nil {
 		return NewCLIError(ExitUnknown, "unknown", err.Error(), "请检查 --data-dir 目录写权限", dataDir)
 	}
 
 	var startedPID int
 	if startDaemon {
-		pid, lErr := launchNodeDaemon(nervdBin, dataDir)
+		pid, lErr := launchNodeDaemon(nervdBin, dataDir, g.Socks5)
 		if lErr != nil {
 			return lErr
 		}
@@ -436,7 +437,7 @@ func (a *App) runNodeStateAction(ctx context.Context, g *GlobalConfig, targetSta
 	return WriteKV(a.IO.Out, pairs)
 }
 
-func writeNodeJoinCredsFiles(dataDir, hubHTTP string, msg *nervv1alpha1.ExchangeJoinTokenResponse) (string, string, error) {
+func writeNodeJoinCredsFiles(dataDir, hubHTTP, socks5 string, msg *nervv1alpha1.ExchangeJoinTokenResponse) (string, string, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return "", "", fmt.Errorf("创建目录 %s 失败: %w", dataDir, err)
 	}
@@ -458,6 +459,7 @@ func writeNodeJoinCredsFiles(dataDir, hubHTTP string, msg *nervv1alpha1.Exchange
 		NATSUser:           msg.GetNatsUser(),
 		NATSPass:           msg.GetNatsPass(),
 		NATSCAPEMFile:      caFile,
+		Socks5ProxyURL:     strings.TrimSpace(socks5),
 		HubVerifyPubKeyHex: hex.EncodeToString(msg.GetHubVerifyPubKey()),
 		Track:              msg.GetTrack().String(),
 		AllowedSwarms:      append([]string(nil), msg.GetAllowedSwarms()...),
@@ -501,7 +503,7 @@ func writeFileAtomicMode0600(path string, data []byte) error {
 	return os.Rename(tmp, path)
 }
 
-func launchNodeDaemon(explicitBin, dataDir string) (int, error) {
+func launchNodeDaemon(explicitBin, dataDir, socks5 string) (int, error) {
 	resolved, err := resolveNervdBinary(explicitBin)
 	if err != nil {
 		target := explicitBin
@@ -529,7 +531,11 @@ func launchNodeDaemon(explicitBin, dataDir string) (int, error) {
 	}
 	defer logFile.Close()
 
-	cmd := exec.Command(resolved, "node", "--data-dir", dataDir)
+	cmdArgs := []string{"node", "--data-dir", dataDir}
+	if s := strings.TrimSpace(socks5); s != "" {
+		cmdArgs = append(cmdArgs, "--socks5", s)
+	}
+	cmd := exec.Command(resolved, cmdArgs...)
 	cmd.Stdin = devNull
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile

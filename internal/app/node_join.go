@@ -64,6 +64,7 @@ type nodeJoinCredentials struct {
 	NATSUser           string   `json:"nats_user,omitempty"`
 	NATSPass           string   `json:"nats_pass,omitempty"`
 	NATSCAPEMFile      string   `json:"nats_ca_file,omitempty"`
+	Socks5ProxyURL     string   `json:"socks5_proxy_url,omitempty"`
 	HubVerifyPubKeyHex string   `json:"hub_verify_pub_key_hex,omitempty"`
 	Track              string   `json:"track,omitempty"`
 	AllowedSwarms      []string `json:"allowed_swarms,omitempty"`
@@ -548,7 +549,10 @@ func loadOrExchangeNodeJoinCreds(ctx context.Context, cfg *CommonFlags) error {
 			return fmt.Errorf("使用 --join-token 时必须同时指定 --hub <http-url>")
 		}
 		hostname, _ := os.Hostname()
-		httpCli := &http.Client{Timeout: 15 * time.Second}
+		httpCli, err := buildNodeJoinHTTPClient(cfg.Socks5ProxyURL, 15*time.Second)
+		if err != nil {
+			return fmt.Errorf("初始化 Join Token HTTP 客户端失败: %w", err)
+		}
 		joinCli := nervv1alpha1connect.NewNodeJoinServiceClient(httpCli, hubHTTP)
 		resp, err := joinCli.ExchangeJoinToken(ctx, connect.NewRequest(&nervv1alpha1.ExchangeJoinTokenRequest{
 			JoinToken: tok,
@@ -560,7 +564,7 @@ func loadOrExchangeNodeJoinCreds(ctx context.Context, cfg *CommonFlags) error {
 		if err != nil {
 			return fmt.Errorf("兑换 Join Token 失败: %w", err)
 		}
-		creds, err := persistNodeJoinCredentials(cfg.DataDir, hubHTTP, resp.Msg)
+		creds, err := persistNodeJoinCredentials(cfg.DataDir, hubHTTP, cfg.Socks5ProxyURL, resp.Msg)
 		if err != nil {
 			return err
 		}
@@ -591,7 +595,28 @@ func loadOrExchangeNodeJoinCreds(ctx context.Context, cfg *CommonFlags) error {
 	return nil
 }
 
-func persistNodeJoinCredentials(dataDir, hubHTTP string, msg *nervv1alpha1.ExchangeJoinTokenResponse) (nodeJoinCredentials, error) {
+func buildNodeJoinHTTPClient(socks5 string, timeout time.Duration) (*http.Client, error) {
+	tr := &http.Transport{
+		Proxy:       http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{Timeout: timeout}).DialContext,
+	}
+	if raw := strings.TrimSpace(socks5); raw != "" {
+		norm := raw
+		if strings.HasPrefix(norm, "socks5h://") {
+			norm = "socks5://" + strings.TrimPrefix(norm, "socks5h://")
+		} else if !strings.Contains(norm, "://") {
+			norm = "socks5://" + norm
+		}
+		pu, err := url.Parse(norm)
+		if err != nil || pu.Host == "" {
+			return nil, fmt.Errorf("非法 --socks5 代理地址 %q", socks5)
+		}
+		tr.Proxy = http.ProxyURL(pu)
+	}
+	return &http.Client{Timeout: timeout, Transport: tr}, nil
+}
+
+func persistNodeJoinCredentials(dataDir, hubHTTP, socks5 string, msg *nervv1alpha1.ExchangeJoinTokenResponse) (nodeJoinCredentials, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nodeJoinCredentials{}, fmt.Errorf("节点 data-dir 不能为空")
 	}
@@ -618,6 +643,7 @@ func persistNodeJoinCredentials(dataDir, hubHTTP string, msg *nervv1alpha1.Excha
 		NATSUser:           msg.GetNatsUser(),
 		NATSPass:           msg.GetNatsPass(),
 		NATSCAPEMFile:      caFile,
+		Socks5ProxyURL:     strings.TrimSpace(socks5),
 		HubVerifyPubKeyHex: hex.EncodeToString(msg.GetHubVerifyPubKey()),
 		Track:              msg.GetTrack().String(),
 		AllowedSwarms:      slices.Clone(msg.GetAllowedSwarms()),
@@ -659,6 +685,10 @@ func applyNodeJoinCredentials(cfg *CommonFlags, creds nodeJoinCredentials) {
 	// 当入网凭据包含随令牌下发的 Hub NATS CA 文件且未显式指定 --hub-nats-ca 时，自动启用 TLS 校验连接 Hub LeafNode。
 	if strings.TrimSpace(cfg.HubNATSCAFile) == "" && len(cfg.HubNATSCAPEM) == 0 && strings.TrimSpace(creds.NATSCAPEMFile) != "" {
 		cfg.HubNATSCAFile = strings.TrimSpace(creds.NATSCAPEMFile)
+	}
+	// 当入网时使用了 SOCKS5 代理且当前未显式覆盖 --socks5 / NERV_SOCKS5_PROXY 时，自动延续该代理连接上游 Hub。
+	if strings.TrimSpace(cfg.Socks5ProxyURL) == "" && strings.TrimSpace(creds.Socks5ProxyURL) != "" {
+		cfg.Socks5ProxyURL = strings.TrimSpace(creds.Socks5ProxyURL)
 	}
 	if pub, err := hex.DecodeString(strings.TrimSpace(creds.HubVerifyPubKeyHex)); err == nil && len(pub) == ed25519.PublicKeySize {
 		cfg.HubVerifyPubKey = ed25519.PublicKey(pub)

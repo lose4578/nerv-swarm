@@ -439,3 +439,41 @@ func TestProbeLocalHarnesses_DefaultEightDrivers(t *testing.T) {
 		}
 	}
 }
+
+// TestNodeJoinCredentials_PersistAndRestoreSocks5 验证 node-join.json 持久化并恢复 socks5_proxy_url，
+// 且显式 --socks5 参数优先级高于凭据文件默认值。
+func TestNodeJoinCredentials_PersistAndRestoreSocks5(t *testing.T) {
+	dir := t.TempDir()
+	msg := &nervv1alpha1.ExchangeJoinTokenResponse{
+		AuthorityId: "hub-socks",
+		OwnerId:     "owner_alice",
+		NodeId:      "l20x-2",
+		HubNatsUrl:  "nats-leaf://100.124.105.75:7422",
+		HubJsDomain: "hub_hub-socks",
+		NatsUser:    "nerv_sequencer",
+		NatsPass:    "secret",
+	}
+	creds, err := persistNodeJoinCredentials(dir, "http://100.124.105.75:7420", "127.0.0.1:1055", msg)
+	if err != nil {
+		t.Fatalf("persistNodeJoinCredentials 失败: %v", err)
+	}
+	if creds.Socks5ProxyURL != "127.0.0.1:1055" {
+		t.Fatalf("期望持久化 socks5=127.0.0.1:1055，实际=%q", creds.Socks5ProxyURL)
+	}
+
+	cfg := CommonFlags{DataDir: dir}
+	if err := loadOrExchangeNodeJoinCreds(context.Background(), &cfg); err != nil {
+		t.Fatalf("无参恢复凭据失败: %v", err)
+	}
+	if cfg.Socks5ProxyURL != "127.0.0.1:1055" {
+		t.Fatalf("重启恢复应继承 socks5_proxy_url=127.0.0.1:1055，实际=%q", cfg.Socks5ProxyURL)
+	}
+
+	override := CommonFlags{DataDir: dir, Socks5ProxyURL: "127.0.0.1:17846"}
+	if err := loadOrExchangeNodeJoinCreds(context.Background(), &override); err != nil {
+		t.Fatalf("显式覆盖恢复凭据失败: %v", err)
+	}
+	if override.Socks5ProxyURL != "127.0.0.1:17846" {
+		t.Fatalf("显式 --socks5 应优先于凭据文件，实际=%q", override.Socks5ProxyURL)
+	}
+}

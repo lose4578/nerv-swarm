@@ -245,6 +245,39 @@ func TestCLINodeJoinAndStateCommands(t *testing.T) {
 		t.Fatalf("--start 未按预期拉起 nervd node --data-dir: content=%q err=%v", string(b), err)
 	}
 
+	// 2b. 验证 node join --socks5 --start 会落盘 socks5_proxy_url 并透传 --socks5 给 nervd node
+	socksDir := t.TempDir()
+	socksMarker := filepath.Join(socksDir, "started-args.txt")
+	fakeNervdSocks := filepath.Join(socksDir, "fake-nervd.sh")
+	if err := os.WriteFile(fakeNervdSocks, []byte("#!/bin/sh\necho \"$@\" > \""+socksMarker+"\"\n"), 0o700); err != nil {
+		t.Fatalf("写入假 nervd 脚本失败: %v", err)
+	}
+	code, _, errOut = runCLI("node", "join", "--hub", ts.URL, "--token", "njt_test_secret_token", "--node-id", "gpu-socks", "--socks5", "127.0.0.1:1055", "--data-dir", socksDir, "--start", "--nervd-bin", fakeNervdSocks)
+	if code != clitui.ExitOK {
+		t.Fatalf("node join --socks5 --start 失败: code=%d err=%s", code, errOut)
+	}
+	rawSocksJoin, err := os.ReadFile(filepath.Join(socksDir, "node-join.json"))
+	if err != nil {
+		t.Fatalf("读取 socks5 node-join.json 失败: %v", err)
+	}
+	var savedSocks map[string]any
+	if err := json.Unmarshal(rawSocksJoin, &savedSocks); err != nil {
+		t.Fatalf("解析 socks5 node-join.json 失败: %v", err)
+	}
+	if savedSocks["socks5_proxy_url"] != "127.0.0.1:1055" {
+		t.Fatalf("node-join.json 应持久化 socks5_proxy_url=127.0.0.1:1055，实际: %+v", savedSocks)
+	}
+	dl = time.Now().Add(3 * time.Second)
+	for time.Now().Before(dl) {
+		if b, err := os.ReadFile(socksMarker); err == nil && strings.Contains(string(b), "--socks5 127.0.0.1:1055") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if b, err := os.ReadFile(socksMarker); err != nil || !strings.Contains(string(b), "--socks5 127.0.0.1:1055") {
+		t.Fatalf("--start 未透传 --socks5 给 nervd node: content=%q err=%v", string(b), err)
+	}
+
 	// 3. node approve（返回 pending_card_id 时清晰输出卡号、短码与 nervctl device sign 命令）
 	code, out, errOut = runCLI("--endpoint", ts.URL, "node", "approve", "gpu-01")
 	if code != clitui.ExitOK {
