@@ -475,3 +475,222 @@ test("TCB 最小 WebAuthn 注册导出物理裁剪至 Begin/Finish 两个 RPC �
     "https://tcb.example.ts.net/nerv.v1alpha1.DeviceAuthService/FinishWebAuthnRegister",
   ]);
 });
+
+test("Wave 2 v1alpha1 新增 AgentActivity / TaskBoard 客户端与 SurfaceDetail 回放字段完整可用且隔离于主入口", async () => {
+  const v1aMod = await import("../src/v1alpha1");
+  const mainMod = await import("../src/index");
+  const tcbMod = await import("../src/tcb_webauthn");
+
+  // 红线校验：主入口与 TCB 入口绝不泄露 v1alpha1 服务或偏好接口
+  assert.equal("AgentActivityService" in mainMod, false);
+  assert.equal("TaskBoardService" in mainMod, false);
+  assert.equal("createV1Alpha1Clients" in mainMod, false);
+  assert.equal("AgentActivityService" in tcbMod, false);
+  assert.equal("TaskBoardService" in tcbMod, false);
+
+  const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const mockFetch: typeof globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const rawBody = init?.body ? await new Response(init.body).text() : "{}";
+    calls.push({ url, body: JSON.parse(rawBody) as Record<string, unknown> });
+
+    if (url.endsWith("/nerv.v1alpha1.AgentActivityService/ListAgentActivity")) {
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              activitySeq: "42",
+              agentId: "agent_worker_1",
+              turnId: "turn-9",
+              kind: "AGENT_ACTIVITY_KIND_TOOL_CALL",
+              title: "run_command",
+              summary: "执行 go test",
+              detail: "go test ./internal/archtest/...",
+              status: "ok",
+              sourceRef: "board://hub-a/sw-1/1/18",
+              createdAtUnixNs: "1735370000000000000",
+            },
+          ],
+          latestSeq: "42",
+          hasMore: true,
+          source: "node_store",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    if (url.endsWith("/nerv.v1alpha1.TaskBoardService/PublishTask")) {
+      return new Response(
+        JSON.stringify({
+          task: {
+            taskId: "task_01",
+            swarmId: "sw-1",
+            title: "补齐活动时间线后端",
+            body: "实现 ListAgentActivity 节点持久化回放",
+            status: "SWARM_TASK_STATUS_OPEN",
+            priority: "SWARM_TASK_PRIORITY_HIGH",
+            workstream: "activity-replay",
+            assigneeAgentId: "agent_worker_1",
+            channel: "main",
+            sourceEventUri: "board://hub-a/sw-1/1/27",
+            createdBy: "owner_alice",
+            createdAtUnixNs: "1735370001000000000",
+            updatedAtUnixNs: "1735370001000000000",
+          },
+          boardSeq: "27",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    if (url.endsWith("/nerv.v1alpha1.TaskBoardService/ListTasks")) {
+      return new Response(
+        JSON.stringify({
+          tasks: [
+            {
+              taskId: "task_01",
+              swarmId: "sw-1",
+              title: "补齐活动时间线后端",
+              status: "SWARM_TASK_STATUS_IN_PROGRESS",
+              priority: "SWARM_TASK_PRIORITY_HIGH",
+              workstream: "activity-replay",
+              assigneeAgentId: "agent_worker_1",
+              channel: "main",
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    if (url.endsWith("/nerv.v1alpha1.TaskBoardService/UpdateTask")) {
+      return new Response(
+        JSON.stringify({
+          task: {
+            taskId: "task_01",
+            swarmId: "sw-1",
+            title: "补齐活动时间线后端",
+            status: "SWARM_TASK_STATUS_BLOCKED",
+            priority: "SWARM_TASK_PRIORITY_URGENT",
+            blockedReason: "等待契约合入",
+            resultEventUri: "board://hub-a/sw-1/1/30",
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    return new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const v1a = v1aMod.createV1Alpha1Clients({
+    baseUrl: "https://hub.example.ts.net",
+    fetch: mockFetch,
+  });
+
+  // 1. AgentActivityService.ListAgentActivity 调用与枚举/字段解码
+  const actRes = await v1a.agentActivity.listAgentActivity({
+    agentId: "agent_worker_1",
+    afterSeq: 10n,
+    limit: 50,
+    turnId: "turn-9",
+  });
+  assert.equal(actRes.items.length, 1);
+  assert.equal(actRes.items[0].activitySeq, 42n);
+  assert.equal(actRes.items[0].kind, v1aMod.AgentActivityKind.TOOL_CALL);
+  assert.equal(actRes.latestSeq, 42n);
+  assert.equal(actRes.hasMore, true);
+  assert.equal(actRes.source, "node_store");
+
+  // 2. TaskBoardService.PublishTask / ListTasks / UpdateTask 往返
+  const pubRes = await v1a.taskBoard.publishTask({
+    opKey: {
+      issuer: "hub-a",
+      subjectId: "owner_alice",
+      targetScope: "board://hub-a/sw-1",
+      opId: "01950000-0000-7000-8000-000000000101",
+    },
+    swarmId: "sw-1",
+    title: "补齐活动时间线后端",
+    body: "实现 ListAgentActivity 节点持久化回放",
+    priority: v1aMod.SwarmTaskPriority.HIGH,
+    workstream: "activity-replay",
+    assigneeAgentId: "agent_worker_1",
+    channel: "main",
+    wakeAssignee: true,
+  });
+  assert.equal(pubRes.task?.taskId, "task_01");
+  assert.equal(pubRes.task?.status, v1aMod.SwarmTaskStatus.OPEN);
+  assert.equal(pubRes.task?.priority, v1aMod.SwarmTaskPriority.HIGH);
+  assert.equal(pubRes.boardSeq, 27n);
+
+  const listRes = await v1a.taskBoard.listTasks({
+    swarmId: "sw-1",
+    statusFilter: v1aMod.SwarmTaskStatus.IN_PROGRESS,
+    assigneeAgentId: "agent_worker_1",
+    includeCancelled: false,
+  });
+  assert.equal(listRes.tasks.length, 1);
+  assert.equal(listRes.tasks[0].status, v1aMod.SwarmTaskStatus.IN_PROGRESS);
+
+  const updRes = await v1a.taskBoard.updateTask({
+    opKey: {
+      issuer: "hub-a",
+      subjectId: "owner_alice",
+      targetScope: "board://hub-a/sw-1",
+      opId: "01950000-0000-7000-8000-000000000102",
+    },
+    swarmId: "sw-1",
+    taskId: "task_01",
+    status: v1aMod.SwarmTaskStatus.BLOCKED,
+    priority: v1aMod.SwarmTaskPriority.URGENT,
+    blockedReason: "等待契约合入",
+    resultEventUri: "board://hub-a/sw-1/1/30",
+    clearAssignee: true,
+  });
+  assert.equal(updRes.task?.status, v1aMod.SwarmTaskStatus.BLOCKED);
+  assert.equal(updRes.task?.priority, v1aMod.SwarmTaskPriority.URGENT);
+  assert.equal(updRes.task?.blockedReason, "等待契约合入");
+
+  assert.deepEqual(
+    calls.map((c) => c.url),
+    [
+      "https://hub.example.ts.net/nerv.v1alpha1.AgentActivityService/ListAgentActivity",
+      "https://hub.example.ts.net/nerv.v1alpha1.TaskBoardService/PublishTask",
+      "https://hub.example.ts.net/nerv.v1alpha1.TaskBoardService/ListTasks",
+      "https://hub.example.ts.net/nerv.v1alpha1.TaskBoardService/UpdateTask",
+    ],
+  );
+  assert.equal(calls[0].body.afterSeq, "10");
+  assert.equal(calls[1].body.wakeAssignee, true);
+  assert.equal(calls[3].body.clearAssignee, true);
+
+  // 3. SurfaceDetail 回放请求字段与 SurfaceChunkKind 枚举完整导出
+  const watchReq = create(v1aMod.WatchSurfaceDetailRequestSchema, {
+    subscriptionId: "sub-replay-1",
+    interestRev: 2n,
+    agentIds: ["agent_worker_1"],
+    replayRecent: true,
+    afterSeq: 15n,
+  });
+  assert.equal(watchReq.replayRecent, true);
+  assert.equal(watchReq.afterSeq, 15n);
+
+  const detailChunk = create(v1aMod.SurfaceDetailChunkSchema, {
+    agentId: "agent_worker_1",
+    chunkKind: "tool_call",
+    kind: v1aMod.SurfaceChunkKind.TOOL_CALL,
+    chunkSeq: 16n,
+    turnId: "turn-9",
+    payload: encoder.encode('{"tool":"read_file"}'),
+  });
+  assert.equal(detailChunk.kind, v1aMod.SurfaceChunkKind.TOOL_CALL);
+  assert.equal(detailChunk.chunkSeq, 16n);
+  assert.equal(detailChunk.turnId, "turn-9");
+  assert.equal(v1aMod.SurfaceChunkKind.TOOL_RESULT, 7);
+  assert.equal(v1aMod.SurfaceChunkKind.TURN_EVENT, 8);
+  assert.equal(v1aMod.SurfaceChunkKind.ERROR, 9);
+});

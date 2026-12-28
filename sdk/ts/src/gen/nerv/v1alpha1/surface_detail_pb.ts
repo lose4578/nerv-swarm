@@ -2,8 +2,8 @@
 // @generated from file nerv/v1alpha1/surface_detail.proto (package nerv.v1alpha1, syntax proto3)
 /* eslint-disable */
 
-import type { GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
-import { fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
+import type { GenEnum, GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
+import { enumDesc, fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
 import type { Timestamp } from "@bufbuild/protobuf/wkt";
 import { file_google_protobuf_timestamp } from "@bufbuild/protobuf/wkt";
 import type { EventRef } from "../v1/envelope_pb";
@@ -16,7 +16,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file nerv/v1alpha1/surface_detail.proto.
  */
 export const file_nerv_v1alpha1_surface_detail: GenFile = /*@__PURE__*/
-  fileDesc("CiJuZXJ2L3YxYWxwaGExL3N1cmZhY2VfZGV0YWlsLnByb3RvEg1uZXJ2LnYxYWxwaGExIskBChJTdXJmYWNlRGV0YWlsQ2h1bmsSEQoJc2NvcGVfcmVmGAEgASgJEhAKCGFnZW50X2lkGAIgASgJEhIKCmNodW5rX2tpbmQYAyABKAkSDwoHcGF5bG9hZBgEIAEoDBIVCg10cmFuc2llbnRfZ2FwGAUgASgIEiIKB2JhcnJpZXIYBiABKAsyES5uZXJ2LnYxLkV2ZW50UmVmEi4KCmVtaXR0ZWRfYXQYByABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wInEKGVdhdGNoU3VyZmFjZURldGFpbFJlcXVlc3QSFwoPc3Vic2NyaXB0aW9uX2lkGAEgASgJEhQKDGludGVyZXN0X3JldhgCIAEoBBISCgpzY29wZV9yZWZzGAMgAygJEhEKCWFnZW50X2lkcxgEIAMoCSLkAQoaV2F0Y2hTdXJmYWNlRGV0YWlsUmVzcG9uc2USFwoPc3Vic2NyaXB0aW9uX2lkGAEgASgJEhQKDGludGVyZXN0X3JldhgCIAEoBBIxChBpbml0aWFsX2JhcnJpZXJzGAMgASgLMhUubmVydi52MS5NaXNzZWRFdmVudHNIABIyCgVjaHVuaxgEIAEoCzIhLm5lcnYudjFhbHBoYTEuU3VyZmFjZURldGFpbENodW5rSAASJwoGbWlzc2VkGAUgASgLMhUubmVydi52MS5NaXNzZWRFdmVudHNIAEIHCgVmcmFtZSJ0ChxVcGRhdGVTdXJmYWNlSW50ZXJlc3RSZXF1ZXN0EhcKD3N1YnNjcmlwdGlvbl9pZBgBIAEoCRIUCgxpbnRlcmVzdF9yZXYYAiABKAQSEgoKc2NvcGVfcmVmcxgDIAMoCRIRCglhZ2VudF9pZHMYBCADKAkiVwodVXBkYXRlU3VyZmFjZUludGVyZXN0UmVzcG9uc2USFwoPc3Vic2NyaXB0aW9uX2lkGAEgASgJEh0KFWFjY2VwdGVkX2ludGVyZXN0X3JldhgCIAEoBDL3AQoUU3VyZmFjZURldGFpbFNlcnZpY2USawoSV2F0Y2hTdXJmYWNlRGV0YWlsEigubmVydi52MWFscGhhMS5XYXRjaFN1cmZhY2VEZXRhaWxSZXF1ZXN0GikubmVydi52MWFscGhhMS5XYXRjaFN1cmZhY2VEZXRhaWxSZXNwb25zZTABEnIKFVVwZGF0ZVN1cmZhY2VJbnRlcmVzdBIrLm5lcnYudjFhbHBoYTEuVXBkYXRlU3VyZmFjZUludGVyZXN0UmVxdWVzdBosLm5lcnYudjFhbHBoYTEuVXBkYXRlU3VyZmFjZUludGVyZXN0UmVzcG9uc2VCwAEKEWNvbS5uZXJ2LnYxYWxwaGExQhJTdXJmYWNlRGV0YWlsUHJvdG9QAVpCZ2l0aHViLmNvbS9uZXJ2LXByb2plY3QvbmVydi9wa2cvbmVydnBiL25lcnYvdjFhbHBoYTE7bmVydnYxYWxwaGExogIDTlhYqgINTmVydi5WMWFscGhhMcoCDU5lcnZcVjFhbHBoYTHiAhlOZXJ2XFYxYWxwaGExXEdQQk1ldGFkYXRh6gIOTmVydjo6VjFhbHBoYTFiBnByb3RvMw", [file_google_protobuf_timestamp, file_nerv_v1_envelope, file_nerv_v1_stream]);
+  fileDesc("CiJuZXJ2L3YxYWxwaGExL3N1cmZhY2VfZGV0YWlsLnByb3RvEg1uZXJ2LnYxYWxwaGExIpwCChJTdXJmYWNlRGV0YWlsQ2h1bmsSEQoJc2NvcGVfcmVmGAEgASgJEhAKCGFnZW50X2lkGAIgASgJEhIKCmNodW5rX2tpbmQYAyABKAkSDwoHcGF5bG9hZBgEIAEoDBIVCg10cmFuc2llbnRfZ2FwGAUgASgIEiIKB2JhcnJpZXIYBiABKAsyES5uZXJ2LnYxLkV2ZW50UmVmEi4KCmVtaXR0ZWRfYXQYByABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wEhEKCWNodW5rX3NlcRgIIAEoBBItCgRraW5kGAkgASgOMh8ubmVydi52MWFscGhhMS5TdXJmYWNlQ2h1bmtLaW5kEg8KB3R1cm5faWQYCiABKAkimwEKGVdhdGNoU3VyZmFjZURldGFpbFJlcXVlc3QSFwoPc3Vic2NyaXB0aW9uX2lkGAEgASgJEhQKDGludGVyZXN0X3JldhgCIAEoBBISCgpzY29wZV9yZWZzGAMgAygJEhEKCWFnZW50X2lkcxgEIAMoCRIVCg1yZXBsYXlfcmVjZW50GAUgASgIEhEKCWFmdGVyX3NlcRgGIAEoBCLkAQoaV2F0Y2hTdXJmYWNlRGV0YWlsUmVzcG9uc2USFwoPc3Vic2NyaXB0aW9uX2lkGAEgASgJEhQKDGludGVyZXN0X3JldhgCIAEoBBIxChBpbml0aWFsX2JhcnJpZXJzGAMgASgLMhUubmVydi52MS5NaXNzZWRFdmVudHNIABIyCgVjaHVuaxgEIAEoCzIhLm5lcnYudjFhbHBoYTEuU3VyZmFjZURldGFpbENodW5rSAASJwoGbWlzc2VkGAUgASgLMhUubmVydi52MS5NaXNzZWRFdmVudHNIAEIHCgVmcmFtZSJ0ChxVcGRhdGVTdXJmYWNlSW50ZXJlc3RSZXF1ZXN0EhcKD3N1YnNjcmlwdGlvbl9pZBgBIAEoCRIUCgxpbnRlcmVzdF9yZXYYAiABKAQSEgoKc2NvcGVfcmVmcxgDIAMoCRIRCglhZ2VudF9pZHMYBCADKAkiVwodVXBkYXRlU3VyZmFjZUludGVyZXN0UmVzcG9uc2USFwoPc3Vic2NyaXB0aW9uX2lkGAEgASgJEh0KFWFjY2VwdGVkX2ludGVyZXN0X3JldhgCIAEoBCr2AgoQU3VyZmFjZUNodW5rS2luZBIiCh5TVVJGQUNFX0NIVU5LX0tJTkRfVU5TUEVDSUZJRUQQABIiCh5TVVJGQUNFX0NIVU5LX0tJTkRfVE9LRU5fREVMVEEQARImCiJTVVJGQUNFX0NIVU5LX0tJTkRfUkVBU09OSU5HX0RFTFRBEAISIAocU1VSRkFDRV9DSFVOS19LSU5EX1RPT0xfRElGRhADEiMKH1NVUkZBQ0VfQ0hVTktfS0lORF9QVFlfVklFV1BPUlQQBBIkCiBTVVJGQUNFX0NIVU5LX0tJTkRfVFJBTlNJRU5UX0dBUBAFEiAKHFNVUkZBQ0VfQ0hVTktfS0lORF9UT09MX0NBTEwQBhIiCh5TVVJGQUNFX0NIVU5LX0tJTkRfVE9PTF9SRVNVTFQQBxIhCh1TVVJGQUNFX0NIVU5LX0tJTkRfVFVSTl9FVkVOVBAIEhwKGFNVUkZBQ0VfQ0hVTktfS0lORF9FUlJPUhAJMvcBChRTdXJmYWNlRGV0YWlsU2VydmljZRJrChJXYXRjaFN1cmZhY2VEZXRhaWwSKC5uZXJ2LnYxYWxwaGExLldhdGNoU3VyZmFjZURldGFpbFJlcXVlc3QaKS5uZXJ2LnYxYWxwaGExLldhdGNoU3VyZmFjZURldGFpbFJlc3BvbnNlMAEScgoVVXBkYXRlU3VyZmFjZUludGVyZXN0EisubmVydi52MWFscGhhMS5VcGRhdGVTdXJmYWNlSW50ZXJlc3RSZXF1ZXN0GiwubmVydi52MWFscGhhMS5VcGRhdGVTdXJmYWNlSW50ZXJlc3RSZXNwb25zZULAAQoRY29tLm5lcnYudjFhbHBoYTFCElN1cmZhY2VEZXRhaWxQcm90b1ABWkJnaXRodWIuY29tL25lcnYtcHJvamVjdC9uZXJ2L3BrZy9uZXJ2cGIvbmVydi92MWFscGhhMTtuZXJ2djFhbHBoYTGiAgNOWFiqAg1OZXJ2LlYxYWxwaGExygINTmVydlxWMWFscGhhMeICGU5lcnZcVjFhbHBoYTFcR1BCTWV0YWRhdGHqAg5OZXJ2OjpWMWFscGhhMWIGcHJvdG8z", [file_google_protobuf_timestamp, file_nerv_v1_envelope, file_nerv_v1_stream]);
 
 /**
  * Wave 2 L2 按需聚焦详细流载荷（跨 Owner 时他人 Agent 详细流一律不可见，严禁绕过 blind_round 遮蔽）。
@@ -35,7 +35,7 @@ export type SurfaceDetailChunk = Message<"nerv.v1alpha1.SurfaceDetailChunk"> & {
   agentId: string;
 
   /**
-   * token_delta | tool_diff | pty_viewport | transient_gap
+   * token_delta | reasoning_delta | tool_call | tool_result | tool_diff | pty_viewport | turn_event | error | transient_gap
    *
    * @generated from field: string chunk_kind = 3;
    */
@@ -60,6 +60,27 @@ export type SurfaceDetailChunk = Message<"nerv.v1alpha1.SurfaceDetailChunk"> & {
    * @generated from field: google.protobuf.Timestamp emitted_at = 7;
    */
   emittedAt?: Timestamp | undefined;
+
+  /**
+   * L2 环形缓冲内按 Agent 单调递增序号，供客户端断线续传时配合 after_seq 去重回放。
+   *
+   * @generated from field: uint64 chunk_seq = 8;
+   */
+  chunkSeq: bigint;
+
+  /**
+   * 标准化枚举分块类型（可选；未设时兼容沿用 chunk_kind 文本字段）。
+   *
+   * @generated from field: nerv.v1alpha1.SurfaceChunkKind kind = 9;
+   */
+  kind: SurfaceChunkKind;
+
+  /**
+   * 可选关联回合 ID，用于活动时间线与 L2 实时块按 Turn 归组。
+   *
+   * @generated from field: string turn_id = 10;
+   */
+  turnId: string;
 };
 
 /**
@@ -92,6 +113,20 @@ export type WatchSurfaceDetailRequest = Message<"nerv.v1alpha1.WatchSurfaceDetai
    * @generated from field: repeated string agent_ids = 4;
    */
   agentIds: string[];
+
+  /**
+   * 是否在建流时先回放目标 Agent 最近的 L2 环形缓冲块，再无缝切换实时增量。
+   *
+   * @generated from field: bool replay_recent = 5;
+   */
+  replayRecent: boolean;
+
+  /**
+   * 可选续传游标：仅回放 chunk_seq 严格大于 after_seq 的缓冲块（0 表示按服务端默认窗口回放）。
+   *
+   * @generated from field: uint64 after_seq = 6;
+   */
+  afterSeq: bigint;
 };
 
 /**
@@ -201,6 +236,69 @@ export type UpdateSurfaceInterestResponse = Message<"nerv.v1alpha1.UpdateSurface
  */
 export const UpdateSurfaceInterestResponseSchema: GenMessage<UpdateSurfaceInterestResponse> = /*@__PURE__*/
   messageDesc(file_nerv_v1alpha1_surface_detail, 4);
+
+/**
+ * L2 详细流标准化分块类型（与 SurfaceDetailChunk.chunk_kind 文本口径对应，便于前后端强类型分发）。
+ *
+ * @generated from enum nerv.v1alpha1.SurfaceChunkKind
+ */
+export enum SurfaceChunkKind {
+  /**
+   * @generated from enum value: SURFACE_CHUNK_KIND_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: SURFACE_CHUNK_KIND_TOKEN_DELTA = 1;
+   */
+  TOKEN_DELTA = 1,
+
+  /**
+   * @generated from enum value: SURFACE_CHUNK_KIND_REASONING_DELTA = 2;
+   */
+  REASONING_DELTA = 2,
+
+  /**
+   * @generated from enum value: SURFACE_CHUNK_KIND_TOOL_DIFF = 3;
+   */
+  TOOL_DIFF = 3,
+
+  /**
+   * @generated from enum value: SURFACE_CHUNK_KIND_PTY_VIEWPORT = 4;
+   */
+  PTY_VIEWPORT = 4,
+
+  /**
+   * @generated from enum value: SURFACE_CHUNK_KIND_TRANSIENT_GAP = 5;
+   */
+  TRANSIENT_GAP = 5,
+
+  /**
+   * @generated from enum value: SURFACE_CHUNK_KIND_TOOL_CALL = 6;
+   */
+  TOOL_CALL = 6,
+
+  /**
+   * @generated from enum value: SURFACE_CHUNK_KIND_TOOL_RESULT = 7;
+   */
+  TOOL_RESULT = 7,
+
+  /**
+   * @generated from enum value: SURFACE_CHUNK_KIND_TURN_EVENT = 8;
+   */
+  TURN_EVENT = 8,
+
+  /**
+   * @generated from enum value: SURFACE_CHUNK_KIND_ERROR = 9;
+   */
+  ERROR = 9,
+}
+
+/**
+ * Describes the enum nerv.v1alpha1.SurfaceChunkKind.
+ */
+export const SurfaceChunkKindSchema: GenEnum<SurfaceChunkKind> = /*@__PURE__*/
+  enumDesc(file_nerv_v1alpha1_surface_detail, 0);
 
 /**
  * Wave 2 L2 按需详细流服务（与 L1 WatchMeshSummary 物理分离）。

@@ -23,17 +23,94 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// L2 详细流标准化分块类型（与 SurfaceDetailChunk.chunk_kind 文本口径对应，便于前后端强类型分发）。
+type SurfaceChunkKind int32
+
+const (
+	SurfaceChunkKind_SURFACE_CHUNK_KIND_UNSPECIFIED     SurfaceChunkKind = 0
+	SurfaceChunkKind_SURFACE_CHUNK_KIND_TOKEN_DELTA     SurfaceChunkKind = 1
+	SurfaceChunkKind_SURFACE_CHUNK_KIND_REASONING_DELTA SurfaceChunkKind = 2
+	SurfaceChunkKind_SURFACE_CHUNK_KIND_TOOL_DIFF       SurfaceChunkKind = 3
+	SurfaceChunkKind_SURFACE_CHUNK_KIND_PTY_VIEWPORT    SurfaceChunkKind = 4
+	SurfaceChunkKind_SURFACE_CHUNK_KIND_TRANSIENT_GAP   SurfaceChunkKind = 5
+	SurfaceChunkKind_SURFACE_CHUNK_KIND_TOOL_CALL       SurfaceChunkKind = 6
+	SurfaceChunkKind_SURFACE_CHUNK_KIND_TOOL_RESULT     SurfaceChunkKind = 7
+	SurfaceChunkKind_SURFACE_CHUNK_KIND_TURN_EVENT      SurfaceChunkKind = 8
+	SurfaceChunkKind_SURFACE_CHUNK_KIND_ERROR           SurfaceChunkKind = 9
+)
+
+// Enum value maps for SurfaceChunkKind.
+var (
+	SurfaceChunkKind_name = map[int32]string{
+		0: "SURFACE_CHUNK_KIND_UNSPECIFIED",
+		1: "SURFACE_CHUNK_KIND_TOKEN_DELTA",
+		2: "SURFACE_CHUNK_KIND_REASONING_DELTA",
+		3: "SURFACE_CHUNK_KIND_TOOL_DIFF",
+		4: "SURFACE_CHUNK_KIND_PTY_VIEWPORT",
+		5: "SURFACE_CHUNK_KIND_TRANSIENT_GAP",
+		6: "SURFACE_CHUNK_KIND_TOOL_CALL",
+		7: "SURFACE_CHUNK_KIND_TOOL_RESULT",
+		8: "SURFACE_CHUNK_KIND_TURN_EVENT",
+		9: "SURFACE_CHUNK_KIND_ERROR",
+	}
+	SurfaceChunkKind_value = map[string]int32{
+		"SURFACE_CHUNK_KIND_UNSPECIFIED":     0,
+		"SURFACE_CHUNK_KIND_TOKEN_DELTA":     1,
+		"SURFACE_CHUNK_KIND_REASONING_DELTA": 2,
+		"SURFACE_CHUNK_KIND_TOOL_DIFF":       3,
+		"SURFACE_CHUNK_KIND_PTY_VIEWPORT":    4,
+		"SURFACE_CHUNK_KIND_TRANSIENT_GAP":   5,
+		"SURFACE_CHUNK_KIND_TOOL_CALL":       6,
+		"SURFACE_CHUNK_KIND_TOOL_RESULT":     7,
+		"SURFACE_CHUNK_KIND_TURN_EVENT":      8,
+		"SURFACE_CHUNK_KIND_ERROR":           9,
+	}
+)
+
+func (x SurfaceChunkKind) Enum() *SurfaceChunkKind {
+	p := new(SurfaceChunkKind)
+	*p = x
+	return p
+}
+
+func (x SurfaceChunkKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SurfaceChunkKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_nerv_v1alpha1_surface_detail_proto_enumTypes[0].Descriptor()
+}
+
+func (SurfaceChunkKind) Type() protoreflect.EnumType {
+	return &file_nerv_v1alpha1_surface_detail_proto_enumTypes[0]
+}
+
+func (x SurfaceChunkKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SurfaceChunkKind.Descriptor instead.
+func (SurfaceChunkKind) EnumDescriptor() ([]byte, []int) {
+	return file_nerv_v1alpha1_surface_detail_proto_rawDescGZIP(), []int{0}
+}
+
 // Wave 2 L2 按需聚焦详细流载荷（跨 Owner 时他人 Agent 详细流一律不可见，严禁绕过 blind_round 遮蔽）。
 type SurfaceDetailChunk struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	ScopeRef string                 `protobuf:"bytes,1,opt,name=scope_ref,json=scopeRef,proto3" json:"scope_ref,omitempty"`
 	AgentId  string                 `protobuf:"bytes,2,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
-	// token_delta | tool_diff | pty_viewport | transient_gap
-	ChunkKind     string                 `protobuf:"bytes,3,opt,name=chunk_kind,json=chunkKind,proto3" json:"chunk_kind,omitempty"`
-	Payload       []byte                 `protobuf:"bytes,4,opt,name=payload,proto3" json:"payload,omitempty"`
-	TransientGap  bool                   `protobuf:"varint,5,opt,name=transient_gap,json=transientGap,proto3" json:"transient_gap,omitempty"`
-	Barrier       *v1.EventRef           `protobuf:"bytes,6,opt,name=barrier,proto3" json:"barrier,omitempty"`
-	EmittedAt     *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=emitted_at,json=emittedAt,proto3" json:"emitted_at,omitempty"`
+	// token_delta | reasoning_delta | tool_call | tool_result | tool_diff | pty_viewport | turn_event | error | transient_gap
+	ChunkKind    string                 `protobuf:"bytes,3,opt,name=chunk_kind,json=chunkKind,proto3" json:"chunk_kind,omitempty"`
+	Payload      []byte                 `protobuf:"bytes,4,opt,name=payload,proto3" json:"payload,omitempty"`
+	TransientGap bool                   `protobuf:"varint,5,opt,name=transient_gap,json=transientGap,proto3" json:"transient_gap,omitempty"`
+	Barrier      *v1.EventRef           `protobuf:"bytes,6,opt,name=barrier,proto3" json:"barrier,omitempty"`
+	EmittedAt    *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=emitted_at,json=emittedAt,proto3" json:"emitted_at,omitempty"`
+	// L2 环形缓冲内按 Agent 单调递增序号，供客户端断线续传时配合 after_seq 去重回放。
+	ChunkSeq uint64 `protobuf:"varint,8,opt,name=chunk_seq,json=chunkSeq,proto3" json:"chunk_seq,omitempty"`
+	// 标准化枚举分块类型（可选；未设时兼容沿用 chunk_kind 文本字段）。
+	Kind SurfaceChunkKind `protobuf:"varint,9,opt,name=kind,proto3,enum=nerv.v1alpha1.SurfaceChunkKind" json:"kind,omitempty"`
+	// 可选关联回合 ID，用于活动时间线与 L2 实时块按 Turn 归组。
+	TurnId        string `protobuf:"bytes,10,opt,name=turn_id,json=turnId,proto3" json:"turn_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -117,14 +194,39 @@ func (x *SurfaceDetailChunk) GetEmittedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *SurfaceDetailChunk) GetChunkSeq() uint64 {
+	if x != nil {
+		return x.ChunkSeq
+	}
+	return 0
+}
+
+func (x *SurfaceDetailChunk) GetKind() SurfaceChunkKind {
+	if x != nil {
+		return x.Kind
+	}
+	return SurfaceChunkKind_SURFACE_CHUNK_KIND_UNSPECIFIED
+}
+
+func (x *SurfaceDetailChunk) GetTurnId() string {
+	if x != nil {
+		return x.TurnId
+	}
+	return ""
+}
+
 type WatchSurfaceDetailRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	SubscriptionId string                 `protobuf:"bytes,1,opt,name=subscription_id,json=subscriptionId,proto3" json:"subscription_id,omitempty"`
 	InterestRev    uint64                 `protobuf:"varint,2,opt,name=interest_rev,json=interestRev,proto3" json:"interest_rev,omitempty"`
 	ScopeRefs      []string               `protobuf:"bytes,3,rep,name=scope_refs,json=scopeRefs,proto3" json:"scope_refs,omitempty"`
 	AgentIds       []string               `protobuf:"bytes,4,rep,name=agent_ids,json=agentIds,proto3" json:"agent_ids,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// 是否在建流时先回放目标 Agent 最近的 L2 环形缓冲块，再无缝切换实时增量。
+	ReplayRecent bool `protobuf:"varint,5,opt,name=replay_recent,json=replayRecent,proto3" json:"replay_recent,omitempty"`
+	// 可选续传游标：仅回放 chunk_seq 严格大于 after_seq 的缓冲块（0 表示按服务端默认窗口回放）。
+	AfterSeq      uint64 `protobuf:"varint,6,opt,name=after_seq,json=afterSeq,proto3" json:"after_seq,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WatchSurfaceDetailRequest) Reset() {
@@ -183,6 +285,20 @@ func (x *WatchSurfaceDetailRequest) GetAgentIds() []string {
 		return x.AgentIds
 	}
 	return nil
+}
+
+func (x *WatchSurfaceDetailRequest) GetReplayRecent() bool {
+	if x != nil {
+		return x.ReplayRecent
+	}
+	return false
+}
+
+func (x *WatchSurfaceDetailRequest) GetAfterSeq() uint64 {
+	if x != nil {
+		return x.AfterSeq
+	}
+	return 0
 }
 
 type WatchSurfaceDetailResponse struct {
@@ -424,7 +540,7 @@ var File_nerv_v1alpha1_surface_detail_proto protoreflect.FileDescriptor
 
 const file_nerv_v1alpha1_surface_detail_proto_rawDesc = "" +
 	"\n" +
-	"\"nerv/v1alpha1/surface_detail.proto\x12\rnerv.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\x1a\x14nerv/v1/stream.proto\"\x92\x02\n" +
+	"\"nerv/v1alpha1/surface_detail.proto\x12\rnerv.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\x1a\x14nerv/v1/stream.proto\"\xfd\x02\n" +
 	"\x12SurfaceDetailChunk\x12\x1b\n" +
 	"\tscope_ref\x18\x01 \x01(\tR\bscopeRef\x12\x19\n" +
 	"\bagent_id\x18\x02 \x01(\tR\aagentId\x12\x1d\n" +
@@ -434,13 +550,19 @@ const file_nerv_v1alpha1_surface_detail_proto_rawDesc = "" +
 	"\rtransient_gap\x18\x05 \x01(\bR\ftransientGap\x12+\n" +
 	"\abarrier\x18\x06 \x01(\v2\x11.nerv.v1.EventRefR\abarrier\x129\n" +
 	"\n" +
-	"emitted_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\temittedAt\"\xa3\x01\n" +
+	"emitted_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\temittedAt\x12\x1b\n" +
+	"\tchunk_seq\x18\b \x01(\x04R\bchunkSeq\x123\n" +
+	"\x04kind\x18\t \x01(\x0e2\x1f.nerv.v1alpha1.SurfaceChunkKindR\x04kind\x12\x17\n" +
+	"\aturn_id\x18\n" +
+	" \x01(\tR\x06turnId\"\xe5\x01\n" +
 	"\x19WatchSurfaceDetailRequest\x12'\n" +
 	"\x0fsubscription_id\x18\x01 \x01(\tR\x0esubscriptionId\x12!\n" +
 	"\finterest_rev\x18\x02 \x01(\x04R\vinterestRev\x12\x1d\n" +
 	"\n" +
 	"scope_refs\x18\x03 \x03(\tR\tscopeRefs\x12\x1b\n" +
-	"\tagent_ids\x18\x04 \x03(\tR\bagentIds\"\xa1\x02\n" +
+	"\tagent_ids\x18\x04 \x03(\tR\bagentIds\x12#\n" +
+	"\rreplay_recent\x18\x05 \x01(\bR\freplayRecent\x12\x1b\n" +
+	"\tafter_seq\x18\x06 \x01(\x04R\bafterSeq\"\xa1\x02\n" +
 	"\x1aWatchSurfaceDetailResponse\x12'\n" +
 	"\x0fsubscription_id\x18\x01 \x01(\tR\x0esubscriptionId\x12!\n" +
 	"\finterest_rev\x18\x02 \x01(\x04R\vinterestRev\x12B\n" +
@@ -456,7 +578,18 @@ const file_nerv_v1alpha1_surface_detail_proto_rawDesc = "" +
 	"\tagent_ids\x18\x04 \x03(\tR\bagentIds\"|\n" +
 	"\x1dUpdateSurfaceInterestResponse\x12'\n" +
 	"\x0fsubscription_id\x18\x01 \x01(\tR\x0esubscriptionId\x122\n" +
-	"\x15accepted_interest_rev\x18\x02 \x01(\x04R\x13acceptedInterestRev2\xf7\x01\n" +
+	"\x15accepted_interest_rev\x18\x02 \x01(\x04R\x13acceptedInterestRev*\xf6\x02\n" +
+	"\x10SurfaceChunkKind\x12\"\n" +
+	"\x1eSURFACE_CHUNK_KIND_UNSPECIFIED\x10\x00\x12\"\n" +
+	"\x1eSURFACE_CHUNK_KIND_TOKEN_DELTA\x10\x01\x12&\n" +
+	"\"SURFACE_CHUNK_KIND_REASONING_DELTA\x10\x02\x12 \n" +
+	"\x1cSURFACE_CHUNK_KIND_TOOL_DIFF\x10\x03\x12#\n" +
+	"\x1fSURFACE_CHUNK_KIND_PTY_VIEWPORT\x10\x04\x12$\n" +
+	" SURFACE_CHUNK_KIND_TRANSIENT_GAP\x10\x05\x12 \n" +
+	"\x1cSURFACE_CHUNK_KIND_TOOL_CALL\x10\x06\x12\"\n" +
+	"\x1eSURFACE_CHUNK_KIND_TOOL_RESULT\x10\a\x12!\n" +
+	"\x1dSURFACE_CHUNK_KIND_TURN_EVENT\x10\b\x12\x1c\n" +
+	"\x18SURFACE_CHUNK_KIND_ERROR\x10\t2\xf7\x01\n" +
 	"\x14SurfaceDetailService\x12k\n" +
 	"\x12WatchSurfaceDetail\x12(.nerv.v1alpha1.WatchSurfaceDetailRequest\x1a).nerv.v1alpha1.WatchSurfaceDetailResponse0\x01\x12r\n" +
 	"\x15UpdateSurfaceInterest\x12+.nerv.v1alpha1.UpdateSurfaceInterestRequest\x1a,.nerv.v1alpha1.UpdateSurfaceInterestResponseB\xc0\x01\n" +
@@ -474,32 +607,35 @@ func file_nerv_v1alpha1_surface_detail_proto_rawDescGZIP() []byte {
 	return file_nerv_v1alpha1_surface_detail_proto_rawDescData
 }
 
+var file_nerv_v1alpha1_surface_detail_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_nerv_v1alpha1_surface_detail_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_nerv_v1alpha1_surface_detail_proto_goTypes = []any{
-	(*SurfaceDetailChunk)(nil),            // 0: nerv.v1alpha1.SurfaceDetailChunk
-	(*WatchSurfaceDetailRequest)(nil),     // 1: nerv.v1alpha1.WatchSurfaceDetailRequest
-	(*WatchSurfaceDetailResponse)(nil),    // 2: nerv.v1alpha1.WatchSurfaceDetailResponse
-	(*UpdateSurfaceInterestRequest)(nil),  // 3: nerv.v1alpha1.UpdateSurfaceInterestRequest
-	(*UpdateSurfaceInterestResponse)(nil), // 4: nerv.v1alpha1.UpdateSurfaceInterestResponse
-	(*v1.EventRef)(nil),                   // 5: nerv.v1.EventRef
-	(*timestamppb.Timestamp)(nil),         // 6: google.protobuf.Timestamp
-	(*v1.MissedEvents)(nil),               // 7: nerv.v1.MissedEvents
+	(SurfaceChunkKind)(0),                 // 0: nerv.v1alpha1.SurfaceChunkKind
+	(*SurfaceDetailChunk)(nil),            // 1: nerv.v1alpha1.SurfaceDetailChunk
+	(*WatchSurfaceDetailRequest)(nil),     // 2: nerv.v1alpha1.WatchSurfaceDetailRequest
+	(*WatchSurfaceDetailResponse)(nil),    // 3: nerv.v1alpha1.WatchSurfaceDetailResponse
+	(*UpdateSurfaceInterestRequest)(nil),  // 4: nerv.v1alpha1.UpdateSurfaceInterestRequest
+	(*UpdateSurfaceInterestResponse)(nil), // 5: nerv.v1alpha1.UpdateSurfaceInterestResponse
+	(*v1.EventRef)(nil),                   // 6: nerv.v1.EventRef
+	(*timestamppb.Timestamp)(nil),         // 7: google.protobuf.Timestamp
+	(*v1.MissedEvents)(nil),               // 8: nerv.v1.MissedEvents
 }
 var file_nerv_v1alpha1_surface_detail_proto_depIdxs = []int32{
-	5, // 0: nerv.v1alpha1.SurfaceDetailChunk.barrier:type_name -> nerv.v1.EventRef
-	6, // 1: nerv.v1alpha1.SurfaceDetailChunk.emitted_at:type_name -> google.protobuf.Timestamp
-	7, // 2: nerv.v1alpha1.WatchSurfaceDetailResponse.initial_barriers:type_name -> nerv.v1.MissedEvents
-	0, // 3: nerv.v1alpha1.WatchSurfaceDetailResponse.chunk:type_name -> nerv.v1alpha1.SurfaceDetailChunk
-	7, // 4: nerv.v1alpha1.WatchSurfaceDetailResponse.missed:type_name -> nerv.v1.MissedEvents
-	1, // 5: nerv.v1alpha1.SurfaceDetailService.WatchSurfaceDetail:input_type -> nerv.v1alpha1.WatchSurfaceDetailRequest
-	3, // 6: nerv.v1alpha1.SurfaceDetailService.UpdateSurfaceInterest:input_type -> nerv.v1alpha1.UpdateSurfaceInterestRequest
-	2, // 7: nerv.v1alpha1.SurfaceDetailService.WatchSurfaceDetail:output_type -> nerv.v1alpha1.WatchSurfaceDetailResponse
-	4, // 8: nerv.v1alpha1.SurfaceDetailService.UpdateSurfaceInterest:output_type -> nerv.v1alpha1.UpdateSurfaceInterestResponse
-	7, // [7:9] is the sub-list for method output_type
-	5, // [5:7] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	6, // 0: nerv.v1alpha1.SurfaceDetailChunk.barrier:type_name -> nerv.v1.EventRef
+	7, // 1: nerv.v1alpha1.SurfaceDetailChunk.emitted_at:type_name -> google.protobuf.Timestamp
+	0, // 2: nerv.v1alpha1.SurfaceDetailChunk.kind:type_name -> nerv.v1alpha1.SurfaceChunkKind
+	8, // 3: nerv.v1alpha1.WatchSurfaceDetailResponse.initial_barriers:type_name -> nerv.v1.MissedEvents
+	1, // 4: nerv.v1alpha1.WatchSurfaceDetailResponse.chunk:type_name -> nerv.v1alpha1.SurfaceDetailChunk
+	8, // 5: nerv.v1alpha1.WatchSurfaceDetailResponse.missed:type_name -> nerv.v1.MissedEvents
+	2, // 6: nerv.v1alpha1.SurfaceDetailService.WatchSurfaceDetail:input_type -> nerv.v1alpha1.WatchSurfaceDetailRequest
+	4, // 7: nerv.v1alpha1.SurfaceDetailService.UpdateSurfaceInterest:input_type -> nerv.v1alpha1.UpdateSurfaceInterestRequest
+	3, // 8: nerv.v1alpha1.SurfaceDetailService.WatchSurfaceDetail:output_type -> nerv.v1alpha1.WatchSurfaceDetailResponse
+	5, // 9: nerv.v1alpha1.SurfaceDetailService.UpdateSurfaceInterest:output_type -> nerv.v1alpha1.UpdateSurfaceInterestResponse
+	8, // [8:10] is the sub-list for method output_type
+	6, // [6:8] is the sub-list for method input_type
+	6, // [6:6] is the sub-list for extension type_name
+	6, // [6:6] is the sub-list for extension extendee
+	0, // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_nerv_v1alpha1_surface_detail_proto_init() }
@@ -517,13 +653,14 @@ func file_nerv_v1alpha1_surface_detail_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nerv_v1alpha1_surface_detail_proto_rawDesc), len(file_nerv_v1alpha1_surface_detail_proto_rawDesc)),
-			NumEnums:      0,
+			NumEnums:      1,
 			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_nerv_v1alpha1_surface_detail_proto_goTypes,
 		DependencyIndexes: file_nerv_v1alpha1_surface_detail_proto_depIdxs,
+		EnumInfos:         file_nerv_v1alpha1_surface_detail_proto_enumTypes,
 		MessageInfos:      file_nerv_v1alpha1_surface_detail_proto_msgTypes,
 	}.Build()
 	File_nerv_v1alpha1_surface_detail_proto = out.File

@@ -6,16 +6,36 @@ import "google/protobuf/timestamp.proto";
 import "nerv/v1/envelope.proto";
 import "nerv/v1/stream.proto";
 
+// L2 详细流标准化分块类型（与 SurfaceDetailChunk.chunk_kind 文本口径对应，便于前后端强类型分发）。
+enum SurfaceChunkKind {
+  SURFACE_CHUNK_KIND_UNSPECIFIED = 0;
+  SURFACE_CHUNK_KIND_TOKEN_DELTA = 1;
+  SURFACE_CHUNK_KIND_REASONING_DELTA = 2;
+  SURFACE_CHUNK_KIND_TOOL_DIFF = 3;
+  SURFACE_CHUNK_KIND_PTY_VIEWPORT = 4;
+  SURFACE_CHUNK_KIND_TRANSIENT_GAP = 5;
+  SURFACE_CHUNK_KIND_TOOL_CALL = 6;
+  SURFACE_CHUNK_KIND_TOOL_RESULT = 7;
+  SURFACE_CHUNK_KIND_TURN_EVENT = 8;
+  SURFACE_CHUNK_KIND_ERROR = 9;
+}
+
 // Wave 2 L2 按需聚焦详细流载荷（跨 Owner 时他人 Agent 详细流一律不可见，严禁绕过 blind_round 遮蔽）。
 message SurfaceDetailChunk {
   string scope_ref = 1;
   string agent_id = 2;
-  // token_delta | tool_diff | pty_viewport | transient_gap
+  // token_delta | reasoning_delta | tool_call | tool_result | tool_diff | pty_viewport | turn_event | error | transient_gap
   string chunk_kind = 3;
   bytes payload = 4;
   bool transient_gap = 5;
   nerv.v1.EventRef barrier = 6;
   google.protobuf.Timestamp emitted_at = 7;
+  // L2 环形缓冲内按 Agent 单调递增序号，供客户端断线续传时配合 after_seq 去重回放。
+  uint64 chunk_seq = 8;
+  // 标准化枚举分块类型（可选；未设时兼容沿用 chunk_kind 文本字段）。
+  SurfaceChunkKind kind = 9;
+  // 可选关联回合 ID，用于活动时间线与 L2 实时块按 Turn 归组。
+  string turn_id = 10;
 }
 
 message WatchSurfaceDetailRequest {
@@ -23,6 +43,10 @@ message WatchSurfaceDetailRequest {
   uint64 interest_rev = 2;
   repeated string scope_refs = 3;
   repeated string agent_ids = 4;
+  // 是否在建流时先回放目标 Agent 最近的 L2 环形缓冲块，再无缝切换实时增量。
+  bool replay_recent = 5;
+  // 可选续传游标：仅回放 chunk_seq 严格大于 after_seq 的缓冲块（0 表示按服务端默认窗口回放）。
+  uint64 after_seq = 6;
 }
 
 message WatchSurfaceDetailResponse {

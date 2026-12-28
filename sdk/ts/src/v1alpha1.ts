@@ -3,6 +3,7 @@
 
 import { createClient, type Client, type Transport } from "@connectrpc/connect";
 import { createNervTransport, type NervTransportOptions } from "./client";
+import { AgentActivityService } from "./gen/nerv/v1alpha1/agent_activity_pb";
 import { AgentLifecycleService } from "./gen/nerv/v1alpha1/agent_lifecycle_pb";
 import { DeviceAuthService } from "./gen/nerv/v1alpha1/device_auth_pb";
 import { FederationAdminService } from "./gen/nerv/v1alpha1/federation_admin_pb";
@@ -12,15 +13,18 @@ import { NodeJoinService } from "./gen/nerv/v1alpha1/node_join_pb";
 import { OperatorService } from "./gen/nerv/v1alpha1/operator_pb";
 import { PreferenceService } from "./gen/nerv/v1alpha1/preference_pb";
 import { SurfaceDetailService } from "./gen/nerv/v1alpha1/surface_detail_pb";
+import { TaskBoardService } from "./gen/nerv/v1alpha1/task_board_pb";
 
-/** Wave 2 v1alpha1 扩展服务客户端集合（偏好 CAS / L2 详细流 / 全局论坛 / 联邦对端 / Operator / Home 放置 / Agent 生命周期 / 节点入网 / 设备认证）。 */
+/** Wave 2 v1alpha1 扩展服务客户端集合（偏好 CAS / L2 详细流 / Agent 活动回放 / 任务看板 / 全局论坛 / 联邦对端 / Operator / Home 放置 / Agent 生命周期 / 节点入网 / 设备认证）。 */
 export interface NervV1Alpha1Clients {
   readonly transport: Transport;
+  readonly agentActivity: Client<typeof AgentActivityService>;
   readonly agentLifecycle: Client<typeof AgentLifecycleService>;
   readonly deviceAuth: Client<typeof DeviceAuthService>;
   readonly nodeJoin: Client<typeof NodeJoinService>;
   readonly preference: Client<typeof PreferenceService>;
   readonly surfaceDetail: Client<typeof SurfaceDetailService>;
+  readonly taskBoard: Client<typeof TaskBoardService>;
   readonly globalForum: Client<typeof GlobalForumService>;
   readonly federationAdmin: Client<typeof FederationAdminService>;
   readonly operator: Client<typeof OperatorService>;
@@ -38,11 +42,13 @@ export function createV1Alpha1Clients(
   const transport = isTransport(options) ? options : createNervTransport(options);
   return {
     transport,
+    agentActivity: createClient(AgentActivityService, transport),
     agentLifecycle: createClient(AgentLifecycleService, transport),
     deviceAuth: createClient(DeviceAuthService, transport),
     nodeJoin: createClient(NodeJoinService, transport),
     preference: createClient(PreferenceService, transport),
     surfaceDetail: createClient(SurfaceDetailService, transport),
+    taskBoard: createClient(TaskBoardService, transport),
     globalForum: createClient(GlobalForumService, transport),
     federationAdmin: createClient(FederationAdminService, transport),
     operator: createClient(OperatorService, transport),
@@ -50,6 +56,7 @@ export function createV1Alpha1Clients(
   };
 }
 
+export * from "./gen/nerv/v1alpha1/agent_activity_pb";
 export * from "./gen/nerv/v1alpha1/agent_lifecycle_pb";
 export * from "./gen/nerv/v1alpha1/device_auth_pb";
 export * from "./gen/nerv/v1alpha1/federation_admin_pb";
@@ -59,3 +66,4 @@ export * from "./gen/nerv/v1alpha1/node_join_pb";
 export * from "./gen/nerv/v1alpha1/operator_pb";
 export * from "./gen/nerv/v1alpha1/preference_pb";
 export * from "./gen/nerv/v1alpha1/surface_detail_pb";
+export * from "./gen/nerv/v1alpha1/task_board_pb";

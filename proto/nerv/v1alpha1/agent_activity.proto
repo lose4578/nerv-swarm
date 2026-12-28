@@ -1,0 +1,64 @@
+syntax = "proto3";
+
+package nerv.v1alpha1;
+
+// Agent 结构化活动条目类型（对标 AGY Swarm 活动时间线，覆盖入站任务、思考、工具/命令、文件变更、输出、上板与回合生命周期）。
+enum AgentActivityKind {
+  AGENT_ACTIVITY_KIND_UNSPECIFIED = 0;
+  AGENT_ACTIVITY_KIND_TASK_RECEIVED = 1;
+  AGENT_ACTIVITY_KIND_REASONING = 2;
+  AGENT_ACTIVITY_KIND_TOOL_CALL = 3;
+  AGENT_ACTIVITY_KIND_TOOL_RESULT = 4;
+  AGENT_ACTIVITY_KIND_COMMAND = 5;
+  AGENT_ACTIVITY_KIND_FILE_CHANGE = 6;
+  AGENT_ACTIVITY_KIND_OUTPUT = 7;
+  AGENT_ACTIVITY_KIND_BOARD_POST = 8;
+  AGENT_ACTIVITY_KIND_ERROR = 9;
+  AGENT_ACTIVITY_KIND_TURN_START = 10;
+  AGENT_ACTIVITY_KIND_TURN_END = 11;
+  AGENT_ACTIVITY_KIND_STATE_CHANGE = 12;
+}
+
+// 单条 Agent 持久化活动记录（支持节点有界落盘回放与跨节点同 Owner 聚合展示）。
+message AgentActivityItem {
+  // 按 Agent 单调递增的活动序号，用于增量翻页与实时流去重衔接。
+  uint64 activity_seq = 1;
+  string agent_id = 2;
+  string turn_id = 3;
+  AgentActivityKind kind = 4;
+  // 人类可读短标题（如工具名、命令、阶段标题）。
+  string title = 5;
+  // 人类可读摘要。
+  string summary = 6;
+  // 详细输出、调用参数或报错正文（由服务端按有界策略裁剪）。
+  string detail = 7;
+  // 活动条目状态（如 running / ok / error / aborted）。
+  string status = 8;
+  // 可选关联消息或工件 URI（如 nerv://... 或 #seq）。
+  string source_ref = 9;
+  // 活动产生时间戳（Unix 纳秒）。
+  int64 created_at_unix_ns = 10;
+}
+
+message ListAgentActivityRequest {
+  string agent_id = 1;
+  // 可选游标：仅返回 activity_seq 严格大于 after_seq 的记录（0 表示读取最近窗口）。
+  uint64 after_seq = 2;
+  // 期望返回条目数上限（默认值与硬上限由服务端约束）。
+  uint32 limit = 3;
+  // 可选筛选：仅返回指定回合的活动记录。
+  string turn_id = 4;
+}
+
+message ListAgentActivityResponse {
+  repeated AgentActivityItem items = 1;
+  uint64 latest_seq = 2;
+  bool has_more = 3;
+  // 数据来源标识（如 node_store / holder_ring / hub_fallback）。
+  string source = 4;
+}
+
+// Agent 活动历史回放服务（严格执行同 Owner 鉴权，严禁挂载至 TCB 监听器）。
+service AgentActivityService {
+  rpc ListAgentActivity(ListAgentActivityRequest) returns (ListAgentActivityResponse);
+}
