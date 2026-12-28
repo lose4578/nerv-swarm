@@ -23,7 +23,12 @@ import (
 var (
 	_ spi.HarnessDriver    = (*Driver)(nil)
 	_ spi.HolderReattacher = (*Driver)(nil)
+	_ spi.HolderCleaner    = (*Driver)(nil)
 )
+
+type sdkReattachMeta struct {
+	NativeSessionID string `json:"native_session_id"`
+}
 
 // Option 配置 sdk.Driver 实例。
 type Option func(*Driver)
@@ -237,10 +242,7 @@ func (d *Driver) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 	envMap["NERV_INSTANCE_ID"] = spec.InstanceID
 	envMap["NERV_RUN_EPOCH"] = fmt.Sprintf("%d", spec.RunEpoch)
 
-	root := d.stateRootDir
-	if root == "" {
-		root = filepath.Join(os.TempDir(), "nerv-sdk-holders")
-	}
+	root := d.stateRoot()
 	stateDir := filepath.Join(root, fmt.Sprintf("%s-%d-%d", spec.InstanceID, spec.RunEpoch, time.Now().UnixNano()))
 	udsPath := filepath.Join(stateDir, "holder.sock")
 
@@ -366,6 +368,13 @@ func (d *Driver) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 		d.cleanupSession(sess)
 		return spi.Handle{}, nil, fmt.Errorf("SDK Worker 就绪时上下文已取消: %w", err)
 	}
+
+	if strings.TrimSpace(sess.nativeSessionID) == "" {
+		sess.nativeSessionID = spec.InstanceID
+	}
+	d.saveReattachMeta(spec.InstanceID, spec.RunEpoch, sdkReattachMeta{
+		NativeSessionID: sess.nativeSessionID,
+	})
 
 	d.mu.Lock()
 	d.sessions[spec.InstanceID] = sess
@@ -894,6 +903,7 @@ func (d *Driver) Close(ctx context.Context, h spi.Handle, key *nervv1.OpKey, mod
 	d.mu.Lock()
 	delete(d.sessions, h.InstanceID)
 	d.mu.Unlock()
+	_ = os.Remove(d.reattachMetaPath(h.InstanceID, h.RunEpoch))
 	report.OutcomeNote = "受管进程组与后台子进程已清理"
 
 	res := shared.NewAcceptedResult(key, nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED, &nervv1.EffectEvidence{
@@ -942,15 +952,25 @@ func (d *Driver) Lookup(ctx context.Context, key *nervv1.OpKey) (*nervv1.OpResul
 // Reattach 实现 spi.HolderReattacher：重连存活的 SDK holder.sock、恢复内存会话并从 lastOffset 续读事件环。
 func (d *Driver) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi.EventOffset) error {
 	if handle.Ownership == nervv1.OwnershipMode_OWNERSHIP_MODE_BRIDGED || strings.TrimSpace(handle.HolderUDS) == "" {
-		return errors.New("SDK 会话缺少有效 HolderUDS，无法重附着")
+		return fmt.Errorf("%w: SDK 会话缺少有效 HolderUDS，无法重附着", spi.ErrHolderGoneAfterRestart)
+	}
+	runEpoch := handle.RunEpoch
+	if runEpoch == 0 {
+		runEpoch = 1
 	}
 	cli, attachResp, err := holder.ReattachLive(ctx, handle.HolderUDS, handle.InstanceID, handle.ControlRev, uint64(lastOffset), "sdk-driver")
 	if err != nil {
 		return err
 	}
-	runEpoch := handle.RunEpoch
-	if runEpoch == 0 {
-		runEpoch = 1
+	meta, err := d.loadReattachMeta(handle.InstanceID, runEpoch)
+	if err != nil || strings.TrimSpace(meta.NativeSessionID) == "" {
+		// 已连上存活 SPAWNED holder 但缺少有效 native_session_id：必须先主动终止旧进程组再断开，绝不遗留孤儿。
+		retErr := holder.AbandonLiveReattachMetaMissing(ctx, cli, handle.Ownership,
+			fmt.Sprintf("缺少持久化 SDK native_session_id，无法重附着实例 %s", handle.InstanceID), err)
+		if handle.Ownership == nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED {
+			_ = os.Remove(d.reattachMetaPath(handle.InstanceID, runEpoch))
+		}
+		return retErr
 	}
 	udsPath := holder.NormalizeUDSPath(handle.HolderUDS)
 	h := spi.Handle{
@@ -963,14 +983,15 @@ func (d *Driver) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 		HolderUDS:  udsPath,
 	}
 	sess := &sdkSession{
-		handle:        h,
-		client:        cli,
-		readyCh:       make(chan string, 1),
-		doneCh:        make(chan struct{}),
-		permAckWaiter: make(map[string]chan UpMsg),
-		cancelWaiter:  make(map[string]chan UpMsg),
-		pendingPerms:  make(map[string]spi.PendingNativeRequest),
-		facts:         shared.NewFactBroadcasterFrom(lastOffset),
+		handle:          h,
+		nativeSessionID: strings.TrimSpace(meta.NativeSessionID),
+		client:          cli,
+		readyCh:         make(chan string, 1),
+		doneCh:          make(chan struct{}),
+		permAckWaiter:   make(map[string]chan UpMsg),
+		cancelWaiter:    make(map[string]chan UpMsg),
+		pendingPerms:    make(map[string]spi.PendingNativeRequest),
+		facts:           shared.NewFactBroadcasterFrom(lastOffset),
 	}
 	baseSeq := attachResp.GetGrantedControlRev() * 100000
 	sess.turnSeq.Store(baseSeq)
@@ -987,6 +1008,58 @@ func (d *Driver) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 
 	go sess.pumpEvents(d.ownerID, d.nodeID)
 	return nil
+}
+
+// CleanupHolderUDS 实现 spi.HolderCleaner：对已 DEAD 的 SPAWNED 实例最佳努力回收残余 holder.sock 与孤儿进程树。
+func (d *Driver) CleanupHolderUDS(_ context.Context, handle spi.Handle) error {
+	if handle.Ownership != nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED {
+		return nil
+	}
+	if strings.TrimSpace(handle.HolderUDS) != "" {
+		holder.TerminateDetachedUDS(handle.HolderUDS)
+	}
+	if handle.InstanceID != "" {
+		_ = os.Remove(d.reattachMetaPath(handle.InstanceID, handle.RunEpoch))
+	}
+	return nil
+}
+
+func (d *Driver) stateRoot() string {
+	if d.stateRootDir != "" {
+		return d.stateRootDir
+	}
+	return filepath.Join(os.TempDir(), "nerv-sdk-holders")
+}
+
+func (d *Driver) reattachMetaPath(instanceID string, runEpoch uint64) string {
+	if runEpoch == 0 {
+		runEpoch = 1
+	}
+	r := strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_")
+	return filepath.Join(d.stateRoot(), fmt.Sprintf("reattach-%s-%d.json", r.Replace(instanceID), runEpoch))
+}
+
+func (d *Driver) saveReattachMeta(instanceID string, runEpoch uint64, meta sdkReattachMeta) {
+	if strings.TrimSpace(meta.NativeSessionID) == "" {
+		return
+	}
+	root := d.stateRoot()
+	_ = os.MkdirAll(root, 0o700)
+	if raw, err := json.Marshal(meta); err == nil {
+		_ = os.WriteFile(d.reattachMetaPath(instanceID, runEpoch), raw, 0o600)
+	}
+}
+
+func (d *Driver) loadReattachMeta(instanceID string, runEpoch uint64) (sdkReattachMeta, error) {
+	raw, err := os.ReadFile(d.reattachMetaPath(instanceID, runEpoch))
+	if err != nil {
+		return sdkReattachMeta{}, err
+	}
+	var meta sdkReattachMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return sdkReattachMeta{}, err
+	}
+	return meta, nil
 }
 
 func (d *Driver) getSession(id string) (*sdkSession, error) {

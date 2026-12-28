@@ -150,10 +150,12 @@ func execLocalControlAgent(
 		}
 		var respawnMCPBase string
 		var respawnExtraEnv map[string]string
+		var nextEpoch uint64
+		var nextInst string
 		if oldRec, gErr := rt.Runner.GetAgent(ctx, agentID); gErr == nil && oldRec != nil && oldRec.Agent != nil {
 			if mcpProxy != nil {
-				nextEpoch := oldRec.Agent.GetRunEpoch() + 1
-				nextInst := fmt.Sprintf("inst-%s-%d", agentID, nextEpoch)
+				nextEpoch = oldRec.Agent.GetRunEpoch() + 1
+				nextInst = fmt.Sprintf("inst-%s-%d", agentID, nextEpoch)
 				respawnMCPBase = mcpProxy.IssueBaseURL(agentID, nextInst, nextEpoch)
 			}
 			respawnExtraEnv = resolveDriverExtraEnv(cfg, oldRec.Agent.GetHarness())
@@ -166,6 +168,9 @@ func execLocalControlAgent(
 			},
 		})
 		if err != nil {
+			if mcpProxy != nil && nextInst != "" {
+				mcpProxy.RevokeInstance(agentID, nextInst, nextEpoch)
+			}
 			return nil, nil, err
 		}
 		if ag == nil {

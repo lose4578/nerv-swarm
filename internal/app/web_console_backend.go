@@ -418,6 +418,7 @@ func (b *appBackend) ListSwarms(ctx context.Context, req *nervv1.ListSwarmsReque
 	}
 	sort.Strings(keys)
 
+	projectNames := b.loadProjectNames(ctx)
 	var out []*nervv1.Swarm
 	for _, k := range keys {
 		var sw nervv1.Swarm
@@ -427,6 +428,8 @@ func (b *appBackend) ListSwarms(ctx context.Context, req *nervv1.ListSwarmsReque
 		if req.GetProjectId() != "" && sw.GetProjectId() != req.GetProjectId() {
 			continue
 		}
+		// 若历史 Swarm 缺少 brief.title，优先回填关联 Project.Name，避免前端回落显示 swarm_xxxx。
+		hydrateSwarmBriefTitle(&sw, projectNames)
 		out = append(out, &sw)
 		if req.GetPageSize() > 0 && uint32(len(out)) >= req.GetPageSize() {
 			break

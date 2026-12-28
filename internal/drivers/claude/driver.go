@@ -28,6 +28,7 @@ const (
 var (
 	_ spi.HarnessDriver    = (*Driver)(nil)
 	_ spi.HolderReattacher = (*Driver)(nil)
+	_ spi.HolderCleaner    = (*Driver)(nil)
 )
 
 type claudeReattachMeta struct {
@@ -788,15 +789,20 @@ func (d *Driver) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 	if err != nil {
 		return err
 	}
-	meta, _ := d.loadReattachMeta(handle.InstanceID, runEpoch)
-	sid := strings.TrimSpace(meta.SessionID)
-	if sid == "" {
-		sid = handle.InstanceID
+	meta, err := d.loadReattachMeta(handle.InstanceID, runEpoch)
+	if err != nil || strings.TrimSpace(meta.SessionID) == "" {
+		// 已连上存活 SPAWNED holder 但缺少有效 session_id：必须先主动终止旧进程组再断开，绝不遗留孤儿。
+		retErr := holder.AbandonLiveReattachMetaMissing(ctx, cli, handle.Ownership,
+			fmt.Sprintf("缺少持久化 claude session_id，无法重附着实例 %s", handle.InstanceID), err)
+		if handle.Ownership == nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED {
+			_ = os.Remove(d.reattachMetaPath(handle.InstanceID, runEpoch))
+		}
+		return retErr
 	}
 	udsPath := holder.NormalizeUDSPath(handle.HolderUDS)
 	sess := newClaudeSessionFrom(d.ownerID, d.nodeID, handle.InstanceID, runEpoch, meta.MCPConfigPath, udsPath, nil, cli, lastOffset)
 	sess.handoffID = meta.HandoffID
-	sess.resolveInit(initOutcome{sessionID: sid})
+	sess.resolveInit(initOutcome{sessionID: strings.TrimSpace(meta.SessionID)})
 
 	d.mu.Lock()
 	old := d.sessions[handle.InstanceID]
@@ -805,6 +811,20 @@ func (d *Driver) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 	d.mu.Unlock()
 	if old != nil && old.client != nil {
 		_ = old.client.Close()
+	}
+	return nil
+}
+
+// CleanupHolderUDS 实现 spi.HolderCleaner：对已 DEAD 的 SPAWNED 实例最佳努力回收残余 holder.sock 与孤儿进程树。
+func (d *Driver) CleanupHolderUDS(_ context.Context, handle spi.Handle) error {
+	if handle.Ownership != nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED {
+		return nil
+	}
+	if strings.TrimSpace(handle.HolderUDS) != "" {
+		holder.TerminateDetachedUDS(handle.HolderUDS)
+	}
+	if handle.InstanceID != "" {
+		_ = os.Remove(d.reattachMetaPath(handle.InstanceID, handle.RunEpoch))
 	}
 	return nil
 }

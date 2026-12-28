@@ -15,6 +15,7 @@ import (
 	"github.com/nerv-project/nerv/internal/drivers/shared"
 	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	"github.com/nerv-project/nerv/pkg/spi"
 )
 
 // DownstreamItem 封装由 holder UDS 推送的下行异步通知（事件帧、Gap 缺口或进程退出）。
@@ -94,11 +95,11 @@ func DialAndAttach(ctx context.Context, udsPath string, req *holderv1.AttachRequ
 }
 
 // ReattachLive 重连既有的存活 nerv-holder UDS，协商控制代次、从 lastOffset 续读并核验受管根子进程仍存活。
-// 若 socket 不可达、Attach 被拒或受管根子进程已退出，必须返回真实错误，绝不假成功。
+// 若 socket 不可达、Attach 被拒或受管根子进程已退出，必须返回包装 spi.ErrHolderGoneAfterRestart 的真实错误，绝不假成功。
 func ReattachLive(ctx context.Context, udsPath, instanceID string, expectedControlRev, lastOffset uint64, callerID string) (*Client, *holderv1.AttachResponse, error) {
 	udsPath = strings.TrimSpace(udsPath)
 	if udsPath == "" || strings.TrimSpace(instanceID) == "" {
-		return nil, nil, errors.New("重附着 holder 缺少有效的 udsPath 或 instanceID")
+		return nil, nil, fmt.Errorf("%w: 重附着 holder 缺少有效的 udsPath 或 instanceID", spi.ErrHolderGoneAfterRestart)
 	}
 	req := &holderv1.AttachRequest{
 		InstanceId:         instanceID,
@@ -113,12 +114,12 @@ func ReattachLive(ctx context.Context, udsPath, instanceID string, expectedContr
 		cli, resp, err = DialAndAttach(ctx, udsPath, req)
 	}
 	if err != nil {
-		return nil, resp, err
+		return nil, resp, fmt.Errorf("%w: %w", spi.ErrHolderGoneAfterRestart, err)
 	}
 	pgResp, pgErr := cli.QueryProcessGroup(ctx)
 	if pgErr != nil {
 		_ = cli.Close()
-		return nil, nil, fmt.Errorf("重附着后核验受管进程组失败: %w", pgErr)
+		return nil, nil, fmt.Errorf("%w: 重附着后核验受管进程组失败: %w", spi.ErrHolderGoneAfterRestart, pgErr)
 	}
 	if pgResp.GetObservable() {
 		livePIDs := pgResp.GetLiveChildPids()
@@ -129,10 +130,59 @@ func ReattachLive(ctx context.Context, udsPath, instanceID string, expectedContr
 		}
 		if !rootAlive {
 			_ = cli.Close()
-			return nil, nil, fmt.Errorf("受管子进程 (pid=%d) 已退出，拒绝重附着", rootPID)
+			return nil, nil, fmt.Errorf("%w: 受管子进程 (pid=%d) 已退出，拒绝重附着", spi.ErrHolderGoneAfterRestart, rootPID)
 		}
 	}
 	return cli, resp, nil
+}
+
+// AbandonLiveReattach 在 ReattachLive 已连上存活 holder 但驱动因缺元数据或不兼容放弃接管时，
+// 对 SPAWNED 会话先主动终止受管进程树（TerminateOwned）再断开控制连接，绝不遗留后台孤儿进程。
+func AbandonLiveReattach(ctx context.Context, cli *Client, ownership nervv1.OwnershipMode) error {
+	if cli == nil {
+		return nil
+	}
+	var termErr error
+	if ownership == nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED {
+		rem, allExited, err := TerminateOwned(ctx, cli)
+		if err != nil {
+			termErr = err
+		} else if !allExited {
+			termErr = fmt.Errorf("放弃重附着终止受管进程树后仍有残留进程: %v", rem)
+		}
+	}
+	_ = cli.Close()
+	return termErr
+}
+
+// AbandonLiveReattachMetaMissing 在 ReattachLive 成功连上存活 holder 但持久化 reattach-meta 缺失或不兼容时，
+// 主动回收 SPAWNED 受管进程树并返回包装 spi.ErrReattachMetaMissing 的明确错误。
+func AbandonLiveReattachMetaMissing(ctx context.Context, cli *Client, ownership nervv1.OwnershipMode, detail string, loadErr error) error {
+	termErr := AbandonLiveReattach(ctx, cli, ownership)
+	if loadErr != nil && termErr != nil {
+		return fmt.Errorf("%w: %s: %w（回收旧受管进程树异常: %v）", spi.ErrReattachMetaMissing, detail, loadErr, termErr)
+	}
+	if loadErr != nil {
+		return fmt.Errorf("%w: %s: %w", spi.ErrReattachMetaMissing, detail, loadErr)
+	}
+	if termErr != nil {
+		return fmt.Errorf("%w: %s（回收旧受管进程树异常: %v）", spi.ErrReattachMetaMissing, detail, termErr)
+	}
+	return fmt.Errorf("%w: %s", spi.ErrReattachMetaMissing, detail)
+}
+
+// dialAndAttachForCleanup 用于清理残余或孤儿 holder：若 holder 当前 control_rev > 0，自动对齐代次再次附着以接管清理权。
+func dialAndAttachForCleanup(ctx context.Context, udsPath string) (*Client, error) {
+	req := &holderv1.AttachRequest{
+		ExpectedControlRev: 0,
+		CallerId:           "nerv-abort-cleanup",
+	}
+	cli, resp, err := DialAndAttach(ctx, udsPath, req)
+	if err != nil && resp != nil && !resp.GetAccepted() && resp.GetGrantedControlRev() > 0 {
+		req.ExpectedControlRev = resp.GetGrantedControlRev()
+		cli, _, err = DialAndAttach(ctx, udsPath, req)
+	}
+	return cli, err
 }
 
 // LookupUpstreamOnce 通过独立无附着短连接直接核对 holder 上行写日志（不抢占 control_rev，支撑无 Handle Lookup）。

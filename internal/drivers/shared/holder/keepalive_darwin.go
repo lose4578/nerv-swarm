@@ -449,17 +449,14 @@ func TerminateDetachedClient(cli *Client) {
 	}
 }
 
-// TerminateDetachedUDS 在尚未拿到 Client（如 DialAndAttach 被取消）时经 UDS 附着并强杀独立 holder 与子进程树。
+// TerminateDetachedUDS 在尚未拿到 Client（如 DialAndAttach 被取消或清理历史残余 holder）时经 UDS 附着并强杀独立 holder 与子进程树。
 func TerminateDetachedUDS(udsPath string) {
 	if udsPath == "" {
 		return
 	}
 	norm := NormalizeUDSPath(udsPath)
 	dialCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	cli, _, err := DialAndAttach(dialCtx, norm, &holderv1.AttachRequest{
-		ExpectedControlRev: 0,
-		CallerId:           "nerv-abort-cleanup",
-	})
+	cli, err := dialAndAttachForCleanup(dialCtx, norm)
 	cancel()
 	if err == nil && cli != nil {
 		TerminateDetachedClient(cli)

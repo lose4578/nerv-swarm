@@ -1471,11 +1471,13 @@ func TestScenario08_NodeRestartReattachLiveHolderAndPersistentMCP(t *testing.T) 
 	swarmID, scopeRef := c.createSwarm(ctx, "Scenario 08 Restart Reattach & Persistent MCP")
 	agLive := c.startAgent(ctx, swarmID, c.nodeAID, "sdk", "worker", "sdk-live")
 	agGone := c.startAgent(ctx, swarmID, c.nodeAID, "sdk", "worker", "sdk-gone")
+	agMetaMissing := c.startAgent(ctx, swarmID, c.nodeAID, "sdk", "worker", "sdk-meta-missing")
 
 	livePID, liveHolderPID := findProcessAndParentByEnv(t, "NERV_INSTANCE_ID="+agLive.GetInstanceId())
 	gonePID, goneHolderPID := findProcessAndParentByEnv(t, "NERV_INSTANCE_ID="+agGone.GetInstanceId())
+	metaPID, metaHolderPID := findProcessAndParentByEnv(t, "NERV_INSTANCE_ID="+agMetaMissing.GetInstanceId())
 	t.Cleanup(func() {
-		for _, pid := range []int{livePID, liveHolderPID, gonePID, goneHolderPID} {
+		for _, pid := range []int{livePID, liveHolderPID, gonePID, goneHolderPID, metaPID, metaHolderPID} {
 			if pid > 0 {
 				_ = syscall.Kill(pid, syscall.SIGKILL)
 			}
@@ -1526,6 +1528,17 @@ func TestScenario08_NodeRestartReattachLiveHolderAndPersistentMCP(t *testing.T) 
 		t.Fatalf("关闭 Node A 后独立 holder 与受管子进程应保持存活: child=%d(%v) holder=%d(%v)",
 			livePID, isPIDAlive(livePID), liveHolderPID, isPIDAlive(liveHolderPID))
 	}
+	if !isPIDAlive(metaPID) || !isPIDAlive(metaHolderPID) {
+		t.Fatalf("关闭 Node A 后 agMetaMissing 独立 holder 与子进程应保持存活: child=%d(%v) holder=%d(%v)",
+			metaPID, isPIDAlive(metaPID), metaHolderPID, isPIDAlive(metaHolderPID))
+	}
+	// 故意删除 agMetaMissing 的 reattach-meta 文件（同时保持真实 holder 与子进程存活），
+	// 验证节点重启放弃接管时能主动回收整个进程树零泄漏，并落精确 blocked_reason=reattach_meta_missing。
+	metaFile := filepath.Join(dataDirA, "drivers", "sdk", fmt.Sprintf("reattach-%s-1.json", agMetaMissing.GetInstanceId()))
+	if err := os.Remove(metaFile); err != nil {
+		t.Fatalf("删除 agMetaMissing reattach-meta (%s) 失败: %v", metaFile, err)
+	}
+
 	_ = syscall.Kill(gonePID, syscall.SIGKILL)
 	_ = syscall.Kill(goneHolderPID, syscall.SIGKILL)
 	c.waitUntil("agGone 进程彻底退出", 5*time.Second, func() bool {
@@ -1567,6 +1580,21 @@ func TestScenario08_NodeRestartReattachLiveHolderAndPersistentMCP(t *testing.T) 
 		return false
 	})
 
+	// 4b-2. 活 holder 但缺失 reattach-meta 的 agMetaMissing：必须主动回收旧进程树（真实 PID 退出零泄漏）
+	// 并准确标记 DEAD(reattach_meta_missing) 同步至 Hub KV。
+	c.waitUntil("agMetaMissing 缺失 reattach-meta 时旧子进程与 holder 必须彻底退出零孤儿", 8*time.Second, func() bool {
+		return !isPIDAlive(metaPID) && !isPIDAlive(metaHolderPID)
+	})
+	c.waitUntil("agMetaMissing 诚实落 DEAD(reattach_meta_missing) 并同步至 Hub KV", 10*time.Second, func() bool {
+		for _, a := range c.listAgents(ctx, swarmID) {
+			if a.GetAgentId() == agMetaMissing.GetAgentId() {
+				return a.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD &&
+					a.GetBlockedReason() == "reattach_meta_missing"
+			}
+		}
+		return false
+	})
+
 	// 4c. 活 holder 的 agLive 重附着成功，保持 WAITING 状态。
 	liveRec, err := nodeA2.Runtime.Runner.GetAgent(ctx, agLive.GetAgentId())
 	if err != nil || liveRec.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_WAITING {
@@ -1577,6 +1605,50 @@ func TestScenario08_NodeRestartReattachLiveHolderAndPersistentMCP(t *testing.T) 
 	msgCh, _, stopTail := c.subscribeTailScope(ctx, scopeRef)
 	defer stopTail()
 	time.Sleep(250 * time.Millisecond)
+
+	// 4d. 对已 DEAD 的 agMetaMissing 执行 RespawnFromHandoff：跳过 Kill 并顺利换代至 run_epoch=2 且清空旧 blocked_reason！
+	respawnMetaResp, err := c.swarmCli.ControlAgent(ctx, withIdentity(connect.NewRequest(&nervv1.ControlAgentRequest{
+		OpKey:   c.nextOpKey(c.authorityID+"/agent/"+agMetaMissing.GetAgentId(), "respawn-s08-meta"),
+		AgentId: agMetaMissing.GetAgentId(),
+		Action:  nervv1.AgentControlAction_AGENT_CONTROL_ACTION_RESPAWN_FROM_HANDOFF,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil || respawnMetaResp.Msg.GetResult().GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("对已 DEAD 的 agMetaMissing 执行 RespawnFromHandoff 应顺利换代，实际 resp=%+v err=%v", respawnMetaResp, err)
+	}
+	respawnedMetaAg := respawnMetaResp.Msg.GetAgent()
+	if respawnedMetaAg.GetRunEpoch() != 2 ||
+		respawnedMetaAg.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_WAITING ||
+		respawnedMetaAg.GetBlockedReason() != "" {
+		t.Fatalf("agMetaMissing 换代后应为 run_epoch=2 WAITING 且清空 blocked_reason，实际: %+v", respawnedMetaAg)
+	}
+	respawnedPID, respawnedHolderPID := findProcessAndParentByEnv(t, "NERV_INSTANCE_ID="+respawnedMetaAg.GetInstanceId())
+	t.Cleanup(func() {
+		for _, pid := range []int{respawnedPID, respawnedHolderPID} {
+			if pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+	// 验证换代后的新实例能正常收发消息（首轮含 role card + handoff 上下文），随后 Kill 清理。
+	c.postMessage(ctx, scopeRef, "hello-respawned-meta", agMetaMissing.GetAgentId())
+	c.waitUntil("换代后的 agMetaMissing(epoch=2) 正常回复消息", 15*time.Second, func() bool {
+		for _, m := range c.readMessages(ctx, scopeRef) {
+			if m.GetFrom() == agMetaMissing.GetAgentId() && strings.Contains(m.GetBody(), "hello-respawned-meta") {
+				return true
+			}
+		}
+		return false
+	})
+	if killResp, kErr := c.swarmCli.ControlAgent(ctx, withIdentity(connect.NewRequest(&nervv1.ControlAgentRequest{
+		OpKey:   c.nextOpKey(c.authorityID+"/agent/"+agMetaMissing.GetAgentId(), "kill-s08-meta-ep2"),
+		AgentId: agMetaMissing.GetAgentId(),
+		Action:  nervv1.AgentControlAction_AGENT_CONTROL_ACTION_KILL,
+	}), c.authorityID, c.subjectID, c.ownerID)); kErr != nil || killResp.Msg.GetResult().GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("清理 agMetaMissing(epoch=2) 失败: resp=%+v err=%v", killResp, kErr)
+	}
+	c.waitUntil("agMetaMissing(epoch=2) Kill 后进程彻底退出", 8*time.Second, func() bool {
+		return !isPIDAlive(respawnedPID) && !isPIDAlive(respawnedHolderPID)
+	})
 
 	// 5. 重启后续投第 2 轮：令重启前已存活的 sdk-worker 直接调其原 McpEndpointURL 执行 board_post！
 	// 这条路径同时验证：重附着后的 SubmitTurn、原端口 + 持久化能力令牌的 MCP 可用性、重启后的事实流泵与防重复回板。
@@ -1664,6 +1736,165 @@ func TestScenario08_NodeRestartReattachLiveHolderAndPersistentMCP(t *testing.T) 
 		_ = resp.Body.Close()
 		return resp.StatusCode == http.StatusUnauthorized
 	})
+}
+
+// ---------------- 场景 09：RespawnFromHandoff 回执强校验 + Swarm/Project 标题与真实概览状态 ----------------
+
+type rejectCloseScenarioDriver struct {
+	*scenarioDriver
+	rejectClose atomic.Bool
+}
+
+func (d *rejectCloseScenarioDriver) Close(ctx context.Context, h spi.Handle, key *nervv1.OpKey, mode spi.CloseMode) (*nervv1.OpResult, error) {
+	if d.rejectClose.Load() {
+		return shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "模拟驱动关闭返回 REJECTED(NOT_FOUND)"), nil
+	}
+	return d.scenarioDriver.Close(ctx, h, key, mode)
+}
+
+func TestScenario09_RespawnReceiptGuardAndSwarmProjectTitle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+
+	drvA := &rejectCloseScenarioDriver{scenarioDriver: newScenarioDriver("sdk", nil)}
+	regA := shared.NewRegistry()
+	if err := regA.Register("sdk", drvA); err != nil {
+		t.Fatal(err)
+	}
+	regB := shared.NewRegistry()
+	if err := regB.Register("sdk", newScenarioDriver("sdk", nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	c := startScenarioCluster(t, ctx, scenarioClusterOpts{
+		authID:       "hub-scen09",
+		nodeADrivers: regA,
+		nodeBDrivers: regB,
+	})
+
+	// 1. 创建命名 Project 并以空 initial_brief_title 启动 Swarm：后端必须自动回填 Project.Name，绝不留空导致前端回落 swarm_xxxx。
+	projResp, err := c.swarmCli.CreateProject(ctx, withIdentity(connect.NewRequest(&nervv1.CreateProjectRequest{
+		OpKey: c.nextOpKey(c.authorityID+"/projects", "create-proj-s09"),
+		Name:  "GDM-R",
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil {
+		t.Fatalf("CreateProject 失败: %v", err)
+	}
+	projID := projResp.Msg.GetProject().GetProjectId()
+	swResp, err := c.swarmCli.StartSwarm(ctx, withIdentity(connect.NewRequest(&nervv1.StartSwarmRequest{
+		OpKey:             c.nextOpKey(c.authorityID+"/swarm/init", "start-swarm-s09"),
+		ProjectId:         projID,
+		InitialBriefTitle: "",
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil {
+		t.Fatalf("StartSwarm 失败: %v", err)
+	}
+	swarmID := swResp.Msg.GetSwarm().GetSwarmId()
+	if gotTitle := swResp.Msg.GetSwarm().GetBrief().GetTitle(); gotTitle != "GDM-R" {
+		t.Fatalf("StartSwarm 空标题应自动回填 Project.Name(GDM-R)，实际: %q", gotTitle)
+	}
+
+	// 模拟历史 KV 中已存在 brief.Title 为空的旧 Swarm，验证 ListSwarms 与 GetSwarmSnapshot 自动回填 Project.Name。
+	legacySwarm := proto.Clone(swResp.Msg.GetSwarm()).(*nervv1.Swarm)
+	legacySwarm.Brief.Title = ""
+	if err := c.hub.backend.putProtoKV(ctx, kvBucketSwarms, swarmID, legacySwarm); err != nil {
+		t.Fatalf("写入空标题历史 Swarm 失败: %v", err)
+	}
+	listSwResp, err := c.swarmCli.ListSwarms(ctx, withIdentity(connect.NewRequest(&nervv1.ListSwarmsRequest{}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil {
+		t.Fatalf("ListSwarms 失败: %v", err)
+	}
+	var foundSwarm *nervv1.Swarm
+	for _, s := range listSwResp.Msg.GetSwarms() {
+		if s.GetSwarmId() == swarmID {
+			foundSwarm = s
+		}
+	}
+	if foundSwarm == nil || foundSwarm.GetBrief().GetTitle() != "GDM-R" {
+		t.Fatalf("ListSwarms 应对空标题 Swarm 回填关联 Project.Name(GDM-R)，实际: %+v", foundSwarm)
+	}
+	snapResp, err := c.swarmCli.GetSwarmSnapshot(ctx, withIdentity(connect.NewRequest(&nervv1.GetSwarmSnapshotRequest{
+		SwarmId: swarmID,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil || snapResp.Msg.GetSwarm().GetBrief().GetTitle() != "GDM-R" {
+		t.Fatalf("GetSwarmSnapshot 应对空标题 Swarm 回填 Project.Name(GDM-R)，实际 resp=%+v err=%v", snapResp, err)
+	}
+
+	// 2. 启动非 DEAD Agent，验证 GetMeshOverview 反映真实 waiting 计数；
+	// 注入 Close 返回 REJECTED 时 RespawnFromHandoff 必须硬拒收，绝不吞掉 REJECTED 或覆盖旧代。
+	ag := c.startAgent(ctx, swarmID, c.nodeAID, "sdk", "worker", "worker-respawn-guard")
+	ov1, err := c.swarmCli.GetMeshOverview(ctx, withIdentity(connect.NewRequest(&nervv1.GetMeshOverviewRequest{}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil {
+		t.Fatalf("GetMeshOverview 失败: %v", err)
+	}
+	var sum1 *nervv1.SwarmSummary
+	for _, s := range ov1.Msg.GetSwarms() {
+		if s.GetSwarmId() == swarmID {
+			sum1 = s
+		}
+	}
+	if sum1 == nil || sum1.GetWaitingAgents() != 1 || sum1.GetStatusBadge() != "waiting" {
+		t.Fatalf("GetMeshOverview 应反映真实 waiting=1 / status=waiting，实际: %+v", sum1)
+	}
+
+	drvA.rejectClose.Store(true)
+	if _, rErr := c.swarmCli.ControlAgent(ctx, withIdentity(connect.NewRequest(&nervv1.ControlAgentRequest{
+		OpKey:   c.nextOpKey(c.authorityID+"/agent/"+ag.GetAgentId(), "respawn-s09-rej"),
+		AgentId: ag.GetAgentId(),
+		Action:  nervv1.AgentControlAction_AGENT_CONTROL_ACTION_RESPAWN_FROM_HANDOFF,
+	}), c.authorityID, c.subjectID, c.ownerID)); rErr == nil {
+		t.Fatal("非 DEAD 实例 Kill 返回 REJECTED 时，RespawnFromHandoff 必须硬拒收报错")
+	}
+	recAfterRej, err := c.nodeA.Runtime.Runner.GetAgent(ctx, ag.GetAgentId())
+	if err != nil || recAfterRej.Agent.GetRunEpoch() != 1 || recAfterRej.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_WAITING {
+		t.Fatalf("被拒后旧实例应保持 run_epoch=1 WAITING，实际 rec=%+v err=%v", recAfterRej, err)
+	}
+
+	// 3. 正常 Kill 至 DEAD 后，即使驱动对重复 Close 仍返回 REJECTED，DEAD 实例 RespawnFromHandoff 必须跳过 Kill 顺利换代！
+	drvA.rejectClose.Store(false)
+	if kResp, kErr := c.swarmCli.ControlAgent(ctx, withIdentity(connect.NewRequest(&nervv1.ControlAgentRequest{
+		OpKey:   c.nextOpKey(c.authorityID+"/agent/"+ag.GetAgentId(), "kill-s09-dead"),
+		AgentId: ag.GetAgentId(),
+		Action:  nervv1.AgentControlAction_AGENT_CONTROL_ACTION_KILL,
+	}), c.authorityID, c.subjectID, c.ownerID)); kErr != nil || kResp.Msg.GetResult().GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("Kill 至 DEAD 失败: resp=%+v err=%v", kResp, kErr)
+	}
+
+	drvA.rejectClose.Store(true)
+	okResp, err := c.swarmCli.ControlAgent(ctx, withIdentity(connect.NewRequest(&nervv1.ControlAgentRequest{
+		OpKey:   c.nextOpKey(c.authorityID+"/agent/"+ag.GetAgentId(), "respawn-s09-dead-ok"),
+		AgentId: ag.GetAgentId(),
+		Action:  nervv1.AgentControlAction_AGENT_CONTROL_ACTION_RESPAWN_FROM_HANDOFF,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil || okResp.Msg.GetResult().GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("已 DEAD 实例 RespawnFromHandoff 应顺利换代，实际 resp=%+v err=%v", okResp, err)
+	}
+	if okResp.Msg.GetAgent().GetRunEpoch() != 2 || okResp.Msg.GetAgent().GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_WAITING {
+		t.Fatalf("换代后应为 run_epoch=2 WAITING，实际: %+v", okResp.Msg.GetAgent())
+	}
+
+	// 4. Swarm 级 EmergencyStop 后，GetMeshOverview 必须诚实返回 status_badge == "stopped"（绝不伪报 green）。
+	drvA.rejectClose.Store(false)
+	if _, err := c.swarmCli.EmergencyStop(ctx, withIdentity(connect.NewRequest(&nervv1.EmergencyStopRequest{
+		OpKey:   c.nextOpKey(c.authorityID+"/stop", "stop-s09-swarm"),
+		SwarmId: swarmID,
+		Reason:  "scenario 09 swarm stop badge check",
+	}), c.authorityID, c.subjectID, c.ownerID)); err != nil {
+		t.Fatalf("Swarm EmergencyStop 失败: %v", err)
+	}
+	ov2, err := c.swarmCli.GetMeshOverview(ctx, withIdentity(connect.NewRequest(&nervv1.GetMeshOverviewRequest{}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil {
+		t.Fatalf("急停后 GetMeshOverview 失败: %v", err)
+	}
+	var sum2 *nervv1.SwarmSummary
+	for _, s := range ov2.Msg.GetSwarms() {
+		if s.GetSwarmId() == swarmID {
+			sum2 = s
+		}
+	}
+	if sum2 == nil || sum2.GetStatusBadge() != "stopped" {
+		t.Fatalf("Swarm 级急停后 GetMeshOverview 应返回 status_badge=stopped，实际: %+v", sum2)
+	}
 }
 
 // ---------------- Scenario 08 进程与持久化令牌辅助函数 ----------------

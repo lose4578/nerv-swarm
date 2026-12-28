@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2080,24 +2081,62 @@ func (r *Runner) RespawnFromHandoff(ctx context.Context, key *nervv1.OpKey, agen
 	nextAgent := spec.Agent
 	if nextAgent == nil {
 		nextAgent = proto.Clone(oldRec.Agent).(*nervv1.Agent)
+		// 新代实例从干净态起步，绝不继承旧实例的死亡/阻塞原因。
+		nextAgent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED
+		nextAgent.BlockedReason = ""
+		nextAgent.TurnOpen = false
+		nextAgent.QuiesceState = nervv1.QuiesceState_QUIESCE_STATE_QUIESCENT
 	}
 	if err := ValidateHandoffTrustNarrowing(handoff.GetTrustTier(), nextAgent.GetTrustTier()); err != nil {
 		return nil, rejectedResult(key, spi.ErrorCodeOf(err), err.Error()), err
 	}
 
-	// 按当前实例代次关闭旧实例（遵守所有权 CloseMode 红线）；仅当旧实例确认退出后新代才允许起发。
-	closeKey := &nervv1.OpKey{
-		Issuer:      key.GetIssuer(),
-		SubjectId:   key.GetSubjectId(),
-		TargetScope: key.GetTargetScope(),
-		OpId:        key.GetOpId() + ":close-old",
-	}
-	closeMode := spi.CloseDetach
-	if oldRec.Agent.GetOwnership() == nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED {
-		closeMode = spi.CloseTerminateOwned
-	}
-	if _, err := r.KillAgentForInstance(ctx, closeKey, agentID, oldRec.Agent.GetInstanceId(), oldRec.Agent.GetRunEpoch(), oldRec.Handle.ControlRev, closeMode); err != nil {
-		return nil, nil, err
+	oldDead := oldRec.Agent.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD && len(oldRec.LiveChildPIDs) == 0
+	if oldDead {
+		// 旧实例已是 DEAD 且无存活子进程：对 SPAWNED 实例最佳努力清理残余 HolderUDS 后直接换代启动。
+		r.bestEffortCleanupDeadHolderUDS(ctx, oldRec)
+	} else {
+		// 按当前实例代次关闭旧实例（遵守所有权 CloseMode 红线）；仅当旧实例明确返回 ACCEPTED 且达成退出确认后新代才允许起发。
+		closeKey := &nervv1.OpKey{
+			Issuer:      key.GetIssuer(),
+			SubjectId:   key.GetSubjectId(),
+			TargetScope: key.GetTargetScope(),
+			OpId:        key.GetOpId() + ":close-old",
+		}
+		closeMode := spi.CloseDetach
+		if oldRec.Agent.GetOwnership() == nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED {
+			closeMode = spi.CloseTerminateOwned
+		}
+		closeRes, closeErr := r.KillAgentForInstance(ctx, closeKey, agentID, oldRec.Agent.GetInstanceId(), oldRec.Agent.GetRunEpoch(), oldRec.Handle.ControlRev, closeMode)
+		if closeErr != nil {
+			return nil, closeRes, closeErr
+		}
+		if closeRes == nil || closeRes.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+			code := closeRes.GetErrorCode()
+			if code == nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED {
+				if closeRes == nil || closeRes.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_UNKNOWN {
+					code = nervv1.ErrorCode_ERROR_CODE_OUTCOME_UNKNOWN
+				} else {
+					code = nervv1.ErrorCode_ERROR_CODE_RECOVERY_REQUIRED
+				}
+			}
+			reason := strings.TrimSpace(closeRes.GetReason())
+			if reason == "" {
+				reason = fmt.Sprintf("关闭旧实例 %s@%d 未获 ACCEPTED 回执 (status=%s)",
+					oldRec.Agent.GetInstanceId(), oldRec.Agent.GetRunEpoch(), closeRes.GetStatus().String())
+			}
+			err := spi.NewError(code, "RespawnFromHandoff 拒绝换代：%s", reason)
+			if closeRes == nil || closeRes.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_UNKNOWN {
+				return nil, unknownResult(key, err.Error()), err
+			}
+			return nil, rejectedResult(key, code, err.Error()), err
+		}
+		if confirmed, remPIDs := isCloseConfirmed(closeKey, closeMode, closeRes); !confirmed {
+			err := spi.NewError(nervv1.ErrorCode_ERROR_CODE_OUTCOME_UNKNOWN,
+				"RespawnFromHandoff 拒绝换代：旧实例 %s@%d 关闭未达成退出确认 (remaining_pids=%v)",
+				oldRec.Agent.GetInstanceId(), oldRec.Agent.GetRunEpoch(), remPIDs)
+			return nil, unknownResult(key, err.Error()), err
+		}
 	}
 
 	nextAgent.RunEpoch = oldRec.Agent.GetRunEpoch() + 1
@@ -2396,7 +2435,8 @@ func (r *Runner) ReattachAgent(ctx context.Context, rec *AgentRecord) (ReattachO
 	handle.HolderUDS = holderUDS
 
 	if err := reattacher.Reattach(ctx, handle, spi.EventOffset(rec.LastDriverOffset)); err != nil {
-		if mErr := r.markHolderGoneAfterRestart(ctx, rec.Agent.GetAgentId()); mErr != nil {
+		reason := reattachFailureBlockedReason(err)
+		if mErr := r.markReattachFailedAfterRestart(ctx, rec.Agent.GetAgentId(), reason); mErr != nil {
 			return ReattachMarkedDead, mErr
 		}
 		return ReattachMarkedDead, nil
@@ -2406,7 +2446,46 @@ func (r *Runner) ReattachAgent(ctx context.Context, rec *AgentRecord) (ReattachO
 	return ReattachSucceeded, nil
 }
 
-func (r *Runner) markHolderGoneAfterRestart(ctx context.Context, agentID string) error {
+func reattachFailureBlockedReason(err error) string {
+	if errors.Is(err, spi.ErrReattachMetaMissing) {
+		return spi.ErrReattachMetaMissing.Error()
+	}
+	return spi.ErrHolderGoneAfterRestart.Error()
+}
+
+func (r *Runner) bestEffortCleanupDeadHolderUDS(ctx context.Context, rec *AgentRecord) {
+	if rec == nil || rec.Agent == nil || rec.Agent.GetOwnership() != nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED {
+		return
+	}
+	holderUDS := strings.TrimSpace(rec.HolderUDS)
+	if holderUDS == "" {
+		holderUDS = strings.TrimSpace(rec.Handle.HolderUDS)
+	}
+	if holderUDS == "" {
+		return
+	}
+	if driver, err := r.resolveDriver(rec.DriverName); err == nil {
+		if cleaner, ok := driver.(spi.HolderCleaner); ok {
+			handle := rec.Handle
+			if handle.InstanceID == "" {
+				handle.InstanceID = rec.Agent.GetInstanceId()
+			}
+			if handle.RunEpoch == 0 {
+				handle.RunEpoch = rec.Agent.GetRunEpoch()
+			}
+			handle.Ownership = rec.Agent.GetOwnership()
+			handle.HolderUDS = holderUDS
+			_ = cleaner.CleanupHolderUDS(ctx, handle)
+			return
+		}
+	}
+	_ = os.Remove(holderUDS)
+}
+
+func (r *Runner) markReattachFailedAfterRestart(ctx context.Context, agentID, blockedReason string) error {
+	if strings.TrimSpace(blockedReason) == "" {
+		blockedReason = spi.ErrHolderGoneAfterRestart.Error()
+	}
 	now := r.now()
 	err := r.scoped.ControlTx(ctx, func(tx *localstore.ScopedTx) error {
 		cur, err := loadAgentTx(ctx, tx, agentID)
@@ -2419,7 +2498,7 @@ func (r *Runner) markHolderGoneAfterRestart(ctx context.Context, agentID string)
 		cur.ActiveDeliveryID = ""
 		cur.Agent.QuiesceState = nervv1.QuiesceState_QUIESCE_STATE_QUIESCENT
 		cur.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_RUNTIME_BLOCKED
-		cur.Agent.BlockedReason = "holder_gone_after_restart"
+		cur.Agent.BlockedReason = blockedReason
 		cur.LiveChildPIDs = nil
 		return saveAgentTx(ctx, tx, cur, now)
 	})

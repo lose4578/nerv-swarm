@@ -19,6 +19,7 @@ const driverName = "acp"
 var (
 	_ spi.HarnessDriver    = (*Driver)(nil)
 	_ spi.HolderReattacher = (*Driver)(nil)
+	_ spi.HolderCleaner    = (*Driver)(nil)
 )
 
 // Option 配置通用 ACP 驱动的默认行为。
@@ -282,4 +283,9 @@ func (d *Driver) Lookup(ctx context.Context, key *nervv1.OpKey) (*nervv1.OpResul
 // Reattach 实现 spi.HolderReattacher，委托底层 ACP Engine 重附着存活的 holder.sock。
 func (d *Driver) Reattach(ctx context.Context, h spi.Handle, lastOffset spi.EventOffset) error {
 	return d.engine.Reattach(ctx, h, lastOffset)
+}
+
+// CleanupHolderUDS 实现 spi.HolderCleaner，委托底层 ACP Engine 最佳努力清理残余 holder.sock。
+func (d *Driver) CleanupHolderUDS(ctx context.Context, h spi.Handle) error {
+	return d.engine.CleanupHolderUDS(ctx, h)
 }
