@@ -39,6 +39,7 @@ func Run(ctx context.Context, args []string, ioStreams IOStreams) int {
 func (a *App) Run(ctx context.Context, args []string) int {
 	g := DefaultGlobalConfig()
 	showSkill := false
+	skillOpts := skillOptions{}
 	showHelp := false
 
 	// 解析前置全局参数（遇到首个非 flag 子命令即停止，子命令仍可再次接收共享 flag）
@@ -120,6 +121,15 @@ func (a *App) Run(ctx context.Context, args []string) int {
 			g.JSON = false
 		case "skill":
 			showSkill = true
+		case "coordinator":
+			skillOpts.Coordinator = true
+		case "sub":
+			v, err := consumeNext()
+			if err != nil {
+				WriteError(a.IO, ResolveFormat(g, a.IO), err)
+				return err.Code
+			}
+			skillOpts.Sub = v
 		case "h", "help":
 			showHelp = true
 		default:
@@ -132,8 +142,19 @@ func (a *App) Run(ctx context.Context, args []string) int {
 
 	g.applyCredentialDefaults()
 
+	if !showSkill && (skillOpts.Coordinator || skillOpts.Sub != "") {
+		cliErr := NewCLIError(ExitInvalidArgument, "invalid_argument", "--coordinator / --sub 仅能与 --skill 配合使用", "用法: nervctl --skill [--coordinator | --sub <name>]", "")
+		WriteError(a.IO, ResolveFormat(g, a.IO), cliErr)
+		return cliErr.Code
+	}
+
 	if showSkill {
-		if err := a.runSkill(g); err != nil {
+		if len(rest) > 0 {
+			cliErr := NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("--skill 不接受额外位置参数: %s", strings.Join(rest, " ")), "用法: nervctl --skill [--coordinator | --sub <name>]", "")
+			WriteError(a.IO, ResolveFormat(g, a.IO), cliErr)
+			return cliErr.Code
+		}
+		if err := a.runSkill(g, skillOpts); err != nil {
 			cliErr := ErrorFromRPC(err, "")
 			WriteError(a.IO, ResolveFormat(g, a.IO), cliErr)
 			return cliErr.Code
@@ -173,6 +194,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		err = a.runResume(ctx, &g, subArgs)
 	case "node":
 		err = a.runNode(ctx, &g, subArgs)
+	case "project":
+		err = a.runProject(ctx, &g, subArgs)
 	case "swarm":
 		err = a.runSwarm(ctx, &g, subArgs)
 	case "chat":
@@ -197,6 +220,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		err = a.runSignRequest(ctx, &g, subArgs)
 	case "hooks":
 		err = a.runHooks(ctx, &g, subArgs)
+	case "install":
+		err = a.runInstall(ctx, &g, subArgs)
 	case "federation":
 		err = a.runFederation(ctx, &g, subArgs)
 	case "proposal":
@@ -245,7 +270,7 @@ func (a *App) printHelp() {
   --subject <id>     调用方主体标识（默认 NERV_SUBJECT）
   --owner <id>       调用方主权者 ID（默认 NERV_OWNER）
   --token <tok>      Bearer 认证令牌（默认读 NERV_TOKEN 或 ~/.nerv/credentials.json）
-  --skill            输出单源内置角色卡与 MCP 工具卫生基线
+  --skill            输出单一真源 Skill 基线（支持 --coordinator 打印 L2 主 Skill、--sub <name> 打印 L4 子 Skill）
 
 常用子命令:
   up                                幂等探测或拉起本机 standalone nervd（LOCAL_TRUST_ONLY）
@@ -254,8 +279,10 @@ func (a *App) printHelp() {
   logs [-n N] [-f]                  查看或实时追踪守护进程日志（~/.nerv/logs/nervd.log）
   doctor                            自检二进制、配置、UDS、网关、TCB 隔离与本机 Harness
   init                              交互或参数化生成 nervd.toml 声明式配置
+  install <target>                  一键向 claude/codex/antigravity/opencode/pi/all 安装或卸载 MCP 与 L2/L4 Skill
   resume                            急停后显式授权解除停止锁（SwarmService.ResumeAfterStop）
   node list                         列出集群节点与在线/Harness 状态
+  project list|create               列出或创建 Project（支持 --name 与 --path）
   swarm start|list                  一键启动或列出 Swarm
   chat <swarm> post|read|tail       群体直聊、读取、尾随与 draft_wait 状态上报
   room start|list                   创建或列出自由讨论室/盲评室（blind_round 自动开轮）

@@ -2,7 +2,9 @@ package clitui
 
 import (
 	"context"
+	"flag"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 
@@ -145,14 +147,14 @@ func (a *App) runAgentSpawn(ctx context.Context, g *GlobalConfig, args []string)
 	var workDir, permissionModeRaw, effort string
 	fs.StringVar(&swarmID, "swarm", "", "目标 Swarm ID（必填）")
 	fs.StringVar(&nodeID, "node", "", "目标执行节点 ID")
-	fs.StringVar(&harness, "harness", "sdk", "驱动名称（claude/codex/antigravity(agy)/opencode/acp/pi/dsh/sdk）")
+	fs.StringVar(&harness, "harness", "", "驱动名称（默认留空由服务端智能择优；可选 claude/codex/antigravity(agy)/opencode/acp/pi/dsh/sdk）")
 	fs.StringVar(&model, "model", "", "模型名称")
 	fs.StringVar(&role, "role", "worker", "角色名称")
 	fs.StringVar(&name, "name", "", "Agent 展示名")
 	fs.StringVar(&task, "task", "", "可选初始任务正文")
 	fs.StringVar(&profileName, "profile", "local", "Owner Profile 名称")
 	fs.StringVar(&expectedDigest, "expected-profile-digest", "", "期望的 Profile SHA-256 摘要")
-	fs.StringVar(&workDir, "work-dir", "", "目标节点上的工作目录（支持 ~ 展开）")
+	fs.StringVar(&workDir, "work-dir", "", "目标节点上的工作目录（默认当前工作目录，支持 ~ 展开）")
 	fs.StringVar(&permissionModeRaw, "permission-mode", "", "Agent 权限档位（read_only/ask/auto_workspace/full_auto）")
 	fs.StringVar(&effort, "effort", "", "推理强度档位（如 low/medium/high/xhigh/max）")
 	if _, err := parseFlagsInterleaved(fs, args); err != nil {
@@ -160,6 +162,20 @@ func (a *App) runAgentSpawn(ctx context.Context, g *GlobalConfig, args []string)
 	}
 	if strings.TrimSpace(swarmID) == "" {
 		return NewCLIError(ExitInvalidArgument, "invalid_argument", "agent spawn 缺少 --swarm", "用法: nervctl agent spawn --swarm <id> [--node <n>] [--harness <h>] [--role <r>]", "")
+	}
+	workDirExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "work-dir" {
+			workDirExplicit = true
+		}
+	})
+	workDir = strings.TrimSpace(workDir)
+	if !workDirExplicit && workDir == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return fmt.Errorf("获取当前工作目录失败: %w", err)
+		}
+		workDir = wd
 	}
 	permMode, err := parsePermissionModeFlag(permissionModeRaw)
 	if err != nil {
