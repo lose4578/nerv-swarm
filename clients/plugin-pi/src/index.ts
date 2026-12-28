@@ -140,3 +140,6 @@ export class PiSwarmDrawer {
     return this.state;
   }
 }
+
+export { NERV_PI_EXTENSION_META } from "./extension_meta";
+export type { NervPiBoardSnapshotRaw, NervPiBoardTab } from "./extension_meta";

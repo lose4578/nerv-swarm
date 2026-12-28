@@ -148,3 +148,6 @@ export function buildTraceJumpDescriptor(traceId: string, boundOrigin: string) {
     consoleUrl: url.toString(),
   };
 }
+
+export { NERV_CLAUDE_MOD_META } from "./mod_manifest";
+export type { NervBoardSnapshotRaw, NervBoardTab } from "./mod_manifest";
