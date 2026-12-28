@@ -673,22 +673,9 @@ FROM collab_rooms WHERE scope_ref = ?`, scopeRef,
 	if viewer == nil {
 		return hdr, archived, nil
 	}
-	var matchedPID string
-	var matchedRole nervv1.RoomRole
-	if p, exists := rr.participants[viewer.GetSubjectId()]; exists && p != nil {
-		matchedPID = p.GetParticipantId()
-		matchedRole = p.GetRole()
-	} else if viewer.GetOwnerId() != "" {
-		for pid, p := range rr.participants {
-			if p != nil && p.GetPrincipal() != nil && p.GetPrincipal().GetOwnerId() == viewer.GetOwnerId() {
-				matchedPID = pid
-				matchedRole = p.GetRole()
-				break
-			}
-		}
-	}
-	if matchedPID == "" {
-		return hdr, archived, nil
+	matchedPID, matchedRole, allowed := rr.resolveViewerRole(viewer)
+	if !allowed {
+		return nil, false, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "无权访问私密会议室状态: %s", scopeRef)
 	}
 	hdr.MyRole = matchedRole
 	if rr.activeRound != nil {
@@ -894,6 +881,51 @@ func (e *Engine) ResolveRef(ctx context.Context, viewer *nervv1.Principal, uri s
 	}, nil
 }
 
+// isRoomOwnerHuman 判断观看者是否为本会议室创建者所属同 Owner 的人类主控者。
+// 严格禁止跨 Owner 主体以及未受邀的同 Owner Agent 越权访问私密会议室。
+func (rr *roomRuntime) isRoomOwnerHuman(viewer *nervv1.Principal) bool {
+	if rr == nil || viewer == nil {
+		return false
+	}
+	if viewer.GetKind() != nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN {
+		return false
+	}
+	ownerID := strings.TrimSpace(viewer.GetOwnerId())
+	return ownerID != "" && rr.createdByOwnerID != "" && ownerID == rr.createdByOwnerID
+}
+
+// resolveViewerRole 统一裁决主体在会议室内的有效参会身份与角色（供 canViewRoom、RoomStateForViewer 与定序器共享）：
+// 1. 显式受邀参会者（精确匹配 subject_id）沿用其声明角色；
+// 2. 人类主控者若以 owner_id 列入参会者名单沿用其声明角色，否则同 Owner 人类主控者享有主持人（MODERATOR）访问与主持权；
+// 3. 房间创建者自身即使未列入参会者名单，在同 Owner 下仍保留主持人控制权；
+// 4. 其余跨 Owner 主体与未受邀 Agent 一律拒绝。
+func (rr *roomRuntime) resolveViewerRole(viewer *nervv1.Principal) (string, nervv1.RoomRole, bool) {
+	if rr == nil || viewer == nil {
+		return "", nervv1.RoomRole_ROOM_ROLE_UNSPECIFIED, false
+	}
+	if sub := viewer.GetSubjectId(); sub != "" {
+		if p, exists := rr.participants[sub]; exists && p != nil {
+			return p.GetParticipantId(), p.GetRole(), true
+		}
+	}
+	if viewer.GetKind() == nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN {
+		if ownerID := strings.TrimSpace(viewer.GetOwnerId()); ownerID != "" {
+			if p, exists := rr.participants[ownerID]; exists && p != nil {
+				return p.GetParticipantId(), p.GetRole(), true
+			}
+		}
+		if rr.isRoomOwnerHuman(viewer) {
+			return viewer.GetSubjectId(), nervv1.RoomRole_ROOM_ROLE_MODERATOR, true
+		}
+	}
+	if sub := strings.TrimSpace(viewer.GetSubjectId()); sub != "" && rr.createdBySubjectID != "" && sub == rr.createdBySubjectID {
+		if rr.createdByOwnerID == "" || strings.TrimSpace(viewer.GetOwnerId()) == rr.createdByOwnerID {
+			return sub, nervv1.RoomRole_ROOM_ROLE_MODERATOR, true
+		}
+	}
+	return "", nervv1.RoomRole_ROOM_ROLE_UNSPECIFIED, false
+}
+
 func (e *Engine) canViewRoom(scopeRef string, viewer *nervv1.Principal) bool {
 	if viewer == nil {
 		return false
@@ -904,8 +936,8 @@ func (e *Engine) canViewRoom(scopeRef string, viewer *nervv1.Principal) bool {
 	if !ok {
 		return false
 	}
-	_, invited := rr.participants[viewer.GetSubjectId()]
-	return invited
+	_, _, allowed := rr.resolveViewerRole(viewer)
+	return allowed
 }
 
 func scanBoardMessage(rows *sql.Rows, sk *nervv1.StreamKey) (*nervv1.BoardMessage, error) {

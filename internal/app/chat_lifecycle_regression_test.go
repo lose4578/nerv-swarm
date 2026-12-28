@@ -2714,3 +2714,252 @@ func TestScenario12_TaskBoardPublishUpdateAndRebuildProjection(t *testing.T) {
 	}
 }
 
+// ---------------- 场景 13：MCP 会议室毕业跨流发论坛帖闭环 + 同 Owner 人类引用解析与跨 Owner 403 隔离 ----------------
+
+func TestScenario13_RoomGraduationToForumAndOwnerResolveRef(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+
+	drvA := newScenarioDriver("codex", nil)
+	drvB := newScenarioDriver("codex", nil)
+	regA := shared.NewRegistry()
+	_ = regA.Register("codex", drvA)
+	regB := shared.NewRegistry()
+	_ = regB.Register("codex", drvB)
+
+	c := startScenarioCluster(t, ctx, scenarioClusterOpts{
+		authID:       "hub-scen13",
+		nodeADrivers: regA,
+		nodeBDrivers: regB,
+	})
+
+	// 1. 创建命名 Project 与所属 Swarm，并在 Node A / Node B 分别拉起 coordinator（gatekeeper）与 worker。
+	projResp, err := c.swarmCli.CreateProject(ctx, withIdentity(connect.NewRequest(&nervv1.CreateProjectRequest{
+		OpKey: c.nextOpKey(c.authorityID+"/projects", "create-proj-s13"),
+		Name:  "NERV-Forum-E2E",
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil {
+		t.Fatalf("CreateProject 失败: %v", err)
+	}
+	projID := projResp.Msg.GetProject().GetProjectId()
+	forumScopeRef := projResp.Msg.GetProject().GetForumScopeRef()
+	if forumScopeRef == "" {
+		forumScopeRef = fmt.Sprintf("forum://%s/project.%s/1", c.authorityID, projID)
+	}
+
+	swResp, err := c.swarmCli.StartSwarm(ctx, withIdentity(connect.NewRequest(&nervv1.StartSwarmRequest{
+		OpKey:             c.nextOpKey(c.authorityID+"/swarm/init", "start-swarm-s13"),
+		ProjectId:         projID,
+		InitialBriefTitle: "会议室毕业至项目论坛场景",
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil {
+		t.Fatalf("StartSwarm 失败: %v", err)
+	}
+	swarmID := swResp.Msg.GetSwarm().GetSwarmId()
+
+	coord := c.startAgent(ctx, swarmID, c.nodeAID, "codex", "coordinator", "s13-coord")
+	worker := c.startAgent(ctx, swarmID, c.nodeBID, "codex", "worker", "s13-worker")
+
+	var coordSp, workerSp spi.SpawnSpec
+	c.waitUntil("捕获 Node A coordinator 与 Node B worker 的 MCP 能力端点", 8*time.Second, func() bool {
+		spA, okA := drvA.SpawnSpecFor(coord.GetInstanceId())
+		spB, okB := drvB.SpawnSpecFor(worker.GetInstanceId())
+		if okA && okB && spA.McpEndpointURL != "" && spB.McpEndpointURL != "" {
+			coordSp = spA
+			workerSp = spB
+			return true
+		}
+		return false
+	})
+
+	// 预先订阅目标项目论坛 TailScope，验证 MCP promote_to_forum 实时广播目标论坛新帖！
+	forumTailCh, _, stopForumTail := c.subscribeTailScope(ctx, forumScopeRef)
+	defer stopForumTail()
+
+	// 2. Node A Coordinator 经真实 MCP room_ctl(create) 创建 free_floor 私密会议室（参会者仅含 2 个 Agent，不含人类 Owner）。
+	const roomID = "room-s13-grad"
+	roomScopeRef := fmt.Sprintf("room://%s/%s/1", c.authorityID, roomID)
+	if code, _, raw, err := callMCPTool(ctx, c.httpCli, coordSp.McpEndpointURL, "room_ctl", map[string]any{
+		"action":       "create",
+		"room_id":      roomID,
+		"rhythm":       "free_floor",
+		"participants": []string{coord.GetAgentId(), worker.GetAgentId()},
+	}); err != nil || code != http.StatusOK {
+		t.Fatalf("MCP room_ctl(create) 失败: code=%d err=%v raw=%s", code, err, raw)
+	}
+
+	// 3. Coordinator（Node A）与 Worker（Node B）在会议室内经真实 MCP board_post 发言。
+	if code, _, raw, err := callMCPTool(ctx, c.httpCli, coordSp.McpEndpointURL, "board_post", map[string]any{
+		"scope_ref": roomScopeRef,
+		"body":      "会议室议题：确认毕业跨流发帖与引用追溯方案",
+	}); err != nil || code != http.StatusOK {
+		t.Fatalf("Coordinator 会议室发言失败: code=%d err=%v raw=%s", code, err, raw)
+	}
+	if code, _, raw, err := callMCPTool(ctx, c.httpCli, workerSp.McpEndpointURL, "board_post", map[string]any{
+		"scope_ref": roomScopeRef,
+		"body":      "Worker 结论：确认采用 ControlRoomRequest 跨流定序并保留规范 RefUris",
+	}); err != nil || code != http.StatusOK {
+		t.Fatalf("Worker 会议室发言失败: code=%d err=%v raw=%s", code, err, raw)
+	}
+
+	var roomMsgs []*nervv1.BoardMessage
+	c.waitUntil("会议室两条发言落盘可见", 8*time.Second, func() bool {
+		roomMsgs = c.readMessages(ctx, roomScopeRef)
+		return len(roomMsgs) >= 2
+	})
+	refURI1 := roomMsgs[0].GetEventUri()
+	refSeq2 := roomMsgs[1].GetRef().GetSeq()
+	refURI2 := roomMsgs[1].GetEventUri()
+
+	// 4. Coordinator 经真实 MCP room_ctl(action="promote_to_forum") 毕业至项目论坛（混合完整 URI 与 #seq 相对引用）。
+	const gradTitle = "场景13 会议室毕业决议"
+	const gradBody = "跨节点自由讨论已定稿：通过定序器跨流写入项目论坛并保留规范来源追溯"
+	if code, _, raw, err := callMCPTool(ctx, c.httpCli, coordSp.McpEndpointURL, "room_ctl", map[string]any{
+		"action":        "promote_to_forum",
+		"room_id":       roomScopeRef,
+		"target_forum":  "project." + projID,
+		"summary_title": gradTitle,
+		"summary_body":  gradBody,
+		"included_refs": []string{refURI1, fmt.Sprintf("#%d", refSeq2)},
+	}); err != nil || code != http.StatusOK {
+		t.Fatalf("MCP room_ctl(promote_to_forum) 失败: code=%d err=%v raw=%s", code, err, raw)
+	}
+
+	// 5. 验证目标论坛 TailScope 实时收到毕业帖、kvBucketStreams 已登记该论坛流、BrowseForum & SearchForum 均命中且携带规范 RefUris！
+	select {
+	case livePost := <-forumTailCh:
+		if livePost.GetTitle() != gradTitle || !strings.Contains(livePost.GetBody(), "通过定序器跨流写入项目论坛") {
+			t.Fatalf("目标论坛 TailScope 收到异常帖子: %+v", livePost)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待目标项目论坛 TailScope 实时推送毕业帖超时")
+	}
+
+	// 核验目标项目论坛流已写入 kvBucketStreams（确保重启 RecoverAllStreams 恢复），且投递游标已因 broadcastCommittedEnvelope 推进至 >=1。
+	var registeredSK nervv1.StreamKey
+	if err := c.hub.backend.getProtoKV(ctx, kvBucketStreams, encodeSafeKVKey(forumScopeRef), &registeredSK); err != nil ||
+		registeredSK.GetScopeKind() != nervv1.ScopeKind_SCOPE_KIND_FORUM_PROJECT || registeredSK.GetScopeId() != projID {
+		t.Fatalf("目标论坛流 %s 未登记至 kvBucketStreams: sk=%+v err=%v", forumScopeRef, &registeredSK, err)
+	}
+	if cur := c.hub.backend.getDeliveryCursor(ctx, forumScopeRef); cur < 1 {
+		t.Fatalf("目标论坛流 %s 未执行 broadcastCommittedEnvelope 推进投递游标，实际 cur=%d", forumScopeRef, cur)
+	}
+
+	// 重复调用相同标题/正文的 promote_to_forum 应幂等去重，论坛帖子数保持 1 篇。
+	if _, dupParsed, dupRaw, dupErr := callMCPTool(ctx, c.httpCli, coordSp.McpEndpointURL, "room_ctl", map[string]any{
+		"action":        "promote_to_forum",
+		"room_id":       roomScopeRef,
+		"target_forum":  "project." + projID,
+		"summary_title": gradTitle,
+		"summary_body":  gradBody,
+		"included_refs": []string{refURI1},
+	}); dupErr != nil {
+		t.Fatalf("重复 promote_to_forum HTTP 请求异常: %v raw=%s", dupErr, dupRaw)
+	} else if status, _ := dupParsed["status"].(float64); nervv1.OutcomeStatus(status) == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("重复 promote_to_forum 应被去重跳过而非再次 ACCEPTED: parsed=%+v raw=%s", dupParsed, dupRaw)
+	}
+
+	browseResp, err := c.collabCli.BrowseForum(ctx, withIdentity(connect.NewRequest(&nervv1.BrowseForumRequest{
+		ScopeRef: forumScopeRef,
+		Limit:    20,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil || len(browseResp.Msg.GetPosts()) != 1 {
+		t.Fatalf("BrowseForum 应查到 1 篇毕业帖，实际 len=%d err=%v", len(browseResp.Msg.GetPosts()), err)
+	}
+	post := browseResp.Msg.GetPosts()[0]
+	if post.GetTitle() != gradTitle || post.GetBody() != gradBody {
+		t.Fatalf("毕业帖标题/正文不符: title=%q body=%q", post.GetTitle(), post.GetBody())
+	}
+	if gotRefs := post.GetRefUris(); len(gotRefs) != 2 || gotRefs[0] != refURI1 || gotRefs[1] != refURI2 {
+		t.Fatalf("毕业帖 RefUris 期望规范事件 URI [%s %s]，实际 %v", refURI1, refURI2, gotRefs)
+	}
+
+	searchResp, err := c.collabCli.SearchForum(ctx, withIdentity(connect.NewRequest(&nervv1.SearchForumRequest{
+		ScopeRef: forumScopeRef,
+		Query:    "跨流写入",
+		Limit:    10,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil || len(searchResp.Msg.GetMatches()) != 1 || searchResp.Msg.GetMatches()[0].GetTitle() != gradTitle {
+		t.Fatalf("SearchForum(CJK FTS5) 未命中毕业帖: matches=%+v err=%v", searchResp.Msg.GetMatches(), err)
+	}
+
+	// 6. 验证人类 Owner 调用 ResolveRef("room://.../<seq>") 与 RoomStateForViewer（及 GetRoom）均成功，且异 Owner 调用严格被 403 拒绝！
+	res1, err := c.collabCli.ResolveRef(ctx, withIdentity(connect.NewRequest(&nervv1.ResolveRefRequest{
+		Uri: refURI1,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil || !strings.Contains(res1.Msg.GetMessage().GetBody(), "确认毕业跨流发帖") {
+		t.Fatalf("同 Owner 人类 ResolveRef(%s) 应成功，实际 resp=%+v err=%v", refURI1, res1, err)
+	}
+	res2, err := c.collabCli.ResolveRef(ctx, withIdentity(connect.NewRequest(&nervv1.ResolveRefRequest{
+		Uri: refURI2,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil || !strings.Contains(res2.Msg.GetMessage().GetBody(), "ControlRoomRequest") {
+		t.Fatalf("同 Owner 人类 ResolveRef(%s) 应成功，实际 resp=%+v err=%v", refURI2, res2, err)
+	}
+
+	ownerPrincipal := &nervv1.Principal{
+		Issuer:    c.authorityID,
+		SubjectId: c.subjectID,
+		Kind:      nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN,
+		OwnerId:   c.ownerID,
+	}
+	alienPrincipal := &nervv1.Principal{
+		Issuer:    c.authorityID,
+		SubjectId: "human:bob",
+		Kind:      nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN,
+		OwnerId:   "owner_bob",
+	}
+	ownerHdr, archived, err := c.hub.Collab.RoomStateForViewer(ctx, roomScopeRef, ownerPrincipal)
+	if err != nil || archived || ownerHdr.GetMyRole() != nervv1.RoomRole_ROOM_ROLE_MODERATOR {
+		t.Fatalf("同 Owner 人类 RoomStateForViewer 应为 MODERATOR，实际 hdr=%+v archived=%v err=%v", ownerHdr, archived, err)
+	}
+	getRoomResp, err := c.collabCli.GetRoom(ctx, withIdentity(connect.NewRequest(&nervv1.GetRoomRequest{
+		RoomScopeRef: roomScopeRef,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil || getRoomResp.Msg.GetRoom().GetState().GetMyRole() != nervv1.RoomRole_ROOM_ROLE_MODERATOR {
+		t.Fatalf("同 Owner 人类 GetRoom 应含 MODERATOR 主持权限，实际 resp=%+v err=%v", getRoomResp, err)
+	}
+
+	// 异 Owner（owner_bob）调用 ResolveRef 与 RoomStateForViewer 必须严格被 403 拒绝！
+	if _, bobRefErr := c.collabCli.ResolveRef(ctx, withIdentity(connect.NewRequest(&nervv1.ResolveRefRequest{
+		Uri: refURI1,
+	}), c.authorityID, "human:bob", "owner_bob")); connect.CodeOf(bobRefErr) != connect.CodePermissionDenied {
+		t.Fatalf("异 Owner ResolveRef(%s) 必须返回 403 PermissionDenied，实际: %v", refURI1, bobRefErr)
+	}
+	if _, _, bobStateErr := c.hub.Collab.RoomStateForViewer(ctx, roomScopeRef, alienPrincipal); spi.ErrorCodeOf(bobStateErr) != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+		t.Fatalf("异 Owner RoomStateForViewer 必须返回 AUTH_DENIED，实际: %v", bobStateErr)
+	}
+	stableRoomScope, _ := spi.StableScopeFromURI(roomScopeRef)
+	bobPostResp, bobPostErr := c.collabCli.PostMessage(ctx, withIdentity(connect.NewRequest(&nervv1.PostMessageRequest{
+		OpKey:    &nervv1.OpKey{Issuer: c.authorityID, SubjectId: "human:bob", TargetScope: stableRoomScope, OpId: "op-bob-post-s13"},
+		ScopeRef: roomScopeRef,
+		Intent:   nervv1.IntentKind_INTENT_KIND_MESSAGE,
+		Body:     "异 Owner 越权发言",
+	}), c.authorityID, "human:bob", "owner_bob"))
+	if bobPostErr == nil && bobPostResp.Msg.GetResult().GetErrorCode() != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+		t.Fatalf("异 Owner 在私密会议室发言必须被拒 AUTH_DENIED，实际 resp=%+v", bobPostResp)
+	}
+	bobCloseResp, bobCloseErr := c.collabCli.ControlRoom(ctx, withIdentity(connect.NewRequest(&nervv1.ControlRoomRequest{
+		OpKey:        &nervv1.OpKey{Issuer: c.authorityID, SubjectId: "human:bob", TargetScope: stableRoomScope, OpId: "op-bob-close-s13"},
+		RoomScopeRef: roomScopeRef,
+		Action:       nervv1.RoomControlAction_ROOM_CONTROL_ACTION_CLOSE,
+	}), c.authorityID, "human:bob", "owner_bob"))
+	if bobCloseErr == nil && bobCloseResp.Msg.GetResult().GetErrorCode() != nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+		t.Fatalf("异 Owner 关闭私密会议室必须被拒 AUTH_DENIED，实际 resp=%+v", bobCloseResp)
+	}
+
+	// 同 Owner 人类可以直接在自己 Agent 建的会议室里发言与关闭会议室。
+	if ownerPost := c.postMessageInChannel(ctx, roomScopeRef, "", "人类 Owner 确认结论并归档"); ownerPost == nil || ownerPost.GetBody() != "人类 Owner 确认结论并归档" {
+		t.Fatalf("同 Owner 人类在 Agent 会议室发言失败: %+v", ownerPost)
+	}
+	closeResp, err := c.collabCli.ControlRoom(ctx, withIdentity(connect.NewRequest(&nervv1.ControlRoomRequest{
+		OpKey:        c.nextOpKey(stableRoomScope, "owner-close-s13"),
+		RoomScopeRef: roomScopeRef,
+		Action:       nervv1.RoomControlAction_ROOM_CONTROL_ACTION_CLOSE,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil || closeResp.Msg.GetResult().GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("同 Owner 人类关闭会议室失败: resp=%+v err=%v", closeResp, err)
+	}
+}
+
+

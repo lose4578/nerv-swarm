@@ -686,8 +686,42 @@ func (b *appBackend) onHubIngressCommitted(ctx context.Context, env *nervv1.Cano
 			}
 			b.updateRoomMetaOnControl(ctx, &ctl)
 			b.broadcastCommittedAfterSeq(ctx, sk, ref.GetSeq())
+			if ctl.GetAction() == nervv1.RoomControlAction_ROOM_CONTROL_ACTION_PROMOTE_TO_FORUM ||
+				ctl.GetAction() == nervv1.RoomControlAction_ROOM_CONTROL_ACTION_PROMOTE_TO_BOARD {
+				b.publishGraduatedTargetPost(ctx, sk, ref.GetSeq())
+			}
 			b.publishHubRoomState(ctx, streamHub, ctl.GetRoomScopeRef())
 		}
+	}
+}
+
+// publishGraduatedTargetPost 在会议室毕业（promote_to_forum / promote_to_board）提交后，
+// 将目标论坛/看板流登记至 kvBucketStreams（确保重启 RecoverAllStreams 恢复），
+// 并经 broadcastCommittedAfterSeq（内部调用 broadcastCommittedEnvelope）与 streamHub 实时广播目标新帖。
+func (b *appBackend) publishGraduatedTargetPost(ctx context.Context, roomSK *nervv1.StreamKey, gradSeq uint64) {
+	if b == nil || roomSK == nil || gradSeq == 0 || b.transport == nil || b.transport.AuthorityLog() == nil {
+		return
+	}
+	evs, err := b.transport.AuthorityLog().Read(ctx, roomSK, gradSeq-1, 1)
+	if err != nil || len(evs) == 0 || evs[0].GetPayloadType() != collab.PayloadRoomGraduated {
+		return
+	}
+	var grad nervv1.RoomGraduatedEvent
+	if err := proto.Unmarshal(evs[0].GetPayload(), &grad); err != nil {
+		return
+	}
+	targetRef := grad.GetTargetEventRef()
+	if targetRef == nil || targetRef.GetStreamKey() == nil || targetRef.GetSeq() == 0 {
+		return
+	}
+	targetSK := targetRef.GetStreamKey()
+	_ = b.ensureAuthorityStream(ctx, targetSK)
+	bm := b.broadcastCommittedAfterSeq(ctx, targetSK, targetRef.GetSeq())
+	b.mu.RLock()
+	streamHub := b.streams
+	b.mu.RUnlock()
+	if streamHub != nil && bm != nil && (bm.GetBody() != "" || bm.GetTitle() != "") {
+		streamHub.PublishScopeMessage(bm)
 	}
 }
 

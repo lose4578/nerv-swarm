@@ -4851,9 +4851,14 @@ func (b *appBackend) ControlRoom(ctx context.Context, req *nervv1.ControlRoomReq
 	if res.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
 		b.updateRoomMetaOnControl(ctx, req)
 	}
-	// R6-P0-01：若控制动作触发盲评揭晓（PayloadRoomRevealed），立即按 included_refs 投递已揭晓可见正文！
+	// R6-P0-01：若控制动作触发盲评揭晓（PayloadRoomRevealed），立即按 included_refs 投递已揭晓可见正文；
+	// 若触发毕业外发（promote_to_forum / promote_to_board），同步登记并实时广播目标论坛/看板新帖。
 	if res.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED && res.GetReceipt().GetEventRef() != nil {
 		b.broadcastCommittedAfterSeq(ctx, parsed.StreamKey, res.GetReceipt().GetEventRef().GetSeq())
+		if req.GetAction() == nervv1.RoomControlAction_ROOM_CONTROL_ACTION_PROMOTE_TO_FORUM ||
+			req.GetAction() == nervv1.RoomControlAction_ROOM_CONTROL_ACTION_PROMOTE_TO_BOARD {
+			b.publishGraduatedTargetPost(ctx, parsed.StreamKey, res.GetReceipt().GetEventRef().GetSeq())
+		}
 	}
 	var rs *nervv1.RoomStateHeader
 	if rm, rErr := b.GetRoom(ctx, b.principalFor(ctx, req.GetOpKey()), &nervv1.GetRoomRequest{RoomScopeRef: req.GetRoomScopeRef()}); rErr == nil && rm.GetRoom() != nil {

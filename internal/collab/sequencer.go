@@ -573,6 +573,9 @@ func (e *Engine) decideCollabLocked(ctx context.Context, env *nervv1.CanonicalEn
 		if !ok {
 			return nil, nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "会议室不存在: " + scopeRef, nil
 		}
+		if _, _, allowed := rr.resolveViewerRole(env.GetPrincipal()); !allowed {
+			return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "无权在私密会议室开启盲评轮", nil
+		}
 		if rr.archived {
 			return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "会议室已归档只读", nil
 		}
@@ -635,8 +638,7 @@ func (e *Engine) decideCollabLocked(ctx context.Context, env *nervv1.CanonicalEn
 			if rr.archived {
 				return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "会议室已归档只读，拒绝写入", nil
 			}
-			pid := participantIDOf(env.GetPrincipal())
-			if _, ok := rr.participants[pid]; !ok {
+			if _, _, ok := rr.resolveViewerRole(env.GetPrincipal()); !ok {
 				return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "非会议室受邀参会者禁止发言", nil
 			}
 			// direct_link_room 两人直连预设：唯一 Home 单点 TTL 与 max_msgs 扣额。
@@ -697,7 +699,15 @@ func (e *Engine) decideCollabLocked(ctx context.Context, env *nervv1.CanonicalEn
 	case PayloadRoomVoided:
 		return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "禁止直接提交 RoomRoundVoidedEvent 绕过主持人校验，请经 ControlRoom(VOID_ROUND) 执行", nil
 
-	case PayloadRoomArchived, PayloadDirectMessage, PayloadChannelChanged, PayloadRoomGraduated:
+	case PayloadRoomArchived:
+		if rr, ok := e.rooms[scopeRef]; ok {
+			if _, _, allowed := rr.resolveViewerRole(env.GetPrincipal()); !allowed {
+				return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "无权关闭或归档该会议室", nil
+			}
+		}
+		return []*nervv1.CanonicalEnvelope{env}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
+
+	case PayloadDirectMessage, PayloadChannelChanged, PayloadRoomGraduated:
 		return []*nervv1.CanonicalEnvelope{env}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
 
 	default:
@@ -935,9 +945,8 @@ func (e *Engine) decideControlRoomLocked(ctx context.Context, scopeRef string, e
 		if ar.spec.GetEarlyReveal() != nervv1.EarlyRevealPolicy_EARLY_REVEAL_POLICY_MODERATOR_AFTER_OWN_COMMIT {
 			return nil, nervv1.ErrorCode_ERROR_CODE_EARLY_REVEAL_DENIED, "本轮禁止手动早揭", nil
 		}
-		pid := participantIDOf(env.GetPrincipal())
-		part, ok := rr.participants[pid]
-		if !ok || part.GetRole() != nervv1.RoomRole_ROOM_ROLE_MODERATOR {
+		pid, role, allowed := rr.resolveViewerRole(env.GetPrincipal())
+		if !allowed || role != nervv1.RoomRole_ROOM_ROLE_MODERATOR {
 			return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "仅主持人可执行早揭", nil
 		}
 		// 兼任投票者的主持人未交卷前严禁早揭。
@@ -953,15 +962,19 @@ func (e *Engine) decideControlRoomLocked(ctx context.Context, scopeRef string, e
 		return evts, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", err
 
 	case nervv1.RoomControlAction_ROOM_CONTROL_ACTION_PROMOTE_TO_BOARD, nervv1.RoomControlAction_ROOM_CONTROL_ACTION_PROMOTE_TO_FORUM:
+		if _, _, allowed := rr.resolveViewerRole(env.GetPrincipal()); !allowed {
+			return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "无权将私密会议室结论毕业外发", nil
+		}
 		targetURI, err := spi.ParseScopeRef(req.GetTargetScopeRef())
 		if err != nil {
 			return nil, spi.ErrorCodeOf(err), err.Error(), nil
 		}
 		// 重复毕业幂等去重：同源 Room + 目标作用域 + 摘要标题正文仅毕业 1 次。
-		dedupKey := scopeRef + "|" + req.GetTargetScopeRef() + "|" + req.GetSummaryTitle() + "|" + req.GetSummaryBody()
+		dedupKey := graduationDedupKey(scopeRef, req.GetTargetScopeRef(), req.GetSummaryTitle(), req.GetSummaryBody())
 		if _, dup := e.graduations[dedupKey]; dup {
 			return nil, nervv1.ErrorCode_ERROR_CODE_ALREADY_COMMITTED, "相同结论已完成毕业沉淀，幂等跳过", nil
 		}
+		refURIs, normalizedIncludedRefs := normalizeGraduationIncludedRefs(rr.streamKey, scopeRef, req.GetIncludedRefs())
 		postBytes, err := proto.Marshal(&nervv1.MessagePostedEvent{
 			Intent: nervv1.IntentKind_INTENT_KIND_MESSAGE,
 			Title:  req.GetSummaryTitle(),
@@ -978,7 +991,7 @@ func (e *Engine) decideControlRoomLocked(ctx context.Context, scopeRef string, e
 			AuthorityId:     targetURI.StreamKey.GetAuthorityId(),
 			SubjectSubpath:  "board.main",
 			From:            env.GetFrom(),
-			RefUris:         []string{scopeRef},
+			RefUris:         refURIs,
 			PayloadType:     PayloadMessagePosted,
 			Payload:         postBytes,
 		}
@@ -997,7 +1010,7 @@ func (e *Engine) decideControlRoomLocked(ctx context.Context, scopeRef string, e
 			TargetEventRef: targetRef,
 			SummaryTitle:   req.GetSummaryTitle(),
 			SummaryBody:    req.GetSummaryBody(),
-			IncludedRefs:   req.GetIncludedRefs(),
+			IncludedRefs:   normalizedIncludedRefs,
 		})
 		gradEnv := proto.Clone(env).(*nervv1.CanonicalEnvelope)
 		gradEnv.SubjectSubpath = "ctl.room_graduated"
@@ -1017,9 +1030,8 @@ func (e *Engine) decideControlRoomLocked(ctx context.Context, scopeRef string, e
 		if req.GetRound() != 0 && req.GetRound() != ar.spec.GetRound() {
 			return nil, nervv1.ErrorCode_ERROR_CODE_ROUND_MISMATCH, fmt.Sprintf("目标轮次 %d 与当前活动盲评轮 %d 不匹配", req.GetRound(), ar.spec.GetRound()), nil
 		}
-		pid := participantIDOf(env.GetPrincipal())
-		part, ok := rr.participants[pid]
-		if !ok || part.GetRole() != nervv1.RoomRole_ROOM_ROLE_MODERATOR {
+		_, role, allowed := rr.resolveViewerRole(env.GetPrincipal())
+		if !allowed || role != nervv1.RoomRole_ROOM_ROLE_MODERATOR {
 			return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "仅主持人（MODERATOR）可作废当前盲评轮", nil
 		}
 		var committed, missing []string
@@ -1046,6 +1058,9 @@ func (e *Engine) decideControlRoomLocked(ctx context.Context, scopeRef string, e
 		return []*nervv1.CanonicalEnvelope{voidEnv}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
 
 	case nervv1.RoomControlAction_ROOM_CONTROL_ACTION_INVITE:
+		if _, _, allowed := rr.resolveViewerRole(env.GetPrincipal()); !allowed {
+			return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "无权邀请会议室成员", nil
+		}
 		if rr.archived {
 			return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "会议室已归档只读，无法邀请新成员", nil
 		}
@@ -1063,6 +1078,9 @@ func (e *Engine) decideControlRoomLocked(ctx context.Context, scopeRef string, e
 		return []*nervv1.CanonicalEnvelope{inviteEnv}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
 
 	case nervv1.RoomControlAction_ROOM_CONTROL_ACTION_CLOSE:
+		if _, _, allowed := rr.resolveViewerRole(env.GetPrincipal()); !allowed {
+			return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "无权关闭该会议室", nil
+		}
 		archBytes, _ := proto.Marshal(&nervv1.RoomArchivedEvent{Reason: "closed_by_control"})
 		archEnv := proto.Clone(env).(*nervv1.CanonicalEnvelope)
 		archEnv.SubjectSubpath = "ctl.room_archived"
@@ -1232,14 +1250,17 @@ func (e *Engine) foldMemoryLocked(ev *nervv1.CanonicalEnvelope) error {
 			for _, p := range rc.GetConfig().GetParticipants() {
 				parts[p.GetParticipantId()] = p
 			}
+			creatorOwnerID, creatorSubjectID := resolveRoomCreatorIdentity(ev, rc.GetConfig().GetParticipants())
 			e.rooms[scopeRef] = &roomRuntime{
-				scopeRef:       scopeRef,
-				streamKey:      proto.Clone(ev.GetRef().GetStreamKey()).(*nervv1.StreamKey),
-				escrowStream:   escrowStreamKey(ev.GetRef().GetStreamKey()),
-				config:         proto.Clone(rc.GetConfig()).(*nervv1.ScopeConfig),
-				participants:   parts,
-				createdAt:      e.now(),
-				completedRound: make(map[uint32]nervv1.BlindRoundPhase),
+				scopeRef:           scopeRef,
+				streamKey:          proto.Clone(ev.GetRef().GetStreamKey()).(*nervv1.StreamKey),
+				escrowStream:       escrowStreamKey(ev.GetRef().GetStreamKey()),
+				config:             proto.Clone(rc.GetConfig()).(*nervv1.ScopeConfig),
+				participants:       parts,
+				createdByOwnerID:   creatorOwnerID,
+				createdBySubjectID: creatorSubjectID,
+				createdAt:          e.now(),
+				completedRound:     make(map[uint32]nervv1.BlindRoundPhase),
 			}
 		}
 
@@ -1307,6 +1328,17 @@ func (e *Engine) foldMemoryLocked(ev *nervv1.CanonicalEnvelope) error {
 			}
 		}
 
+	case PayloadRoomGraduated:
+		gr := &nervv1.RoomGraduatedEvent{}
+		if proto.Unmarshal(ev.GetPayload(), gr) == nil && gr.GetTargetScopeRef() != "" {
+			dedupKey := graduationDedupKey(scopeRef, gr.GetTargetScopeRef(), gr.GetSummaryTitle(), gr.GetSummaryBody())
+			gradURI := ""
+			if gr.GetTargetEventRef() != nil {
+				gradURI, _ = spi.FormatEventRefURI(gr.GetTargetEventRef())
+			}
+			e.graduations[dedupKey] = gradURI
+		}
+
 	case PayloadRoomArchived:
 		if rr, ok := e.rooms[scopeRef]; ok {
 			rr.archived = true
@@ -1334,6 +1366,77 @@ func (e *Engine) foldMemoryLocked(ev *nervv1.CanonicalEnvelope) error {
 	}
 
 	return nil
+}
+
+func graduationDedupKey(roomScopeRef, targetScopeRef, summaryTitle, summaryBody string) string {
+	return roomScopeRef + "|" + targetScopeRef + "|" + summaryTitle + "|" + summaryBody
+}
+
+// normalizeGraduationIncludedRefs 将会议室毕业携带的 included_refs 规范化为标准事件 URI 列表与补齐 StreamKey 的 EventRef 列表。
+// 保留已携带合法 StreamKey 的完整事件 URI，对仅填序号或部分流键的相对引用补齐当前会议室 StreamKey 格式化为 room://<auth>/<room>/<epoch>/<seq>；
+// 仅当无任何有效 included_refs 时回退保留会议室 scopeRef。
+func normalizeGraduationIncludedRefs(roomSK *nervv1.StreamKey, roomScopeRef string, refs []*nervv1.EventRef) ([]string, []*nervv1.EventRef) {
+	seen := make(map[string]struct{}, len(refs))
+	var refURIs []string
+	var normalized []*nervv1.EventRef
+	for _, ref := range refs {
+		if ref == nil || ref.GetSeq() == 0 {
+			continue
+		}
+		normRef := proto.Clone(ref).(*nervv1.EventRef)
+		if normRef.GetStreamKey() == nil || spi.ValidateStreamKey(normRef.GetStreamKey()) != nil {
+			sk := proto.Clone(roomSK).(*nervv1.StreamKey)
+			if rawSK := normRef.GetStreamKey(); rawSK != nil {
+				if rawSK.GetAuthorityId() != "" {
+					sk.AuthorityId = rawSK.GetAuthorityId()
+				}
+				if rawSK.GetScopeKind() != nervv1.ScopeKind_SCOPE_KIND_UNSPECIFIED {
+					sk.ScopeKind = rawSK.GetScopeKind()
+				}
+				if rawSK.GetScopeId() != "" {
+					sk.ScopeId = rawSK.GetScopeId()
+				}
+				if rawSK.GetHomeEpoch() != 0 {
+					sk.HomeEpoch = rawSK.GetHomeEpoch()
+				}
+			}
+			normRef.StreamKey = sk
+		}
+		uri, err := spi.FormatEventRefURI(normRef)
+		if err != nil {
+			continue
+		}
+		if _, dup := seen[uri]; dup {
+			continue
+		}
+		seen[uri] = struct{}{}
+		refURIs = append(refURIs, uri)
+		normalized = append(normalized, normRef)
+	}
+	if len(refURIs) == 0 {
+		return []string{roomScopeRef}, nil
+	}
+	return refURIs, normalized
+}
+
+// resolveRoomCreatorIdentity 从 RoomCreatedEvent 所属信封提取创建者 OwnerId 与 SubjectId；
+// 若创建者 Principal 为 Agent 且 OwnerId 缺失，则回退匹配参会者列表中同主体的 Principal.OwnerId。
+func resolveRoomCreatorIdentity(ev *nervv1.CanonicalEnvelope, participants []*nervv1.RoomParticipant) (ownerID, subjectID string) {
+	if p := ev.GetPrincipal(); p != nil {
+		subjectID = strings.TrimSpace(p.GetSubjectId())
+		ownerID = strings.TrimSpace(p.GetOwnerId())
+	}
+	if ownerID == "" && subjectID != "" {
+		for _, part := range participants {
+			if part != nil && part.GetParticipantId() == subjectID && part.GetPrincipal() != nil {
+				if oid := strings.TrimSpace(part.GetPrincipal().GetOwnerId()); oid != "" {
+					ownerID = oid
+					break
+				}
+			}
+		}
+	}
+	return ownerID, subjectID
 }
 
 func participantIDOf(p *nervv1.Principal) string {
