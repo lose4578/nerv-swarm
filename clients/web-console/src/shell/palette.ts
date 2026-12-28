@@ -96,6 +96,7 @@ export function createCommandPalette(ctx: AppContext): {
 
     const navDefs: Array<[string, string, string]> = [
       ["总览指挥台 Overview", "/overview", NERVCTL_NAV_COMMANDS.overview],
+      ["蜂群图谱 Swarm Map", "/map", "g m · star map"],
       ["主控对话 & 蜂群看板 Chat", "/chat", NERVCTL_NAV_COMMANDS.chat],
       ["Agent 与 L2 遥测 Agents", "/agents", NERVCTL_NAV_COMMANDS.agents],
       ["会议室 & 盲评 Rooms", "/rooms", NERVCTL_NAV_COMMANDS.rooms],
@@ -174,6 +175,15 @@ export function createCommandPalette(ctx: AppContext): {
         run: () => {
           close();
           ctx.navigate(`/chat/${encodeURIComponent(sw.swarmId)}`);
+        },
+      });
+      out.push({
+        group: "导航",
+        title: `图谱 · ${displayName}`,
+        cliHint: `/map/${sw.swarmId}`,
+        run: () => {
+          close();
+          ctx.navigate(`/map/${encodeURIComponent(sw.swarmId)}`);
         },
       });
     }

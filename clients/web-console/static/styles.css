@@ -1977,3 +1977,623 @@ textarea {
     grid-template-columns: 1fr;
   }
 }
+
+/* ===== 蜂群可视化图谱（Swarm Graph & 全局星图，暗/亮双主题零内联 style） ===== */
+.swarm-map-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--bg-0);
+}
+
+.swarm-map-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 10px var(--sp-4);
+  background: var(--bg-1);
+  border-bottom: var(--hairline) solid var(--line-2);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.swarm-map-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.swarm-map-stats {
+  font-size: var(--fs-11);
+  color: var(--fg-3);
+}
+
+.swarm-map-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.swarm-map-toggles {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.swarm-map-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: var(--hairline) solid var(--line-2);
+  background: var(--bg-2);
+  color: var(--fg-2);
+  font-size: var(--fs-12);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.swarm-map-toggle:hover {
+  border-color: var(--line-3);
+  color: var(--fg-1);
+}
+
+.swarm-map-toggle input {
+  margin: 0;
+  accent-color: var(--signal);
+}
+
+.swarm-map-body {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 316px;
+  overflow: hidden;
+}
+
+.swarm-map-canvas {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.swarm-map-inspector {
+  border-left: var(--hairline) solid var(--line-2);
+  background: var(--bg-1);
+  padding: var(--sp-4);
+  overflow-y: auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.swarm-map-action-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.swarm-map-list-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: var(--hairline) solid var(--line-1);
+  background: var(--bg-2);
+}
+
+.swarm-map-list-row:hover {
+  border-color: var(--line-2);
+  background: var(--bg-3);
+}
+
+.swarm-map-list-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+}
+
+.swarm-map-snippet {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: var(--hairline) solid var(--line-2);
+  background: var(--bg-2);
+  overflow-wrap: anywhere;
+}
+
+/* 对话页内嵌 Agent 图谱标签 */
+.chat-graph-panel {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-0);
+}
+
+.chat-graph-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 8px var(--sp-4);
+  background: var(--bg-1);
+  border-bottom: var(--hairline) solid var(--line-1);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.chat-graph-canvas {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.chat-graph-edge-bar {
+  border-top: var(--hairline) solid var(--line-2);
+  background: var(--bg-1);
+  padding: 10px var(--sp-4);
+  flex-shrink: 0;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+/* 通用 SVG 图谱组件 (.sg-*) */
+.sg-wrap {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-0);
+  overflow: hidden;
+}
+
+.sg-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 6px var(--sp-3);
+  border-bottom: var(--hairline) solid var(--line-1);
+  background: var(--bg-1);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.sg-zoom-readout {
+  min-width: 44px;
+  text-align: center;
+  color: var(--fg-2);
+}
+
+.sg-stage {
+  flex: 1;
+  min-height: 240px;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: stretch;
+  justify-content: stretch;
+  background: var(--bg-0);
+  cursor: grab;
+}
+
+.sg-stage:active {
+  cursor: grabbing;
+}
+
+.sg-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  user-select: none;
+}
+
+.sg-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-6);
+  text-align: center;
+}
+
+.sg-legend {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: 6px var(--sp-3);
+  border-top: var(--hairline) solid var(--line-1);
+  background: var(--bg-1);
+  font-size: var(--fs-11);
+  color: var(--fg-3);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.sg-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sg-swatch {
+  display: inline-block;
+  width: 18px;
+  height: 0;
+  border-top: 2px solid var(--fg-2);
+}
+
+.sg-swatch-mention,
+.sg-swatch-home {
+  border-top-color: var(--fg-1);
+}
+
+.sg-swatch-recent,
+.sg-swatch-room {
+  border-top-color: var(--signal);
+}
+
+.sg-swatch-dm {
+  border-top-color: var(--info);
+  border-top-style: dashed;
+}
+
+.sg-swatch-structure,
+.sg-swatch-worker {
+  border-top-color: var(--fg-3);
+  border-top-style: dashed;
+}
+
+.sg-swatch-fed {
+  border-top-color: var(--warn);
+  border-top-style: dashed;
+}
+
+/* SVG 聚类容器（Project / 物理 Node） */
+.sg-cluster-bg {
+  fill: var(--bg-1);
+  stroke: var(--line-3);
+  stroke-width: 1.2;
+  stroke-dasharray: 5 4;
+}
+
+.sg-cluster.sg-tone-danger .sg-cluster-bg {
+  stroke: var(--danger);
+}
+
+.sg-cluster.sg-tone-warn .sg-cluster-bg {
+  stroke: var(--warn);
+}
+
+.sg-cluster-divider {
+  stroke: var(--line-2);
+  stroke-width: 1;
+}
+
+.sg-cluster-tag {
+  fill: var(--fg-3);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+.sg-cluster-title {
+  fill: var(--fg-1);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.sg-cluster-sub {
+  fill: var(--fg-3);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+/* SVG 实体卡片节点 */
+.sg-node {
+  cursor: pointer;
+  transition: opacity var(--dur-2) var(--ease-out);
+}
+
+.sg-card-bg {
+  fill: var(--bg-2);
+  stroke: var(--line-2);
+  stroke-width: 1.25;
+  transition: fill var(--dur-1) var(--ease-out), stroke var(--dur-1) var(--ease-out);
+}
+
+.sg-node:hover .sg-card-bg {
+  fill: var(--bg-3);
+  stroke: var(--line-3);
+}
+
+.sg-node.sg-selected .sg-card-bg {
+  fill: var(--bg-3);
+  stroke: var(--fg-1);
+  stroke-width: 2;
+}
+
+.sg-node-owner .sg-card-bg {
+  stroke: var(--signal-line);
+}
+
+.sg-node-peer .sg-card-bg {
+  stroke-dasharray: 5 3;
+}
+
+.sg-card-stripe {
+  fill: var(--fg-3);
+}
+
+.sg-tone-signal .sg-card-stripe,
+.sg-tone-signal .sg-status-dot {
+  fill: var(--signal);
+}
+
+.sg-tone-ok .sg-card-stripe,
+.sg-tone-ok .sg-status-dot,
+.sg-cat-working .sg-card-stripe,
+.sg-cat-working .sg-status-dot {
+  fill: var(--ok);
+}
+
+.sg-tone-warn .sg-card-stripe,
+.sg-tone-warn .sg-status-dot {
+  fill: var(--warn);
+}
+
+.sg-tone-danger .sg-card-stripe,
+.sg-tone-danger .sg-status-dot {
+  fill: var(--danger);
+}
+
+.sg-tone-info .sg-card-stripe,
+.sg-tone-info .sg-status-dot {
+  fill: var(--info);
+}
+
+.sg-tone-neutral .sg-status-dot,
+.sg-tone-idle .sg-status-dot {
+  fill: var(--fg-3);
+}
+
+.sg-cat-dead .sg-card-bg {
+  opacity: 0.72;
+}
+
+.sg-card-title {
+  fill: var(--fg-1);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sg-card-status {
+  fill: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.sg-card-sub {
+  fill: var(--fg-3);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.sg-role-badge,
+.sg-status-pill-text {
+  fill: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.sg-tone-signal .sg-status-pill-text { fill: var(--signal); }
+.sg-tone-ok .sg-status-pill-text { fill: var(--ok); }
+.sg-tone-warn .sg-status-pill-text { fill: var(--warn); }
+.sg-tone-danger .sg-status-pill-text { fill: var(--danger); }
+.sg-tone-info .sg-status-pill-text { fill: var(--info); }
+
+/* Swarm 卡片内 Agent 微缩点阵 */
+.sg-micro-working { fill: var(--ok); }
+.sg-micro-waiting { fill: var(--fg-3); }
+.sg-micro-blocked { fill: var(--warn); }
+.sg-micro-dead { fill: var(--danger); opacity: 0.65; }
+
+/* 脉冲呼吸动效（WORKING 节点与最近活跃消息边） */
+@keyframes sg-pulse-breath {
+  0%, 100% {
+    opacity: 0.55;
+    stroke-width: 1.5;
+  }
+  50% {
+    opacity: 0.14;
+    stroke-width: 3.5;
+  }
+}
+
+@keyframes sg-edge-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.sg-pulse-ring {
+  fill: none;
+  stroke: var(--ok);
+  stroke-width: 1.5;
+  animation: sg-pulse-breath var(--pulse-period) ease-in-out infinite;
+}
+
+/* SVG 连线与箭头 */
+.sg-marker-default path { fill: var(--fg-2); }
+.sg-marker-signal path { fill: var(--signal); }
+.sg-marker-info path { fill: var(--info); }
+.sg-marker-warn path { fill: var(--warn); }
+.sg-marker-muted path { fill: var(--fg-3); }
+
+.sg-edge {
+  cursor: pointer;
+  transition: opacity var(--dur-2) var(--ease-out);
+}
+
+.sg-edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 14;
+}
+
+.sg-edge-path {
+  fill: none;
+  stroke: var(--fg-2);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+}
+
+.sg-edge-mention.sg-w-med .sg-edge-path { stroke-width: 2.2; }
+.sg-edge-mention.sg-w-heavy .sg-edge-path { stroke-width: 3; }
+
+.sg-edge-recent .sg-edge-path {
+  stroke: var(--signal);
+}
+
+.sg-edge-pulse {
+  fill: none;
+  stroke: var(--signal);
+  stroke-width: 2.6;
+  stroke-dasharray: 6 18;
+  opacity: 0.85;
+  animation: sg-edge-flow 1.4s linear infinite;
+}
+
+.sg-edge-dm .sg-edge-path {
+  stroke: var(--info);
+  stroke-width: 1.8;
+  stroke-dasharray: 6 3;
+}
+
+.sg-edge-structure .sg-edge-path {
+  stroke: var(--line-3);
+  stroke-width: 1.25;
+  stroke-dasharray: 4 4;
+}
+
+.sg-edge-swarm_home .sg-edge-path {
+  stroke: var(--fg-1);
+  stroke-width: 2;
+}
+
+.sg-edge-swarm_worker_node .sg-edge-path {
+  stroke: var(--fg-3);
+  stroke-width: 1.5;
+  stroke-dasharray: 5 3;
+}
+
+.sg-edge-room_link .sg-edge-path {
+  stroke: var(--info);
+  stroke-width: 1.8;
+}
+
+.sg-edge-room_link.sg-edge-cross .sg-edge-path {
+  stroke: var(--signal);
+  stroke-width: 2.4;
+}
+
+.sg-edge-node_topology .sg-edge-path {
+  stroke: var(--line-3);
+  stroke-width: 1.2;
+}
+
+.sg-edge-federation .sg-edge-path {
+  stroke: var(--warn);
+  stroke-width: 1.6;
+  stroke-dasharray: 6 4;
+}
+
+.sg-edge.sg-selected .sg-edge-path {
+  stroke: var(--fg-1);
+  stroke-width: 2.8;
+}
+
+.sg-edge-badge-bg {
+  fill: var(--bg-2);
+  stroke: var(--line-3);
+  stroke-width: 1;
+}
+
+.sg-edge-badge.sg-badge-recent .sg-edge-badge-bg {
+  stroke: var(--signal);
+}
+
+.sg-edge-badge-text {
+  fill: var(--fg-1);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+/* 邻域聚焦降噪 */
+.sg-svg.sg-has-focus .sg-node:not(.sg-active),
+.sg-svg.sg-has-focus .sg-edge:not(.sg-active) {
+  opacity: 0.25;
+}
+
+.sg-svg.sg-has-focus .sg-node.sg-active,
+.sg-svg.sg-has-focus .sg-edge.sg-active {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sg-pulse-ring,
+  .sg-edge-pulse {
+    animation: none;
+  }
+}
+
+@media (max-width: 1120px) {
+  .swarm-map-body {
+    grid-template-columns: minmax(0, 1fr) 272px;
+  }
+}
+
+@media (max-width: 900px) {
+  .swarm-map-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(280px, 1fr) auto;
+  }
+  .swarm-map-inspector {
+    border-left: none;
+    border-top: var(--hairline) solid var(--line-2);
+    max-height: 260px;
+  }
+}

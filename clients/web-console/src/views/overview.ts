@@ -289,6 +289,17 @@ export function renderOverviewView(container: HTMLElement, ctx: AppContext): voi
   );
 
   // SWARMS 表格（零静默截断）
+  const starMapBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn btn-ghost btn-sm",
+      "data-overview-action": "open-star-map",
+    },
+    "蜂群星图 →",
+  );
+  starMapBtn.addEventListener("click", () => ctx.navigate("/map"));
+
   const swarmPanel = el(
     "section",
     { class: "panel" },
@@ -296,7 +307,12 @@ export function renderOverviewView(container: HTMLElement, ctx: AppContext): voi
       "div",
       { class: "panel-head" },
       el("span", { class: "caps" }, `SWARMS · ${st.dashboard.swarms.length}`),
-      el("span", { class: "mono muted" }, `pending_cards_total=${st.dashboard.pendingCardsTotal}`),
+      el(
+        "div",
+        { class: "inline-bar" },
+        el("span", { class: "mono muted" }, `pending_cards_total=${st.dashboard.pendingCardsTotal}`),
+        starMapBtn,
+      ),
     ),
   );
 
@@ -331,6 +347,13 @@ export function renderOverviewView(container: HTMLElement, ctx: AppContext): voi
 
       const chatBtn = el("button", { type: "button", class: "btn btn-sm" }, "对话");
       chatBtn.addEventListener("click", () => ctx.navigate(`/chat/${encodeURIComponent(sw.swarmId)}`));
+
+      const mapBtn = el(
+        "button",
+        { type: "button", class: "btn btn-sm", "data-swarm-map-btn": sw.swarmId },
+        "图谱",
+      );
+      mapBtn.addEventListener("click", () => ctx.navigate(`/map/${encodeURIComponent(sw.swarmId)}`));
 
       const stopBtn = el(
         "button",
@@ -391,7 +414,7 @@ export function renderOverviewView(container: HTMLElement, ctx: AppContext): voi
           el("td", { class: "num-right" }, sw.unreadInboxCount > 0 ? String(sw.unreadInboxCount) : "0"),
           el("td", { class: "num-right" }, sw.pendingSovereignCards > 0 ? `◔ ${sw.pendingSovereignCards}` : "0"),
           el("td", { class: "num-right" }, formatUsd(sw.estimatedUsdMicros)),
-          el("td", undefined, el("div", { class: "inline-bar" }, chatBtn, stopBtn)),
+          el("td", undefined, el("div", { class: "inline-bar" }, chatBtn, mapBtn, stopBtn)),
         ),
       );
     }

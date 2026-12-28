@@ -4,6 +4,7 @@ import { svgEl } from "../dom";
 
 export type IconName =
   | "overview"
+  | "map"
   | "chat"
   | "agents"
   | "rooms"
@@ -26,6 +27,14 @@ export type IconName =
 
 const PATHS: Record<IconName, readonly string[]> = {
   overview: ["M3 3h7v7H3z", "M14 3h7v4h-7z", "M14 11h7v10h-7z", "M3 14h7v7H3z"],
+  map: [
+    "M12 4a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5z",
+    "M5 15a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5z",
+    "M19 15a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5z",
+    "M10.5 8.5L6.5 15.5",
+    "M13.5 8.5l4 7",
+    "M7.5 17.5h9",
+  ],
   chat: ["M4 5h16v11H8l-4 3V5z"],
   agents: ["M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z", "M12 12l8-4.5", "M12 12v9", "M12 12L4 7.5"],
   rooms: ["M12 3l9 9-9 9-9-9 9-9z", "M12 8v8", "M8 12h8"],

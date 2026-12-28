@@ -2,6 +2,7 @@
 
 export type NavSection =
   | "overview"
+  | "map"
   | "chat"
   | "agents"
   | "rooms"
@@ -25,6 +26,14 @@ export function parseRoute(pathname: string, search = ""): RouteMatch {
 
   if (parts.length === 0 || parts[0] === "overview") {
     return { section: "overview", query, pathname: clean };
+  }
+  if (parts[0] === "map") {
+    return {
+      section: "map",
+      param: parts[1] ? decodeURIComponent(parts[1]) : undefined,
+      query,
+      pathname: clean,
+    };
   }
   if (parts[0] === "chat") {
     if (parts[2] === "dm" && parts[3]) {
@@ -98,6 +107,7 @@ export function parseRoute(pathname: string, search = ""): RouteMatch {
 
 export const SECTION_TITLES: Record<NavSection, string> = {
   overview: "总览指挥台",
+  map: "蜂群图谱",
   chat: "主控对话 & 蜂群看板",
   agents: "Agent 与 L2 遥测",
   rooms: "会议室 & 盲评",
