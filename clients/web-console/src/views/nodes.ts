@@ -7,6 +7,7 @@ import {
   NODE_STATE_SEMANTICS,
   NODE_TRACK_LABELS,
 } from "@nerv/ui-core";
+import { renderCardApprovalAction } from "../components/card-approval";
 import { icon } from "../components/icons";
 import {
   openConfirmModal,
@@ -16,7 +17,6 @@ import {
 import {
   renderEmptyState,
   renderStatusCode,
-  renderTcbSignLink,
 } from "../components/primitives";
 import type { AppContext } from "../context";
 import { clearChildren, el, svgEl } from "../dom";
@@ -58,7 +58,11 @@ export function openNodeDetailDrawer(ctx: AppContext, node: NervNode): void {
                   "div",
                   { class: "needs-you-strip", "data-pending-signoff": "true" },
                   el("span", undefined, "节点状态变更已进入待签态（主权签字并应用前尚未生效）"),
-                  renderTcbSignLink(res.pendingCardId, "前往签字", ctx.store.get().tcbOrigin),
+                  renderCardApprovalAction(ctx, {
+                    cardId: res.pendingCardId,
+                    label: "前往签字",
+                    onDone: () => clearChildren(cardSlot),
+                  }),
                 ),
               );
               return;

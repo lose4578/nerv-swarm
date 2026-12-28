@@ -16,6 +16,7 @@ import {
   pushPulseSample,
   resolveSwarmDisplayName,
 } from "@nerv/ui-core";
+import { renderCardApprovalAction } from "./components/card-approval";
 import { icon, type IconName } from "./components/icons";
 import { hasOpenModal } from "./components/modal";
 import { renderPulseTrace, syncTcbSignLinks } from "./components/primitives";
@@ -196,6 +197,8 @@ export function mountConsoleApp(
     getTcbOrigin: () => ctx.store.get().tcbOrigin,
     getEvidenceLevel: (opId) => ctx.ledger.get(opId)?.evidenceLevel,
     onLookupOp: (opKey) => void ctx.lookupOp(opKey),
+    renderCardAction: (cardId, onDone) =>
+      renderCardApprovalAction(ctx, { cardId, label: "前往签字", compact: true, onDone }),
   });
   const toastHost = toastCtrl.element;
 

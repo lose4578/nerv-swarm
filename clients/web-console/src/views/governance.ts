@@ -19,6 +19,7 @@ import {
   PROPOSAL_STATE_SEMANTICS,
   REVOCATION_PHASE_SEMANTICS,
 } from "@nerv/ui-core";
+import { renderCardApprovalAction } from "../components/card-approval";
 import { icon } from "../components/icons";
 import {
   openConfirmModal,
@@ -30,7 +31,6 @@ import {
   renderEvidenceLadder,
   renderIdChip,
   renderStatusCode,
-  renderTcbSignLink,
 } from "../components/primitives";
 import type { AppContext } from "../context";
 import { clearChildren, el } from "../dom";
@@ -143,7 +143,11 @@ export function mountGovernanceView(
               clearChildren(cardSlot);
               if (myCardId) {
                 cardSlot.appendChild(
-                  renderTcbSignLink(myCardId, "前往 TCB 签署提案", ctx.store.get().tcbOrigin),
+                  renderCardApprovalAction(ctx, {
+                    cardId: myCardId,
+                    label: "前往 TCB 签署提案",
+                    onDone: () => clearChildren(cardSlot),
+                  }),
                 );
               } else if (res?.proposal) {
                 cardSlot.appendChild(
@@ -208,7 +212,7 @@ export function mountGovernanceView(
                 if (!matchedCard) {
                   return el("span", { class: "mono muted", "data-proposal-readonly": "true" }, "只读（无本人待签卡）");
                 }
-                actions.appendChild(renderTcbSignLink(matchedCard, "签署", st.tcbOrigin));
+                actions.appendChild(renderCardApprovalAction(ctx, { cardId: matchedCard, label: "签署" }));
                 // G-25：撤回未提交提案（仅具备本人活跃签字/治理关系时渲染）
                 const withdrawBtn = el("button", { type: "button", class: "btn btn-ghost btn-sm" }, "撤回");
                 withdrawBtn.addEventListener("click", () => {
@@ -341,7 +345,11 @@ export function mountGovernanceView(
                       "div",
                       { class: "needs-you-strip", "data-pending-signoff": "true" },
                       el("span", undefined, "委托申请处于待签态（主权签字并应用前尚未生效）"),
-                      renderTcbSignLink(res.pendingCardId, "前往 TCB 签字批准委托", ctx.store.get().tcbOrigin),
+                      renderCardApprovalAction(ctx, {
+                        cardId: res.pendingCardId,
+                        label: "前往 TCB 签字批准委托",
+                        onDone: () => clearChildren(cardSlot),
+                      }),
                     ),
                   );
                 }

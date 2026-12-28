@@ -72,6 +72,7 @@ type SecurityTOMLConfig struct {
 	BootstrapToken       string   `toml:"bootstrap_token"`
 	AllowUDSNativeReply  *bool    `toml:"allow_uds_native_reply"`
 	LocalTrustOnly       *bool    `toml:"local_trust_only"`
+	RequireTCBApproval   *bool    `toml:"require_tcb_approval"`
 	TrustIdentityHeaders *bool    `toml:"trust_identity_headers"`
 	RequireExisting      *bool    `toml:"require_existing"`
 	EnableOperatorMCP    *bool    `toml:"enable_operator_mcp"`
@@ -212,6 +213,7 @@ func mergeTOMLConfig(cfg *CommonFlags, role Role, explicitFlags map[string]bool)
 	setStr("bootstrap-token", &cfg.BootstrapToken, doc.Security.BootstrapToken)
 	setBool("allow-uds-native-reply", &cfg.AllowUDSNativeReply, doc.Security.AllowUDSNativeReply)
 	setBool("local-trust-only", &cfg.LocalTrustOnly, doc.Security.LocalTrustOnly)
+	setBool("require-tcb-approval", &cfg.RequireTCBApproval, doc.Security.RequireTCBApproval)
 	setBool("trust-identity-headers", &cfg.TrustIdentityHeaders, doc.Security.TrustIdentityHeaders)
 	setBool("require-existing", &cfg.RequireExisting, doc.Security.RequireExisting)
 	setBool("enable-operator-mcp", &cfg.EnableOperatorMCP, doc.Security.EnableOperatorMCP)
@@ -454,6 +456,7 @@ func applyEnvConfig(cfg *CommonFlags, explicitFlags map[string]bool) error {
 		{"NERV_NO_WEB", "no-web", &cfg.NoWeb},
 		{"NERV_NATS_TLS", "nats-tls", &cfg.NATSTLS},
 		{"NERV_LOCAL_TRUST_ONLY", "local-trust-only", &cfg.LocalTrustOnly},
+		{"NERV_REQUIRE_TCB_APPROVAL", "require-tcb-approval", &cfg.RequireTCBApproval},
 		{"NERV_TRUST_IDENTITY_HEADERS", "trust-identity-headers", &cfg.TrustIdentityHeaders},
 		{"NERV_ALLOW_UDS_NATIVE_REPLY", "allow-uds-native-reply", &cfg.AllowUDSNativeReply},
 		{"NERV_REQUIRE_EXISTING", "require-existing", &cfg.RequireExisting},

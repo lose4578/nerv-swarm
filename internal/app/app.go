@@ -74,6 +74,7 @@ type CommonFlags struct {
 	TCBDistFS           fs.FS
 	AllowUDSNativeReply        bool
 	LocalTrustOnly             bool
+	RequireTCBApproval         bool
 	TrustIdentityHeaders       bool
 	RequireExisting            bool
 	EnableOperatorMCP          bool
@@ -182,6 +183,7 @@ func parseRoleFlags(role Role, args []string) (CommonFlags, error) {
 	fs.StringVar(&cfg.TCBDistDir, "tcb-dist", "", "独立 TCB 确认页静态目录")
 	fs.BoolVar(&cfg.AllowUDSNativeReply, "allow-uds-native-reply", false, "FA-6：仅在显式 SESSION_ONLY 时允许本机 UDS 应答原生弹窗")
 	fs.BoolVar(&cfg.LocalTrustOnly, "local-trust-only", role == RoleStandalone, "显式标记 LOCAL_TRUST_ONLY（standalone 默认 true）")
+	fs.BoolVar(&cfg.RequireTCBApproval, "require-tcb-approval", false, "启用严格 TCB 二次认证模式（默认 false：登录网页即可直批；设为 true 时须前往独立 /tcb/confirm 签字）")
 	fs.BoolVar(&cfg.TrustIdentityHeaders, "trust-identity-headers", false, "显式信任北向 X-Nerv-* 身份头（跨机非本地信任模式默认 false 保持 fail-closed）")
 	fs.BoolVar(&cfg.RequireExisting, "require-existing", false, "强制要求已有 local-state.db 与外锚存在（防双失归零，P1-01）")
 	fs.BoolVar(&cfg.EnableOperatorMCP, "enable-operator-mcp", false, "Wave 2 开关：显式启用 /mcp/v1/operator 运维端点（默认 false 保持 Wave 1 Golden 4 端点纯净）")

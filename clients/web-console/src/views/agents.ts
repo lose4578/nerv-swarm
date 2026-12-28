@@ -25,6 +25,7 @@ import {
 } from "@nerv/ui-core";
 import { createAgentActivityController } from "../components/agent-activity";
 import { createAgentLaunchFields, type AgentLaunchValues } from "../components/agent-launch-fields";
+import { renderCardApprovalAction } from "../components/card-approval";
 import { icon } from "../components/icons";
 import { openConfirmModal, openDangerTypeConfirmModal } from "../components/modal";
 import {
@@ -33,7 +34,6 @@ import {
   renderIdChip,
   renderRefChip,
   renderStatusCode,
-  renderTcbSignLink,
 } from "../components/primitives";
 import type { AppContext } from "../context";
 import { clearChildren, el } from "../dom";
@@ -218,7 +218,11 @@ export function openSpawnAgentDrawer(ctx: AppContext, defaultSwarmId = ""): void
                     ? `超出节点 Delegation 包络，需要主权签字 (plan ${digestHex})`
                     : "超出节点 Delegation 包络，需要主权签字",
                 ),
-                renderTcbSignLink(res.pendingCardId, "前往签字", ctx.store.get().tcbOrigin),
+                renderCardApprovalAction(ctx, {
+                  cardId: res.pendingCardId,
+                  label: "前往签字",
+                  onDone: () => clearChildren(cardSlot),
+                }),
               ),
             );
           } else if (res?.agent) {
@@ -676,7 +680,7 @@ function renderExplainWhitebox(
               "dd",
               { class: "inline-bar" },
               ...(exp.pendingCardIds.length > 0
-                ? exp.pendingCardIds.map((cid) => renderTcbSignLink(cid, cid, ctx.store.get().tcbOrigin))
+                ? exp.pendingCardIds.map((cid) => renderCardApprovalAction(ctx, { cardId: cid, label: cid }))
                 : [el("span", { class: "muted" }, "无")]),
             ),
           ),

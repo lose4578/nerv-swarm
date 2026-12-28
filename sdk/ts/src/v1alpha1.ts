@@ -5,6 +5,7 @@ import { createClient, type Client, type Transport } from "@connectrpc/connect";
 import { createNervTransport, type NervTransportOptions } from "./client";
 import { AgentActivityService } from "./gen/nerv/v1alpha1/agent_activity_pb";
 import { AgentLifecycleService } from "./gen/nerv/v1alpha1/agent_lifecycle_pb";
+import { ConsoleApprovalService } from "./gen/nerv/v1alpha1/console_approval_pb";
 import { DeviceAuthService } from "./gen/nerv/v1alpha1/device_auth_pb";
 import { FederationAdminService } from "./gen/nerv/v1alpha1/federation_admin_pb";
 import { GlobalForumService } from "./gen/nerv/v1alpha1/global_forum_pb";
@@ -20,6 +21,7 @@ export interface NervV1Alpha1Clients {
   readonly transport: Transport;
   readonly agentActivity: Client<typeof AgentActivityService>;
   readonly agentLifecycle: Client<typeof AgentLifecycleService>;
+  readonly consoleApproval: Client<typeof ConsoleApprovalService>;
   readonly deviceAuth: Client<typeof DeviceAuthService>;
   readonly nodeJoin: Client<typeof NodeJoinService>;
   readonly preference: Client<typeof PreferenceService>;
@@ -44,6 +46,7 @@ export function createV1Alpha1Clients(
     transport,
     agentActivity: createClient(AgentActivityService, transport),
     agentLifecycle: createClient(AgentLifecycleService, transport),
+    consoleApproval: createClient(ConsoleApprovalService, transport),
     deviceAuth: createClient(DeviceAuthService, transport),
     nodeJoin: createClient(NodeJoinService, transport),
     preference: createClient(PreferenceService, transport),
@@ -58,6 +61,7 @@ export function createV1Alpha1Clients(
 
 export * from "./gen/nerv/v1alpha1/agent_activity_pb";
 export * from "./gen/nerv/v1alpha1/agent_lifecycle_pb";
+export * from "./gen/nerv/v1alpha1/console_approval_pb";
 export * from "./gen/nerv/v1alpha1/device_auth_pb";
 export * from "./gen/nerv/v1alpha1/federation_admin_pb";
 export * from "./gen/nerv/v1alpha1/global_forum_pb";

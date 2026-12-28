@@ -12,8 +12,8 @@ import {
 import { PermissionMode } from "@nerv/sdk-ts/v1alpha1";
 import { formatId, resolveSwarmDisplayName } from "@nerv/ui-core";
 import { createAgentLaunchFields } from "../components/agent-launch-fields";
+import { renderCardApprovalAction } from "../components/card-approval";
 import { icon } from "../components/icons";
-import { renderTcbSignLink } from "../components/primitives";
 import type { AppContext } from "../context";
 import { clearChildren, el } from "../dom";
 
@@ -342,7 +342,11 @@ export function openQuickStartDrawer(ctx: AppContext, opts: QuickStartOptions = 
                     "div",
                     { class: "needs-you-strip" },
                     el("span", undefined, "启动 Swarm 超出节点 Delegation 包络，需要主权签字"),
-                    renderTcbSignLink(swRes.pendingCardId, "前往签字", ctx.store.get().tcbOrigin),
+                    renderCardApprovalAction(ctx, {
+                      cardId: swRes.pendingCardId,
+                      label: "前往签字",
+                      onDone: () => clearChildren(cardSlot),
+                    }),
                   ),
                 );
                 return;
@@ -400,11 +404,11 @@ export function openQuickStartDrawer(ctx: AppContext, opts: QuickStartOptions = 
                       ? `超出节点 Delegation 包络，需要主权签字 (plan ${digestHex})`
                       : "超出节点 Delegation 包络，需要主权签字",
                   ),
-                  renderTcbSignLink(
-                    agentRes.pendingCardId,
-                    "前往签字",
-                    ctx.store.get().tcbOrigin,
-                  ),
+                  renderCardApprovalAction(ctx, {
+                    cardId: agentRes.pendingCardId,
+                    label: "前往签字",
+                    onDone: () => clearChildren(cardSlot),
+                  }),
                 ),
               );
               return;

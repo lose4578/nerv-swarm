@@ -732,6 +732,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		AuthorityID:          cfg.AuthorityID,
 		AuthorityName:        cfg.AuthorityName,
 		LocalTrustOnly:       cfg.LocalTrustOnly,
+		RequireTCBApproval:   cfg.RequireTCBApproval,
 		TrustIdentityHeaders: cfg.LocalTrustOnly || cfg.TrustIdentityHeaders,
 		AllowUDSNativeReply:  cfg.AllowUDSNativeReply,
 		WebDistDir:           cfg.WebDistDir,
@@ -761,6 +762,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		AuthStore:        authStore,
 		AgentActivity:    backend,
 		TaskBoard:        backend,
+		ConsoleApproval:  backend,
 		ScopeReplayer:    backend,
 		DefaultPrincipal: defPrincipal,
 	})

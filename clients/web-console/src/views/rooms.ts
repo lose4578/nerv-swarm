@@ -37,6 +37,7 @@ import {
   ROOM_RHYTHM_CODES,
   stableScopeFromURI,
 } from "@nerv/ui-core";
+import { renderCardApprovalAction } from "../components/card-approval";
 import { icon } from "../components/icons";
 import { openConfirmModal, openFormModal } from "../components/modal";
 import {
@@ -45,7 +46,6 @@ import {
   renderMarkdown,
   renderRefChip,
   renderStatusCode,
-  renderTcbSignLink,
 } from "../components/primitives";
 import type { AppContext } from "../context";
 import { clearChildren, el } from "../dom";
@@ -311,7 +311,11 @@ export function openCreateRoomDrawer(ctx: AppContext): void {
                 "div",
                 { class: "needs-you-strip" },
                 el("span", undefined, "跨 Owner 建房需要主权签字"),
-                renderTcbSignLink(res.pendingCardId, "前往签字", ctx.store.get().tcbOrigin),
+                renderCardApprovalAction(ctx, {
+                  cardId: res.pendingCardId,
+                  label: "前往签字",
+                  onDone: () => clearChildren(cardSlot),
+                }),
               ),
             );
           } else if (res?.roomScopeRef) {

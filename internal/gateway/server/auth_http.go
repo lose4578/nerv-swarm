@@ -366,11 +366,12 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]any{
-		"authenticated":    true,
-		"authority_id":     s.cfg.AuthorityID,
-		"authority_name":   s.cfg.AuthorityName,
-		"local_trust_only": s.cfg.LocalTrustOnly || ac.LocalTrustOnly,
-		"principal":        principalView(ac.Principal),
+		"authenticated":        true,
+		"authority_id":         s.cfg.AuthorityID,
+		"authority_name":       s.cfg.AuthorityName,
+		"local_trust_only":     s.cfg.LocalTrustOnly || ac.LocalTrustOnly,
+		"require_tcb_approval": s.cfg.RequireTCBApproval,
+		"principal":            principalView(ac.Principal),
 	}
 	if s.deps.AuthStore != nil {
 		if secret, _, ok := gateway.ExtractRequestCredential(r); ok && secret != "" {

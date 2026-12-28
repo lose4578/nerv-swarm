@@ -27,7 +27,8 @@ import {
   type ActiveStopRecord,
   type StopStateSignal,
 } from "@nerv/ui-core";
-import { renderStatusCode, renderTcbSignLink } from "../components/primitives";
+import { renderCardApprovalAction } from "../components/card-approval";
+import { renderStatusCode } from "../components/primitives";
 import type { AppContext, StopGateScope } from "../context";
 import { clearChildren, el } from "../dom";
 
@@ -341,7 +342,11 @@ export function createStopGateModal(ctx: AppContext): StopGateHandle {
                 "div",
                 { class: "inline-bar" },
                 ...pendingCards.map((pc) =>
-                  renderTcbSignLink(pc.cardId, `签字恢复 ${pc.targetId}`, ctx.store.get().tcbOrigin),
+                  renderCardApprovalAction(ctx, {
+                    cardId: pc.cardId,
+                    label: `签字恢复 ${pc.targetId}`,
+                    onDone: () => clearChildren(statusSlot),
+                  }),
                 ),
               ),
             );

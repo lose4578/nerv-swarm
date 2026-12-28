@@ -65,6 +65,7 @@ type Deps struct {
 	NodeJoin         gateway.NodeJoinBackend
 	AgentActivity    gateway.AgentActivityBackend
 	TaskBoard        gateway.TaskBoardBackend
+	ConsoleApproval  gateway.ConsoleApprovalBackend
 	ScopeReplayer    gateway.ScopeReplayer
 	Barriers         streaming.BarrierProvider
 	Streams          *streaming.Hub
@@ -94,10 +95,19 @@ func New(cfg gateway.Config, deps Deps) *Server {
 	}
 	if len(cfg.SupportedFeatures) == 0 {
 		cfg.SupportedFeatures = append([]string(nil), DefaultSupportedFeatures...)
+	} else {
+		cfg.SupportedFeatures = append([]string(nil), cfg.SupportedFeatures...)
 	}
-	featSet := make(map[string]struct{}, len(cfg.SupportedFeatures))
+	featSet := make(map[string]struct{}, len(cfg.SupportedFeatures)+1)
 	for _, f := range cfg.SupportedFeatures {
 		featSet[f] = struct{}{}
+	}
+	// 默认关闭二次认证且注入了 ConsoleApprovalBackend 时，仅在当前实例副本宣告直批特性位（不改全局 DefaultSupportedFeatures）。
+	if !cfg.RequireTCBApproval && deps.ConsoleApproval != nil {
+		if _, exists := featSet[gateway.FeatureConsoleDirectApproval]; !exists {
+			cfg.SupportedFeatures = append(cfg.SupportedFeatures, gateway.FeatureConsoleDirectApproval)
+			featSet[gateway.FeatureConsoleDirectApproval] = struct{}{}
+		}
 	}
 
 	hub := deps.Streams
@@ -128,6 +138,7 @@ func New(cfg gateway.Config, deps Deps) *Server {
 		nervv1alpha1connect.NodeJoinServiceName,
 		nervv1alpha1connect.AgentActivityServiceName,
 		nervv1alpha1connect.TaskBoardServiceName,
+		nervv1alpha1connect.ConsoleApprovalServiceName,
 	}
 
 	seenStore := prefs.NewSeenStore(deps.KV)
@@ -176,6 +187,10 @@ func New(cfg gateway.Config, deps Deps) *Server {
 	mount(nervv1alpha1connect.NewNodeJoinServiceHandler(handlers.NewNodeJoinHandler(deps.NodeJoin), handlerOpts...))
 	mount(nervv1alpha1connect.NewAgentActivityServiceHandler(handlers.NewAgentActivityHandler(deps.AgentActivity), handlerOpts...))
 	mount(nervv1alpha1connect.NewTaskBoardServiceHandler(handlers.NewTaskBoardHandler(deps.TaskBoard), handlerOpts...))
+	mount(nervv1alpha1connect.NewConsoleApprovalServiceHandler(
+		handlers.NewConsoleApprovalHandler(deps.ConsoleApproval, deps.Inbox, hub, cfg.RequireTCBApproval, cfg.AllowUDSNativeReply),
+		handlerOpts...,
+	))
 
 	s.registerAuthHTTPRoutes(mux)
 	mux.HandleFunc("/healthz", s.handleHealthz)

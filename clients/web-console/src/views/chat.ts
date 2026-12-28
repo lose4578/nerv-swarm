@@ -59,6 +59,10 @@ import {
   summarizeSurfaceChunkForPreview,
   type LivePreviewSummary,
 } from "../components/agent-activity";
+import {
+  isDirectApprovalEnabled,
+  renderCardApprovalAction,
+} from "../components/card-approval";
 import { icon } from "../components/icons";
 import { openFormModal } from "../components/modal";
 import {
@@ -790,7 +794,9 @@ export function mountChatView(
         const rec = ctx.ledger.get(opKey.opId);
         if (res?.pendingCardId) {
           resumePendingCardId = res.pendingCardId;
-          resumeStatusMessage = "需前往独立 TCB 确认页完成主权签字后生效。";
+          resumeStatusMessage = isDirectApprovalEnabled(ctx.store.get())
+            ? "已生成恢复确认卡，可直接点击同意/拒绝批复。"
+            : "需前往独立 TCB 确认页完成主权签字后生效。";
         } else if (res?.overallPhase === StopPhase.RUNNING) {
           resumePendingCardId = "";
           resumeStatusMessage = "";
@@ -835,7 +841,18 @@ export function mountChatView(
       "div",
       { class: "inline-bar" },
       resumePendingCardId
-        ? renderTcbSignLink(resumePendingCardId, "前往签字恢复", ctx.store.get().tcbOrigin)
+        ? renderCardApprovalAction(ctx, {
+            cardId: resumePendingCardId,
+            label: "前往签字恢复",
+            onDone: () => {
+              resumePendingCardId = "";
+              resumeStatusMessage = "";
+              if (!disposed) {
+                renderGuardBanners();
+                renderHeader();
+              }
+            },
+          })
         : null,
       resumeBtn,
     );

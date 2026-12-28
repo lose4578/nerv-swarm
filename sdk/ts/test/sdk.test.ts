@@ -347,6 +347,16 @@ test("Wave 2 v1alpha1 独立模块与新增 v1 G-01..G-30 客户端可正常发�
   const mockFetch: typeof globalThis.fetch = async (input) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     calledUrls.push(url);
+    if (url.endsWith("/nerv.v1alpha1.ConsoleApprovalService/SubmitCardDecision")) {
+      return new Response(
+        JSON.stringify({
+          cardState: "CARD_STATE_APPLIED",
+          newCardRev: "3",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
     return new Response(JSON.stringify({}), {
       status: 200,
       headers: { "content-type": "application/json" },
@@ -453,6 +463,16 @@ test("TCB 最小 WebAuthn 注册导出物理裁剪至 Begin/Finish 两个 RPC �
   const mockFetch: typeof globalThis.fetch = async (input) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     calledUrls.push(url);
+    if (url.endsWith("/nerv.v1alpha1.ConsoleApprovalService/SubmitCardDecision")) {
+      return new Response(
+        JSON.stringify({
+          cardState: "CARD_STATE_APPLIED",
+          newCardRev: "3",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
     return new Response(JSON.stringify({}), {
       status: 200,
       headers: { "content-type": "application/json" },
@@ -490,9 +510,11 @@ test("Wave 2 v1alpha1 新增 AgentActivity / TaskBoard 客户端与 SurfaceDetai
   // 红线校验：主入口与 TCB 入口绝不泄露 v1alpha1 服务或偏好接口
   assert.equal("AgentActivityService" in mainMod, false);
   assert.equal("TaskBoardService" in mainMod, false);
+  assert.equal("ConsoleApprovalService" in mainMod, false);
   assert.equal("createV1Alpha1Clients" in mainMod, false);
   assert.equal("AgentActivityService" in tcbMod, false);
   assert.equal("TaskBoardService" in tcbMod, false);
+  assert.equal("ConsoleApprovalService" in tcbMod, false);
 
   const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
   const mockFetch: typeof globalThis.fetch = async (input, init) => {
@@ -581,6 +603,16 @@ test("Wave 2 v1alpha1 新增 AgentActivity / TaskBoard 客户端与 SurfaceDetai
             blockedReason: "等待契约合入",
             resultEventUri: "board://hub-a/sw-1/1/30",
           },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    if (url.endsWith("/nerv.v1alpha1.ConsoleApprovalService/SubmitCardDecision")) {
+      return new Response(
+        JSON.stringify({
+          cardState: "CARD_STATE_APPLIED",
+          newCardRev: "3",
         }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
@@ -699,4 +731,24 @@ test("Wave 2 v1alpha1 新增 AgentActivity / TaskBoard 客户端与 SurfaceDetai
   assert.equal(v1aMod.SurfaceChunkKind.TOOL_RESULT, 7);
   assert.equal(v1aMod.SurfaceChunkKind.TURN_EVENT, 8);
   assert.equal(v1aMod.SurfaceChunkKind.ERROR, 9);
+
+  // 4. ConsoleApprovalService.SubmitCardDecision 往返（仅归属 v1alpha1）
+  const approvalRes = await v1a.consoleApproval.submitCardDecision({
+    opKey: {
+      issuer: "hub-a",
+      subjectId: "owner_alice",
+      targetScope: "card_01",
+      opId: "01950000-0000-7000-8000-000000000103",
+    },
+    cardId: "card_01",
+    expectedCardRev: 1n,
+    decisionOptionId: "approve",
+  });
+  assert.equal(approvalRes.newCardRev, 3n);
+  assert.equal(
+    calls[calls.length - 1].url,
+    "https://hub.example.ts.net/nerv.v1alpha1.ConsoleApprovalService/SubmitCardDecision",
+  );
+  assert.equal(calls[calls.length - 1].body.cardId, "card_01");
+  assert.equal(calls[calls.length - 1].body.decisionOptionId, "approve");
 });

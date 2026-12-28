@@ -237,6 +237,7 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		AuthorityID:          cfg.AuthorityID,
 		AuthorityName:        cfg.AuthorityName,
 		LocalTrustOnly:       cfg.LocalTrustOnly,
+		RequireTCBApproval:   cfg.RequireTCBApproval,
 		TrustIdentityHeaders: cfg.LocalTrustOnly || cfg.TrustIdentityHeaders,
 		AllowUDSNativeReply:  cfg.AllowUDSNativeReply,
 		WebDistDir:           cfg.WebDistDir,
@@ -266,6 +267,7 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		NodeJoin:         backend,
 		AgentActivity:    backend,
 		TaskBoard:        backend,
+		ConsoleApproval:  backend,
 		ScopeReplayer:    backend,
 		DefaultPrincipal: defPrincipal,
 	})

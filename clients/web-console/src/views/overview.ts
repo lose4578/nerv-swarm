@@ -14,12 +14,12 @@ import {
   resolveSwarmSubtitle,
   STOP_PHASE_SEMANTICS,
 } from "@nerv/ui-core";
+import { renderCardApprovalAction } from "../components/card-approval";
 import { icon } from "../components/icons";
 import {
   renderEmptyState,
   renderSparkline,
   renderStatusCode,
-  renderTcbSignLink,
 } from "../components/primitives";
 import type { AppContext } from "../context";
 import { clearChildren, el } from "../dom";
@@ -150,7 +150,11 @@ export function openCreateSwarmDrawer(ctx: AppContext): void {
                 "div",
                 { class: "needs-you-strip" },
                 el("span", undefined, "超出节点 Delegation 包络，需要主权签字"),
-                renderTcbSignLink(res.pendingCardId, "前往签字", ctx.store.get().tcbOrigin),
+                renderCardApprovalAction(ctx, {
+                  cardId: res.pendingCardId,
+                  label: "前往签字",
+                  onDone: () => clearChildren(cardSlot),
+                }),
               ),
             );
           } else if (res?.swarm?.swarmId) {

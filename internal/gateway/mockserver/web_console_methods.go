@@ -276,6 +276,41 @@ func (b *Backend) AnswerQuestion(_ context.Context, req *nervv1.AnswerQuestionRe
 	}, nil
 }
 
+func (b *Backend) SubmitCardDecision(_ context.Context, req *nervv1alpha1.SubmitCardDecisionRequest) (*nervv1alpha1.SubmitCardDecisionResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	c, ok := b.cards[req.GetCardId()]
+	if !ok {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "卡片不存在")
+	}
+	if c.GetState() != nervv1.CardState_CARD_STATE_OPEN {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "卡片非 OPEN 状态: %s", c.GetState())
+	}
+	if req.GetExpectedCardRev() > 0 && c.GetCardRev() != req.GetExpectedCardRev() {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "card_rev 冲突")
+	}
+	lowerOpt := strings.ToLower(strings.TrimSpace(req.GetDecisionOptionId()))
+	isDeny := lowerOpt == "deny" || lowerOpt == "reject" || lowerOpt == "reject_once" || lowerOpt == "cancel"
+	for _, opt := range c.GetOptions() {
+		if opt.GetOptionId() == req.GetDecisionOptionId() && opt.GetScope() == nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_DENY {
+			isDeny = true
+		}
+	}
+	if c.GetPayloadDeliveryMode() == nervv1.PayloadDeliveryMode_PAYLOAD_DELIVERY_MODE_LOCAL_ONLY && !isDeny {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "LOCAL_ONLY 卡片禁止远程批准")
+	}
+	if c.GetSovereignClass() == nervv1.SovereignActionClass_SOVEREIGN_ACTION_CLASS_ACCEPT_FEDERATION && !isDeny {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "跨组织联邦配对卡须走独立 TCB 签字")
+	}
+	c.State = nervv1.CardState_CARD_STATE_DECIDED
+	c.CardRev++
+	return &nervv1alpha1.SubmitCardDecisionResponse{
+		Result:     b.acceptOpLocked(req.GetOpKey(), nil),
+		CardState:  c.GetState(),
+		NewCardRev: c.GetCardRev(),
+	}, nil
+}
+
 func (b *Backend) WithdrawProposal(_ context.Context, req *nervv1.WithdrawProposalRequest) (*nervv1.WithdrawProposalResponse, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -215,9 +215,12 @@ export function createAppContext(hooks: {
       const res = await call();
       const settled = ledger.settle(opKey.opId, res.result, res.pendingCardId);
       if (settled?.lifecycle === "pending_card") {
+        const directEnabled = store.get().supportedFeatures.includes("console_direct_approval");
         pushToast({
-          title: `${label} · 需要主权签字`,
-          detail: `卡片 ${res.pendingCardId} 已创建，请前往独立 TCB 确认页签署。`,
+          title: directEnabled ? `${label} · 待批复` : `${label} · 需要主权签字`,
+          detail: directEnabled
+            ? `卡片 ${res.pendingCardId} 已创建，可直接点击同意/拒绝批复。`
+            : `卡片 ${res.pendingCardId} 已创建，请前往独立 TCB 确认页签署。`,
           tone: "signal",
           cardId: res.pendingCardId,
           opKey,

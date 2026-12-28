@@ -1,5 +1,5 @@
 // 模块 ⑦-A：Attention Inbox（RFC-0003 §4.7.1）。
-// 红线：主控台仅呈现非签名卡片摘要与标已读，绝不渲染签字确认按钮；签字唯一入口是新标签 /tcb/confirm?card_id=。
+// 默认直批模式（console_direct_approval）下支持行内与抽屉直接同意/拒绝；严格 TCB 模式下回退至独立 /tcb/confirm?card_id=。
 
 import { BlockedKind, PayloadDeliveryMode, type InboxItem } from "@nerv/sdk-ts";
 import {
@@ -11,6 +11,12 @@ import {
   formatRelativeTime,
   resolveSwarmDisplayName,
 } from "@nerv/ui-core";
+import {
+  canDirectApproveCard,
+  isDirectApprovalEnabled,
+  renderCardApprovalAction,
+  renderCardDecisionButtons,
+} from "../components/card-approval";
 import {
   renderEmptyState,
   renderIdChip,
@@ -85,7 +91,7 @@ export function openAnswerQuestionDrawer(ctx: AppContext, item: InboxItem): void
   });
 }
 
-/** S2-P2-08：统一收件箱与待办抽屉的主操作分流（QUESTION / LOCAL_ONLY / 主权 TCB 签字）。 */
+/** S2-P2-08：统一收件箱与待办抽屉的主操作分流（QUESTION / 直批 / LOCAL_ONLY / 严格 TCB 签字）。 */
 export function renderInboxPrimaryAction(ctx: AppContext, it: InboxItem): HTMLElement | null {
   if (it.kind === BlockedKind.QUESTION && it.card?.cardId) {
     const ansBtn = el("button", { type: "button", class: "btn btn-signal btn-sm" }, "回答提问");
@@ -96,14 +102,12 @@ export function renderInboxPrimaryAction(ctx: AppContext, it: InboxItem): HTMLEl
     return ansBtn;
   }
   if (it.card?.cardId) {
-    if (it.card.payloadDeliveryMode === PayloadDeliveryMode.LOCAL_ONLY) {
-      return el(
-        "code",
-        { class: "id-chip", title: "LOCAL_ONLY 仅限本机查看" },
-        cliInboxShow(it.card.shortCode || it.card.cardId),
-      );
-    }
-    return renderTcbSignLink(it.card.cardId, "前往签字", ctx.store.get().tcbOrigin, it.card.shortCode);
+    return renderCardApprovalAction(ctx, {
+      cardId: it.card.cardId,
+      card: it.card,
+      label: "前往签字",
+      shortCode: it.card.shortCode,
+    });
   }
   if (it.kind === BlockedKind.QUESTION && it.swarmId) {
     const ansBtn = el("button", { type: "button", class: "btn btn-signal btn-sm" }, "去对话回答");
@@ -150,6 +154,94 @@ export function mountInboxView(container: HTMLElement, ctx: AppContext): { updat
     }
     const renderCardBody = (body: HTMLElement) => {
       clearChildren(body);
+      const curState = ctx.store.get();
+      const liveCard =
+        curState.dashboard.inboxItems.find((entry) => entry.card?.cardId === c.cardId)?.card ?? c;
+      const directMode = canDirectApproveCard(curState, liveCard);
+
+      if (directMode) {
+        const paramTable = el(
+          "table",
+          { class: "data-table", "data-card-rendered-params": liveCard.cardId },
+          el(
+            "thead",
+            undefined,
+            el(
+              "tr",
+              undefined,
+              el("th", undefined, "参数项"),
+              el("th", undefined, "原值"),
+              el("th", undefined, "新值"),
+              el("th", undefined, "级别"),
+            ),
+          ),
+          el(
+            "tbody",
+            undefined,
+            ...(liveCard.renderedParams.length > 0
+              ? liveCard.renderedParams.map((line) =>
+                  el(
+                    "tr",
+                    undefined,
+                    el("td", undefined, line.label),
+                    el("td", { class: "mono" }, line.oldValue || "—"),
+                    el("td", { class: "mono" }, line.newValue || "—"),
+                    el("td", undefined, line.critical ? "关键" : "常规"),
+                  ),
+                )
+              : [
+                  el(
+                    "tr",
+                    undefined,
+                    el("td", { colspan: "4", class: "muted" }, "服务端未附带额外参数对比行"),
+                  ),
+                ]),
+          ),
+        );
+
+        const nodes: Array<HTMLElement | null> = [
+          renderStatusCode(BLOCKED_KIND_SEMANTICS[item.kind]),
+          el(
+            "div",
+            { class: "muted text-12" },
+            "已启用主控台会话直批模式：请核对以下后端渲染参数后直接点击批复（如需严格独立 TCB 二次签字，请在服务端设置 require_tcb_approval = true）。",
+          ),
+          el(
+            "dl",
+            { class: "kv-grid" },
+            el("dt", undefined, "Card ID"),
+            el("dd", undefined, renderIdChip(liveCard.cardId)),
+            el("dt", undefined, "权威名称"),
+            el("dd", { class: "mono" }, `${liveCard.authorityName || liveCard.authorityId}`),
+            el("dt", undefined, "SSH 短码"),
+            el("dd", { class: "mono" }, liveCard.shortCode || "—"),
+            el("dt", undefined, "card_rev"),
+            el("dd", { class: "mono" }, liveCard.cardRev.toString()),
+            el("dt", undefined, "过期时间"),
+            el("dd", { class: "mono" }, formatRelativeTime(liveCard.expiresAt)),
+          ),
+          paramTable,
+          liveCard.operatorSummaryUnsigned
+            ? el(
+                "details",
+                { class: "mt-6", "data-card-unsigned-operator": "true" },
+                el("summary", { class: "muted text-12" }, "Operator 摘要（未签名，仅供参考）"),
+                el("div", { class: "fg2 text-12 mt-4" }, liveCard.operatorSummaryUnsigned),
+              )
+            : null,
+          el(
+            "div",
+            { class: "mt-8" },
+            renderCardDecisionButtons(ctx, liveCard, {
+              compact: false,
+              onDone: () => ctx.closeDrawer(),
+            }),
+          ),
+        ];
+        body.append(...nodes.filter((n): n is HTMLElement => n !== null));
+        return;
+      }
+
       body.append(
         renderStatusCode(BLOCKED_KIND_SEMANTICS[item.kind]),
         el(
@@ -161,26 +253,37 @@ export function mountInboxView(container: HTMLElement, ctx: AppContext): { updat
           "dl",
           { class: "kv-grid" },
           el("dt", undefined, "Card ID"),
-          el("dd", undefined, renderIdChip(c.cardId)),
+          el("dd", undefined, renderIdChip(liveCard.cardId)),
           el("dt", undefined, "权威名称"),
-          el("dd", { class: "mono" }, `${c.authorityName || c.authorityId}`),
+          el("dd", { class: "mono" }, `${liveCard.authorityName || liveCard.authorityId}`),
           el("dt", undefined, "SSH 短码"),
-          el("dd", { class: "mono" }, c.shortCode || "—"),
+          el("dd", { class: "mono" }, liveCard.shortCode || "—"),
           el("dt", undefined, "要求在场等级"),
-          el("dd", { class: "mono" }, formatPresenceTier(c.requiredPresence)),
+          el("dd", { class: "mono" }, formatPresenceTier(liveCard.requiredPresence)),
           el("dt", undefined, "过期时间"),
-          el("dd", { class: "mono" }, formatRelativeTime(c.expiresAt)),
+          el("dd", { class: "mono" }, formatRelativeTime(liveCard.expiresAt)),
         ),
-        c.payloadDeliveryMode === PayloadDeliveryMode.LOCAL_ONLY
-          ? el("div", { class: "cli-preview" }, `仅限本机查看：${cliInboxShow(c.shortCode || c.cardId)}`)
-          : renderTcbSignLink(c.cardId, "前往独立 TCB 确认页签字", ctx.store.get().tcbOrigin, c.shortCode),
+        liveCard.payloadDeliveryMode === PayloadDeliveryMode.LOCAL_ONLY
+          ? el(
+              "div",
+              { class: "form-stack" },
+              el("div", { class: "cli-preview" }, `仅限本机查看：${cliInboxShow(liveCard.shortCode || liveCard.cardId)}`),
+              isDirectApprovalEnabled(curState)
+                ? renderCardDecisionButtons(ctx, liveCard, {
+                    compact: false,
+                    onlyDeny: true,
+                    onDone: () => ctx.closeDrawer(),
+                  })
+                : null,
+            )
+          : renderTcbSignLink(liveCard.cardId, "前往独立 TCB 确认页签字", curState.tcbOrigin, liveCard.shortCode),
       );
     };
     ctx.openDrawer({
       title: `待批卡片 · ${c.actionType}`,
-      badge: "NON-SIGNED SUMMARY",
+      badge: canDirectApproveCard(ctx.store.get(), c) ? "DIRECT APPROVAL" : "NON-SIGNED SUMMARY",
       render: renderCardBody,
-      // S2-P1-04：tcb_origin 被清空时实时移除已打开抽屉中的旧 TCB 链接
+      // S2-P1-04：tcb_origin 或特性位变化时实时同步已打开抽屉
       onStoreUpdate: renderCardBody,
     });
   };

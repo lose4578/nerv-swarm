@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package nerv.v1alpha1;
+
+import "nerv/v1/envelope.proto";
+
+// 主控台已登录人类会话直批请求（仅当服务端未开启 require_tcb_approval 时开放）。
+message SubmitCardDecisionRequest {
+  nerv.v1.OpKey op_key = 1;
+  string card_id = 2;
+  // 可选：为 0 时按当前 OPEN 卡片版本校验；大于 0 时严格匹配 card_rev。
+  uint64 expected_card_rev = 3;
+  // 可选：提供时与卡片 action_digest 逐字节校验。
+  bytes action_digest = 4;
+  string decision_option_id = 5;
+  repeated string required_features = 6;
+}
+
+// 主控台已登录人类会话直批响应。
+message SubmitCardDecisionResponse {
+  nerv.v1.OpResult result = 1;
+  nerv.v1.CardState card_state = 2;
+  uint64 new_card_rev = 3;
+}
+
+// 主控台已登录会话直批服务（仅挂载主网关，严禁挂载至独立 TCB 监听器）。
+service ConsoleApprovalService {
+  rpc SubmitCardDecision(SubmitCardDecisionRequest) returns (SubmitCardDecisionResponse);
+}

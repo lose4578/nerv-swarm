@@ -5531,6 +5531,10 @@ func (b *appBackend) claimDecideCardOp(ctx context.Context, req *nervv1.DecideCa
 }
 
 func (b *appBackend) DecideCard(ctx context.Context, req *nervv1.DecideCardRequest) (*nervv1.DecideCardResponse, error) {
+	return b.decideCardInternal(ctx, req, false)
+}
+
+func (b *appBackend) decideCardInternal(ctx context.Context, req *nervv1.DecideCardRequest, allowConsoleSessionBypass bool) (*nervv1.DecideCardResponse, error) {
 	reqIntentDigest := decideIntentDigest(req)
 	var claimRev uint64
 	var claimOwnerToken string
@@ -5657,9 +5661,13 @@ func (b *appBackend) DecideCard(ctx context.Context, req *nervv1.DecideCardReque
 		}
 	}
 
-	requiresCryptoVerify := !b.cfg.LocalTrustOnly || crossOwner || !verifyCard.GetLocalTrustOnly() ||
+	if allowConsoleSessionBypass && crossOwner {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "禁止跨 Owner 越权审批卡片")
+	}
+
+	requiresCryptoVerify := !allowConsoleSessionBypass && (!b.cfg.LocalTrustOnly || crossOwner || !verifyCard.GetLocalTrustOnly() ||
 		verifyCard.GetRequiredPresence() == nervv1.PresenceTier_PRESENCE_TIER_DEVICE_BOUND ||
-		verifyCard.GetRequiredPresence() == nervv1.PresenceTier_PRESENCE_TIER_VERIFIED
+		verifyCard.GetRequiredPresence() == nervv1.PresenceTier_PRESENCE_TIER_VERIFIED)
 
 	verifiedTier := nervv1.PresenceTier_PRESENCE_TIER_SESSION_ONLY
 	if requiresCryptoVerify {

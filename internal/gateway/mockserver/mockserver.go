@@ -227,6 +227,7 @@ func NewServer(cfg gateway.Config) (*server.Server, *Backend, *MemKV) {
 		Operator:        b,
 		HomePlacement:   b,
 		AgentLifecycle:  b,
+		ConsoleApproval: b,
 		Barriers:        b,
 	})
 	return srv, b, kv

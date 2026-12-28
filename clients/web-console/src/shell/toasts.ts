@@ -10,6 +10,8 @@ export interface ToastHostDeps {
   getTcbOrigin: () => string;
   getEvidenceLevel: (opId: string) => EvidenceLevel | undefined;
   onLookupOp: (opKey: OpKey) => void;
+  /** 可选自定义待批卡片操作区渲染器（默认回落 renderTcbSignLink）。 */
+  renderCardAction?: (cardId: string, onDone: () => void) => HTMLElement;
 }
 
 export interface ToastHostHandle {
@@ -23,20 +25,26 @@ export function createToastHost(deps: ToastHostDeps): ToastHostHandle {
   const element = el("div", { class: "toast-host", "aria-live": "polite" });
   let toasts: ToastNotice[] = [];
   let lastRenderedTcbOrigin = "";
+  let lastDirectApproval = false;
 
   const render = () => {
     const tcbOrigin = deps.getTcbOrigin();
     lastRenderedTcbOrigin = tcbOrigin;
     clearChildren(element);
     for (const t of toasts.slice(0, 3)) {
-      const dismiss = el("button", { type: "button", class: "btn btn-ghost btn-sm" }, "×");
-      dismiss.addEventListener("click", () => {
+      const dismissThis = () => {
         toasts = toasts.filter((x) => x.id !== t.id);
         render();
-      });
+      };
+      const dismiss = el("button", { type: "button", class: "btn btn-ghost btn-sm" }, "×");
+      dismiss.addEventListener("click", dismissThis);
       const footer = el("div", { class: "inline-bar mt-6" });
       if (t.cardId) {
-        footer.appendChild(renderTcbSignLink(t.cardId, "前往签字", tcbOrigin));
+        footer.appendChild(
+          deps.renderCardAction
+            ? deps.renderCardAction(t.cardId, dismissThis)
+            : renderTcbSignLink(t.cardId, "前往签字", tcbOrigin),
+        );
       }
       if (t.tone === "warn" && t.opKey) {
         const lookupBtn = el("button", { type: "button", class: "btn btn-sm" }, "立即查账");
@@ -80,9 +88,13 @@ export function createToastHost(deps: ToastHostDeps): ToastHostHandle {
   };
 
   const attachStore = (store: Store<ConsoleState>): (() => void) => {
-    lastRenderedTcbOrigin = store.get().tcbOrigin;
+    const cur = store.get();
+    lastRenderedTcbOrigin = cur.tcbOrigin;
+    lastDirectApproval = cur.supportedFeatures.includes("console_direct_approval");
     return store.subscribe((nextState) => {
-      if (nextState.tcbOrigin !== lastRenderedTcbOrigin) {
+      const nextDirect = nextState.supportedFeatures.includes("console_direct_approval");
+      if (nextState.tcbOrigin !== lastRenderedTcbOrigin || nextDirect !== lastDirectApproval) {
+        lastDirectApproval = nextDirect;
         if (toasts.length > 0) {
           render();
         } else {

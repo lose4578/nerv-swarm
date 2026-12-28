@@ -19,6 +19,9 @@ const (
 	// DefaultProtocolVersion 是 Wave 1 网关协商的默认协议版本。
 	DefaultProtocolVersion = "nerv/1"
 
+	// FeatureConsoleDirectApproval 宣告主控台已登录人类会话直批能力已开启（require_tcb_approval=false）。
+	FeatureConsoleDirectApproval = "console_direct_approval"
+
 	// HeaderRequiredFeatures 携带客户端声明的必选前向特性列表（逗号分隔）。
 	HeaderRequiredFeatures = "X-Nerv-Required-Features"
 	// HeaderPrincipalIssuer 携带调用主体签发权威域（开发/测试或可信代理透传）。
@@ -68,6 +71,7 @@ type Config struct {
 	ProtocolVersion      string
 	SupportedFeatures    []string
 	LocalTrustOnly       bool
+	RequireTCBApproval   bool // 默认 false（登录后主控台直批）；设为 true 时强制经独立 /tcb/confirm 二次认证
 	TrustIdentityHeaders bool // 仅受控反向代理/本地测试可设为 true；生产非 LocalTrustOnly 网络入口默认 false 拒信伪造头
 	AuthResolver         func(r *http.Request) (*nervv1.Principal, error)
 	AllowUDSNativeReply  bool // FA-6：默认 false，仅显式 SESSION_ONLY 时放开本机 UDS 应答原生弹窗
@@ -247,6 +251,11 @@ type TaskBoardBackend interface {
 	ListTasks(ctx context.Context, viewer *nervv1.Principal, req *nervv1alpha1.ListTasksRequest) (*nervv1alpha1.ListTasksResponse, error)
 	PublishTask(ctx context.Context, viewer *nervv1.Principal, req *nervv1alpha1.PublishTaskRequest) (*nervv1alpha1.PublishTaskResponse, error)
 	UpdateTask(ctx context.Context, viewer *nervv1.Principal, req *nervv1alpha1.UpdateTaskRequest) (*nervv1alpha1.UpdateTaskResponse, error)
+}
+
+// ConsoleApprovalBackend 定义主控台已登录人类会话直批端口（仅挂载主网关，严禁挂载至 TCB 监听器）。
+type ConsoleApprovalBackend interface {
+	SubmitCardDecision(ctx context.Context, req *nervv1alpha1.SubmitCardDecisionRequest) (*nervv1alpha1.SubmitCardDecisionResponse, error)
 }
 
 // ToConnectError 将规范 spi.SPIError 或普通错误映射为标准 ConnectRPC 错误码，

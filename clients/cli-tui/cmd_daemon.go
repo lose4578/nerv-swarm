@@ -752,6 +752,7 @@ func renderNervdTOML(p nervdInitParams) string {
 
 	b.WriteString("\n[security]\n")
 	fmt.Fprintf(&b, "local_trust_only = %t\n", p.Role == "standalone")
+	b.WriteString("require_tcb_approval = false\n")
 	b.WriteString("trust_identity_headers = false\n")
 	return b.String()
 }
