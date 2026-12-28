@@ -96,6 +96,12 @@ func defaultLaunchStandaloneDaemon(_ context.Context, bin, endpoint string) erro
 
 // runUp 实现 `nervctl up`：幂等探测本机 standalone nervd 或自动拉起，持续标注 LOCAL_TRUST_ONLY。
 func (a *App) runUp(ctx context.Context, g *GlobalConfig, args []string) error {
+	// nervctl up 专用于本机 standalone，未显式指定 --endpoint / NERV_ENDPOINT 时始终探测本机 UDS，不回退远端登录凭据。
+	if !g.endpointExplicit {
+		g.Endpoint = defaultLocalEndpoint()
+		g.endpointExplicit = true
+		g.applyCredentialDefaults()
+	}
 	fs := newFlagSet("up")
 	bindGlobalFlags(fs, g, true)
 	var nervdBin string

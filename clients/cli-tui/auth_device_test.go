@@ -17,6 +17,7 @@ import (
 	"connectrpc.com/connect"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
+	"github.com/nerv-project/nerv/sdk/go/nerv/v1/nervv1connect"
 	"github.com/nerv-project/nerv/sdk/go/nerv/v1alpha1/nervv1alpha1connect"
 )
 
@@ -305,5 +306,185 @@ func TestCLIAuthCredentialsAndDeviceEnrollFlow(t *testing.T) {
 	t.Setenv("NERV_TOKEN", "nbt_test_bootstrap_secret")
 	if code, out, errOut := run("auth", "whoami", "--home", homeDir); code != ExitOK || !strings.Contains(out, `"owner_alice"`) {
 		t.Fatalf("NERV_TOKEN 环境变量应自动生效: code=%d err=%s out=%s", code, errOut, out)
+	}
+}
+
+type multiHubStub struct {
+	issuer        string
+	subject       string
+	owner         string
+	token         string
+	requireAuth   bool
+	mu            sync.Mutex
+	lastAuth      string
+	lastIssuer    string
+	lastSubject   string
+	lastOwner     string
+	lastScopeRef  string
+	nervv1connect.UnimplementedSwarmServiceHandler
+	nervv1connect.UnimplementedCollabServiceHandler
+	nervv1connect.UnimplementedDiagnosticServiceHandler
+}
+
+func (s *multiHubStub) record(h http.Header) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastAuth = h.Get("Authorization")
+	s.lastIssuer = h.Get(HeaderIssuer)
+	s.lastSubject = h.Get(HeaderSubject)
+	s.lastOwner = h.Get(HeaderOwner)
+	if !s.requireAuth {
+		return true
+	}
+	return s.lastAuth == "Bearer "+s.token
+}
+
+func (s *multiHubStub) ListSwarms(_ context.Context, req *connect.Request[nervv1.ListSwarmsRequest]) (*connect.Response[nervv1.ListSwarmsResponse], error) {
+	if !s.record(req.Header()) {
+		return nil, connect.NewError(connect.CodePermissionDenied, errText("ERROR_CODE_AUTH_DENIED"))
+	}
+	return connect.NewResponse(&nervv1.ListSwarmsResponse{
+		Swarms: []*nervv1.Swarm{{SwarmId: "sw-" + s.issuer, ProjectId: "demo"}},
+	}), nil
+}
+
+func (s *multiHubStub) ReadMessages(_ context.Context, req *connect.Request[nervv1.ReadMessagesRequest]) (*connect.Response[nervv1.ReadMessagesResponse], error) {
+	if !s.record(req.Header()) {
+		return nil, connect.NewError(connect.CodePermissionDenied, errText("ERROR_CODE_AUTH_DENIED"))
+	}
+	s.mu.Lock()
+	s.lastScopeRef = req.Msg.GetScopeRef()
+	s.mu.Unlock()
+	return connect.NewResponse(&nervv1.ReadMessagesResponse{}), nil
+}
+
+func (s *multiHubStub) GetCapabilities(_ context.Context, req *connect.Request[nervv1.GetCapabilitiesRequest]) (*connect.Response[nervv1.GetCapabilitiesResponse], error) {
+	s.record(req.Header())
+	return connect.NewResponse(&nervv1.GetCapabilitiesResponse{
+		ProtocolVersion: "nerv/1",
+		AuthorityId:     s.issuer,
+		AuthorityName:   "Hub " + s.issuer,
+	}), nil
+}
+
+func newMultiHubTestServer(t *testing.T, stub *multiHubStub) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/auth/me", func(w http.ResponseWriter, r *http.Request) {
+		if !stub.record(r.Header) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"code": "ERROR_CODE_AUTH_DENIED", "message": "无效令牌"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"authenticated": true,
+			"authority_id":  stub.issuer,
+			"authority_name": "Hub " + stub.issuer,
+			"principal": map[string]string{
+				"issuer":     stub.issuer,
+				"subject_id": stub.subject,
+				"owner_id":   stub.owner,
+				"kind":       "PRINCIPAL_KIND_HUMAN",
+			},
+		})
+	})
+	mux.Handle(nervv1connect.NewSwarmServiceHandler(stub))
+	mux.Handle(nervv1connect.NewCollabServiceHandler(stub))
+	mux.Handle(nervv1connect.NewDiagnosticServiceHandler(stub))
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func TestCredentialsCurrentEndpointFallbackAndPrecedence(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("NERV_ENDPOINT", "")
+	t.Setenv("NERV_ISSUER", "")
+	t.Setenv("NERV_SUBJECT", "")
+	t.Setenv("NERV_OWNER", "")
+	t.Setenv("NERV_TOKEN", "")
+
+	hubA := &multiHubStub{issuer: "hub-a", subject: "owner_a", owner: "owner_a", token: "tok-a", requireAuth: true}
+	hubB := &multiHubStub{issuer: "hub-b", subject: "owner_b", owner: "owner_b", token: "tok-b", requireAuth: true}
+	hubC := &multiHubStub{issuer: "hub-c", requireAuth: false}
+	tsA := newMultiHubTestServer(t, hubA)
+	tsB := newMultiHubTestServer(t, hubB)
+	tsC := newMultiHubTestServer(t, hubC)
+
+	run := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		app := NewApp(IOStreams{In: strings.NewReader(""), Out: &out, Err: &errBuf})
+		app.HTTPClient = &http.Client{Transport: &http.Transport{}}
+		code := app.Run(context.Background(), append([]string{"--json"}, args...))
+		return code, out.String(), errBuf.String()
+	}
+
+	// 1. 先登录 hubB 再登录 hubA，使 current_endpoint 指向 hubA
+	if code, _, errOut := run("auth", "login", "--endpoint", tsB.URL, "--token", "tok-b"); code != ExitOK {
+		t.Fatalf("登录 hubB 失败: code=%d err=%s", code, errOut)
+	}
+	if code, _, errOut := run("auth", "login", "--endpoint", tsA.URL, "--token", "tok-a"); code != ExitOK {
+		t.Fatalf("登录 hubA 失败: code=%d err=%s", code, errOut)
+	}
+
+	// 2. 不传 --endpoint / NERV_ENDPOINT 时，swarm list 与 chat 均自动回退到 current_endpoint (hubA) 及其 issuer/token
+	code, out, errOut := run("swarm", "list")
+	if code != ExitOK || !strings.Contains(out, `"sw-hub-a"`) {
+		t.Fatalf("无 --endpoint 时应自动使用 current_endpoint(hubA): code=%d out=%s err=%s", code, out, errOut)
+	}
+	if hubA.lastIssuer != "hub-a" || hubA.lastOwner != "owner_a" || hubA.lastSubject != "owner_a" || hubA.lastAuth != "Bearer tok-a" {
+		t.Fatalf("hubA 收到身份头异常: issuer=%q subject=%q owner=%q auth=%q", hubA.lastIssuer, hubA.lastSubject, hubA.lastOwner, hubA.lastAuth)
+	}
+
+	code, _, errOut = run("chat", "sw-1", "read")
+	if code != ExitOK || hubA.lastScopeRef != "board://hub-a/sw-1/1" {
+		t.Fatalf("chat 简写应使用已登录 issuer(hub-a): code=%d scope=%q err=%s", code, hubA.lastScopeRef, errOut)
+	}
+
+	// 3. 显式 --endpoint 切换到 hubB（前置或后置均可），应匹配 hubB 凭据而不泄漏 hubA 的 issuer
+	for _, argv := range [][]string{
+		{"--endpoint", tsB.URL, "swarm", "list"},
+		{"swarm", "list", "--endpoint", tsB.URL},
+	} {
+		code, out, errOut = run(argv...)
+		if code != ExitOK || !strings.Contains(out, `"sw-hub-b"`) {
+			t.Fatalf("显式切换 hubB 失败 (%v): code=%d out=%s err=%s", argv, code, out, errOut)
+		}
+		if hubB.lastIssuer != "hub-b" || hubB.lastOwner != "owner_b" || hubB.lastAuth != "Bearer tok-b" {
+			t.Fatalf("hubB 身份头不应受 hubA 污染 (%v): issuer=%q owner=%q auth=%q", argv, hubB.lastIssuer, hubB.lastOwner, hubB.lastAuth)
+		}
+	}
+
+	// 4. 显式指向未登录端点 hubC 时，issuer 回落为 local 且不附带其他端点令牌
+	code, _, errOut = run("--endpoint", tsC.URL, "swarm", "list")
+	if code != ExitOK {
+		t.Fatalf("访问未登录端点 hubC 失败: code=%d err=%s", code, errOut)
+	}
+	if hubC.lastIssuer != "local" || hubC.lastAuth != "" {
+		t.Fatalf("未登录端点不应继承 current_endpoint 身份: issuer=%q auth=%q", hubC.lastIssuer, hubC.lastAuth)
+	}
+
+	// 5. NERV_ENDPOINT 环境变量优先级高于 credentials.json current_endpoint
+	t.Setenv("NERV_ENDPOINT", tsB.URL)
+	code, out, errOut = run("swarm", "list")
+	if code != ExitOK || !strings.Contains(out, `"sw-hub-b"`) || hubB.lastIssuer != "hub-b" {
+		t.Fatalf("NERV_ENDPOINT 应覆盖 current_endpoint: code=%d out=%s issuer=%q err=%s", code, out, hubB.lastIssuer, errOut)
+	}
+	t.Setenv("NERV_ENDPOINT", "")
+
+	// 6. nervctl up 在未显式指定端点时必须始终探测本机 UDS，绝不误把远端 current_endpoint 当成本机 standalone
+	code, out, errOut = run("up", "--no-spawn")
+	if code != ExitUnknown || !strings.Contains(errOut, "nervd.sock") {
+		t.Fatalf("nervctl up 无端点时应探测本机 UDS 而非远端 hubA: code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// 7. 无 --endpoint 执行 auth logout 应注销 current_endpoint (hubA) 并恢复默认本机 UDS
+	code, out, errOut = run("auth", "logout")
+	if code != ExitOK || !strings.Contains(out, tsA.URL) {
+		t.Fatalf("无 --endpoint auth logout 应注销 current_endpoint: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if got := DefaultGlobalConfig().Endpoint; !strings.HasPrefix(got, "unix://") {
+		t.Fatalf("logout 后默认端点应回退为本机 UDS，实际 %q", got)
 	}
 }

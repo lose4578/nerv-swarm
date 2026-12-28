@@ -263,6 +263,8 @@ func (a *App) runPromote(ctx context.Context, g *GlobalConfig, args []string) er
 		}
 	} else if subEndpoint != "" {
 		g.Endpoint = subEndpoint
+		g.endpointExplicit = true
+		g.applyCredentialDefaults()
 	}
 
 	var handoff *nervv1.HandoffSnapshot

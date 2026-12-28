@@ -26,6 +26,7 @@ func (a *App) runDeviceEnroll(ctx context.Context, g *GlobalConfig, args []strin
 	}
 	if homeOverride != "" {
 		g.HomeDir = homeOverride
+		g.applyCredentialDefaults()
 	}
 
 	var explicitOwner string
@@ -107,6 +108,7 @@ func (a *App) runDeviceList(ctx context.Context, g *GlobalConfig, args []string)
 	}
 	if homeOverride != "" {
 		g.HomeDir = homeOverride
+		g.applyCredentialDefaults()
 	}
 
 	var explicitOwner string
@@ -168,6 +170,7 @@ func (a *App) runDeviceRevoke(ctx context.Context, g *GlobalConfig, args []strin
 	}
 	if homeOverride != "" {
 		g.HomeDir = homeOverride
+		g.applyCredentialDefaults()
 	}
 
 	c, err := a.clients(*g)

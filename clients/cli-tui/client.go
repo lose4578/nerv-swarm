@@ -38,39 +38,86 @@ type GlobalConfig struct {
 	ClientID string
 	Token    string
 	HomeDir  string
+
+	endpointExplicit bool
+	issuerExplicit   bool
+	subjectExplicit  bool
+	ownerExplicit    bool
 }
 
-// DefaultGlobalConfig 从环境变量与本机默认值构造全局配置。
+// DefaultGlobalConfig 从环境变量、已登录凭据（~/.nerv/credentials.json）与本机默认值构造全局配置。
 func DefaultGlobalConfig() GlobalConfig {
 	endpoint := strings.TrimSpace(os.Getenv("NERV_ENDPOINT"))
-	if endpoint == "" {
-		endpoint = defaultLocalEndpoint()
-	}
 	issuer := strings.TrimSpace(os.Getenv("NERV_ISSUER"))
-	if issuer == "" {
-		issuer = "local"
-	}
 	subject := strings.TrimSpace(os.Getenv("NERV_SUBJECT"))
-	if subject == "" {
-		if u := strings.TrimSpace(os.Getenv("USER")); u != "" {
-			subject = "human:" + u
+	owner := strings.TrimSpace(os.Getenv("NERV_OWNER"))
+
+	g := GlobalConfig{
+		Endpoint:         endpoint,
+		Socks5:           strings.TrimSpace(os.Getenv("NERV_SOCKS5_PROXY")),
+		Issuer:           issuer,
+		Subject:          subject,
+		Owner:            owner,
+		ClientID:         "nervctl",
+		Token:            strings.TrimSpace(os.Getenv("NERV_TOKEN")),
+		endpointExplicit: endpoint != "",
+		issuerExplicit:   issuer != "",
+		subjectExplicit:  subject != "",
+		ownerExplicit:    owner != "",
+	}
+	g.applyCredentialDefaults()
+	return g
+}
+
+// applyCredentialDefaults 按优先级回填未显式指定的端点与身份默认值：
+// CLI 参数 / 环境变量 > credentials.json 当前/匹配端点凭据 > 本机兜底默认值。
+func (g *GlobalConfig) applyCredentialDefaults() {
+	cf, _, err := loadCredentialsFile(g.HomeDir)
+	if err != nil {
+		cf = nil
+	}
+	if !g.endpointExplicit {
+		if cf != nil && strings.TrimSpace(cf.CurrentEndpoint) != "" {
+			g.Endpoint = strings.TrimSpace(cf.CurrentEndpoint)
 		} else {
-			subject = "human:local"
+			g.Endpoint = defaultLocalEndpoint()
 		}
 	}
-	owner := strings.TrimSpace(os.Getenv("NERV_OWNER"))
-	if owner == "" {
-		owner = subject
+
+	var cred StoredCredential
+	var hasCred bool
+	if cf != nil && strings.TrimSpace(g.Endpoint) != "" {
+		cred, hasCred = cf.Endpoints[normalizeEndpointKey(g.Endpoint)]
 	}
-	return GlobalConfig{
-		Endpoint: endpoint,
-		Socks5:   strings.TrimSpace(os.Getenv("NERV_SOCKS5_PROXY")),
-		Issuer:   issuer,
-		Subject:  subject,
-		Owner:    owner,
-		ClientID: "nervctl",
-		Token:    strings.TrimSpace(os.Getenv("NERV_TOKEN")),
+
+	if !g.issuerExplicit {
+		if hasCred && strings.TrimSpace(cred.Issuer) != "" {
+			g.Issuer = strings.TrimSpace(cred.Issuer)
+		} else {
+			g.Issuer = "local"
+		}
 	}
+	if !g.subjectExplicit {
+		if hasCred && strings.TrimSpace(cred.SubjectID) != "" {
+			g.Subject = strings.TrimSpace(cred.SubjectID)
+		} else {
+			g.Subject = defaultLocalSubject()
+		}
+	}
+	if !g.ownerExplicit {
+		if hasCred && strings.TrimSpace(cred.OwnerID) != "" {
+			g.Owner = strings.TrimSpace(cred.OwnerID)
+		} else {
+			g.Owner = g.Subject
+		}
+	}
+}
+
+func defaultLocalSubject() string {
+	if u := strings.TrimSpace(os.Getenv("USER")); u != "" {
+		return "human:" + u
+	}
+	return "human:local"
 }
 
 func defaultLocalEndpoint() string {

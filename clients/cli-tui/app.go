@@ -72,6 +72,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 				return err.Code
 			}
 			g.Endpoint = v
+			g.endpointExplicit = true
 		case "socks5":
 			v, err := consumeNext()
 			if err != nil {
@@ -86,6 +87,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 				return err.Code
 			}
 			g.Issuer = v
+			g.issuerExplicit = true
 		case "subject":
 			v, err := consumeNext()
 			if err != nil {
@@ -93,6 +95,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 				return err.Code
 			}
 			g.Subject = v
+			g.subjectExplicit = true
 		case "owner":
 			v, err := consumeNext()
 			if err != nil {
@@ -100,6 +103,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 				return err.Code
 			}
 			g.Owner = v
+			g.ownerExplicit = true
 		case "token":
 			v, err := consumeNext()
 			if err != nil {
@@ -124,6 +128,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		}
 		i++
 	}
+
+	g.applyCredentialDefaults()
 
 	if showSkill {
 		if err := a.runSkill(g); err != nil {
@@ -222,10 +228,10 @@ func (a *App) printHelp() {
 	fmt.Fprintln(a.IO.Out, `nervctl — nerv 平台统一命令行控制面（Headless ConnectRPC）
 
 全局选项:
-  --endpoint <url>   服务地址（http://、https:// 或 unix:///path.sock，默认 NERV_ENDPOINT）
+  --endpoint <url>   服务地址（http://、https:// 或 unix:///path.sock，默认 NERV_ENDPOINT、已登录凭据或本机 UDS）
   --socks5 <addr>    显式 SOCKS5 代理地址（覆盖 ALL_PROXY/HTTP_PROXY，默认读 NERV_SOCKS5_PROXY）
   --json / --table   强制输出格式（默认终端表格、管道自动 JSON）
-  --issuer <id>      调用方签发域（默认 NERV_ISSUER 或 local）
+  --issuer <id>      调用方签发域（默认 NERV_ISSUER、已登录凭据或 local）
   --subject <id>     调用方主体标识（默认 NERV_SUBJECT）
   --owner <id>       调用方主权者 ID（默认 NERV_OWNER）
   --token <tok>      Bearer 认证令牌（默认读 NERV_TOKEN 或 ~/.nerv/credentials.json）
@@ -267,17 +273,55 @@ func newFlagSet(name string) *flag.FlagSet {
 	return fs
 }
 
+type trackedStringFlag struct {
+	get func() string
+	set func(string)
+}
+
+func (f trackedStringFlag) String() string { return f.get() }
+
+func (f trackedStringFlag) Set(v string) error {
+	f.set(v)
+	return nil
+}
+
 // bindGlobalFlags 允许全局选项出现在子命令之后（如 nervctl agent explain ag-1 --json）。
 func bindGlobalFlags(fs *flag.FlagSet, g *GlobalConfig, includeEndpoint bool) {
 	if includeEndpoint {
-		fs.StringVar(&g.Endpoint, "endpoint", g.Endpoint, "服务端点")
+		fs.Var(trackedStringFlag{
+			get: func() string { return g.Endpoint },
+			set: func(v string) {
+				g.Endpoint = v
+				g.endpointExplicit = true
+				g.applyCredentialDefaults()
+			},
+		}, "endpoint", "服务端点")
 	}
 	fs.StringVar(&g.Socks5, "socks5", g.Socks5, "显式 SOCKS5 代理地址")
 	fs.BoolVar(&g.JSON, "json", g.JSON, "JSON 输出")
 	fs.BoolVar(&g.Table, "table", g.Table, "表格输出")
-	fs.StringVar(&g.Issuer, "issuer", g.Issuer, "签发域")
-	fs.StringVar(&g.Subject, "subject", g.Subject, "主体标识")
-	fs.StringVar(&g.Owner, "owner", g.Owner, "主权者标识")
+	fs.Var(trackedStringFlag{
+		get: func() string { return g.Issuer },
+		set: func(v string) {
+			g.Issuer = v
+			g.issuerExplicit = true
+		},
+	}, "issuer", "签发域")
+	fs.Var(trackedStringFlag{
+		get: func() string { return g.Subject },
+		set: func(v string) {
+			g.Subject = v
+			g.subjectExplicit = true
+			g.applyCredentialDefaults()
+		},
+	}, "subject", "主体标识")
+	fs.Var(trackedStringFlag{
+		get: func() string { return g.Owner },
+		set: func(v string) {
+			g.Owner = v
+			g.ownerExplicit = true
+		},
+	}, "owner", "主权者标识")
 }
 
 // parseFlagsInterleaved 支持位置参数与 flag 任意交错（解决标准库 flag 遇位置参数即停止的问题）。

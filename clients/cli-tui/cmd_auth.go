@@ -198,6 +198,7 @@ func (a *App) runAuthLogin(ctx context.Context, g *GlobalConfig, args []string) 
 	}
 	if homeOverride != "" {
 		g.HomeDir = homeOverride
+		g.applyCredentialDefaults()
 	}
 
 	tok := strings.TrimSpace(tokenFlag)
@@ -291,6 +292,7 @@ func (a *App) runAuthLogout(ctx context.Context, g *GlobalConfig, args []string)
 	}
 	if homeOverride != "" {
 		g.HomeDir = homeOverride
+		g.applyCredentialDefaults()
 	}
 
 	cf, credPath, err := loadCredentialsFile(g.HomeDir)
@@ -347,6 +349,7 @@ func (a *App) runAuthWhoami(ctx context.Context, g *GlobalConfig, args []string)
 	}
 	if homeOverride != "" {
 		g.HomeDir = homeOverride
+		g.applyCredentialDefaults()
 	}
 
 	c, err := a.clients(*g)
@@ -414,6 +417,7 @@ func (a *App) runAuthTokenCreate(ctx context.Context, g *GlobalConfig, args []st
 	}
 	if homeOverride != "" {
 		g.HomeDir = homeOverride
+		g.applyCredentialDefaults()
 	}
 
 	c, err := a.clients(*g)
@@ -471,6 +475,7 @@ func (a *App) runAuthTokenList(ctx context.Context, g *GlobalConfig, args []stri
 	}
 	if homeOverride != "" {
 		g.HomeDir = homeOverride
+		g.applyCredentialDefaults()
 	}
 
 	c, err := a.clients(*g)
@@ -537,6 +542,7 @@ func (a *App) runAuthTokenRevoke(ctx context.Context, g *GlobalConfig, args []st
 	}
 	if homeOverride != "" {
 		g.HomeDir = homeOverride
+		g.applyCredentialDefaults()
 	}
 
 	c, err := a.clients(*g)
