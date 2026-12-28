@@ -25,7 +25,12 @@ export interface NervPiBoardSnapshotRaw {
   readonly selected_swarm_id?: string;
   readonly agents?: readonly Record<string, unknown>[];
   readonly messages?: readonly Record<string, unknown>[];
+  readonly rooms?: readonly Record<string, unknown>[];
   readonly tasks?: readonly Record<string, unknown>[];
   readonly inbox_cards?: readonly Record<string, unknown>[];
+  readonly summary?: Record<string, unknown>;
+  readonly web_url?: string;
+  readonly tcb_url?: string;
   readonly updated_at?: string;
+  readonly error?: string;
 }

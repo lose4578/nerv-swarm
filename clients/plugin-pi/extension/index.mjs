@@ -35,7 +35,49 @@ export function fitLine(text, maxWidth) {
 }
 
 /**
- * 规整 `nervctl board --json` 快照为统一视图模型（与 Claude Mod 契约完全一致）。
+ * 返回首个非空字符串（去除首尾空白）。
+ * @param {...unknown} values
+ */
+function firstNonEmptyStr(...values) {
+  for (const val of values) {
+    if (val === undefined || val === null) continue;
+    const str = String(val).trim();
+    if (str !== "") return str;
+  }
+  return "";
+}
+
+/**
+ * 读取对象中首个存在的有限数值字段（保留 0 值）。
+ * @param {Record<string, unknown> | null | undefined} obj
+ * @param {...string} keys
+ * @returns {number | null}
+ */
+function readNumber(obj, ...keys) {
+  if (!obj || typeof obj !== "object") return null;
+  for (const key of keys) {
+    const val = obj[key];
+    if (val !== undefined && val !== null && val !== "") {
+      const n = Number(val);
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return null;
+}
+
+/**
+ * 判断收件箱条目是否处于待处理状态（排除已过期及非 OPEN 终态卡）。
+ * @param {{ cardId: string; kind: string; state: string; expired: boolean }} card
+ */
+function isPendingInboxCard(card) {
+  if (card.expired) return false;
+  if (card.state) return card.state === "OPEN";
+  if (!card.cardId && card.kind && card.kind !== "RUNTIME_BLOCKED") return false;
+  return true;
+}
+
+/**
+ * 规整 `nervctl board --json` 快照为统一视图模型，严格对齐 `clients/cli-tui/cmd_board.go` JSON Tag。
  * @param {unknown} raw
  */
 export function normalizeBoardSnapshot(raw) {
@@ -43,106 +85,206 @@ export function normalizeBoardSnapshot(raw) {
     throw new Error("nervctl board 快照必须是 JSON 对象");
   }
   const obj = /** @type {Record<string, unknown>} */ (raw);
+  // 识别 watch 轮询错误帧 {"error":"...","updated_at":"..."}，禁止当作在线空快照
+  if (typeof obj.error === "string" && obj.error.trim() !== "") {
+    throw new Error(obj.error.trim());
+  }
+
   const rawSwarms = Array.isArray(obj.swarms) ? obj.swarms : [];
   const rawAgents = Array.isArray(obj.agents) ? obj.agents : [];
   const rawMessages = Array.isArray(obj.messages) ? obj.messages : [];
   const rawTasks = Array.isArray(obj.tasks) ? obj.tasks : [];
   const rawInbox = Array.isArray(obj.inbox_cards) ? obj.inbox_cards : [];
+  const rawSummary =
+    obj.summary && typeof obj.summary === "object" && !Array.isArray(obj.summary)
+      ? /** @type {Record<string, unknown>} */ (obj.summary)
+      : null;
 
   const swarms = rawSwarms.map((s) => {
     const item = /** @type {Record<string, unknown>} */ (s ?? {});
+    const workingAgents = readNumber(item, "working_agents") ?? 0;
+    const waitingAgents = readNumber(item, "waiting_agents") ?? 0;
+    const blockedAgents = readNumber(item, "blocked_agents", "blocked_count") ?? 0;
+    const hasAgentBreakdown =
+      readNumber(item, "working_agents") !== null ||
+      readNumber(item, "waiting_agents") !== null ||
+      readNumber(item, "blocked_agents") !== null;
+    const agentCount = hasAgentBreakdown
+      ? workingAgents + waitingAgents + blockedAgents
+      : (readNumber(item, "agent_count") ?? 0);
+    const pendingCardCount = readNumber(item, "pending_cards", "pending_card_count") ?? 0;
+    const repoPaths = Array.isArray(item.repo_paths)
+      ? item.repo_paths.map((p) => String(p).trim()).filter(Boolean)
+      : [];
+    const statusBadge = firstNonEmptyStr(item.status_badge, item.status, item.state);
+    const swarmId = firstNonEmptyStr(item.swarm_id, item.id);
+    const projectId = firstNonEmptyStr(item.project_id);
+    const projectName = firstNonEmptyStr(item.project_name);
+
     return {
-      swarmId: String(item.swarm_id ?? item.id ?? ""),
-      title: String(item.title ?? item.name ?? item.swarm_id ?? item.id ?? "unnamed"),
-      status: String(item.status ?? item.state ?? "ACTIVE").toUpperCase(),
-      workDir: String(item.work_dir ?? item.cwd ?? ""),
-      agentCount: Number(item.agent_count ?? 0) || 0,
-      blockedCount: Number(item.blocked_count ?? 0) || 0,
-      pendingCardCount: Number(item.pending_card_count ?? 0) || 0,
+      swarmId,
+      projectId,
+      projectName,
+      title: firstNonEmptyStr(item.title, projectName, item.name, projectId, swarmId, "unnamed"),
+      statusBadge,
+      status: statusBadge ? statusBadge.toUpperCase() : "UNKNOWN",
+      repoPaths,
+      workDir: firstNonEmptyStr(repoPaths[0], item.work_dir, item.cwd),
+      cwdMatched: Boolean(item.cwd_matched),
+      workingAgents,
+      waitingAgents,
+      blockedAgents,
+      agentCount,
+      blockedCount: blockedAgents,
+      pendingCardCount,
     };
   });
 
   const agents = rawAgents.map((a) => {
     const item = /** @type {Record<string, unknown>} */ (a ?? {});
-    const status = String(item.status ?? item.state ?? "UNKNOWN").toUpperCase();
+    const status = firstNonEmptyStr(item.state, item.status, "UNKNOWN").toUpperCase();
     const pendingCardCount =
-      Number(item.pending_card_count ?? (item.pending_card_id || item.pending_card ? 1 : 0)) || 0;
+      readNumber(item, "pending_cards", "pending_card_count") ??
+      (item.pending_card_id || item.pending_card ? 1 : 0);
     return {
-      agentId: String(item.agent_id ?? item.id ?? ""),
-      name: String(item.name ?? item.agent_id ?? item.id ?? "agent"),
-      role: String(item.role ?? "worker"),
-      harness: String(item.harness ?? ""),
-      model: String(item.model ?? ""),
+      agentId: firstNonEmptyStr(item.agent_id, item.id),
+      swarmId: firstNonEmptyStr(item.swarm_id),
+      name: firstNonEmptyStr(item.name, item.agent_id, item.id, "agent"),
+      role: firstNonEmptyStr(item.role, "worker"),
+      harness: firstNonEmptyStr(item.harness),
+      model: firstNonEmptyStr(item.model),
+      nodeId: firstNonEmptyStr(item.node_id),
       status,
-      worktree: String(item.worktree ?? item.branch ?? ""),
+      blockedKind: firstNonEmptyStr(item.blocked_kind),
+      blockedReason: firstNonEmptyStr(item.blocked_reason),
+      worktree: firstNonEmptyStr(item.worktree, item.repo_id, item.branch),
       pendingCardCount,
     };
   });
 
   const messages = rawMessages.map((m) => {
     const item = /** @type {Record<string, unknown>} */ (m ?? {});
-    const text = String(item.text ?? item.body ?? item.content ?? "");
+    const text = firstNonEmptyStr(item.body, item.text, item.title, item.content);
     const mentions = Array.isArray(item.mentions) ? item.mentions.map((v) => String(v)) : [];
     return {
-      seq: Number(item.seq ?? 0) || 0,
-      from: String(item.from ?? item.agent ?? item.sender ?? item.author ?? "system"),
+      seq: readNumber(item, "seq") ?? 0,
+      from: firstNonEmptyStr(item.from, item.agent, item.sender, item.author, "system"),
       text,
       mentions,
-      time: String(item.time ?? item.timestamp ?? item.created_at ?? ""),
-      roomId: String(item.room_id ?? ""),
+      time: firstNonEmptyStr(item.created_at, item.time, item.timestamp),
+      roomId: firstNonEmptyStr(item.channel, item.room_id),
       done: Boolean(item.done) || text.includes("[done]"),
     };
   });
 
   const tasks = rawTasks.map((t) => {
     const item = /** @type {Record<string, unknown>} */ (t ?? {});
+    const assignee = firstNonEmptyStr(item.assignee_agent_id, item.assignee, item.owner);
     return {
-      taskId: String(item.task_id ?? item.id ?? ""),
-      title: String(item.title ?? item.summary ?? item.name ?? "(无标题)"),
-      status: String(item.status ?? item.state ?? "TODO").toUpperCase(),
-      assignee: String(item.assignee ?? item.owner ?? ""),
+      taskId: firstNonEmptyStr(item.task_id, item.id),
+      swarmId: firstNonEmptyStr(item.swarm_id),
+      title: firstNonEmptyStr(item.title, item.summary, item.name, "(无标题)"),
+      status: firstNonEmptyStr(item.status, item.state, "OPEN").toUpperCase(),
+      priority: firstNonEmptyStr(item.priority),
+      assigneeAgentId: assignee,
+      assignee,
+      blockedReason: firstNonEmptyStr(item.blocked_reason),
     };
   });
 
   const inboxCards = rawInbox.map((c) => {
     const item = /** @type {Record<string, unknown>} */ (c ?? {});
+    const itemId = firstNonEmptyStr(item.item_id, item.id);
+    const cardId = firstNonEmptyStr(item.card_id);
+    const kind = firstNonEmptyStr(item.kind).toUpperCase();
+    const state = firstNonEmptyStr(item.state).toUpperCase();
+    const expired = Boolean(item.expired);
+    const shortCode = firstNonEmptyStr(item.short_code, item.code, cardId, itemId, kind, "INBOX");
+    const expiresInSec = readNumber(item, "expires_in_sec");
+    const pending = isPendingInboxCard({ cardId, kind, state, expired });
     return {
-      cardId: String(item.card_id ?? item.id ?? ""),
-      shortCode: String(item.short_code ?? item.code ?? item.card_id ?? item.id ?? ""),
-      summary: String(item.summary ?? item.action ?? item.title ?? "待审批操作"),
-      agentName: String(item.agent_name ?? item.agent ?? item.agent_id ?? ""),
-      expiresAt: String(item.expires_at ?? ""),
-      expiresInSec: item.expires_in_sec != null ? Number(item.expires_in_sec) : null,
+      itemId,
+      cardId,
+      shortCode,
+      kind,
+      state,
+      actionType: firstNonEmptyStr(item.action_type),
+      summary: firstNonEmptyStr(
+        item.summary,
+        item.action_type,
+        item.action,
+        item.title,
+        kind,
+        "待审批操作",
+      ),
+      swarmId: firstNonEmptyStr(item.swarm_id),
+      agentId: firstNonEmptyStr(item.agent_id),
+      agentName: firstNonEmptyStr(item.agent_name, item.agent, item.agent_id),
+      expiresAt: firstNonEmptyStr(item.expires_at),
+      expiresInSec: expiresInSec !== null && expiresInSec > 0 ? expiresInSec : null,
+      expired,
+      directHint: firstNonEmptyStr(item.direct_hint),
+      pending,
     };
   });
 
-  const selectedSwarmId = String(obj.selected_swarm_id ?? swarms[0]?.swarmId ?? "");
+  const selectedSwarmId = firstNonEmptyStr(obj.selected_swarm_id, swarms[0]?.swarmId);
   const selectedSwarm = swarms.find((s) => s.swarmId === selectedSwarmId) ?? swarms[0] ?? null;
-  const blockedCount = agents.filter((a) => a.status.includes("BLOCKED")).length;
-  const runningCount = agents.filter((a) => a.status === "RUNNING" || a.status === "WORKING").length;
+  const selectedAgents = selectedSwarmId
+    ? agents.filter((a) => !a.swarmId || a.swarmId === selectedSwarmId)
+    : agents;
+  const activeAgents = selectedAgents.filter((a) => a.status !== "DEAD");
+  const deadAgents = selectedAgents.filter((a) => a.status === "DEAD");
+  const pendingInboxCards = inboxCards.filter((c) => c.pending);
+
+  const liveAgentsFallback =
+    agents.length > 0
+      ? agents.filter((a) => a.status !== "DEAD").length
+      : swarms.reduce((acc, s) => acc + s.agentCount, 0);
+  const runningAgentsFallback =
+    agents.length > 0
+      ? agents.filter((a) => a.status === "RUNNING" || a.status === "WORKING").length
+      : swarms.reduce((acc, s) => acc + s.workingAgents, 0);
+  const waitingAgentsFallback =
+    agents.length > 0
+      ? agents.filter((a) => a.status === "WAITING").length
+      : swarms.reduce((acc, s) => acc + s.waitingAgents, 0);
+  const blockedAgentsFallback =
+    agents.length > 0
+      ? agents.filter((a) => a.status.includes("BLOCKED")).length
+      : swarms.reduce((acc, s) => acc + s.blockedAgents, 0);
+  const deadAgentsFallback = agents.filter((a) => a.status === "DEAD").length;
 
   return {
     swarms,
     selectedSwarmId,
     selectedSwarm,
     agents,
+    selectedAgents,
+    activeAgents,
+    deadAgents,
     messages,
     tasks,
     inboxCards,
-    updatedAt: String(obj.updated_at ?? ""),
+    pendingInboxCards,
+    updatedAt: firstNonEmptyStr(obj.updated_at),
     counts: {
-      swarms: swarms.length,
-      agents: agents.length,
-      running: runningCount,
-      blocked: blockedCount,
-      pendingCards: inboxCards.length,
-      tasks: tasks.length,
+      swarms: readNumber(rawSummary, "swarms_total", "swarms") ?? swarms.length,
+      agents: readNumber(rawSummary, "live_agents") ?? liveAgentsFallback,
+      running: readNumber(rawSummary, "working_agents") ?? runningAgentsFallback,
+      waiting: readNumber(rawSummary, "waiting_agents") ?? waitingAgentsFallback,
+      blocked: readNumber(rawSummary, "blocked_agents") ?? blockedAgentsFallback,
+      dead: readNumber(rawSummary, "dead_agents") ?? deadAgentsFallback,
+      pendingCards: readNumber(rawSummary, "pending_cards") ?? pendingInboxCards.length,
+      tasks: readNumber(rawSummary, "tasks_total") ?? tasks.length,
+      tasksDone:
+        readNumber(rawSummary, "tasks_done") ?? tasks.filter((t) => t.status === "DONE").length,
     },
   };
 }
 
 /**
- * 增量解析 NDJSON 块。
+ * 增量解析 NDJSON 块，返回剩余未闭合行、快照、错误与保序事件流。
  * @param {string} pendingBuffer
  * @param {string} chunk
  */
@@ -152,17 +294,22 @@ export function consumeNdjsonChunk(pendingBuffer, chunk) {
   const rest = lines.pop() ?? "";
   const snapshots = [];
   const errors = [];
+  const events = [];
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
     try {
-      snapshots.push(normalizeBoardSnapshot(JSON.parse(line)));
+      const snapshot = normalizeBoardSnapshot(JSON.parse(line));
+      snapshots.push(snapshot);
+      events.push({ kind: "snapshot", snapshot });
     } catch (err) {
-      errors.push(err instanceof Error ? err.message : String(err));
+      const error = err instanceof Error ? err.message : String(err);
+      errors.push(error);
+      events.push({ kind: "error", error });
     }
   }
-  return { rest, snapshots, errors };
+  return { rest, snapshots, errors, events };
 }
 
 /**
@@ -245,9 +392,10 @@ export function formatStatusText(state, theme = null) {
   }
   const { swarms, agents, blocked, pendingCards } = state.snapshot.counts;
   const dot = state.online ? fg(theme, "accent", "●") : fg(theme, "warning", "○");
+  const label = state.online ? "NERV" : "NERV(离线)";
   const parts = [
     dot,
-    fg(theme, "muted", "NERV"),
+    fg(theme, state.online ? "muted" : "warning", label),
     fg(theme, "text", `sw:${swarms} ag:${agents}`),
   ];
   if (blocked > 0) {
@@ -261,7 +409,7 @@ export function formatStatusText(state, theme = null) {
 
 /**
  * 渲染编辑器上方提醒 Widget 行（无待审批/阻塞且未强制开启时返回 undefined 隐藏）。
- * @param {{ online: boolean; snapshot: ReturnType<typeof normalizeBoardSnapshot> | null }} state
+ * @param {{ online: boolean; snapshot: ReturnType<typeof normalizeBoardSnapshot> | null; lastError?: string | null }} state
  * @param {any} theme
  * @param {boolean} alwaysShow
  */
@@ -274,18 +422,50 @@ export function formatAboveEditorWidget(state, theme = null, alwaysShow = false)
   }
 
   const lines = [];
-  const headlineParts = [`NERV [${snap.selectedSwarm?.title || "swarm"}]`, `sw:${swarms} ag:${agents}`];
+  const prefix = state.online ? "NERV" : "NERV(离线)";
+  const headlineParts = [
+    `${prefix} [${snap.selectedSwarm?.title || "swarm"}]`,
+    `sw:${swarms} ag:${agents}`,
+  ];
   if (blocked > 0) headlineParts.push(`blk:${blocked}`);
   if (pendingCards > 0) headlineParts.push(`!${pendingCards} 待审批`);
+  if (!state.online && state.lastError) {
+    headlineParts.push(fitLine(state.lastError, 28));
+  }
   headlineParts.push("(Alt+N 打开看板)");
-  lines.push(fg(theme, pendingCards > 0 ? "warning" : "accent", headlineParts.join(" · ")));
+  lines.push(
+    fg(theme, pendingCards > 0 || !state.online ? "warning" : "accent", headlineParts.join(" · ")),
+  );
 
-  if (snap.inboxCards.length > 0) {
-    const top = snap.inboxCards[0];
+  if (snap.pendingInboxCards.length > 0) {
+    const top = snap.pendingInboxCards[0];
     const cardLine = `↳ [${top.shortCode}] ${top.agentName ? `${top.agentName}: ` : ""}${top.summary}`;
     lines.push(fg(theme, "muted", fitLine(cardLine, 96)));
   }
   return lines;
+}
+
+/**
+ * 格式化单条 Agent 展示行。
+ * @param {ReturnType<typeof normalizeBoardSnapshot>["agents"][number]} ag
+ * @param {boolean} isNarrow
+ */
+function formatAgentRow(ag, isNarrow) {
+  const pending = ag.pendingCardCount > 0 ? ` !${ag.pendingCardCount}` : "";
+  if (isNarrow) {
+    return `[${ag.status}] ${ag.name} (${ag.role})${pending}`;
+  }
+  const blockedDetail =
+    ag.status.includes("BLOCKED") && (ag.blockedReason || ag.blockedKind)
+      ? ` (${ag.blockedReason || ag.blockedKind})`
+      : "";
+  return (
+    `[${ag.status}] ${ag.name} · ${ag.role}` +
+    `${ag.harness ? ` · ${ag.harness}` : ""}` +
+    `${ag.model ? `/${ag.model}` : ""}` +
+    `${ag.worktree ? ` · ${ag.worktree}` : ""}` +
+    `${pending}${blockedDetail}`
+  );
 }
 
 /**
@@ -320,27 +500,42 @@ function buildTabLines(state, tab, innerWidth, theme) {
 
   if (tab === "members") {
     const title = snap.selectedSwarm ? snap.selectedSwarm.title : "无活跃集群";
+    const statusTag =
+      snap.selectedSwarm && snap.selectedSwarm.status && snap.selectedSwarm.status !== "UNKNOWN"
+        ? ` [${snap.selectedSwarm.status}]`
+        : "";
+    const deadSummary = snap.deadAgents.length > 0 ? ` · 已结束:${snap.deadAgents.length}` : "";
     lines.push(
-      fg(theme, "accent", fitLine(`Swarms (${snap.counts.swarms}) · 当前: ${title}`, innerWidth)),
+      fg(
+        theme,
+        "accent",
+        fitLine(
+          `Swarms (${snap.counts.swarms}) · 当前: ${title}${statusTag} · 活跃:${snap.activeAgents.length}${deadSummary}`,
+          innerWidth,
+        ),
+      ),
     );
-    if (snap.agents.length === 0) {
+    if (snap.activeAgents.length === 0 && snap.deadAgents.length === 0) {
       lines.push(fg(theme, "dim", "暂无活跃 Agent。"));
       return lines;
     }
-    for (const ag of snap.agents) {
-      const pending = ag.pendingCardCount > 0 ? ` !${ag.pendingCardCount}` : "";
-      const raw = isNarrow
-        ? `[${ag.status}] ${ag.name} (${ag.role})${pending}`
-        : `[${ag.status}] ${ag.name} · ${ag.role}` +
-          `${ag.harness ? ` · ${ag.harness}` : ""}` +
-          `${ag.model ? `/${ag.model}` : ""}` +
-          `${ag.worktree ? ` · ${ag.worktree}` : ""}${pending}`;
-      const role = ag.status.includes("BLOCKED") || ag.status === "DEAD"
-        ? "error"
-        : ag.status === "RUNNING" || ag.status === "WORKING"
-          ? "accent"
-          : "muted";
-      lines.push(fg(theme, role, fitLine(raw, innerWidth)));
+    if (snap.activeAgents.length === 0) {
+      lines.push(fg(theme, "dim", "当前集群暂无活跃 Agent。"));
+    } else {
+      for (const ag of snap.activeAgents) {
+        const role = ag.status.includes("BLOCKED")
+          ? "error"
+          : ag.status === "RUNNING" || ag.status === "WORKING"
+            ? "accent"
+            : "muted";
+        lines.push(fg(theme, role, fitLine(formatAgentRow(ag, isNarrow), innerWidth)));
+      }
+    }
+    if (snap.deadAgents.length > 0) {
+      lines.push(fg(theme, "dim", fitLine(`历史已结束 (${snap.deadAgents.length})`, innerWidth)));
+      for (const ag of snap.deadAgents) {
+        lines.push(fg(theme, "dim", fitLine(formatAgentRow(ag, isNarrow), innerWidth)));
+      }
     }
     return lines;
   }
@@ -361,10 +556,14 @@ function buildTabLines(state, tab, innerWidth, theme) {
     return lines;
   }
 
-  // tasks & inbox
-  if (snap.inboxCards.length > 0) {
-    lines.push(fg(theme, "warning", fitLine(`待审批卡片 (${snap.inboxCards.length})`, innerWidth)));
-    for (const card of snap.inboxCards) {
+  // 任务与待审批收件箱
+  const activeInbox = snap.pendingInboxCards;
+  const pendingCount = snap.counts.pendingCards;
+  if (pendingCount > 0 || activeInbox.length > 0) {
+    lines.push(
+      fg(theme, "warning", fitLine(`待审批卡片 (${pendingCount || activeInbox.length})`, innerWidth)),
+    );
+    for (const card of activeInbox) {
       const ttl = card.expiresInSec != null ? ` (${card.expiresInSec}s)` : "";
       const raw = isNarrow
         ? `! [${card.shortCode}] ${card.summary}`
@@ -375,8 +574,13 @@ function buildTabLines(state, tab, innerWidth, theme) {
     lines.push(fg(theme, "dim", "待审批收件箱为空。"));
   }
 
-  const doneCount = snap.tasks.filter((t) => t.status === "DONE").length;
-  lines.push(fg(theme, "accent", fitLine(`任务进度 (${doneCount}/${snap.tasks.length} 完成)`, innerWidth)));
+  lines.push(
+    fg(
+      theme,
+      "accent",
+      fitLine(`任务进度 (${snap.counts.tasksDone}/${snap.counts.tasks} 完成)`, innerWidth),
+    ),
+  );
   if (snap.tasks.length === 0) {
     lines.push(fg(theme, "dim", "暂无任务条目。"));
   } else {
@@ -515,12 +719,18 @@ export default function nervPiExtension(pi, options = {}) {
 
     child.stdout?.on("data", (chunk) => {
       if (state.disposed || watchChild !== child) return;
-      const { rest, snapshots, errors } = consumeNdjsonChunk(ndjsonBuffer, String(chunk));
+      const { rest, snapshots, events } = consumeNdjsonChunk(ndjsonBuffer, String(chunk));
       ndjsonBuffer = rest;
-      if (snapshots.length > 0) {
-        applySnapshot(snapshots[snapshots.length - 1]);
-      } else if (errors.length > 0 && !state.online) {
-        applyOffline(`快照解析失败: ${errors[0]}`);
+      if (events.length > 0) {
+        const lastEvent = events[events.length - 1];
+        if (lastEvent.kind === "snapshot") {
+          applySnapshot(lastEvent.snapshot);
+        } else {
+          if (snapshots.length > 0) {
+            state.snapshot = snapshots[snapshots.length - 1];
+          }
+          applyOffline(lastEvent.error);
+        }
       }
     });
 
