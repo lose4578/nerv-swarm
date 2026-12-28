@@ -104,13 +104,27 @@ func (e *Engine) recoverStreamLocked(ctx context.Context, sk *nervv1.StreamKey, 
 
 	e.streamTails[skID] = &streamTail{seq: tailSeq, digest: tailDigest}
 	for _, ev := range events {
+		if ev.GetRef().GetSeq() > projectedSeq {
+			break
+		}
 		if err := e.foldMemoryLocked(ev); err != nil {
 			return err
 		}
-		if ev.GetRef().GetSeq() > projectedSeq {
-			if err := e.projectEnvelope(ctx, ev); err != nil {
-				return err
-			}
+	}
+	if sk.GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_SWARM && projectedSeq > 0 {
+		if err := e.syncLegacySwarmTasksLocked(ctx, skID, events[:projectedSeq], projectedSeq); err != nil {
+			return err
+		}
+	}
+	for _, ev := range events {
+		if ev.GetRef().GetSeq() <= projectedSeq {
+			continue
+		}
+		if err := e.foldMemoryLocked(ev); err != nil {
+			return err
+		}
+		if err := e.projectEnvelope(ctx, ev); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -678,7 +692,7 @@ func (e *Engine) decideCollabLocked(ctx context.Context, env *nervv1.CanonicalEn
 				}
 			}
 		}
-		if msg.GetIntent() == nervv1.IntentKind_INTENT_KIND_DONE {
+		if env.GetTargetStream().GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_SWARM {
 			stampCommittedAtMeta(env, e.now().UnixNano())
 		}
 		return []*nervv1.CanonicalEnvelope{env}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
@@ -687,7 +701,7 @@ func (e *Engine) decideCollabLocked(ctx context.Context, env *nervv1.CanonicalEn
 		return e.decideTaskPublishedLocked(env)
 
 	case PayloadTaskUpdated:
-		return e.decideTaskUpdatedLocked(env)
+		return e.decideTaskUpdatedLocked(ctx, env)
 
 	case PayloadRoomRevealReq:
 		req := &nervv1.ControlRoomRequest{}

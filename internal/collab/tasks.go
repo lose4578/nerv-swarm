@@ -22,6 +22,8 @@ const (
 	PayloadTaskPublished = "nerv.v1alpha1.TaskPublishedEvent"
 	// PayloadTaskUpdated 为 Swarm 结构化任务更新的权威事件类型（载荷为 nerv.v1alpha1.UpdateTaskRequest）。
 	PayloadTaskUpdated = "nerv.v1alpha1.TaskUpdatedEvent"
+	// SubpathInitialTask 为 StartAgent 投递初始任务消息使用的专属子路径，避免与规则 1 权威任务卡重复派生。
+	SubpathInitialTask = "board.initial_task"
 
 	metaCommittedAtNs = "committed_at_ns"
 )
@@ -110,7 +112,7 @@ func (e *Engine) decideTaskPublishedLocked(env *nervv1.CanonicalEnvelope) ([]*ne
 	return []*nervv1.CanonicalEnvelope{decided}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
 }
 
-func (e *Engine) decideTaskUpdatedLocked(env *nervv1.CanonicalEnvelope) ([]*nervv1.CanonicalEnvelope, nervv1.ErrorCode, string, error) {
+func (e *Engine) decideTaskUpdatedLocked(ctx context.Context, env *nervv1.CanonicalEnvelope) ([]*nervv1.CanonicalEnvelope, nervv1.ErrorCode, string, error) {
 	sk := env.GetTargetStream()
 	if sk == nil || sk.GetScopeKind() != nervv1.ScopeKind_SCOPE_KIND_SWARM {
 		return nil, nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "任务更新仅允许提交至 Swarm 权威流", nil
@@ -124,7 +126,20 @@ func (e *Engine) decideTaskUpdatedLocked(env *nervv1.CanonicalEnvelope) ([]*nerv
 		return nil, nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "UpdateTask 必须指定 task_id", nil
 	}
 	skID := streamKeyID(sk)
-	if e.tasks[skID] == nil || !e.tasks[skID][taskID] {
+	exists := e.tasks[skID] != nil && e.tasks[skID][taskID]
+	if !exists {
+		var found int
+		err := e.cfg.Projection.QueryRow(ctx,
+			"SELECT 1 FROM collab_tasks WHERE stream_key = ? AND task_id = ?",
+			skID, taskID,
+		).Scan(&found)
+		if err == nil {
+			exists = true
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return nil, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", err
+		}
+	}
+	if !exists {
 		return nil, nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "任务不存在: " + taskID, nil
 	}
 
@@ -168,16 +183,29 @@ func projectTaskPublishedTx(ctx context.Context, tx *localstore.ProjectionTx, sk
 	if channel == "" {
 		channel = "main"
 	}
+	taskID := strings.TrimSpace(task.GetTaskId())
+	assignee := strings.TrimSpace(task.GetAssigneeAgentId())
+	sourceURI := strings.TrimSpace(task.GetSourceEventUri())
+	if sourceURI != "" && assignee != "" {
+		// 权威建卡优先级高于同源消息的自动派生卡，清理同源同负责人的未修改 auto_msg 派生卡避免重复。
+		if _, err := tx.Exec(ctx, `
+DELETE FROM collab_tasks
+WHERE stream_key = ? AND source_event_uri = ? AND assignee_agent_id = ? AND origin = 'auto_msg' AND task_id != ?`,
+			skID, sourceURI, assignee, taskID,
+		); err != nil {
+			return err
+		}
+	}
 	_, err := tx.Exec(ctx, `
 INSERT OR REPLACE INTO collab_tasks (
 	stream_key, task_id, swarm_id, title, body, status, priority, workstream,
 	assignee_agent_id, channel, source_event_uri, result_event_uri, blocked_reason,
-	created_by, created_at_unix_ns, updated_at_unix_ns
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		skID, strings.TrimSpace(task.GetTaskId()), strings.TrimSpace(task.GetSwarmId()),
+	created_by, created_at_unix_ns, updated_at_unix_ns, origin
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'authority')`,
+		skID, taskID, strings.TrimSpace(task.GetSwarmId()),
 		task.GetTitle(), task.GetBody(), int32(task.GetStatus()), int32(task.GetPriority()),
-		task.GetWorkstream(), strings.TrimSpace(task.GetAssigneeAgentId()), channel,
-		strings.TrimSpace(task.GetSourceEventUri()), strings.TrimSpace(task.GetResultEventUri()),
+		task.GetWorkstream(), assignee, channel,
+		sourceURI, strings.TrimSpace(task.GetResultEventUri()),
 		task.GetBlockedReason(), task.GetCreatedBy(), createdNs, updatedNs,
 	)
 	return err
@@ -233,64 +261,13 @@ func projectTaskUpdatedTx(ctx context.Context, tx *localstore.ProjectionTx, skID
 		sets = append(sets, "blocked_reason = ?")
 		args = append(args, br)
 	}
-	sets = append(sets, "updated_at_unix_ns = ?")
+	sets = append(sets, "origin = 'authority'", "updated_at_unix_ns = ?")
 	args = append(args, committedAtNsOf(ev, fallbackNs))
 	args = append(args, skID, taskID)
 
 	query := fmt.Sprintf("UPDATE collab_tasks SET %s WHERE stream_key = ? AND task_id = ?", strings.Join(sets, ", "))
 	_, err := tx.Exec(ctx, query, args...)
 	return err
-}
-
-// applyDoneMessageToTasksTx 在收到 INTENT_KIND_DONE 公开消息时，自动匹配 parents 关联的 source_event_uri
-// 或正文/标题显式携带的 [task:<task_id>]，关联 result_event_uri 并将非终态任务推进至 DONE。
-func applyDoneMessageToTasksTx(
-	ctx context.Context,
-	tx *localstore.ProjectionTx,
-	skID, eventURI string,
-	ev *nervv1.CanonicalEnvelope,
-	msg *nervv1.MessagePostedEvent,
-	fallbackNs int64,
-) error {
-	if msg == nil || msg.GetIntent() != nervv1.IntentKind_INTENT_KIND_DONE {
-		return nil
-	}
-	parentURIs := make([]string, 0, len(ev.GetParents()))
-	for _, p := range ev.GetParents() {
-		if u, err := spi.FormatEventRefURI(p); err == nil && u != "" {
-			parentURIs = append(parentURIs, u)
-		}
-	}
-	taskIDs := extractTaskMarkerIDs(msg.GetTitle(), msg.GetBody())
-	if len(parentURIs) == 0 && len(taskIDs) == 0 {
-		return nil
-	}
-
-	ts := committedAtNsOf(ev, fallbackNs)
-	doneInt := int32(nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE)
-	cancelledInt := int32(nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_CANCELLED)
-
-	for _, uri := range parentURIs {
-		if _, err := tx.Exec(ctx, `
-UPDATE collab_tasks
-SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
-WHERE stream_key = ? AND source_event_uri = ? AND status NOT IN (?, ?)`,
-			doneInt, eventURI, ts, skID, uri, doneInt, cancelledInt,
-		); err != nil {
-			return err
-		}
-	}
-	for _, tid := range taskIDs {
-		if _, err := tx.Exec(ctx, `
-UPDATE collab_tasks
-SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
-WHERE stream_key = ? AND task_id = ? AND status NOT IN (?, ?)`,
-			doneInt, eventURI, ts, skID, tid, doneInt, cancelledInt,
-		); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func extractTaskMarkerIDs(texts ...string) []string {
