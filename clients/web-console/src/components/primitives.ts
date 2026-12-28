@@ -11,6 +11,7 @@ import {
   formatBytes,
   formatId,
   parseSafeMarkdown,
+  resolveRefRoute,
   splitHighlightSegments,
   type MdInline,
   type SemanticBadge,
@@ -20,7 +21,21 @@ import { icon } from "./icons";
 
 export interface RefPreviewCallbacks {
   resolveRef: (uri: string) => Promise<ResolveRefResponse>;
+  onNavigate?: (path: string) => void;
   onCopy?: (text: string) => void;
+}
+
+/** 构造带统一预览与一键跳转原文能力的引用回调集合。 */
+export function createRefCallbacks(ctx: {
+  resolveRefCached: (uri: string) => Promise<ResolveRefResponse>;
+  navigate: (path: string) => void;
+  pushToast?: (notice: { title: string; tone: "neutral" | "ok" | "warn" | "danger" | "signal" }) => void;
+}): RefPreviewCallbacks {
+  return {
+    resolveRef: (uri: string) => ctx.resolveRefCached(uri),
+    onNavigate: (path: string) => ctx.navigate(path),
+    onCopy: ctx.pushToast ? () => ctx.pushToast!({ title: "已复制", tone: "neutral" }) : undefined,
+  };
 }
 
 /** 状态码徽标（● CODE）：全站唯一状态表达。 */
@@ -61,47 +76,117 @@ export function renderIdChip(
 }
 
 let activePopover: HTMLElement | null = null;
+let activePopoverCleanup: (() => void) | null = null;
+
 function dismissPopover(): void {
+  activePopoverCleanup?.();
+  activePopoverCleanup = null;
   if (activePopover) {
     activePopover.remove();
     activePopover = null;
   }
 }
 
-/** 规范 URI 引用胶囊（悬停或点击触发 ResolveRef 预览 Popover）。 */
+function describeScopeOnlyRef(kind: "forum_project" | "forum_global" | "room" | "board"): string {
+  switch (kind) {
+    case "room":
+      return "会议室作用域引用，可直接进入会议室查看完整讨论。";
+    case "forum_project":
+    case "forum_global":
+      return "论坛作用域引用，可直接打开对应论坛浏览全部帖子。";
+    case "board":
+      return "蜂群看板作用域引用，可直接前往看板查看消息流。";
+  }
+}
+
+/** 规范 URI 引用胶囊（点击打开预览 Popover 并提供一键跳原文 / 进入会议室）。 */
 export function renderRefChip(uri: string, cb?: RefPreviewCallbacks): HTMLButtonElement {
   const short = uri.length > 44 ? `${uri.slice(0, 22)}…${uri.slice(-16)}` : uri;
-  const btn = el("button", { type: "button", class: "ref-chip", title: uri }, short);
+  const route = resolveRefRoute(uri);
+  const btn = el(
+    "button",
+    {
+      type: "button",
+      class: "ref-chip",
+      title: uri,
+      "data-ref-uri": uri,
+      "data-ref-route": route?.path,
+    },
+    short,
+  );
 
   const openPreview = async (anchor: HTMLElement) => {
-    if (!cb) return;
+    if (!cb && !route) return;
     dismissPopover();
-    const rect = anchor.getBoundingClientRect();
+    const rect =
+      typeof anchor.getBoundingClientRect === "function"
+        ? anchor.getBoundingClientRect()
+        : { left: 12, bottom: 24 };
+
+    const navBtn =
+      route && cb?.onNavigate
+        ? (() => {
+            const b = el(
+              "button",
+              {
+                type: "button",
+                class: "btn btn-primary btn-sm",
+                "data-ref-navigate": route.path,
+              },
+              route.label,
+            );
+            b.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              dismissPopover();
+              cb.onNavigate!(route.path);
+            });
+            return b;
+          })()
+        : null;
+
+    const previewBody = el("div", { class: "form-stack" });
     const pop = el(
       "div",
-      { class: "popover-card" },
-      el("div", { class: "caps" }, "RESOLVE REF"),
+      { class: "popover-card", "data-ref-popover": "true", "data-ref-uri": uri },
+      el(
+        "div",
+        { class: "inline-bar row-between" },
+        el("div", { class: "caps" }, route?.isScopeOnly ? "SCOPE REF" : "RESOLVE REF"),
+        navBtn,
+      ),
       el("div", { class: "mono my-4-8" }, uri),
-      el("div", { class: "muted" }, "正在解析…"),
+      previewBody,
     );
-    pop.style.left = `${Math.min(Math.max(12, rect.left), window.innerWidth - 360)}px`;
-    pop.style.top = `${Math.min(rect.bottom + 6, window.innerHeight - 240)}px`;
-    document.body.appendChild(pop);
+
+    const vw = typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth : 1024;
+    const vh = typeof window !== "undefined" && typeof window.innerHeight === "number" ? window.innerHeight : 768;
+    pop.style.setProperty("left", `${Math.min(Math.max(12, rect.left), Math.max(12, vw - 360))}px`);
+    pop.style.setProperty("top", `${Math.min(rect.bottom + 6, Math.max(12, vh - 240))}px`);
+    document.body?.appendChild(pop);
     activePopover = pop;
 
     const closeOnClick = (e: MouseEvent) => {
       if (!pop.contains(e.target as Node) && e.target !== anchor) {
         dismissPopover();
-        window.removeEventListener("mousedown", closeOnClick);
       }
     };
     window.addEventListener("mousedown", closeOnClick);
+    activePopoverCleanup = () => window.removeEventListener("mousedown", closeOnClick);
+
+    // 裸作用域引用（如 room://.../1）不调用 ResolveRef（避免后端 400），直接提供跳转按钮
+    if (route?.isScopeOnly) {
+      previewBody.appendChild(el("div", { class: "muted text-12" }, describeScopeOnlyRef(route.kind)));
+      return;
+    }
+
+    if (!cb?.resolveRef) return;
+    previewBody.appendChild(el("div", { class: "muted" }, "正在解析…"));
 
     try {
       const res = await cb.resolveRef(uri);
-      while (pop.children.length > 2) pop.lastChild?.remove();
+      while (previewBody.firstChild) previewBody.removeChild(previewBody.firstChild);
       if (res.authorityClass === AuthorityClass.PEER) {
-        pop.appendChild(
+        previewBody.appendChild(
           renderStatusCode({
             code: "PEER · 非权威",
             label: "对端非权威内容",
@@ -113,12 +198,12 @@ export function renderRefChip(uri: string, cb?: RefPreviewCallbacks): HTMLButton
       if (res.message) {
         const m = res.message;
         const snippet = m.body.split("\n").slice(0, 6).join("\n");
-        pop.appendChild(el("div", { class: "mono fg2" }, `from: ${m.from || "—"}`));
-        if (m.title) pop.appendChild(el("strong", undefined, m.title));
-        pop.appendChild(el("pre", { class: "md-pre" }, snippet));
+        previewBody.appendChild(el("div", { class: "mono fg2" }, `from: ${m.from || "—"}`));
+        if (m.title) previewBody.appendChild(el("strong", undefined, m.title));
+        previewBody.appendChild(el("pre", { class: "md-pre" }, snippet));
       } else if (res.artifact) {
         const a = res.artifact;
-        pop.appendChild(
+        previewBody.appendChild(
           el(
             "div",
             { class: "mono fg2" },
@@ -126,14 +211,14 @@ export function renderRefChip(uri: string, cb?: RefPreviewCallbacks): HTMLButton
           ),
         );
         if (a.localOnly) {
-          pop.appendChild(el("div", { class: "muted" }, "local_only=true（仅本机可读）"));
+          previewBody.appendChild(el("div", { class: "muted" }, "local_only=true（仅本机可读）"));
         }
       } else {
-        pop.appendChild(el("div", { class: "muted" }, "无返回内容"));
+        previewBody.appendChild(el("div", { class: "muted" }, "无返回内容"));
       }
     } catch (err) {
-      while (pop.children.length > 2) pop.lastChild?.remove();
-      pop.appendChild(
+      while (previewBody.firstChild) previewBody.removeChild(previewBody.firstChild);
+      previewBody.appendChild(
         el("div", { class: "muted" }, `解析失败：${err instanceof Error ? err.message : String(err)}`),
       );
     }

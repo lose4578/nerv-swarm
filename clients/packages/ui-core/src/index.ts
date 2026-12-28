@@ -53,6 +53,7 @@ export {
 } from "./dashboard";
 
 export {
+  resolveAgentDisplayName,
   resolveProjectNameForSwarm,
   resolveSwarmDisplayName,
   resolveSwarmSubtitle,
@@ -137,9 +138,18 @@ export {
   parseMarkdownInlines,
   parseSafeMarkdown,
   splitHighlightSegments,
+  stripTrailingRefPunctuation,
   type MdBlock,
   type MdInline,
 } from "./markdown";
+
+export {
+  extractSeqFromRefUri,
+  parsePositiveSeq,
+  resolveRefRoute,
+  type RefRouteKind,
+  type ResolvedRefRoute,
+} from "./refs";
 
 export {
   applyCapabilities,

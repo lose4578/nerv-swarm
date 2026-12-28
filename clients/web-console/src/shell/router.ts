@@ -1,5 +1,7 @@
 // SPA 路由器（与服务端 serveSPAStatic 对齐，/tcb/** 永不进入主控台路由）。
 
+import { extractSeqFromRefUri, parsePositiveSeq } from "@nerv/ui-core";
+
 export type NavSection =
   | "overview"
   | "map"
@@ -81,7 +83,7 @@ export function parseRoute(pathname: string, search = ""): RouteMatch {
         pathname: clean,
       };
     }
-    return { section: "forums", param: "project", query, pathname: clean };
+    return { section: "forums", param: "all", query, pathname: clean };
   }
   if (parts[0] === "nodes") {
     return {
@@ -103,6 +105,16 @@ export function parseRoute(pathname: string, search = ""): RouteMatch {
     };
   }
   return { section: "overview", query, pathname: "/overview" };
+}
+
+/** 解析深链定位参数（?seq=<N> 或 ?uri=<canonical_uri>）。 */
+export function parseRouteTarget(query: URLSearchParams): {
+  readonly targetSeq?: bigint;
+  readonly targetUri?: string;
+} {
+  const targetUri = query.get("uri")?.trim() || undefined;
+  const targetSeq = parsePositiveSeq(query.get("seq")) ?? extractSeqFromRefUri(targetUri);
+  return { targetSeq, targetUri };
 }
 
 export const SECTION_TITLES: Record<NavSection, string> = {

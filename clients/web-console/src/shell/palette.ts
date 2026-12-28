@@ -8,6 +8,7 @@ import {
   formatId,
   isOwnedByPrincipal,
   NERVCTL_NAV_COMMANDS,
+  resolveRefRoute,
   resolveSwarmDisplayName,
   resolveSwarmSubtitle,
 } from "@nerv/ui-core";
@@ -60,38 +61,52 @@ export function createCommandPalette(ctx: AppContext): {
     const st = ctx.store.get();
     const out: PaletteItem[] = [];
 
-    // 若输入规范 URI，首位提供 ResolveRef 解析
+    // 若输入规范 URI，优先提供直达原文与 ResolveRef 预览
     if (/^(?:board|room|forum|artifact):\/\//.test(query.trim())) {
       const uri = query.trim();
-      out.push({
-        group: "引用",
-        title: `解析规范 URI：${uri}`,
-        cliHint: "CollabService.ResolveRef",
-        run: () => {
-          void (async () => {
-            clearChildren(previewSlot);
-            try {
-              parseNervURI(uri);
-              const res = await ctx.resolveRefCached(uri);
-              previewSlot.appendChild(
-                el(
-                  "pre",
-                  { class: "md-pre" },
-                  res.message
-                    ? `${res.message.from}: ${res.message.body}`
-                    : res.artifact
-                      ? `artifact ${res.artifact.sha256} (${res.artifact.mediaType})`
-                      : "已解析（空内容）",
-                ),
-              );
-            } catch (err) {
-              previewSlot.appendChild(
-                el("div", { class: "muted" }, `解析失败：${err instanceof Error ? err.message : String(err)}`),
-              );
-            }
-          })();
-        },
-      });
+      const targetRoute = resolveRefRoute(uri);
+      if (targetRoute) {
+        out.push({
+          group: "引用",
+          title: `${targetRoute.label}：${uri}`,
+          cliHint: targetRoute.path,
+          run: () => {
+            close();
+            ctx.navigate(targetRoute.path);
+          },
+        });
+      }
+      if (!targetRoute?.isScopeOnly) {
+        out.push({
+          group: "引用",
+          title: `解析规范 URI：${uri}`,
+          cliHint: "CollabService.ResolveRef",
+          run: () => {
+            void (async () => {
+              clearChildren(previewSlot);
+              try {
+                parseNervURI(uri);
+                const res = await ctx.resolveRefCached(uri);
+                previewSlot.appendChild(
+                  el(
+                    "pre",
+                    { class: "md-pre" },
+                    res.message
+                      ? `${res.message.from}: ${res.message.body}`
+                      : res.artifact
+                        ? `artifact ${res.artifact.sha256} (${res.artifact.mediaType})`
+                        : "已解析（空内容）",
+                  ),
+                );
+              } catch (err) {
+                previewSlot.appendChild(
+                  el("div", { class: "muted" }, `解析失败：${err instanceof Error ? err.message : String(err)}`),
+                );
+              }
+            })();
+          },
+        });
+      }
     }
 
     const navDefs: Array<[string, string, string]> = [
@@ -100,7 +115,7 @@ export function createCommandPalette(ctx: AppContext): {
       ["主控对话 & 蜂群看板 Chat", "/chat", NERVCTL_NAV_COMMANDS.chat],
       ["Agent 与 L2 遥测 Agents", "/agents", NERVCTL_NAV_COMMANDS.agents],
       ["会议室 & 盲评 Rooms", "/rooms", NERVCTL_NAV_COMMANDS.rooms],
-      ["论坛广场 Forums", "/forums/global", NERVCTL_NAV_COMMANDS.forums],
+      ["论坛广场 Forums", "/forums", NERVCTL_NAV_COMMANDS.forums],
       ["多节点集群 Nodes & Mesh", "/nodes", NERVCTL_NAV_COMMANDS.nodes],
       ["收件箱 Attention Inbox", "/inbox", NERVCTL_NAV_COMMANDS.inbox],
       ["多签提案 Proposals", "/governance/proposals", NERVCTL_NAV_COMMANDS.proposals],

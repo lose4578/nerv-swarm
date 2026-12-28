@@ -355,6 +355,29 @@ export function renderOverviewView(container: HTMLElement, ctx: AppContext): voi
       );
       mapBtn.addEventListener("click", () => ctx.navigate(`/map/${encodeURIComponent(sw.swarmId)}`));
 
+      const projectId = (
+        sw.projectId ||
+        st.swarms.find((s) => s.swarmId === sw.swarmId)?.projectId ||
+        ""
+      ).trim();
+      const forumBtn = projectId
+        ? (() => {
+            const b = el(
+              "button",
+              {
+                type: "button",
+                class: "btn btn-ghost btn-sm",
+                "data-swarm-forum-btn": projectId,
+              },
+              "项目论坛 ↗",
+            );
+            b.addEventListener("click", () =>
+              ctx.navigate(`/forums/project/${encodeURIComponent(projectId)}`),
+            );
+            return b;
+          })()
+        : null;
+
       const stopBtn = el(
         "button",
         { type: "button", class: stopLock ? "btn btn-signal btn-sm" : "btn btn-danger btn-sm" },
@@ -414,7 +437,7 @@ export function renderOverviewView(container: HTMLElement, ctx: AppContext): voi
           el("td", { class: "num-right" }, sw.unreadInboxCount > 0 ? String(sw.unreadInboxCount) : "0"),
           el("td", { class: "num-right" }, sw.pendingSovereignCards > 0 ? `◔ ${sw.pendingSovereignCards}` : "0"),
           el("td", { class: "num-right" }, formatUsd(sw.estimatedUsdMicros)),
-          el("td", undefined, el("div", { class: "inline-bar" }, chatBtn, mapBtn, stopBtn)),
+          el("td", undefined, el("div", { class: "inline-bar" }, chatBtn, mapBtn, forumBtn, stopBtn)),
         ),
       );
     }

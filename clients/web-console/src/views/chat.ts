@@ -35,6 +35,7 @@ import {
   cliStopCommand,
   describeAgentState,
   encodeDmChannel,
+  extractSeqFromRefUri,
   formatClockTime,
   formatDurationMs,
   formatId,
@@ -61,6 +62,7 @@ import {
 import { icon } from "../components/icons";
 import { openFormModal } from "../components/modal";
 import {
+  createRefCallbacks,
   renderEmptyState,
   renderEvidenceTicks,
   renderIdChip,
@@ -95,6 +97,8 @@ interface ChatMountOptions {
   readonly swarmId?: string;
   readonly dmPeer?: string;
   readonly initialTab?: string;
+  readonly targetSeq?: bigint;
+  readonly targetUri?: string;
   readonly compactDrawer?: boolean;
   /** 非抽屉主对话视图切换当前活跃 Swarm/DM/任务看板/图谱标签时同步回告外壳，保持顶栏 STOP、面包屑与 URL 单源一致。 */
   readonly onContextChange?: (swarmId: string, dmPeer?: string, tab?: string) => void;
@@ -273,10 +277,16 @@ export function mountChatView(
 
   let activeSwarmId = opts.swarmId || st0.swarms[0]?.swarmId || st0.dashboard.swarms[0]?.swarmId || "";
   let mode: ChatTabMode = initView.tab;
-  let feedViewMode: ChatFeedViewMode = initView.feedViewMode;
+  const hasInitialDeepLink = opts.targetSeq !== undefined || Boolean(opts.targetUri?.trim());
+  let feedViewMode: ChatFeedViewMode = hasInitialDeepLink ? "all" : initView.feedViewMode;
   let pendingFocusChannelSelect = initView.focusChannelSelect;
   let dmPeer = opts.dmPeer || "";
   let highlightedEventUri = "";
+  let highlightedSeq: bigint | undefined;
+  let pendingTargetSeq = opts.targetSeq;
+  let pendingTargetUri = opts.targetUri?.trim() || undefined;
+  let pendingScrollToHighlight = false;
+  let highlightTimer = 0;
 
   // 图谱视图状态
   let graphLayoutMode: SwarmAgentLayoutMode = "hierarchy";
@@ -367,12 +377,11 @@ export function mountChatView(
       mode === "graph" || mode === "tasks" ? mode : "",
     );
   };
-  notifyContextChange();
+  if (!(opts.swarmId && hasInitialDeepLink)) {
+    notifyContextChange();
+  }
 
-  const refCb = {
-    resolveRef: (uri: string) => ctx.resolveRefCached(uri),
-    onCopy: () => ctx.pushToast({ title: "已复制", tone: "neutral" }),
-  };
+  const refCb = createRefCallbacks(ctx);
 
   // 构建 3 栏骨架
   const shellCls = opts.compactDrawer ? "chat-main" : "chat-shell";
@@ -704,6 +713,7 @@ export function mountChatView(
     feedViewMode = "all";
     activeChannel = targetChan;
     highlightedEventUri = (eventUri || "").trim();
+    highlightedSeq = undefined;
     notifyContextChange();
     syncMainPanelsVisibility();
     renderHeader();
@@ -1081,6 +1091,7 @@ export function mountChatView(
               resumeStatusMessage = "";
               resumePendingCardId = "";
               highlightedEventUri = "";
+              highlightedSeq = undefined;
             }
             activeSwarmId = res.swarmId;
             mode = "chat";
@@ -1139,6 +1150,7 @@ export function mountChatView(
         activeChannel = "main";
         dmPeer = "";
         highlightedEventUri = "";
+        highlightedSeq = undefined;
         if (switchedSwarm) {
           members = [];
           membersLoaded = false;
@@ -1368,6 +1380,7 @@ export function mountChatView(
       userNavEpoch += 1;
       activeChannel = resolvePublicChannel(chanSel.value);
       highlightedEventUri = "";
+      highlightedSeq = undefined;
       void loadScope();
     });
 
@@ -1659,7 +1672,11 @@ export function mountChatView(
     const hasCausal = m.parents.length > 0 || m.refUris.length > 0;
     const isHuman = isHumanAuthor(m.from || "");
     const evLevel = m.ref?.seq && m.ref.seq > 0n ? EvidenceLevel.COMMITTED : EvidenceLevel.UNSPECIFIED;
-    const isHighlighted = Boolean(highlightedEventUri && m.eventUri && m.eventUri === highlightedEventUri);
+    const msgSeq = m.ref?.seq && m.ref.seq > 0n ? m.ref.seq : extractSeqFromRefUri(m.eventUri);
+    const isHighlighted = Boolean(
+      (highlightedEventUri && m.eventUri && m.eventUri === highlightedEventUri) ||
+        (highlightedSeq !== undefined && msgSeq !== undefined && msgSeq === highlightedSeq),
+    );
 
     const rowCls = [
       "msg-row",
@@ -1859,6 +1876,7 @@ export function mountChatView(
       );
     };
 
+    let highlightedRow: HTMLElement | null = null;
     for (const m of messages) {
       const fold = shouldFoldWorkerMessage({
         message: m,
@@ -1873,7 +1891,9 @@ export function mountChatView(
         workerBuf.push(m);
       } else {
         flushWorkers();
-        msgSlot.appendChild(renderMessageRow(m));
+        const row = renderMessageRow(m);
+        if (row.classList.contains("msg-row-highlight")) highlightedRow = row;
+        msgSlot.appendChild(row);
       }
     }
     flushWorkers();
@@ -1916,7 +1936,12 @@ export function mountChatView(
       }
     }
 
-    if (scrollToBottom) {
+    if (pendingScrollToHighlight && highlightedRow) {
+      pendingScrollToHighlight = false;
+      if (typeof highlightedRow.scrollIntoView === "function") {
+        highlightedRow.scrollIntoView({ block: "center" });
+      }
+    } else if (scrollToBottom) {
       msgSlot.scrollTop = msgSlot.scrollHeight;
     }
   };
@@ -1931,11 +1956,36 @@ export function mountChatView(
     if (activeSwarmId) {
       const displayName = resolveSwarmDisplayName(activeSwarmId, st);
       const subtitle = resolveSwarmSubtitle(activeSwarmId, st);
+      const swSummary = st.dashboard.swarms.find((s) => s.swarmId === activeSwarmId);
+      const projectId = (sw?.projectId || swSummary?.projectId || "").trim();
+      const projectForumBtn = projectId
+        ? (() => {
+            const b = el(
+              "button",
+              {
+                type: "button",
+                class: "btn btn-ghost btn-sm",
+                "data-chat-context-action": "open-project-forum",
+                "data-project-forum-id": projectId,
+              },
+              "项目论坛 ↗",
+            );
+            b.addEventListener("click", () =>
+              ctx.navigate(`/forums/project/${encodeURIComponent(projectId)}`),
+            );
+            return b;
+          })()
+        : null;
       contextSlot.appendChild(
         el(
           "div",
           { "data-chat-swarm-detail": "true" },
-          el("div", { class: "caps" }, "PROJECT DETAIL"),
+          el(
+            "div",
+            { class: "inline-bar row-between" },
+            el("div", { class: "caps" }, "PROJECT DETAIL"),
+            projectForumBtn,
+          ),
           el("div", { class: "mt-6 fw-600" }, displayName),
           subtitle ? el("div", { class: "fg2 mt-2 text-12" }, subtitle) : null,
           el(
@@ -2369,11 +2419,37 @@ export function mountChatView(
     loadedStreamSwarmId = reqSwarmId;
     loadedStreamWasDm = reqMode === "dm";
     loadedStreamChannel = target.tailChannel;
+    let jumpedToTarget = false;
+    if (pendingTargetSeq !== undefined || pendingTargetUri) {
+      const hit = messages.find((m) => {
+        if (pendingTargetUri && m.eventUri === pendingTargetUri) return true;
+        if (pendingTargetSeq !== undefined) {
+          const seq = m.ref?.seq && m.ref.seq > 0n ? m.ref.seq : extractSeqFromRefUri(m.eventUri);
+          return seq === pendingTargetSeq;
+        }
+        return false;
+      });
+      if (hit) {
+        highlightedEventUri = hit.eventUri || "";
+        highlightedSeq = hit.ref?.seq && hit.ref.seq > 0n ? hit.ref.seq : extractSeqFromRefUri(hit.eventUri);
+        pendingTargetSeq = undefined;
+        pendingTargetUri = undefined;
+        pendingScrollToHighlight = true;
+        jumpedToTarget = true;
+        window.clearTimeout(highlightTimer);
+        highlightTimer = window.setTimeout(() => {
+          if (disposed) return;
+          highlightedEventUri = "";
+          highlightedSeq = undefined;
+          renderMessages(false);
+        }, 3200);
+      }
+    }
     renderSidebar();
     renderHeader();
     renderChatToolbar();
     renderGuardBanners();
-    renderMessages();
+    renderMessages(!jumpedToTarget);
     renderChatGraph();
     ensureTaskBoard(false);
     renderContextPanel();
@@ -2774,6 +2850,7 @@ export function mountChatView(
       if (draftTick) window.clearInterval(draftTick);
       draftTick = 0;
       window.clearTimeout(draftIdleTimer);
+      window.clearTimeout(highlightTimer);
       if (draftSentActive) void reportDraft(false);
     },
   };

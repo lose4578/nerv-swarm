@@ -326,6 +326,10 @@ export function createAgentActivityController(
     readonly onChange: () => void;
   },
 ): AgentActivityController {
+  const effectiveRefCb: RefPreviewCallbacks = {
+    ...opts.refCb,
+    onNavigate: opts.refCb.onNavigate ?? ((path: string) => ctx.navigate(path)),
+  };
   let disposed = false;
   let l2Abort: AbortController | null = null;
   let interestRev = 0n;
@@ -549,7 +553,7 @@ export function createAgentActivityController(
     if (summaryText) {
       card.appendChild(
         isOutputCard
-          ? el("div", { class: "activity-summary mt-4" }, renderMarkdown(summaryText, opts.refCb))
+          ? el("div", { class: "activity-summary mt-4" }, renderMarkdown(summaryText, effectiveRefCb))
           : el("div", { class: "activity-summary mt-4" }, summaryText),
       );
     }
@@ -571,7 +575,7 @@ export function createAgentActivityController(
           "div",
           { class: "inline-bar mt-6" },
           el("span", { class: "muted text-11" }, "关联引用"),
-          renderSourceRef(item.sourceRef, opts.refCb),
+          renderSourceRef(item.sourceRef, effectiveRefCb),
         ),
       );
     }

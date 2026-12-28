@@ -28,6 +28,7 @@ import { createAgentLaunchFields, type AgentLaunchValues } from "../components/a
 import { icon } from "../components/icons";
 import { openConfirmModal, openDangerTypeConfirmModal } from "../components/modal";
 import {
+  createRefCallbacks,
   renderEmptyState,
   renderIdChip,
   renderRefChip,
@@ -238,7 +239,7 @@ export function openAgentDetailDrawer(ctx: AppContext, agent: Agent): void {
   const me = ctx.store.get().principal;
   // G-30：优先以服务端 redacted 裁决为准，再结合本地 principal 校验
   const owned = !agent.redacted && isOwnedByPrincipal(agent.ownerId, me);
-  const refCb = { resolveRef: (uri: string) => ctx.resolveRefCached(uri) };
+  const refCb = createRefCallbacks(ctx);
 
   ctx.openDrawer({
     title: agent.name || formatId(agent.agentId),

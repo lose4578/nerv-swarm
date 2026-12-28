@@ -34,7 +34,13 @@ import {
 import { clearChildren, el } from "./dom";
 import { checkAuthAndPromptIfNeeded, logoutSession, openTokenLoginModal } from "./shell/auth-gate";
 import { createCommandPalette } from "./shell/palette";
-import { parseRoute, SECTION_TITLES, type NavSection, type RouteMatch } from "./shell/router";
+import {
+  parseRoute,
+  parseRouteTarget,
+  SECTION_TITLES,
+  type NavSection,
+  type RouteMatch,
+} from "./shell/router";
 import { createStopGateModal } from "./shell/stop-gate";
 import { createToastHost } from "./shell/toasts";
 import { mountAgentsView } from "./views/agents";
@@ -80,7 +86,7 @@ export const NAV_GROUPS: readonly NavGroupDef[] = [
     items: [
       { section: "nodes", path: "/nodes", label: "节点", icon: "nodes" },
       { section: "rooms", path: "/rooms", label: "会议室", icon: "rooms" },
-      { section: "forums", path: "/forums/global", label: "论坛", icon: "forums" },
+      { section: "forums", path: "/forums", label: "论坛", icon: "forums" },
       { section: "governance", path: "/governance/proposals", label: "治理", icon: "governance" },
     ],
   },
@@ -269,6 +275,18 @@ export function mountConsoleApp(
     if (!nextSwarmId) return;
     activeChatSwarmId = nextSwarmId;
     const nextPath = buildChatRoutePath(nextSwarmId, dmPeer, tab);
+    if (!opts.useMemoryRouter && window.location.pathname + window.location.search !== nextPath) {
+      window.history.replaceState({}, "", nextPath);
+    }
+    const qIdx = nextPath.indexOf("?");
+    const pathnameOnly = qIdx >= 0 ? nextPath.slice(0, qIdx) : nextPath;
+    const searchOnly = qIdx >= 0 ? nextPath.slice(qIdx) : "";
+    currentRoute = parseRoute(pathnameOnly, searchOnly);
+    renderTopbar();
+  };
+
+  const syncForumRoute = (nextPath: string) => {
+    if (currentRoute.section !== "forums") return;
     if (!opts.useMemoryRouter && window.location.pathname + window.location.search !== nextPath) {
       window.history.replaceState({}, "", nextPath);
     }
@@ -469,6 +487,15 @@ export function mountConsoleApp(
         (a) => a.agentId === currentRoute.param || a.name === currentRoute.param,
       );
       return hit?.name || currentRoute.param;
+    }
+    if (currentRoute.section === "forums") {
+      if (currentRoute.param === "global") return "全局论坛";
+      if (currentRoute.param === "project") {
+        const pid = currentRoute.subParam || "";
+        const proj = st.projects.find((p) => p.projectId === pid);
+        return proj?.name?.trim() || pid || "项目论坛";
+      }
+      return "全部";
     }
     return currentRoute.param || "";
   };
@@ -709,10 +736,13 @@ export function mountConsoleApp(
       cleanupView = handle.destroy;
       updateView = handle.update;
     } else if (currentRoute.section === "chat") {
+      const target = parseRouteTarget(currentRoute.query);
       const handle = mountChatView(workspaceInner, ctx, {
         swarmId: currentRoute.param,
         dmPeer: currentRoute.subParam,
         initialTab: currentRoute.query.get("tab") || undefined,
+        targetSeq: target.targetSeq,
+        targetUri: target.targetUri,
         onContextChange: syncChatContext,
       });
       cleanupView = handle.destroy;
@@ -721,18 +751,31 @@ export function mountConsoleApp(
       const handle = mountAgentsView(workspaceInner, ctx, currentRoute.param);
       updateView = handle.update;
     } else if (currentRoute.section === "rooms") {
-      const handle = mountRoomsView(workspaceInner, ctx, currentRoute.param);
+      const target = parseRouteTarget(currentRoute.query);
+      const handle = mountRoomsView(workspaceInner, ctx, currentRoute.param, target);
       cleanupView = handle.destroy;
       updateView = handle.update;
     } else if (currentRoute.section === "forums") {
-      const isGlobal = currentRoute.param === "global";
+      const target = parseRouteTarget(currentRoute.query);
+      const scopeMode =
+        currentRoute.param === "global"
+          ? "global"
+          : currentRoute.param === "project"
+            ? "project"
+            : "all";
       const handle = mountForumsView(
         workspaceInner,
         ctx,
-        isGlobal ? "global" : "project",
+        scopeMode,
         currentRoute.subParam,
         currentRoute.query.get("q") || "",
+        {
+          targetSeq: target.targetSeq,
+          targetUri: target.targetUri,
+          onRouteSync: syncForumRoute,
+        },
       );
+      cleanupView = handle.destroy;
       updateView = handle.update;
     } else if (currentRoute.section === "nodes") {
       const v = currentRoute.query.get("view");
@@ -815,7 +858,7 @@ export function mountConsoleApp(
         c: "/chat",
         a: "/agents",
         r: "/rooms",
-        f: "/forums/global",
+        f: "/forums",
         n: "/nodes",
         i: "/inbox",
         g: "/governance/proposals",

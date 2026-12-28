@@ -28,8 +28,10 @@ import {
 import {
   BLIND_PHASE_SEMANTICS,
   cliRoomStart,
+  extractSeqFromRefUri,
   formatClockTime,
   formatRelativeTime,
+  resolveAgentDisplayName,
   resolveSwarmDisplayName,
   resolveSwarmSubtitle,
   ROOM_RHYTHM_CODES,
@@ -38,6 +40,7 @@ import {
 import { icon } from "../components/icons";
 import { openConfirmModal, openFormModal } from "../components/modal";
 import {
+  createRefCallbacks,
   renderEmptyState,
   renderMarkdown,
   renderRefChip,
@@ -176,12 +179,12 @@ export function buildBoardGraduationOptions(ctx: AppContext): Array<{ value: str
   return out;
 }
 
-/** 构造会议室「毕业 → 论坛」下拉目标选项（基于已有 Project 与 Global Forum，无需用户手抄 URI）。 */
+/** 构造会议室「毕业 → 论坛」下拉目标选项（优先采用后端下发的 forumScopeRef，无需用户手抄 URI）。 */
 export function buildForumGraduationOptions(ctx: AppContext): Array<{ value: string; label: string }> {
   const st = ctx.store.get();
   const auth = st.authorityId || "local";
   const out: Array<{ value: string; label: string }> = st.projects.map((p) => ({
-    value: `forum://${auth}/project.${p.projectId}/1`,
+    value: p.forumScopeRef?.trim() || `forum://${auth}/project.${p.projectId}/1`,
     label: `Project: ${p.name || p.projectId}`,
   }));
   out.push({
@@ -189,6 +192,11 @@ export function buildForumGraduationOptions(ctx: AppContext): Array<{ value: str
     label: "Global Forum（全局广场）",
   });
   return out;
+}
+
+export interface RoomsMountOptions {
+  readonly targetSeq?: bigint;
+  readonly targetUri?: string;
 }
 
 export interface RoomsViewHandle {
@@ -327,6 +335,7 @@ export function mountRoomsView(
   container: HTMLElement,
   ctx: AppContext,
   selectedRoomRef?: string,
+  opts: RoomsMountOptions = {},
 ): RoomsViewHandle {
   let rhythmFilter: "all" | "free" | "blind" = "all";
   let showClosed = false;
@@ -336,11 +345,64 @@ export function mountRoomsView(
   let roomMessages: BoardMessage[] = [];
   let streamAbort: AbortController | null = null;
   let roomRefreshTimer = 0;
+  let highlightTimer = 0;
+  let pendingTargetSeq = opts.targetSeq;
+  let pendingTargetUri = opts.targetUri?.trim() || undefined;
+  let highlightedSeq: bigint | undefined;
+  let highlightedUri = "";
+  let pendingScrollToHighlight = false;
+  let detailLoaded = false;
+  let detailEpoch = 0;
+  let lastDetailAuthSig = "";
+  let lastAgentsSig = "";
   let disposed = false;
 
-  const refCb = { resolveRef: (uri: string) => ctx.resolveRefCached(uri) };
+  const refCb = createRefCallbacks(ctx);
   const root = el("div", { class: "view-container" });
   const stageSlot = el("div", { class: "form-stack" });
+
+  const computeDetailAuthSig = (): string => {
+    const st = ctx.store.get();
+    return [
+      st.connection,
+      st.authorityId,
+      st.principal?.subjectId || st.principal?.ownerId || "",
+      st.rooms.some((r) => r.roomScopeRef === activeRef) ? "1" : "0",
+    ].join("|");
+  };
+
+  const computeAgentsSig = (): string =>
+    ctx.store
+      .get()
+      .agents.map((a) => `${a.agentId}:${a.name}`)
+      .join(",");
+
+  const messageSeqOf = (m: BoardMessage): bigint | undefined => {
+    if (m.ref?.seq && m.ref.seq > 0n) return m.ref.seq;
+    return extractSeqFromRefUri(m.eventUri);
+  };
+
+  const applyDeepLinkHighlight = () => {
+    if (pendingTargetSeq === undefined && !pendingTargetUri) return;
+    const hit = roomMessages.find((m) => {
+      if (pendingTargetUri && m.eventUri === pendingTargetUri) return true;
+      if (pendingTargetSeq !== undefined && messageSeqOf(m) === pendingTargetSeq) return true;
+      return false;
+    });
+    if (!hit) return;
+    highlightedUri = hit.eventUri || "";
+    highlightedSeq = messageSeqOf(hit);
+    pendingTargetSeq = undefined;
+    pendingTargetUri = undefined;
+    pendingScrollToHighlight = true;
+    window.clearTimeout(highlightTimer);
+    highlightTimer = window.setTimeout(() => {
+      if (disposed) return;
+      highlightedUri = "";
+      highlightedSeq = undefined;
+      renderRoomStage();
+    }, 3200);
+  };
 
   const renderRoomStage = () => {
     clearChildren(stageSlot);
@@ -349,8 +411,14 @@ export function mountRoomsView(
       return;
     }
 
+    const st = ctx.store.get();
     const header = activeHeader ?? activeRoom?.state;
-    const isBlind = header?.rhythm === RoomRhythm.BLIND_ROUND;
+    const isBlind =
+      header?.rhythm === RoomRhythm.BLIND_ROUND ||
+      activeRoom?.config?.rhythm === RoomRhythm.BLIND_ROUND;
+    const participantCount =
+      activeRoom?.config?.participants.length || header?.voterCount || 0;
+    const roomTopic = activeRoom?.config?.topic?.trim() || "";
     const perms = parseRoomAllowedActions(
       header?.allowedActions ?? [],
       isBlind,
@@ -508,9 +576,40 @@ export function mountRoomsView(
       actionBar.appendChild(b);
     }
 
+    const statusBadge = activeRoom?.redacted
+      ? renderStatusCode({ code: "ISOLATED", label: "跨 Owner 裁剪只读", tone: "isolated", needsHuman: false })
+      : isBlind
+        ? renderStatusCode(BLIND_PHASE_SEMANTICS[header?.phase ?? BlindRoundPhase.OPEN])
+        : renderStatusCode({
+            code: activeRoom?.closed ? "已关闭" : "自由讨论",
+            label: activeRoom?.closed ? "会议室已关闭" : "自由讨论进行中",
+            tone: activeRoom?.closed ? "idle" : "ok",
+            needsHuman: false,
+          });
+
+    const headerMetaItems = isBlind
+      ? [
+          el("span", undefined, `模式: 盲评 (${ROOM_RHYTHM_CODES[RoomRhythm.BLIND_ROUND]})`),
+          roomTopic ? el("span", undefined, `议题: ${roomTopic}`) : null,
+          el("span", undefined, `轮次: R${header?.round ?? 0}`),
+          el("span", undefined, `已承诺: ${header?.committedCount ?? 0}/${header?.voterCount || participantCount}`),
+          el("span", undefined, `法定人数: ≥${header?.minQuorum || "—"}`),
+          el("span", undefined, `截止: ${formatRelativeTime(header?.deadline)}`),
+          el("span", undefined, `我的角色: ${RoomRole[header?.myRole ?? RoomRole.UNSPECIFIED]}`),
+        ]
+      : [
+          el("span", undefined, `模式: 自由讨论 (${ROOM_RHYTHM_CODES[RoomRhythm.FREE_FLOOR]})`),
+          el("span", undefined, `议题: ${roomTopic || "未设置"}`),
+          el("span", undefined, `参会成员: ${participantCount} 人`),
+          el("span", undefined, `消息数: ${roomMessages.length} 条`),
+          header?.myRole
+            ? el("span", undefined, `我的角色: ${RoomRole[header.myRole]}`)
+            : null,
+        ];
+
     const headerPanel = el(
       "div",
-      { class: "panel panel-body form-stack" },
+      { class: "panel panel-body form-stack", "data-room-rhythm": isBlind ? "blind" : "free" },
       el(
         "div",
         { class: "inline-bar row-between" },
@@ -519,27 +618,17 @@ export function mountRoomsView(
           { class: "inline-bar" },
           backBtn,
           el("strong", { class: "mono" }, activeRoom?.config?.scopeId || activeRef),
-          activeRoom?.redacted
-            ? renderStatusCode({ code: "ISOLATED", label: "跨 Owner 裁剪只读", tone: "isolated", needsHuman: false })
-            : renderStatusCode(BLIND_PHASE_SEMANTICS[header?.phase ?? BlindRoundPhase.OPEN]),
+          statusBadge,
         ),
         activeRoom?.redacted ? null : actionBar,
       ),
-      el(
-        "div",
-        { class: "inline-bar mono fg2" },
-        el("span", undefined, `模式: ${ROOM_RHYTHM_CODES[header?.rhythm ?? RoomRhythm.FREE_FLOOR]}`),
-        el("span", undefined, `轮次: R${header?.round ?? 0}`),
-        el("span", undefined, `已承诺: ${header?.committedCount ?? 0}/${header?.voterCount || activeRoom?.config?.participants.length || 0}`),
-        el("span", undefined, `法定人数: ≥${header?.minQuorum || "—"}`),
-        el("span", undefined, `截止: ${formatRelativeTime(header?.deadline)}`),
-        el("span", undefined, `我的角色: ${RoomRole[header?.myRole ?? RoomRole.UNSPECIFIED]}`),
-      ),
+      el("div", { class: "inline-bar mono fg2" }, ...headerMetaItems),
     );
 
     // 盲评 COMMITTING 阶段：等宽 32px 匿名席位条（仅标注自己，其余严格匿名等高，零内容/长度泄露）
     const isRevealed = isBlind && header?.phase === BlindRoundPhase.REVEALED;
     const timeline = el("div", { class: isRevealed ? "form-stack blind-reveal-list" : "form-stack" });
+    let highlightedRow: HTMLElement | null = null;
     if (isBlind && header?.phase === BlindRoundPhase.COMMITTING) {
       const totalVoters = Math.max(
         1,
@@ -581,46 +670,64 @@ export function mountRoomsView(
         seatBars,
       );
     } else if (roomMessages.length === 0) {
-      timeline.appendChild(renderEmptyState("暂无已揭晓消息。"));
+      timeline.appendChild(renderEmptyState(isBlind ? "暂无已揭晓消息。" : "暂无讨论消息。"));
     } else {
       for (const m of roomMessages) {
-        timeline.appendChild(
+        const seq = messageSeqOf(m);
+        const authorName = resolveAgentDisplayName(m.from || "", st.agents);
+        const isHighlighted = Boolean(
+          (highlightedUri && m.eventUri && m.eventUri === highlightedUri) ||
+            (highlightedSeq !== undefined && seq !== undefined && seq === highlightedSeq),
+        );
+        const row = el(
+          "div",
+          {
+            class: isHighlighted ? "msg-row msg-row-highlight" : "msg-row",
+            "data-msg-seq": seq?.toString(),
+            "data-msg-uri": m.eventUri || undefined,
+          },
+          el("div", { class: "msg-spine" }),
+          el("div", { class: "msg-avatar" }, authorName.replace(/^@/, "").slice(0, 1).toUpperCase()),
           el(
             "div",
-            { class: "msg-row" },
-            el("div", { class: "msg-spine" }),
-            el("div", { class: "msg-avatar" }, (m.from || "?").slice(0, 1).toUpperCase()),
+            { class: "msg-content" },
             el(
               "div",
-              { class: "msg-content" },
-              el("div", { class: "msg-meta" }, el("strong", { class: "mono" }, m.from || "unknown")),
-              renderMarkdown(m.body, refCb),
-              m.refUris.length > 0
-                ? el("div", { class: "inline-bar mt-6" }, ...m.refUris.map((u) => renderRefChip(u, refCb)))
+              { class: "msg-meta" },
+              seq !== undefined
+                ? el("span", { class: "room-seq-badge mono", "data-room-msg-seq": seq.toString() }, `#${seq.toString()}`)
                 : null,
+              el("strong", { class: "mono", title: m.from || undefined }, authorName),
             ),
-            el("div", { class: "msg-side" }, el("span", undefined, formatClockTime(m.createdAt))),
+            renderMarkdown(m.body, refCb),
+            m.refUris.length > 0
+              ? el("div", { class: "inline-bar mt-6" }, ...m.refUris.map((u) => renderRefChip(u, refCb)))
+              : null,
           ),
+          el("div", { class: "msg-side" }, el("span", undefined, formatClockTime(m.createdAt))),
         );
+        if (isHighlighted) highlightedRow = row;
+        timeline.appendChild(row);
       }
     }
 
-    // 参会者侧栏
+    // 参会者侧栏（优先展示可读 Agent 名称，悬停可查原始 participantId）
     const participantsPanel = el(
       "div",
       { class: "panel" },
-      el("div", { class: "panel-head" }, el("span", { class: "caps" }, "PARTICIPANTS")),
+      el("div", { class: "panel-head" }, el("span", { class: "caps" }, `PARTICIPANTS · ${participantCount}`)),
       el(
         "div",
         { class: "panel-body form-stack" },
-        ...(activeRoom?.config?.participants ?? []).map((p) =>
-          el(
+        ...(activeRoom?.config?.participants ?? []).map((p) => {
+          const pName = resolveAgentDisplayName(p.participantId, st.agents);
+          return el(
             "div",
             { class: "inline-bar row-between" },
-            el("span", { class: "mono" }, p.participantId),
+            el("span", { class: "mono", title: p.participantId }, pName),
             el("span", { class: "caps" }, RoomRole[p.role] ?? "VOTER"),
-          ),
-        ),
+          );
+        }),
       ),
     );
 
@@ -692,6 +799,12 @@ export function mountRoomsView(
       el("div", { class: "two-col-grid" }, el("div", { class: "panel panel-body" }, timeline), participantsPanel),
       submitBox,
     );
+    if (pendingScrollToHighlight && highlightedRow) {
+      pendingScrollToHighlight = false;
+      if (typeof highlightedRow.scrollIntoView === "function") {
+        highlightedRow.scrollIntoView({ block: "center" });
+      }
+    }
   };
 
   const renderRoomList = () => {
@@ -714,26 +827,53 @@ export function mountRoomsView(
     const tbody = el("tbody");
     for (const r of filtered) {
       const h = r.state;
+      const isBlind =
+        h?.rhythm === RoomRhythm.BLIND_ROUND || r.config?.rhythm === RoomRhythm.BLIND_ROUND;
+      const participantCount = r.config?.participants.length || h?.voterCount || 0;
+      const topic = r.config?.topic?.trim() || "";
       const needsMyCommit =
-        h?.rhythm === RoomRhythm.BLIND_ROUND &&
-        h.phase === BlindRoundPhase.COMMITTING &&
+        isBlind &&
+        h?.phase === BlindRoundPhase.COMMITTING &&
         !h.myCommitRef;
+      const statusCell = r.redacted
+        ? renderStatusCode({ code: "ISOLATED", label: "跨 Owner 裁剪只读", tone: "isolated", needsHuman: false })
+        : isBlind
+          ? renderStatusCode(BLIND_PHASE_SEMANTICS[h?.phase ?? BlindRoundPhase.OPEN])
+          : renderStatusCode({
+              code: r.closed ? "已关闭" : "进行中",
+              label: r.closed ? "会议室已关闭" : "自由讨论进行中",
+              tone: r.closed ? "idle" : "ok",
+              needsHuman: false,
+            });
+      const detailSummary = isBlind
+        ? `承诺 ${h?.committedCount ?? 0}/${h?.voterCount || participantCount} · 法定 ≥${h?.minQuorum || "—"}${h?.deadline ? ` · 截止 ${formatRelativeTime(h.deadline)}` : ""}`
+        : r.closed
+          ? "自由发言 · 已关闭"
+          : "自由发言";
       const row = el(
         "tr",
-        { class: r.redacted ? "row-isolated cursor-pointer" : "cursor-pointer" },
-        el("td", { class: "mono" }, `${ROOM_RHYTHM_CODES[h?.rhythm ?? RoomRhythm.FREE_FLOOR]}·R${h?.round ?? 0}`),
-        el("td", { class: "mono" }, r.config?.scopeId || r.roomScopeRef),
+        {
+          class: r.redacted ? "row-isolated cursor-pointer" : "cursor-pointer",
+          "data-room-row": r.roomScopeRef,
+          "data-room-rhythm": isBlind ? "blind" : "free",
+        },
+        el("td", { class: "mono" }, isBlind ? `盲评 · R${h?.round ?? 0}` : "自由讨论"),
         el(
           "td",
           undefined,
-          r.redacted
-            ? renderStatusCode({ code: "ISOLATED", label: "跨 Owner 裁剪只读", tone: "isolated", needsHuman: false })
-            : renderStatusCode(BLIND_PHASE_SEMANTICS[h?.phase ?? BlindRoundPhase.OPEN]),
+          el("div", { class: "mono fw-500" }, r.config?.scopeId || r.roomScopeRef),
+          topic ? el("div", { class: "muted text-12 mt-2" }, topic) : null,
         ),
-        el("td", { class: "mono" }, `${h?.committedCount ?? 0}/${h?.voterCount || r.config?.participants.length || 0}`),
-        el("td", { class: "mono fg2" }, `≥${h?.minQuorum || "—"}`),
-        el("td", { class: "mono fg2" }, formatRelativeTime(h?.deadline)),
-        el("td", undefined, needsMyCommit ? renderStatusCode({ code: "◔ 你未提交", label: "等待你的盲评提交", tone: "signal", needsHuman: true }) : el("span", { class: "muted" }, r.closed ? "已关闭" : "—")),
+        el("td", undefined, statusCell),
+        el("td", { class: "mono fg2" }, `${participantCount} 人`),
+        el("td", { class: "mono fg2" }, detailSummary),
+        el(
+          "td",
+          undefined,
+          needsMyCommit
+            ? renderStatusCode({ code: "◔ 你未提交", label: "等待你的盲评提交", tone: "signal", needsHuman: true })
+            : el("span", { class: "muted" }, r.closed ? "已关闭" : "—"),
+        ),
       );
       row.addEventListener("click", () => {
         activeRef = r.roomScopeRef;
@@ -755,13 +895,12 @@ export function mountRoomsView(
             el(
               "tr",
               undefined,
-              el("th", undefined, "RHYTHM"),
-              el("th", undefined, "ROOM"),
-              el("th", undefined, "PHASE"),
-              el("th", undefined, "COMMITS"),
-              el("th", undefined, "QUORUM"),
-              el("th", undefined, "DEADLINE"),
-              el("th", undefined, "MY STATUS"),
+              el("th", undefined, "模式"),
+              el("th", undefined, "会议室 / 议题"),
+              el("th", undefined, "状态"),
+              el("th", undefined, "参会成员"),
+              el("th", undefined, "进度 / 说明"),
+              el("th", undefined, "我的状态"),
             ),
           ),
           tbody,
@@ -791,14 +930,23 @@ export function mountRoomsView(
       renderRoomList();
       return;
     }
+    const myEpoch = ++detailEpoch;
+    lastDetailAuthSig = computeDetailAuthSig();
+    lastAgentsSig = computeAgentsSig();
+
     const [roomRes, msgRes] = await Promise.all([
       ctx.clients.collab.getRoom({ roomScopeRef: activeRef }).catch(() => undefined),
       ctx.clients.collab.readMessages({ scopeRef: activeRef, limit: 100 }).catch(() => undefined),
     ]);
-    if (disposed) return;
+    if (disposed || myEpoch !== detailEpoch) return;
     if (roomRes?.room) activeRoom = roomRes.room;
     activeHeader = roomRes?.room?.state ?? msgRes?.roomState ?? activeHeader;
     if (msgRes?.messages) roomMessages = msgRes.messages;
+    if (roomRes?.room || msgRes?.messages) {
+      detailLoaded = true;
+      lastDetailAuthSig = computeDetailAuthSig();
+    }
+    applyDeepLinkHighlight();
     renderRoomStage();
 
     streamAbort?.abort();
@@ -810,12 +958,13 @@ export function mountRoomsView(
           { scopeRef: activeRef, maxBufferItems: 100 },
           { signal: ac.signal },
         )) {
-          if (disposed || ac.signal.aborted) break;
+          if (disposed || ac.signal.aborted || myEpoch !== detailEpoch) break;
           if (frame.frame.case === "roomState") {
             // 广播帧剥离了个人视角字段，收到后重拉 GetRoom 保持主持人按钮与 my_commit_ref 精确
             scheduleRoomHeaderRefresh();
           } else if (frame.frame.case === "message") {
             roomMessages = [...roomMessages, frame.frame.value];
+            applyDeepLinkHighlight();
             renderRoomStage();
           }
         }
@@ -830,10 +979,18 @@ export function mountRoomsView(
     clearChildren(tabs);
     for (const [k, label] of [
       ["all", "全部"],
-      ["free", "free_floor"],
-      ["blind", "blind_round"],
+      ["free", "自由讨论"],
+      ["blind", "盲评"],
     ] as const) {
-      const b = el("button", { type: "button", class: rhythmFilter === k ? "tab-btn active" : "tab-btn" }, label);
+      const b = el(
+        "button",
+        {
+          type: "button",
+          class: rhythmFilter === k ? "tab-btn active" : "tab-btn",
+          "data-room-filter": k,
+        },
+        label,
+      );
       b.addEventListener("click", () => {
         rhythmFilter = k;
         renderFilterTabs();
@@ -877,11 +1034,25 @@ export function mountRoomsView(
       if (disposed) return;
       if (!activeRef) {
         renderRoomList();
+        return;
+      }
+      // 冷启动直达 /rooms/<scopeRef> 登录前挂空时，认证/快照就绪后自动重拉详情与订阅（通过 detailEpoch 抢占旧挂起请求）
+      const nextAuthSig = computeDetailAuthSig();
+      if (!detailLoaded && nextAuthSig !== lastDetailAuthSig) {
+        void loadRoomDetail();
+        return;
+      }
+      // Agent 名单到达后刷新消息行与参会者可读名称
+      const nextAgentsSig = computeAgentsSig();
+      if (nextAgentsSig !== lastAgentsSig) {
+        lastAgentsSig = nextAgentsSig;
+        renderRoomStage();
       }
     },
     destroy: () => {
       disposed = true;
       window.clearTimeout(roomRefreshTimer);
+      window.clearTimeout(highlightTimer);
       streamAbort?.abort();
     },
   };
