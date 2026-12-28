@@ -42,6 +42,9 @@ const (
 	// AgentLifecycleServiceBrowseNodeDirectoriesProcedure is the fully-qualified name of the
 	// AgentLifecycleService's BrowseNodeDirectories RPC.
 	AgentLifecycleServiceBrowseNodeDirectoriesProcedure = "/nerv.v1alpha1.AgentLifecycleService/BrowseNodeDirectories"
+	// AgentLifecycleServiceCreateNodeDirectoryProcedure is the fully-qualified name of the
+	// AgentLifecycleService's CreateNodeDirectory RPC.
+	AgentLifecycleServiceCreateNodeDirectoryProcedure = "/nerv.v1alpha1.AgentLifecycleService/CreateNodeDirectory"
 	// AgentLifecycleServiceListNodeHarnessModelsProcedure is the fully-qualified name of the
 	// AgentLifecycleService's ListNodeHarnessModels RPC.
 	AgentLifecycleServiceListNodeHarnessModelsProcedure = "/nerv.v1alpha1.AgentLifecycleService/ListNodeHarnessModels"
@@ -52,6 +55,7 @@ type AgentLifecycleServiceClient interface {
 	StartAgent(context.Context, *connect.Request[v1alpha1.StartAgentRequest]) (*connect.Response[v1alpha1.StartAgentResponse], error)
 	ListProfiles(context.Context, *connect.Request[v1alpha1.ListProfilesRequest]) (*connect.Response[v1alpha1.ListProfilesResponse], error)
 	BrowseNodeDirectories(context.Context, *connect.Request[v1alpha1.BrowseNodeDirectoriesRequest]) (*connect.Response[v1alpha1.BrowseNodeDirectoriesResponse], error)
+	CreateNodeDirectory(context.Context, *connect.Request[v1alpha1.CreateNodeDirectoryRequest]) (*connect.Response[v1alpha1.CreateNodeDirectoryResponse], error)
 	ListNodeHarnessModels(context.Context, *connect.Request[v1alpha1.ListNodeHarnessModelsRequest]) (*connect.Response[v1alpha1.ListNodeHarnessModelsResponse], error)
 }
 
@@ -84,6 +88,12 @@ func NewAgentLifecycleServiceClient(httpClient connect.HTTPClient, baseURL strin
 			connect.WithSchema(agentLifecycleServiceMethods.ByName("BrowseNodeDirectories")),
 			connect.WithClientOptions(opts...),
 		),
+		createNodeDirectory: connect.NewClient[v1alpha1.CreateNodeDirectoryRequest, v1alpha1.CreateNodeDirectoryResponse](
+			httpClient,
+			baseURL+AgentLifecycleServiceCreateNodeDirectoryProcedure,
+			connect.WithSchema(agentLifecycleServiceMethods.ByName("CreateNodeDirectory")),
+			connect.WithClientOptions(opts...),
+		),
 		listNodeHarnessModels: connect.NewClient[v1alpha1.ListNodeHarnessModelsRequest, v1alpha1.ListNodeHarnessModelsResponse](
 			httpClient,
 			baseURL+AgentLifecycleServiceListNodeHarnessModelsProcedure,
@@ -98,6 +108,7 @@ type agentLifecycleServiceClient struct {
 	startAgent            *connect.Client[v1alpha1.StartAgentRequest, v1alpha1.StartAgentResponse]
 	listProfiles          *connect.Client[v1alpha1.ListProfilesRequest, v1alpha1.ListProfilesResponse]
 	browseNodeDirectories *connect.Client[v1alpha1.BrowseNodeDirectoriesRequest, v1alpha1.BrowseNodeDirectoriesResponse]
+	createNodeDirectory   *connect.Client[v1alpha1.CreateNodeDirectoryRequest, v1alpha1.CreateNodeDirectoryResponse]
 	listNodeHarnessModels *connect.Client[v1alpha1.ListNodeHarnessModelsRequest, v1alpha1.ListNodeHarnessModelsResponse]
 }
 
@@ -116,6 +127,11 @@ func (c *agentLifecycleServiceClient) BrowseNodeDirectories(ctx context.Context,
 	return c.browseNodeDirectories.CallUnary(ctx, req)
 }
 
+// CreateNodeDirectory calls nerv.v1alpha1.AgentLifecycleService.CreateNodeDirectory.
+func (c *agentLifecycleServiceClient) CreateNodeDirectory(ctx context.Context, req *connect.Request[v1alpha1.CreateNodeDirectoryRequest]) (*connect.Response[v1alpha1.CreateNodeDirectoryResponse], error) {
+	return c.createNodeDirectory.CallUnary(ctx, req)
+}
+
 // ListNodeHarnessModels calls nerv.v1alpha1.AgentLifecycleService.ListNodeHarnessModels.
 func (c *agentLifecycleServiceClient) ListNodeHarnessModels(ctx context.Context, req *connect.Request[v1alpha1.ListNodeHarnessModelsRequest]) (*connect.Response[v1alpha1.ListNodeHarnessModelsResponse], error) {
 	return c.listNodeHarnessModels.CallUnary(ctx, req)
@@ -127,6 +143,7 @@ type AgentLifecycleServiceHandler interface {
 	StartAgent(context.Context, *connect.Request[v1alpha1.StartAgentRequest]) (*connect.Response[v1alpha1.StartAgentResponse], error)
 	ListProfiles(context.Context, *connect.Request[v1alpha1.ListProfilesRequest]) (*connect.Response[v1alpha1.ListProfilesResponse], error)
 	BrowseNodeDirectories(context.Context, *connect.Request[v1alpha1.BrowseNodeDirectoriesRequest]) (*connect.Response[v1alpha1.BrowseNodeDirectoriesResponse], error)
+	CreateNodeDirectory(context.Context, *connect.Request[v1alpha1.CreateNodeDirectoryRequest]) (*connect.Response[v1alpha1.CreateNodeDirectoryResponse], error)
 	ListNodeHarnessModels(context.Context, *connect.Request[v1alpha1.ListNodeHarnessModelsRequest]) (*connect.Response[v1alpha1.ListNodeHarnessModelsResponse], error)
 }
 
@@ -155,6 +172,12 @@ func NewAgentLifecycleServiceHandler(svc AgentLifecycleServiceHandler, opts ...c
 		connect.WithSchema(agentLifecycleServiceMethods.ByName("BrowseNodeDirectories")),
 		connect.WithHandlerOptions(opts...),
 	)
+	agentLifecycleServiceCreateNodeDirectoryHandler := connect.NewUnaryHandler(
+		AgentLifecycleServiceCreateNodeDirectoryProcedure,
+		svc.CreateNodeDirectory,
+		connect.WithSchema(agentLifecycleServiceMethods.ByName("CreateNodeDirectory")),
+		connect.WithHandlerOptions(opts...),
+	)
 	agentLifecycleServiceListNodeHarnessModelsHandler := connect.NewUnaryHandler(
 		AgentLifecycleServiceListNodeHarnessModelsProcedure,
 		svc.ListNodeHarnessModels,
@@ -169,6 +192,8 @@ func NewAgentLifecycleServiceHandler(svc AgentLifecycleServiceHandler, opts ...c
 			agentLifecycleServiceListProfilesHandler.ServeHTTP(w, r)
 		case AgentLifecycleServiceBrowseNodeDirectoriesProcedure:
 			agentLifecycleServiceBrowseNodeDirectoriesHandler.ServeHTTP(w, r)
+		case AgentLifecycleServiceCreateNodeDirectoryProcedure:
+			agentLifecycleServiceCreateNodeDirectoryHandler.ServeHTTP(w, r)
 		case AgentLifecycleServiceListNodeHarnessModelsProcedure:
 			agentLifecycleServiceListNodeHarnessModelsHandler.ServeHTTP(w, r)
 		default:
@@ -190,6 +215,10 @@ func (UnimplementedAgentLifecycleServiceHandler) ListProfiles(context.Context, *
 
 func (UnimplementedAgentLifecycleServiceHandler) BrowseNodeDirectories(context.Context, *connect.Request[v1alpha1.BrowseNodeDirectoriesRequest]) (*connect.Response[v1alpha1.BrowseNodeDirectoriesResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nerv.v1alpha1.AgentLifecycleService.BrowseNodeDirectories is not implemented"))
+}
+
+func (UnimplementedAgentLifecycleServiceHandler) CreateNodeDirectory(context.Context, *connect.Request[v1alpha1.CreateNodeDirectoryRequest]) (*connect.Response[v1alpha1.CreateNodeDirectoryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nerv.v1alpha1.AgentLifecycleService.CreateNodeDirectory is not implemented"))
 }
 
 func (UnimplementedAgentLifecycleServiceHandler) ListNodeHarnessModels(context.Context, *connect.Request[v1alpha1.ListNodeHarnessModelsRequest]) (*connect.Response[v1alpha1.ListNodeHarnessModelsResponse], error) {

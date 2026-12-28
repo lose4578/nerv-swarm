@@ -787,6 +787,120 @@ func (x *BrowseNodeDirectoriesResponse) GetTruncated() bool {
 	return false
 }
 
+// 在远端节点指定父目录下新建单层子目录请求。
+type CreateNodeDirectoryRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	ParentPath    string                 `protobuf:"bytes,2,opt,name=parent_path,json=parentPath,proto3" json:"parent_path,omitempty"`
+	Name          string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateNodeDirectoryRequest) Reset() {
+	*x = CreateNodeDirectoryRequest{}
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateNodeDirectoryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateNodeDirectoryRequest) ProtoMessage() {}
+
+func (x *CreateNodeDirectoryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateNodeDirectoryRequest.ProtoReflect.Descriptor instead.
+func (*CreateNodeDirectoryRequest) Descriptor() ([]byte, []int) {
+	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *CreateNodeDirectoryRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *CreateNodeDirectoryRequest) GetParentPath() string {
+	if x != nil {
+		return x.ParentPath
+	}
+	return ""
+}
+
+func (x *CreateNodeDirectoryRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+// 在远端节点指定父目录下新建单层子目录响应。
+type CreateNodeDirectoryResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	CreatedPath   string                 `protobuf:"bytes,1,opt,name=created_path,json=createdPath,proto3" json:"created_path,omitempty"`
+	Entry         *DirectoryEntry        `protobuf:"bytes,2,opt,name=entry,proto3" json:"entry,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateNodeDirectoryResponse) Reset() {
+	*x = CreateNodeDirectoryResponse{}
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateNodeDirectoryResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateNodeDirectoryResponse) ProtoMessage() {}
+
+func (x *CreateNodeDirectoryResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateNodeDirectoryResponse.ProtoReflect.Descriptor instead.
+func (*CreateNodeDirectoryResponse) Descriptor() ([]byte, []int) {
+	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *CreateNodeDirectoryResponse) GetCreatedPath() string {
+	if x != nil {
+		return x.CreatedPath
+	}
+	return ""
+}
+
+func (x *CreateNodeDirectoryResponse) GetEntry() *DirectoryEntry {
+	if x != nil {
+		return x.Entry
+	}
+	return nil
+}
+
 // 单个可用模型及其支持的推理强度档位。
 type ModelOption struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -801,7 +915,7 @@ type ModelOption struct {
 
 func (x *ModelOption) Reset() {
 	*x = ModelOption{}
-	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[9]
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -813,7 +927,7 @@ func (x *ModelOption) String() string {
 func (*ModelOption) ProtoMessage() {}
 
 func (x *ModelOption) ProtoReflect() protoreflect.Message {
-	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[9]
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -826,7 +940,7 @@ func (x *ModelOption) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelOption.ProtoReflect.Descriptor instead.
 func (*ModelOption) Descriptor() ([]byte, []int) {
-	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{9}
+	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ModelOption) GetId() string {
@@ -880,7 +994,7 @@ type HarnessModelCatalog struct {
 
 func (x *HarnessModelCatalog) Reset() {
 	*x = HarnessModelCatalog{}
-	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[10]
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -892,7 +1006,7 @@ func (x *HarnessModelCatalog) String() string {
 func (*HarnessModelCatalog) ProtoMessage() {}
 
 func (x *HarnessModelCatalog) ProtoReflect() protoreflect.Message {
-	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[10]
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -905,7 +1019,7 @@ func (x *HarnessModelCatalog) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HarnessModelCatalog.ProtoReflect.Descriptor instead.
 func (*HarnessModelCatalog) Descriptor() ([]byte, []int) {
-	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{10}
+	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *HarnessModelCatalog) GetHarness() string {
@@ -967,7 +1081,7 @@ type ListNodeHarnessModelsRequest struct {
 
 func (x *ListNodeHarnessModelsRequest) Reset() {
 	*x = ListNodeHarnessModelsRequest{}
-	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[11]
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -979,7 +1093,7 @@ func (x *ListNodeHarnessModelsRequest) String() string {
 func (*ListNodeHarnessModelsRequest) ProtoMessage() {}
 
 func (x *ListNodeHarnessModelsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[11]
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -992,7 +1106,7 @@ func (x *ListNodeHarnessModelsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListNodeHarnessModelsRequest.ProtoReflect.Descriptor instead.
 func (*ListNodeHarnessModelsRequest) Descriptor() ([]byte, []int) {
-	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{11}
+	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ListNodeHarnessModelsRequest) GetNodeId() string {
@@ -1019,7 +1133,7 @@ type ListNodeHarnessModelsResponse struct {
 
 func (x *ListNodeHarnessModelsResponse) Reset() {
 	*x = ListNodeHarnessModelsResponse{}
-	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[12]
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1031,7 +1145,7 @@ func (x *ListNodeHarnessModelsResponse) String() string {
 func (*ListNodeHarnessModelsResponse) ProtoMessage() {}
 
 func (x *ListNodeHarnessModelsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[12]
+	mi := &file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1044,7 +1158,7 @@ func (x *ListNodeHarnessModelsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListNodeHarnessModelsResponse.ProtoReflect.Descriptor instead.
 func (*ListNodeHarnessModelsResponse) Descriptor() ([]byte, []int) {
-	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{12}
+	return file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ListNodeHarnessModelsResponse) GetNodeId() string {
@@ -1128,7 +1242,15 @@ const file_nerv_v1alpha1_agent_lifecycle_proto_rawDesc = "" +
 	"parentPath\x12?\n" +
 	"\vrecommended\x18\x05 \x03(\v2\x1d.nerv.v1alpha1.DirectoryEntryR\vrecommended\x127\n" +
 	"\aentries\x18\x06 \x03(\v2\x1d.nerv.v1alpha1.DirectoryEntryR\aentries\x12\x1c\n" +
-	"\ttruncated\x18\a \x01(\bR\ttruncated\"\xa8\x01\n" +
+	"\ttruncated\x18\a \x01(\bR\ttruncated\"j\n" +
+	"\x1aCreateNodeDirectoryRequest\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n" +
+	"\vparent_path\x18\x02 \x01(\tR\n" +
+	"parentPath\x12\x12\n" +
+	"\x04name\x18\x03 \x01(\tR\x04name\"u\n" +
+	"\x1bCreateNodeDirectoryResponse\x12!\n" +
+	"\fcreated_path\x18\x01 \x01(\tR\vcreatedPath\x123\n" +
+	"\x05entry\x18\x02 \x01(\v2\x1d.nerv.v1alpha1.DirectoryEntryR\x05entry\"\xa8\x01\n" +
 	"\vModelOption\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12!\n" +
 	"\fdisplay_name\x18\x02 \x01(\tR\vdisplayName\x12\x1a\n" +
@@ -1154,12 +1276,13 @@ const file_nerv_v1alpha1_agent_lifecycle_proto_rawDesc = "" +
 	"\x19PERMISSION_MODE_READ_ONLY\x10\x01\x12\x17\n" +
 	"\x13PERMISSION_MODE_ASK\x10\x02\x12\"\n" +
 	"\x1ePERMISSION_MODE_AUTO_WORKSPACE\x10\x03\x12\x1d\n" +
-	"\x19PERMISSION_MODE_FULL_AUTO\x10\x042\xab\x03\n" +
+	"\x19PERMISSION_MODE_FULL_AUTO\x10\x042\x99\x04\n" +
 	"\x15AgentLifecycleService\x12Q\n" +
 	"\n" +
 	"StartAgent\x12 .nerv.v1alpha1.StartAgentRequest\x1a!.nerv.v1alpha1.StartAgentResponse\x12W\n" +
 	"\fListProfiles\x12\".nerv.v1alpha1.ListProfilesRequest\x1a#.nerv.v1alpha1.ListProfilesResponse\x12r\n" +
-	"\x15BrowseNodeDirectories\x12+.nerv.v1alpha1.BrowseNodeDirectoriesRequest\x1a,.nerv.v1alpha1.BrowseNodeDirectoriesResponse\x12r\n" +
+	"\x15BrowseNodeDirectories\x12+.nerv.v1alpha1.BrowseNodeDirectoriesRequest\x1a,.nerv.v1alpha1.BrowseNodeDirectoriesResponse\x12l\n" +
+	"\x13CreateNodeDirectory\x12).nerv.v1alpha1.CreateNodeDirectoryRequest\x1a*.nerv.v1alpha1.CreateNodeDirectoryResponse\x12r\n" +
 	"\x15ListNodeHarnessModels\x12+.nerv.v1alpha1.ListNodeHarnessModelsRequest\x1a,.nerv.v1alpha1.ListNodeHarnessModelsResponseB\xc1\x01\n" +
 	"\x11com.nerv.v1alpha1B\x13AgentLifecycleProtoP\x01ZBgithub.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
 
@@ -1176,7 +1299,7 @@ func file_nerv_v1alpha1_agent_lifecycle_proto_rawDescGZIP() []byte {
 }
 
 var file_nerv_v1alpha1_agent_lifecycle_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_nerv_v1alpha1_agent_lifecycle_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_nerv_v1alpha1_agent_lifecycle_proto_goTypes = []any{
 	(PermissionMode)(0),                   // 0: nerv.v1alpha1.PermissionMode
 	(*StartAgentRequest)(nil),             // 1: nerv.v1alpha1.StartAgentRequest
@@ -1188,45 +1311,50 @@ var file_nerv_v1alpha1_agent_lifecycle_proto_goTypes = []any{
 	(*DirectoryEntry)(nil),                // 7: nerv.v1alpha1.DirectoryEntry
 	(*BrowseNodeDirectoriesRequest)(nil),  // 8: nerv.v1alpha1.BrowseNodeDirectoriesRequest
 	(*BrowseNodeDirectoriesResponse)(nil), // 9: nerv.v1alpha1.BrowseNodeDirectoriesResponse
-	(*ModelOption)(nil),                   // 10: nerv.v1alpha1.ModelOption
-	(*HarnessModelCatalog)(nil),           // 11: nerv.v1alpha1.HarnessModelCatalog
-	(*ListNodeHarnessModelsRequest)(nil),  // 12: nerv.v1alpha1.ListNodeHarnessModelsRequest
-	(*ListNodeHarnessModelsResponse)(nil), // 13: nerv.v1alpha1.ListNodeHarnessModelsResponse
-	(*v1.OpKey)(nil),                      // 14: nerv.v1.OpKey
-	(v1.PromptMode)(0),                    // 15: nerv.v1.PromptMode
-	(*v1.WorkspaceBinding)(nil),           // 16: nerv.v1.WorkspaceBinding
-	(*v1.OpResult)(nil),                   // 17: nerv.v1.OpResult
-	(*v1.Agent)(nil),                      // 18: nerv.v1.Agent
-	(*timestamppb.Timestamp)(nil),         // 19: google.protobuf.Timestamp
+	(*CreateNodeDirectoryRequest)(nil),    // 10: nerv.v1alpha1.CreateNodeDirectoryRequest
+	(*CreateNodeDirectoryResponse)(nil),   // 11: nerv.v1alpha1.CreateNodeDirectoryResponse
+	(*ModelOption)(nil),                   // 12: nerv.v1alpha1.ModelOption
+	(*HarnessModelCatalog)(nil),           // 13: nerv.v1alpha1.HarnessModelCatalog
+	(*ListNodeHarnessModelsRequest)(nil),  // 14: nerv.v1alpha1.ListNodeHarnessModelsRequest
+	(*ListNodeHarnessModelsResponse)(nil), // 15: nerv.v1alpha1.ListNodeHarnessModelsResponse
+	(*v1.OpKey)(nil),                      // 16: nerv.v1.OpKey
+	(v1.PromptMode)(0),                    // 17: nerv.v1.PromptMode
+	(*v1.WorkspaceBinding)(nil),           // 18: nerv.v1.WorkspaceBinding
+	(*v1.OpResult)(nil),                   // 19: nerv.v1.OpResult
+	(*v1.Agent)(nil),                      // 20: nerv.v1.Agent
+	(*timestamppb.Timestamp)(nil),         // 21: google.protobuf.Timestamp
 }
 var file_nerv_v1alpha1_agent_lifecycle_proto_depIdxs = []int32{
-	14, // 0: nerv.v1alpha1.StartAgentRequest.op_key:type_name -> nerv.v1.OpKey
-	15, // 1: nerv.v1alpha1.StartAgentRequest.prompt_mode:type_name -> nerv.v1.PromptMode
-	16, // 2: nerv.v1alpha1.StartAgentRequest.workspace_binding:type_name -> nerv.v1.WorkspaceBinding
+	16, // 0: nerv.v1alpha1.StartAgentRequest.op_key:type_name -> nerv.v1.OpKey
+	17, // 1: nerv.v1alpha1.StartAgentRequest.prompt_mode:type_name -> nerv.v1.PromptMode
+	18, // 2: nerv.v1alpha1.StartAgentRequest.workspace_binding:type_name -> nerv.v1.WorkspaceBinding
 	0,  // 3: nerv.v1alpha1.StartAgentRequest.permission_mode:type_name -> nerv.v1alpha1.PermissionMode
-	17, // 4: nerv.v1alpha1.StartAgentResponse.result:type_name -> nerv.v1.OpResult
-	18, // 5: nerv.v1alpha1.StartAgentResponse.agent:type_name -> nerv.v1.Agent
-	15, // 6: nerv.v1alpha1.ProfileSummary.prompt_mode:type_name -> nerv.v1.PromptMode
+	19, // 4: nerv.v1alpha1.StartAgentResponse.result:type_name -> nerv.v1.OpResult
+	20, // 5: nerv.v1alpha1.StartAgentResponse.agent:type_name -> nerv.v1.Agent
+	17, // 6: nerv.v1alpha1.ProfileSummary.prompt_mode:type_name -> nerv.v1.PromptMode
 	3,  // 7: nerv.v1alpha1.ProfileSummary.roles:type_name -> nerv.v1alpha1.RoleTemplate
 	4,  // 8: nerv.v1alpha1.ListProfilesResponse.profiles:type_name -> nerv.v1alpha1.ProfileSummary
 	7,  // 9: nerv.v1alpha1.BrowseNodeDirectoriesResponse.recommended:type_name -> nerv.v1alpha1.DirectoryEntry
 	7,  // 10: nerv.v1alpha1.BrowseNodeDirectoriesResponse.entries:type_name -> nerv.v1alpha1.DirectoryEntry
-	10, // 11: nerv.v1alpha1.HarnessModelCatalog.models:type_name -> nerv.v1alpha1.ModelOption
-	19, // 12: nerv.v1alpha1.HarnessModelCatalog.probed_at:type_name -> google.protobuf.Timestamp
-	11, // 13: nerv.v1alpha1.ListNodeHarnessModelsResponse.harnesses:type_name -> nerv.v1alpha1.HarnessModelCatalog
-	1,  // 14: nerv.v1alpha1.AgentLifecycleService.StartAgent:input_type -> nerv.v1alpha1.StartAgentRequest
-	5,  // 15: nerv.v1alpha1.AgentLifecycleService.ListProfiles:input_type -> nerv.v1alpha1.ListProfilesRequest
-	8,  // 16: nerv.v1alpha1.AgentLifecycleService.BrowseNodeDirectories:input_type -> nerv.v1alpha1.BrowseNodeDirectoriesRequest
-	12, // 17: nerv.v1alpha1.AgentLifecycleService.ListNodeHarnessModels:input_type -> nerv.v1alpha1.ListNodeHarnessModelsRequest
-	2,  // 18: nerv.v1alpha1.AgentLifecycleService.StartAgent:output_type -> nerv.v1alpha1.StartAgentResponse
-	6,  // 19: nerv.v1alpha1.AgentLifecycleService.ListProfiles:output_type -> nerv.v1alpha1.ListProfilesResponse
-	9,  // 20: nerv.v1alpha1.AgentLifecycleService.BrowseNodeDirectories:output_type -> nerv.v1alpha1.BrowseNodeDirectoriesResponse
-	13, // 21: nerv.v1alpha1.AgentLifecycleService.ListNodeHarnessModels:output_type -> nerv.v1alpha1.ListNodeHarnessModelsResponse
-	18, // [18:22] is the sub-list for method output_type
-	14, // [14:18] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	14, // [14:14] is the sub-list for extension extendee
-	0,  // [0:14] is the sub-list for field type_name
+	7,  // 11: nerv.v1alpha1.CreateNodeDirectoryResponse.entry:type_name -> nerv.v1alpha1.DirectoryEntry
+	12, // 12: nerv.v1alpha1.HarnessModelCatalog.models:type_name -> nerv.v1alpha1.ModelOption
+	21, // 13: nerv.v1alpha1.HarnessModelCatalog.probed_at:type_name -> google.protobuf.Timestamp
+	13, // 14: nerv.v1alpha1.ListNodeHarnessModelsResponse.harnesses:type_name -> nerv.v1alpha1.HarnessModelCatalog
+	1,  // 15: nerv.v1alpha1.AgentLifecycleService.StartAgent:input_type -> nerv.v1alpha1.StartAgentRequest
+	5,  // 16: nerv.v1alpha1.AgentLifecycleService.ListProfiles:input_type -> nerv.v1alpha1.ListProfilesRequest
+	8,  // 17: nerv.v1alpha1.AgentLifecycleService.BrowseNodeDirectories:input_type -> nerv.v1alpha1.BrowseNodeDirectoriesRequest
+	10, // 18: nerv.v1alpha1.AgentLifecycleService.CreateNodeDirectory:input_type -> nerv.v1alpha1.CreateNodeDirectoryRequest
+	14, // 19: nerv.v1alpha1.AgentLifecycleService.ListNodeHarnessModels:input_type -> nerv.v1alpha1.ListNodeHarnessModelsRequest
+	2,  // 20: nerv.v1alpha1.AgentLifecycleService.StartAgent:output_type -> nerv.v1alpha1.StartAgentResponse
+	6,  // 21: nerv.v1alpha1.AgentLifecycleService.ListProfiles:output_type -> nerv.v1alpha1.ListProfilesResponse
+	9,  // 22: nerv.v1alpha1.AgentLifecycleService.BrowseNodeDirectories:output_type -> nerv.v1alpha1.BrowseNodeDirectoriesResponse
+	11, // 23: nerv.v1alpha1.AgentLifecycleService.CreateNodeDirectory:output_type -> nerv.v1alpha1.CreateNodeDirectoryResponse
+	15, // 24: nerv.v1alpha1.AgentLifecycleService.ListNodeHarnessModels:output_type -> nerv.v1alpha1.ListNodeHarnessModelsResponse
+	20, // [20:25] is the sub-list for method output_type
+	15, // [15:20] is the sub-list for method input_type
+	15, // [15:15] is the sub-list for extension type_name
+	15, // [15:15] is the sub-list for extension extendee
+	0,  // [0:15] is the sub-list for field type_name
 }
 
 func init() { file_nerv_v1alpha1_agent_lifecycle_proto_init() }
@@ -1240,7 +1368,7 @@ func file_nerv_v1alpha1_agent_lifecycle_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nerv_v1alpha1_agent_lifecycle_proto_rawDesc), len(file_nerv_v1alpha1_agent_lifecycle_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   13,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

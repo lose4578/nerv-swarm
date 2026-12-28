@@ -376,6 +376,11 @@ test("Wave 2 v1alpha1 独立模块与新增 v1 G-01..G-30 客户端可正常发�
     effort: "high",
   });
   await v1a.agentLifecycle.browseNodeDirectories({ nodeId: "node-1", path: "~", showHidden: false });
+  await v1a.agentLifecycle.createNodeDirectory({
+    nodeId: "node-1",
+    parentPath: "~",
+    name: "new-project",
+  });
   await v1a.agentLifecycle.listNodeHarnessModels({ nodeId: "node-1", refresh: false });
   await v1a.preference.getUserPreferenceDoc({ ownerId: "owner-a" });
   await v1a.surfaceDetail.updateSurfaceInterest({
@@ -420,6 +425,7 @@ test("Wave 2 v1alpha1 独立模块与新增 v1 G-01..G-30 客户端可正常发�
     "https://hub.example.ts.net/nerv.v1alpha1.AgentLifecycleService/ListProfiles",
     "https://hub.example.ts.net/nerv.v1alpha1.AgentLifecycleService/StartAgent",
     "https://hub.example.ts.net/nerv.v1alpha1.AgentLifecycleService/BrowseNodeDirectories",
+    "https://hub.example.ts.net/nerv.v1alpha1.AgentLifecycleService/CreateNodeDirectory",
     "https://hub.example.ts.net/nerv.v1alpha1.AgentLifecycleService/ListNodeHarnessModels",
     "https://hub.example.ts.net/nerv.v1alpha1.PreferenceService/GetUserPreferenceDoc",
     "https://hub.example.ts.net/nerv.v1alpha1.SurfaceDetailService/UpdateSurfaceInterest",

@@ -572,7 +572,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		_ = tr.Close(ctx)
 		return nil, fmt.Errorf("注册节点 Agent 远程管控入口失败: %w", err)
 	}
-	unsubBrowse, err := registerNodeBrowseDirsIngress(tr.ConcreteControlBus(), cfg.AuthorityID, cfg.NodeID)
+	unsubBrowse, err := registerNodeDirIngressHandlers(tr.ConcreteControlBus(), cfg.AuthorityID, cfg.NodeID)
 	if err != nil {
 		_ = unsubAgent()
 		_ = mcpSrv.Close()
@@ -584,7 +584,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		_ = projDB.Close()
 		_ = localDB.Close()
 		_ = tr.Close(ctx)
-		return nil, fmt.Errorf("注册节点目录浏览入口失败: %w", err)
+		return nil, fmt.Errorf("注册节点目录浏览与新建入口失败: %w", err)
 	}
 	unsubModels, err := registerNodeRefreshModelsIngress(tr.ConcreteControlBus(), cfg.AuthorityID, cfg.NodeID, drivers, modelCache, &backendRef)
 	if err != nil {

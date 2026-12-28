@@ -1625,6 +1625,32 @@ textarea {
   flex-wrap: nowrap;
 }
 
+.dir-browser-pathbar .input {
+  min-width: 0;
+}
+
+.dir-browser-pathbar .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.dir-browser-mkdir-bar {
+  flex-wrap: nowrap;
+  padding: 8px 10px;
+  border: var(--hairline) solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+}
+
+.dir-browser-mkdir-bar .input {
+  min-width: 0;
+}
+
+.dir-browser-mkdir-bar .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .dir-browser-breadcrumbs {
   display: flex;
   align-items: center;

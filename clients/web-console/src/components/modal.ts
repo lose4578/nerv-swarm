@@ -105,6 +105,8 @@ export function mountModalShell(opts: {
   container?: HTMLElement;
   /** 默认 true；设为 false 时禁止 Esc / 遮罩点击 / 右上角关闭按钮绕过（用于强制鉴权门禁）。 */
   dismissible?: boolean;
+  /** 可选 Esc 拦截回调：返回 true 表示事件已由弹窗内部子态消费，不再关闭外层弹窗。 */
+  onEscape?: () => boolean;
   onCancel: () => void;
 }): ModalShellHandle {
   const host = resolveModalHost(opts.container);
@@ -148,6 +150,7 @@ export function mountModalShell(opts: {
     if (ev.key === "Escape") {
       ev.preventDefault();
       ev.stopPropagation();
+      if (opts.onEscape?.() === true) return;
       if (dismissible) opts.onCancel();
     }
   };

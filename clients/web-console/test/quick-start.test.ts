@@ -24,6 +24,7 @@ import {
 } from "@nerv/sdk-ts";
 import {
   BrowseNodeDirectoriesResponseSchema,
+  CreateNodeDirectoryResponseSchema,
   DirectoryEntrySchema,
   HarnessModelCatalogSchema,
   ListNodeHarnessModelsResponseSchema,
@@ -47,7 +48,11 @@ import {
   selectEligibleNodes,
   sortAndPickDefaultHarness,
 } from "../src/components/agent-launch-fields";
-import { openDirBrowserModal, splitPathBreadcrumbs } from "../src/components/dir-browser";
+import {
+  openDirBrowserModal,
+  splitPathBreadcrumbs,
+  validateNewFolderName,
+} from "../src/components/dir-browser";
 import { hasOpenModal } from "../src/components/modal";
 import { mountConsoleApp, NAV_GROUPS } from "../src/console-app";
 import type { AppContext } from "../src/context";
@@ -458,6 +463,173 @@ test("远端目录浏览器：面包屑拆分、快捷推荐、git 徽标、返�
   await tick();
   dispatchWindowKeydown({ key: "Escape", isComposing: false });
   assert.equal(await cancelP, null);
+  assert.equal(hasOpenModal(), false);
+});
+
+test("远端目录浏览器：+ 新建文件夹、非法名与服务端报错、Esc 仅收起创建栏、成功后自动进入新目录", async () => {
+  // 纯函数非法名校验
+  assert.equal(validateNewFolderName("demo-app"), null);
+  assert.ok(validateNewFolderName(""));
+  assert.ok(validateNewFolderName("   "));
+  assert.ok(validateNewFolderName("."));
+  assert.ok(validateNewFolderName(".."));
+  assert.ok(validateNewFolderName("../a"));
+  assert.ok(validateNewFolderName("a/b"));
+  assert.ok(validateNewFolderName("a\\b"));
+  assert.ok(validateNewFolderName("bad\0name"));
+
+  const { body, dispatchWindowKeydown } = installFakeEnv();
+  const browseCalls: Array<{ nodeId: string; path: string; showHidden: boolean }> = [];
+  const mkdirCalls: Array<{ nodeId: string; parentPath: string; name: string }> = [];
+
+  const { ctx } = makeStubCtx({
+    v1alpha1: {
+      agentLifecycle: {
+        browseNodeDirectories: async (req: {
+          nodeId: string;
+          path: string;
+          showHidden: boolean;
+        }) => {
+          browseCalls.push({ ...req });
+          if (req.path === "/home/alice/new-project") {
+            return create(BrowseNodeDirectoriesResponseSchema, {
+              nodeId: req.nodeId,
+              homeDir: "/home/alice",
+              resolvedPath: "/home/alice/new-project",
+              parentPath: "/home/alice",
+              recommended: [],
+              entries: [],
+              truncated: false,
+            });
+          }
+          return create(BrowseNodeDirectoriesResponseSchema, {
+            nodeId: req.nodeId,
+            homeDir: "/home/alice",
+            resolvedPath: "/home/alice",
+            parentPath: "/home",
+            recommended: [],
+            entries: [
+              create(DirectoryEntrySchema, {
+                name: "existing-dir",
+                path: "/home/alice/existing-dir",
+                isGitRepo: false,
+              }),
+            ],
+            truncated: false,
+          });
+        },
+        createNodeDirectory: async (req: {
+          nodeId: string;
+          parentPath: string;
+          name: string;
+        }) => {
+          mkdirCalls.push({ ...req });
+          if (req.name === "existing-dir") {
+            throw new Error("同名目录或文件已存在: /home/alice/existing-dir");
+          }
+          const createdPath = `${req.parentPath}/${req.name}`;
+          return create(CreateNodeDirectoryResponseSchema, {
+            createdPath,
+            entry: create(DirectoryEntrySchema, {
+              name: req.name,
+              path: createdPath,
+              isGitRepo: false,
+            }),
+          });
+        },
+      },
+    },
+  });
+
+  const pickP = openDirBrowserModal({ ctx, nodeId: "cs8000d" });
+  await tick();
+
+  const newFolderBtn = body.findAll((n) => n.attrs["data-dir-action"] === "new-folder")[0];
+  const mkdirForm = body.findAll((n) => n.attrs["data-dir-mkdir-form"] === "true")[0];
+  const newFolderInput = body.findAll((n) => n.attrs["data-dir-field"] === "newFolderName")[0];
+  const mkdirSubmitBtn = body.findAll((n) => n.attrs["data-dir-action"] === "mkdir-submit")[0];
+  const mkdirCancelBtn = body.findAll((n) => n.attrs["data-dir-action"] === "mkdir-cancel")[0];
+  const errorSlot = body.findAll((n) => n.attrs["data-dir-error"] === "true")[0];
+
+  assert.ok(newFolderBtn && mkdirForm && newFolderInput && mkdirSubmitBtn && mkdirCancelBtn);
+  assert.equal(mkdirForm.classList.contains("hidden"), true);
+
+  // 1. 点击「+ 新建文件夹」展开内联创建栏，按 Esc 仅收起创建栏、不关整个目录弹窗
+  newFolderBtn.trigger("click");
+  assert.equal(mkdirForm.classList.contains("hidden"), false);
+  assert.equal(newFolderInput.focused, true);
+
+  newFolderInput.value = "temp-draft";
+  dispatchWindowKeydown({ key: "Escape", isComposing: false });
+  assert.equal(mkdirForm.classList.contains("hidden"), true);
+  assert.equal(newFolderInput.value, "");
+  assert.equal(hasOpenModal(), true);
+
+  // 再次展开并通过输入框自身 Esc / 取消按钮均只收起创建栏
+  newFolderBtn.trigger("click");
+  assert.equal(mkdirForm.classList.contains("hidden"), false);
+  newFolderInput.trigger("keydown", {
+    key: "Escape",
+    isComposing: false,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.equal(mkdirForm.classList.contains("hidden"), true);
+  assert.equal(hasOpenModal(), true);
+
+  newFolderBtn.trigger("click");
+  mkdirCancelBtn.trigger("click");
+  assert.equal(mkdirForm.classList.contains("hidden"), true);
+  assert.equal(hasOpenModal(), true);
+
+  // 2. 非法路径穿越名 ../a 在前端立即拦截并在 errorSlot 提示，不发 RPC
+  newFolderBtn.trigger("click");
+  newFolderInput.value = "../a";
+  mkdirSubmitBtn.trigger("click");
+  await tick();
+  assert.equal(mkdirCalls.length, 0);
+  assert.equal(errorSlot.classList.contains("hidden"), false);
+  assert.ok(errorSlot.textAll().includes("路径分隔符"));
+  assert.equal(mkdirForm.classList.contains("hidden"), false);
+
+  // 3. 服务端重名报错在 errorSlot 显示清晰中文原因并保留创建栏方便修改
+  newFolderInput.value = "existing-dir";
+  newFolderInput.trigger("keydown", {
+    key: "Enter",
+    isComposing: false,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  await tick();
+  assert.equal(mkdirCalls.length, 1);
+  assert.deepEqual(mkdirCalls[0], {
+    nodeId: "cs8000d",
+    parentPath: "/home/alice",
+    name: "existing-dir",
+  });
+  assert.equal(errorSlot.classList.contains("hidden"), false);
+  assert.ok(errorSlot.textAll().includes("新建文件夹失败"));
+  assert.ok(errorSlot.textAll().includes("同名目录或文件已存在"));
+  assert.equal(mkdirForm.classList.contains("hidden"), false);
+
+  // 4. 创建成功后自动收起创建栏并直接进入新建目录，点击确认即返回新目录路径
+  newFolderInput.value = "  new-project  ";
+  mkdirSubmitBtn.trigger("click");
+  await tick();
+  assert.equal(mkdirCalls.length, 2);
+  assert.deepEqual(mkdirCalls[1], {
+    nodeId: "cs8000d",
+    parentPath: "/home/alice",
+    name: "new-project",
+  });
+  assert.equal(mkdirForm.classList.contains("hidden"), true);
+  assert.equal(errorSlot.classList.contains("hidden"), true);
+  assert.equal(browseCalls[browseCalls.length - 1]?.path, "/home/alice/new-project");
+  const currentPreview = body.findAll((n) => n.attrs["data-dir-current"] === "true")[0];
+  assert.equal(currentPreview.textAll(), "/home/alice/new-project");
+
+  body.findAll((n) => n.attrs["data-dir-action"] === "confirm")[0].trigger("click");
+  assert.equal(await pickP, "/home/alice/new-project");
   assert.equal(hasOpenModal(), false);
 });
 

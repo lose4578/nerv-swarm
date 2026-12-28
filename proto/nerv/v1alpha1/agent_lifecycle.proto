@@ -96,6 +96,19 @@ message BrowseNodeDirectoriesResponse {
   bool truncated = 7;
 }
 
+// 在远端节点指定父目录下新建单层子目录请求。
+message CreateNodeDirectoryRequest {
+  string node_id = 1;
+  string parent_path = 2;
+  string name = 3;
+}
+
+// 在远端节点指定父目录下新建单层子目录响应。
+message CreateNodeDirectoryResponse {
+  string created_path = 1;
+  DirectoryEntry entry = 2;
+}
+
 // 单个可用模型及其支持的推理强度档位。
 message ModelOption {
   string id = 1;
@@ -130,5 +143,6 @@ service AgentLifecycleService {
   rpc StartAgent(StartAgentRequest) returns (StartAgentResponse);
   rpc ListProfiles(ListProfilesRequest) returns (ListProfilesResponse);
   rpc BrowseNodeDirectories(BrowseNodeDirectoriesRequest) returns (BrowseNodeDirectoriesResponse);
+  rpc CreateNodeDirectory(CreateNodeDirectoryRequest) returns (CreateNodeDirectoryResponse);
   rpc ListNodeHarnessModels(ListNodeHarnessModelsRequest) returns (ListNodeHarnessModelsResponse);
 }

@@ -123,6 +123,26 @@ func (b *Backend) BrowseNodeDirectories(_ context.Context, _ *nervv1.Principal, 
 	}, nil
 }
 
+func (b *Backend) CreateNodeDirectory(_ context.Context, _ *nervv1.Principal, req *nervv1alpha1.CreateNodeDirectoryRequest) (*nervv1alpha1.CreateNodeDirectoryResponse, error) {
+	name := strings.TrimSpace(req.GetName())
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法的文件夹名称: %q", req.GetName())
+	}
+	parent := strings.TrimSpace(req.GetParentPath())
+	if parent == "" || parent == "~" {
+		parent = "/home/mock"
+	}
+	created := strings.TrimRight(parent, "/") + "/" + name
+	return &nervv1alpha1.CreateNodeDirectoryResponse{
+		CreatedPath: created,
+		Entry: &nervv1alpha1.DirectoryEntry{
+			Name:      name,
+			Path:      created,
+			IsGitRepo: false,
+		},
+	}, nil
+}
+
 func (b *Backend) ListNodeHarnessModels(_ context.Context, _ *nervv1.Principal, req *nervv1alpha1.ListNodeHarnessModelsRequest) (*nervv1alpha1.ListNodeHarnessModelsResponse, error) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()

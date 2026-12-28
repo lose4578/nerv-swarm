@@ -61,6 +61,15 @@ export function splitPathBreadcrumbs(resolvedPath: string): PathBreadcrumb[] {
   return crumbs;
 }
 
+/** 校验单层新建文件夹名称（与服务端口径对齐，拦截空名、. / .. 与路径分隔符）。 */
+export function validateNewFolderName(raw: string): string | null {
+  const name = raw.trim();
+  if (!name) return "请输入新文件夹名称";
+  if (name === "." || name === "..") return "新文件夹名称不能为 . 或 ..";
+  if (/[\\/\0]/.test(name)) return "新文件夹名称禁止包含路径分隔符（/、\\）或空字符";
+  return null;
+}
+
 /** 打开远端节点目录选择弹窗，返回选中的绝对路径（取消返回 null）。 */
 export function openDirBrowserModal(opts: DirBrowserOptions): Promise<string | null> {
   return new Promise((resolve) => {
@@ -69,6 +78,8 @@ export function openDirBrowserModal(opts: DirBrowserOptions): Promise<string | n
     let currentPath = (opts.initialPath ?? "").trim();
     let showHidden = false;
     let lastResponse: BrowseNodeDirectoriesResponse | undefined;
+    let mkdirOpen = false;
+    let mkdirBusy = false;
 
     const finish = (selectedPath: string | null) => {
       if (settled) return;
@@ -83,10 +94,15 @@ export function openDirBrowserModal(opts: DirBrowserOptions): Promise<string | n
       badge: opts.nodeId,
       boxClass: "dir-browser-modal",
       container: opts.container,
+      onEscape: () => {
+        if (!mkdirOpen) return false;
+        closeMkdirForm(true);
+        return true;
+      },
       onCancel: () => finish(null),
     });
 
-    // 手动路径跳转与隐藏目录开关
+    // 手动路径跳转、新建文件夹与隐藏目录开关
     const pathInput = el("input", {
       type: "text",
       class: "input mono flex-1",
@@ -105,6 +121,36 @@ export function openDirBrowserModal(opts: DirBrowserOptions): Promise<string | n
       "button",
       { type: "button", class: "btn btn-ghost btn-sm", "data-dir-action": "home" },
       "主目录 ~",
+    );
+    const newFolderBtn = el(
+      "button",
+      { type: "button", class: "btn btn-sm", "data-dir-action": "new-folder" },
+      "+ 新建文件夹",
+    );
+
+    // 内联新建文件夹栏（点击「+ 新建文件夹」展开，绝不使用原生 window.prompt）
+    const newFolderInput = el("input", {
+      type: "text",
+      class: "input mono flex-1",
+      placeholder: "输入新文件夹名称（回车创建，Esc 取消）",
+      "data-dir-field": "newFolderName",
+    }) as HTMLInputElement;
+    const mkdirSubmitBtn = el(
+      "button",
+      { type: "button", class: "btn btn-primary btn-sm", "data-dir-action": "mkdir-submit" },
+      "创建",
+    ) as HTMLButtonElement;
+    const mkdirCancelBtn = el(
+      "button",
+      { type: "button", class: "btn btn-ghost btn-sm", "data-dir-action": "mkdir-cancel" },
+      "取消",
+    ) as HTMLButtonElement;
+    const mkdirForm = el(
+      "form",
+      { class: "inline-bar dir-browser-mkdir-bar hidden", "data-dir-mkdir-form": "true" },
+      newFolderInput,
+      mkdirSubmitBtn,
+      mkdirCancelBtn,
     );
 
     const hiddenCheck = el("input", {
@@ -296,8 +342,82 @@ export function openDirBrowserModal(opts: DirBrowserOptions): Promise<string | n
       }
     };
 
+    const setMkdirBusy = (busy: boolean) => {
+      mkdirBusy = busy;
+      for (const ctrl of [newFolderInput, mkdirSubmitBtn, mkdirCancelBtn]) {
+        ctrl.disabled = busy;
+        if (busy) ctrl.setAttribute("disabled", "");
+        else ctrl.removeAttribute("disabled");
+      }
+      mkdirSubmitBtn.textContent = busy ? "创建中…" : "创建";
+    };
+
+    const openMkdirForm = () => {
+      clearError();
+      mkdirOpen = true;
+      mkdirForm.classList.remove("hidden");
+      if (typeof newFolderInput.focus === "function") newFolderInput.focus();
+    };
+
+    const closeMkdirForm = (shouldClearError = false) => {
+      if (mkdirBusy) return;
+      mkdirOpen = false;
+      newFolderInput.value = "";
+      mkdirForm.classList.add("hidden");
+      if (shouldClearError) clearError();
+    };
+
+    const submitMkdir = async () => {
+      if (settled || mkdirBusy) return;
+      const rawName = newFolderInput.value;
+      const validationErr = validateNewFolderName(rawName);
+      if (validationErr) {
+        showError(validationErr);
+        if (typeof newFolderInput.focus === "function") newFolderInput.focus();
+        return;
+      }
+      const name = rawName.trim();
+      clearError();
+      setMkdirBusy(true);
+      try {
+        const res = await opts.ctx.v1alpha1.agentLifecycle.createNodeDirectory({
+          nodeId: opts.nodeId,
+          parentPath: currentPath,
+          name,
+        });
+        if (settled) return;
+        setMkdirBusy(false);
+        closeMkdirForm(true);
+        const createdPath = (res.createdPath || res.entry?.path || "").trim();
+        await loadDirectory(createdPath || currentPath);
+      } catch (err) {
+        if (settled) return;
+        setMkdirBusy(false);
+        showError(`新建文件夹失败：${err instanceof Error ? err.message : String(err)}`);
+        if (typeof newFolderInput.focus === "function") newFolderInput.focus();
+      }
+    };
+
     goBtn.addEventListener("click", () => void loadDirectory(pathInput.value));
     homeBtn.addEventListener("click", () => void loadDirectory(lastResponse?.homeDir || "~"));
+    newFolderBtn.addEventListener("click", openMkdirForm);
+    mkdirSubmitBtn.addEventListener("click", () => void submitMkdir());
+    mkdirCancelBtn.addEventListener("click", () => closeMkdirForm(true));
+    mkdirForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      void submitMkdir();
+    });
+    newFolderInput.addEventListener("keydown", (ev) => {
+      if (ev.isComposing) return;
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void submitMkdir();
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeMkdirForm(true);
+      }
+    });
     pathInput.addEventListener("input", syncSelectButton);
     pathInput.addEventListener("keydown", (ev) => {
       if (ev.isComposing) return;
@@ -325,6 +445,7 @@ export function openDirBrowserModal(opts: DirBrowserOptions): Promise<string | n
         pathInput,
         goBtn,
         homeBtn,
+        newFolderBtn,
       ),
       el(
         "div",
@@ -334,6 +455,7 @@ export function openDirBrowserModal(opts: DirBrowserOptions): Promise<string | n
       ),
       errorSlot,
       recommendedSlot,
+      mkdirForm,
       listSlot,
       truncatedSlot,
     );

@@ -209,11 +209,12 @@ type HomePlacementBackend interface {
 	ListSwarmHomes(ctx context.Context, req *nervv1alpha1.ListSwarmHomesRequest) (*nervv1alpha1.ListSwarmHomesResponse, error)
 }
 
-// AgentLifecycleBackend 定义演进期 Agent 出生计划展开、Profile 查询、远端目录浏览与节点模型探测端口（G-29）。
+// AgentLifecycleBackend 定义演进期 Agent 出生计划展开、Profile 查询、远端目录浏览/新建与节点模型探测端口（G-29）。
 type AgentLifecycleBackend interface {
 	StartAgent(ctx context.Context, req *nervv1alpha1.StartAgentRequest) (*nervv1alpha1.StartAgentResponse, error)
 	ListProfiles(ctx context.Context, req *nervv1alpha1.ListProfilesRequest) (*nervv1alpha1.ListProfilesResponse, error)
 	BrowseNodeDirectories(ctx context.Context, viewer *nervv1.Principal, req *nervv1alpha1.BrowseNodeDirectoriesRequest) (*nervv1alpha1.BrowseNodeDirectoriesResponse, error)
+	CreateNodeDirectory(ctx context.Context, viewer *nervv1.Principal, req *nervv1alpha1.CreateNodeDirectoryRequest) (*nervv1alpha1.CreateNodeDirectoryResponse, error)
 	ListNodeHarnessModels(ctx context.Context, viewer *nervv1.Principal, req *nervv1alpha1.ListNodeHarnessModelsRequest) (*nervv1alpha1.ListNodeHarnessModelsResponse, error)
 }
 

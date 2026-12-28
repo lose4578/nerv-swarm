@@ -158,6 +158,26 @@ func (h *AgentLifecycleHandler) BrowseNodeDirectories(
 	return connect.NewResponse(resp), nil
 }
 
+func (h *AgentLifecycleHandler) CreateNodeDirectory(
+	ctx context.Context,
+	req *connect.Request[nervv1alpha1.CreateNodeDirectoryRequest],
+) (*connect.Response[nervv1alpha1.CreateNodeDirectoryResponse], error) {
+	if h.backend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("AgentLifecycleBackend 未配置"))
+	}
+	if err := requireAuthenticatedHuman(ctx); err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	if strings.TrimSpace(req.Msg.GetNodeId()) == "" {
+		return nil, gateway.ToConnectError(spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "CreateNodeDirectory 必须指定 node_id"))
+	}
+	resp, err := h.backend.CreateNodeDirectory(ctx, viewerFromContext(ctx), req.Msg)
+	if err != nil {
+		return nil, gateway.ToConnectError(err)
+	}
+	return connect.NewResponse(resp), nil
+}
+
 func (h *AgentLifecycleHandler) ListNodeHarnessModels(
 	ctx context.Context,
 	req *connect.Request[nervv1alpha1.ListNodeHarnessModelsRequest],
