@@ -112,16 +112,18 @@ type opLedgerEntry struct {
 }
 
 type roomRuntime struct {
-	scopeRef       string
-	streamKey      *nervv1.StreamKey
-	escrowStream   *nervv1.StreamKey
-	config         *nervv1.ScopeConfig
-	participants   map[string]*nervv1.RoomParticipant
-	archived       bool
-	msgCount       uint32
-	createdAt      time.Time
-	activeRound    *blindRoundRuntime
-	completedRound map[uint32]nervv1.BlindRoundPhase
+	scopeRef           string
+	streamKey          *nervv1.StreamKey
+	escrowStream       *nervv1.StreamKey
+	config             *nervv1.ScopeConfig
+	participants       map[string]*nervv1.RoomParticipant
+	createdByOwnerID   string
+	createdBySubjectID string
+	archived           bool
+	msgCount           uint32
+	createdAt          time.Time
+	activeRound        *blindRoundRuntime
+	completedRound     map[uint32]nervv1.BlindRoundPhase
 }
 
 type blindRoundRuntime struct {

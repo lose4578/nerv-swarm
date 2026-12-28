@@ -825,11 +825,18 @@ func (b *appBackend) hydrateRoomSummary(ctx context.Context, viewer *nervv1.Prin
 			if archived {
 				out.Closed = true
 			}
-		} else if rm, err := b.collabEngine.ReadMessages(ctx, &nervv1.ReadMessagesRequest{
-			ScopeRef: out.GetRoomScopeRef(),
-			Limit:    1,
-		}); err == nil && rm.GetRoomState() != nil {
-			out.State = proto.Clone(rm.GetRoomState()).(*nervv1.RoomStateHeader)
+		} else {
+			if spi.ErrorCodeOf(err) == nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED {
+				out.PendingCardId = ""
+				out.Redacted = true
+				fromM3Viewer = true
+			}
+			if rm, rErr := b.collabEngine.ReadMessages(ctx, &nervv1.ReadMessagesRequest{
+				ScopeRef: out.GetRoomScopeRef(),
+				Limit:    1,
+			}); rErr == nil && rm.GetRoomState() != nil {
+				out.State = proto.Clone(rm.GetRoomState()).(*nervv1.RoomStateHeader)
+			}
 		}
 	}
 	if out.State == nil {

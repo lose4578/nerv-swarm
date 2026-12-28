@@ -1183,6 +1183,7 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 		Rounds       uint32   `json:"rounds"`
 		Deadline     string   `json:"deadline"`
 		TargetForum  string   `json:"target_forum"`
+		SummaryTitle string   `json:"summary_title"`
 		SummaryBody  string   `json:"summary_body"`
 		IncludedRefs []string `json:"included_refs"`
 	}
@@ -1239,10 +1240,15 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 			cfg.EscrowEnabled = true
 		}
 		for _, pid := range args.Participants {
-			cfg.Participants = append(cfg.Participants, &nervv1.RoomParticipant{
-				ParticipantId: pid,
-				Role:          nervv1.RoomRole_ROOM_ROLE_VOTER,
-			})
+			trimmed := strings.TrimSpace(pid)
+			if trimmed == "" {
+				continue
+			}
+			role := nervv1.RoomRole_ROOM_ROLE_VOTER
+			if trimmed == principal.GetSubjectId() {
+				role = nervv1.RoomRole_ROOM_ROLE_MODERATOR
+			}
+			cfg.Participants = append(cfg.Participants, p.buildRoomParticipant(ctx, principal, trimmed, role))
 		}
 		if err := spi.ValidateScopeConfig(cfg); err != nil {
 			return nil, err
@@ -1303,23 +1309,34 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.ControlRoomRequest", payloadBytes)
 
 	case "promote_to_forum":
+		roomRef, err := spi.FormatScopeRef(sk)
+		if err != nil {
+			return nil, err
+		}
 		targetRef, err := p.normalizeForumScopeRef(args.TargetForum)
 		if err != nil {
 			return nil, err
 		}
-		includedRefs, err := p.resolveEventRefURIs(ctx, attr, principal, args.IncludedRefs)
+		includedRefs, err := p.resolveEventRefURIs(ctx, attr, principal, normalizeRoomIncludedRefURIs(roomRef, args.IncludedRefs))
 		if err != nil {
 			return nil, err
 		}
-		payloadBytes, err := proto.Marshal(&nervv1.RoomGraduatedEvent{
+		summaryTitle := strings.TrimSpace(args.SummaryTitle)
+		if summaryTitle == "" {
+			summaryTitle = extractMarkdownHeadingTitle(args.SummaryBody)
+		}
+		payloadBytes, err := proto.Marshal(&nervv1.ControlRoomRequest{
+			RoomScopeRef:   roomRef,
+			Action:         nervv1.RoomControlAction_ROOM_CONTROL_ACTION_PROMOTE_TO_FORUM,
 			TargetScopeRef: targetRef,
+			SummaryTitle:   summaryTitle,
 			SummaryBody:    args.SummaryBody,
 			IncludedRefs:   includedRefs,
 		})
 		if err != nil {
 			return nil, err
 		}
-		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.RoomGraduatedEvent", payloadBytes)
+		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.ControlRoomRequest", payloadBytes)
 
 	case "invite":
 		if len(args.Participants) == 0 {
@@ -1335,10 +1352,7 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 			if trimmed == "" {
 				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "room_ctl invite 的 participant_id 不能为空")
 			}
-			parts = append(parts, &nervv1.RoomParticipant{
-				ParticipantId: trimmed,
-				Role:          nervv1.RoomRole_ROOM_ROLE_VOTER,
-			})
+			parts = append(parts, p.buildRoomParticipant(ctx, principal, trimmed, nervv1.RoomRole_ROOM_ROLE_VOTER))
 		}
 		payloadBytes, err := proto.Marshal(&nervv1.ControlRoomRequest{
 			RoomScopeRef: roomRef,
@@ -1360,6 +1374,91 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 	default:
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 room_ctl.action=%q", args.Action)
 	}
+}
+
+// buildRoomParticipant 构造带完整 Principal（含 OwnerId）的会议室参会者记录。
+func (p *Pool) buildRoomParticipant(ctx context.Context, caller *nervv1.Principal, pid string, role nervv1.RoomRole) *nervv1.RoomParticipant {
+	partPrincipal := &nervv1.Principal{
+		Issuer:    caller.GetIssuer(),
+		SubjectId: pid,
+		Kind:      nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT,
+		OwnerId:   caller.GetOwnerId(),
+	}
+	if pid == caller.GetSubjectId() {
+		partPrincipal = proto.Clone(caller).(*nervv1.Principal)
+	} else if p.runner != nil {
+		if rec, err := p.runner.GetAgent(ctx, pid); err == nil && rec != nil && rec.Agent != nil {
+			ownerID := rec.Agent.GetOwnerId()
+			if ownerID == "" {
+				ownerID = caller.GetOwnerId()
+			}
+			partPrincipal = &nervv1.Principal{
+				Issuer:     p.authorityID,
+				SubjectId:  rec.Agent.GetAgentId(),
+				Kind:       nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT,
+				OwnerId:    ownerID,
+				NodeId:     rec.Agent.GetNodeId(),
+				InstanceId: rec.Agent.GetInstanceId(),
+				RunEpoch:   rec.Agent.GetRunEpoch(),
+			}
+		}
+	}
+	return &nervv1.RoomParticipant{
+		ParticipantId: pid,
+		Principal:     partPrincipal,
+		Role:          role,
+	}
+}
+
+// normalizeRoomIncludedRefURIs 将会议室毕业引用中的纯序号或 "#<seq>" 相对引用展开为标准 room://.../<seq> URI。
+func normalizeRoomIncludedRefURIs(roomScopeRef string, rawRefs []string) []string {
+	if len(rawRefs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(rawRefs))
+	for _, raw := range rawRefs {
+		s := strings.TrimSpace(raw)
+		if seq, ok := parsePositiveRoomSeq(s); ok {
+			out = append(out, fmt.Sprintf("%s/%d", roomScopeRef, seq))
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func parsePositiveRoomSeq(s string) (uint64, bool) {
+	trimmed := strings.TrimPrefix(s, "#")
+	if trimmed == "" {
+		return 0, false
+	}
+	var seq uint64
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		seq = seq*10 + uint64(c-'0')
+	}
+	return seq, seq > 0
+}
+
+// extractMarkdownHeadingTitle 在调用方未显式传 summary_title 时，尝试从正文首个 Markdown 标题行提取标题。
+func extractMarkdownHeadingTitle(body string) string {
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") {
+			title := strings.TrimSpace(strings.TrimLeft(trimmed, "#"))
+			if title != "" {
+				return title
+			}
+		}
+		return ""
+	}
+	return ""
 }
 
 func (p *Pool) toolOperatorOverview(ctx context.Context) (any, error) {

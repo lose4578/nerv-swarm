@@ -485,6 +485,7 @@ func roomCtlTool() ToolSpec {
 			{Name: "room_id", Type: "string", Description: "目标会议室标识或 scope_ref。"},
 			{Name: "rounds", Type: "integer", Description: "轮次号或轮数。"},
 			{Name: "summary_body", Type: "string", Description: "毕业外发精炼摘要正文。"},
+			{Name: "summary_title", Type: "string", Description: "毕业外发帖子标题（可选）。"},
 			{Name: "target_forum", Type: "string", Description: "毕业目标论坛作用域。"},
 		},
 		Required: []string{"action"},
