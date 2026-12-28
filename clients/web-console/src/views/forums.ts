@@ -1,6 +1,6 @@
-// 模块 ⑤：论坛广场（全部聚合 ↔ 全局论坛 ↔ 各项目论坛 + 短词本地检索/FTS5 + 来源追溯与深链定位）— RFC-0003 §4.5。
+// 模块 ⑤：论坛广场（全部聚合 ↔ 全局论坛 ↔ 各项目论坛 + 跟帖楼层聚合与回帖 + 短词本地检索/FTS5 + 来源追溯与深链定位）— RFC-0003 §4.5。
 
-import { IntentKind, type BoardMessage } from "@nerv/sdk-ts";
+import { IntentKind, OutcomeStatus, type BoardMessage } from "@nerv/sdk-ts";
 import {
   formatClockTime,
   formatId,
@@ -22,12 +22,17 @@ import {
   buildForumRoutePath,
   dedupeAndSortForumPosts,
   filterForumPostsLocally,
-  findForumPostByTarget,
   getForumPostSeq,
+  groupForumThreads,
+  isGlobalForumPost,
   resolveForumPostOriginLabel,
+  resolveForumPostScopeRef,
+  resolveForumTargetInThreads,
   resolveProjectForumScopeRef,
   resolveProjectScopeRefById,
   type ForumScopeMode,
+  type ForumThread,
+  type ForumThreadIndex,
 } from "./forums-helpers";
 
 export interface ForumsMountOptions {
@@ -52,18 +57,28 @@ export function mountForumsView(
   let scopeMode: ForumScopeMode = initialScope;
   let projectId = initialProjectId || (scopeMode === "project" ? ctx.store.get().projects[0]?.projectId || "" : "");
   let query = initialQuery;
-  let posts: BoardMessage[] = [];
-  let selectedPost: BoardMessage | undefined;
+  let allScopePosts: BoardMessage[] = [];
+  let searchHits: BoardMessage[] = [];
+  let threadIndex: ForumThreadIndex = groupForumThreads([]);
+  let selectedThread: ForumThread | undefined;
   let pendingTargetSeq = opts.targetSeq;
   let pendingTargetUri = opts.targetUri?.trim() || undefined;
   let highlightedPostUri = "";
+  let highlightedReplyUri = "";
+  let highlightedReplyEl: HTMLElement | null = null;
   let pendingScrollToHighlight = false;
+  let pendingScrollToReplyHighlight = false;
+  let pendingScrollToReplyUri = "";
   let highlightTimer = 0;
+  let replyHighlightTimer = 0;
+  let replyTargetPost: BoardMessage | undefined;
+  let replyDraft = "";
+  let replySubmitting = false;
   let debounceTimer = 0;
   let loadEpoch = 0;
   let disposed = false;
 
-  // 各作用域缓存（支撑「全部 (N) | 全局论坛 (N) | 各项目 (N)」真实徽标计数与 <3 字本地秒搜）
+  // 各作用域缓存（支撑「全部 (N) | 全局论坛 (N) | 各项目 (N)」真实主帖计数与 <3 字本地秒搜）
   let globalPostsCache: BoardMessage[] = [];
   const projectPostsCache = new Map<string, BoardMessage[]>();
   let loadedScopeSig = "";
@@ -142,15 +157,34 @@ export function mountForumsView(
     return dedupeAndSortForumPosts([globalPostsCache, ...projectPostsCache.values()]);
   };
 
-  // 仅当作用域/项目列表/帖子数签名变化时重绘顶部分段切换栏，防止心跳打断点击
+  const triggerReplyHighlight = (replyUri: string) => {
+    highlightedReplyUri = replyUri;
+    pendingScrollToReplyHighlight = true;
+    window.clearTimeout(replyHighlightTimer);
+    replyHighlightTimer = window.setTimeout(() => {
+      if (disposed) return;
+      highlightedReplyUri = "";
+      highlightedReplyEl?.classList.remove("forum-reply-highlight");
+      highlightedReplyEl = null;
+    }, 3200);
+  };
+
+  const resetReplyComposerState = () => {
+    replyTargetPost = undefined;
+    replyDraft = "";
+  };
+
+  // 仅当作用域/项目列表/主帖数签名变化时重绘顶部分段切换栏，防止心跳打断点击
   const renderScopeTabs = () => {
     const projects = ctx.store.get().projects;
-    const allTotal = dedupeAndSortForumPosts([globalPostsCache, ...projectPostsCache.values()]).length;
-    const globalCount = globalPostsCache.length;
+    const allTotal = groupForumThreads(
+      dedupeAndSortForumPosts([globalPostsCache, ...projectPostsCache.values()]),
+    ).threads.length;
+    const globalCount = groupForumThreads(globalPostsCache).threads.length;
     const projParts = projects.map((p) => ({
       project: p,
       label: p.name?.trim() || p.projectId,
-      count: projectPostsCache.get(p.projectId)?.length ?? 0,
+      count: groupForumThreads(projectPostsCache.get(p.projectId) ?? []).threads.length,
     }));
 
     const sig = [
@@ -312,18 +346,26 @@ export function mountForumsView(
 
   const renderDetail = () => {
     clearChildren(detailSlot);
-    if (!selectedPost) {
-      detailSlot.appendChild(renderEmptyState("点击左侧帖子查看全文、来源追溯与 trace_id 因果回放。"));
+    highlightedReplyEl = null;
+    if (!selectedThread) {
+      detailSlot.appendChild(renderEmptyState("点击左侧帖子查看全文、跟帖楼层、来源追溯与 trace_id 因果回放。"));
       return;
     }
+    const thread = selectedThread;
     const st = ctx.store.get();
-    const p = selectedPost;
+    const p = thread.root;
     const seq = getForumPostSeq(p);
     const authorLabel = resolveAgentDisplayName(p.from || "", st.agents);
     const originLabel = resolveForumPostOriginLabel(p, st.projects);
     const isGraduated = p.refUris.some((u) => u.startsWith("room://"));
     const traceBtn = el("button", { type: "button", class: "btn btn-sm" }, "因果回放 (QueryTrace)");
     const traceSlot = el("div", { class: "form-stack" });
+
+    // 若之前选中的回复目标楼层属于当前主帖，同步到最新对象；否则回落回复主帖
+    if (replyTargetPost) {
+      const matched = thread.replies.find((e) => e.post.eventUri === replyTargetPost!.eventUri);
+      replyTargetPost = matched?.post;
+    }
 
     traceBtn.addEventListener("click", () => {
       void (async () => {
@@ -404,71 +446,476 @@ export function mountForumsView(
       );
     }
     detailSlot.append(el("div", { class: "inline-bar" }, traceBtn), traceSlot);
+
+    // ===== 回复楼层列表与底部回帖区 =====
+    const repliesList = el("div", {
+      class: "forum-replies-list",
+      "data-forum-replies-list": "true",
+    });
+
+    const targetBar = el("div", {
+      class: "forum-reply-target-bar",
+      "data-forum-reply-target": "true",
+    });
+    const replyBodyIn = el("textarea", {
+      class: "textarea forum-reply-textarea",
+      rows: "3",
+      "data-forum-reply-field": "body",
+      placeholder: "回复主帖…（Ctrl/Cmd+Enter 快捷发送，支持 Markdown）",
+    }) as HTMLTextAreaElement;
+    replyBodyIn.value = replyDraft;
+
+    const syncReplyTargetUI = () => {
+      clearChildren(targetBar);
+      const agents = ctx.store.get().agents;
+      if (replyTargetPost) {
+        const targetSeq = getForumPostSeq(replyTargetPost);
+        const targetAuthor = resolveAgentDisplayName(replyTargetPost.from || "", agents);
+        const seqLabel = targetSeq !== undefined ? `#${targetSeq.toString()}` : "该楼层";
+        const cancelBtn = el(
+          "button",
+          {
+            type: "button",
+            class: "btn btn-sm",
+            "data-forum-reply-action": "cancel-target",
+          },
+          "取消回复此楼",
+        );
+        cancelBtn.addEventListener("click", () => {
+          replyTargetPost = undefined;
+          syncReplyTargetUI();
+          if (typeof replyBodyIn.focus === "function") replyBodyIn.focus();
+        });
+        targetBar.append(
+          el("span", { class: "mono" }, `正在回复 ${seqLabel} · ${targetAuthor}`),
+          cancelBtn,
+        );
+        replyBodyIn.setAttribute(
+          "placeholder",
+          `回复 ${seqLabel}…（Ctrl/Cmd+Enter 快捷发送，支持 Markdown）`,
+        );
+      } else {
+        targetBar.appendChild(
+          el("span", { class: "mono" }, seq !== undefined ? `回复主帖 #${seq.toString()}` : "回复主帖"),
+        );
+        replyBodyIn.setAttribute(
+          "placeholder",
+          "回复主帖…（Ctrl/Cmd+Enter 快捷发送，支持 Markdown）",
+        );
+      }
+    };
+
+    let highlightedReplyCard: HTMLElement | null = null;
+    let scrollToReplyCard: HTMLElement | null = null;
+
+    if (thread.replies.length === 0) {
+      repliesList.appendChild(el("div", { class: "forum-reply-empty" }, "暂无回复，在下方发表第一条跟帖。"));
+    } else {
+      for (const entry of thread.replies) {
+        const reply = entry.post;
+        const rSeq = getForumPostSeq(reply);
+        const rAuthor = resolveAgentDisplayName(reply.from || "", st.agents);
+        const isHighlighted = Boolean(highlightedReplyUri && reply.eventUri === highlightedReplyUri);
+        const parentSeq = entry.directParent ? getForumPostSeq(entry.directParent) : undefined;
+        const parentHintText = entry.directParent
+          ? entry.isReplyToRoot
+            ? `回复主帖${parentSeq !== undefined ? ` #${parentSeq.toString()}` : ""}`
+            : `回复 #${parentSeq?.toString() ?? "?"} · ${resolveAgentDisplayName(entry.directParent.from || "", st.agents)}`
+          : "";
+
+        const replyFloorBtn = el(
+          "button",
+          {
+            type: "button",
+            class: "btn btn-sm",
+            "data-forum-reply-to-uri": reply.eventUri,
+            "data-forum-reply-to-seq": rSeq?.toString(),
+          },
+          "回复此楼",
+        );
+        replyFloorBtn.addEventListener("click", () => {
+          replyTargetPost = reply;
+          syncReplyTargetUI();
+          if (typeof replyBodyIn.focus === "function") replyBodyIn.focus();
+        });
+
+        const card = el(
+          "article",
+          {
+            class: isHighlighted ? "forum-reply-card forum-reply-highlight" : "forum-reply-card",
+            "data-forum-reply-uri": reply.eventUri,
+            "data-forum-reply-seq": rSeq?.toString(),
+          },
+          el(
+            "div",
+            { class: "forum-reply-head" },
+            el(
+              "div",
+              { class: "inline-bar" },
+              rSeq !== undefined
+                ? el("span", { class: "room-seq-badge mono", "data-forum-reply-floor-seq": rSeq.toString() }, `#${rSeq.toString()}`)
+                : null,
+              el("span", { class: "forum-reply-author", "data-forum-reply-author": reply.from || "" }, rAuthor),
+              el("span", { class: "mono muted text-11" }, formatClockTime(reply.createdAt)),
+              parentHintText
+                ? el(
+                    "span",
+                    {
+                      class: "forum-reply-parent-hint mono",
+                      "data-forum-reply-parent-seq": parentSeq?.toString(),
+                    },
+                    parentHintText,
+                  )
+                : null,
+            ),
+            replyFloorBtn,
+          ),
+          renderMarkdown(reply.body, refCb, query),
+          reply.refUris.length > 0
+            ? el("div", { class: "inline-bar forum-reply-refs" }, ...reply.refUris.map((u) => renderRefChip(u, refCb)))
+            : null,
+        );
+
+        if (isHighlighted) highlightedReplyCard = card;
+        if (pendingScrollToReplyUri && reply.eventUri === pendingScrollToReplyUri) scrollToReplyCard = card;
+        repliesList.appendChild(card);
+      }
+    }
+
+    const submitBtn = el(
+      "button",
+      {
+        type: "submit",
+        class: "btn btn-primary btn-sm",
+        "data-forum-reply-action": "submit",
+      },
+      "发送回复",
+    ) as HTMLButtonElement;
+    submitBtn.disabled = replySubmitting;
+
+    const submitReply = async () => {
+      if (replySubmitting) return;
+      const bodyText = replyBodyIn.value.trim();
+      if (!bodyText) return;
+
+      replySubmitting = true;
+      submitBtn.disabled = true;
+
+      const curState = ctx.store.get();
+      const auth = curState.authorityId || "local";
+      const target = replyTargetPost ?? thread.root;
+      const isGlobal = isGlobalForumPost(thread.root);
+      const scopeRef = resolveForumPostScopeRef(thread.root, auth);
+      // R2-P1-01：OpKey.target_scope 严格使用不含 home_epoch 的稳定作用域
+      const opKey = ctx.makeOpKey(stableScopeFromURI(scopeRef));
+      // 后端 ValidateEventRef 校验完整 EventRef（含 32 字节 eventDigest），直接透传目标帖原始 ref
+      const parents = target.ref ? [target.ref] : [];
+
+      let submitted = false;
+      try {
+        // 后端 PostMessage / PostGlobalForum 均不要求 title 非空，回复留空以避免 FTS5 误命中主帖标题
+        const res = isGlobal
+          ? await ctx.executeOp("发表全局论坛回复", opKey, () =>
+              ctx.v1alpha1.globalForum.postGlobalForum({
+                opKey,
+                title: "",
+                body: bodyText,
+                parents,
+                refUris: [],
+              }),
+            )
+          : await ctx.executeOp("发表项目论坛回复", opKey, () =>
+              ctx.clients.collab.postMessage({
+                opKey,
+                scopeRef,
+                intent: IntentKind.MESSAGE,
+                title: "",
+                body: bodyText,
+                parents,
+                refUris: [],
+              }),
+            );
+
+        if (res && res.result?.status !== OutcomeStatus.REJECTED) {
+          submitted = true;
+          replyDraft = "";
+          replyBodyIn.value = "";
+          replyTargetPost = undefined;
+          const created = isGlobal
+            ? (res as { post?: BoardMessage }).post
+            : (res as { message?: BoardMessage }).message;
+          if (created?.eventUri) pendingScrollToReplyUri = created.eventUri;
+        }
+      } finally {
+        replySubmitting = false;
+        submitBtn.disabled = false;
+      }
+
+      if (submitted && !disposed) {
+        await loadPosts(true, true);
+      }
+    };
+
+    replyBodyIn.addEventListener("input", () => {
+      replyDraft = replyBodyIn.value;
+    });
+    replyBodyIn.addEventListener("keydown", (ev) => {
+      const ke = ev as KeyboardEvent;
+      if ((ke.ctrlKey || ke.metaKey) && ke.key === "Enter") {
+        ke.preventDefault();
+        void submitReply();
+      }
+    });
+    submitBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      void submitReply();
+    });
+
+    const replyForm = el(
+      "form",
+      { class: "forum-reply-form", "data-forum-reply-form": "true" },
+      targetBar,
+      replyBodyIn,
+      el(
+        "div",
+        { class: "forum-reply-actions" },
+        el("span", { class: "mono muted text-12" }, "Ctrl/Cmd + Enter 快捷发送"),
+        submitBtn,
+      ),
+    );
+    replyForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      void submitReply();
+    });
+
+    syncReplyTargetUI();
+
+    const repliesSection = el(
+      "section",
+      { class: "forum-replies-section", "data-forum-replies-section": "true" },
+      el(
+        "div",
+        { class: "forum-replies-header" },
+        el("h3", { class: "forum-replies-title" }, `回复楼层 (${thread.replies.length})`),
+      ),
+      repliesList,
+      replyForm,
+    );
+    detailSlot.appendChild(repliesSection);
+
+    if (highlightedReplyCard) {
+      highlightedReplyEl = highlightedReplyCard;
+      if (pendingScrollToReplyHighlight) {
+        pendingScrollToReplyHighlight = false;
+        if (typeof highlightedReplyCard.scrollIntoView === "function") {
+          highlightedReplyCard.scrollIntoView({ block: "center" });
+        }
+      }
+    } else if (scrollToReplyCard) {
+      pendingScrollToReplyUri = "";
+      if (typeof scrollToReplyCard.scrollIntoView === "function") {
+        scrollToReplyCard.scrollIntoView({ block: "center" });
+      }
+    }
   };
 
   const renderList = () => {
     clearChildren(listSlot);
-    if (posts.length === 0) {
+    const isSearchMode = query.trim().length > 0;
+    const isEmpty = isSearchMode ? searchHits.length === 0 : threadIndex.threads.length === 0;
+
+    if (isEmpty) {
       listSlot.appendChild(
-        renderEmptyState(query.trim() ? `未找到包含「${query.trim()}」的帖子。` : "暂无帖子。", "发布新帖", openComposeDrawer),
+        renderEmptyState(
+          isSearchMode ? `未找到包含「${query.trim()}」的帖子。` : "暂无帖子。",
+          "发布新帖",
+          openComposeDrawer,
+        ),
       );
       return;
     }
+
     const st = ctx.store.get();
     const tbody = el("tbody");
     let highlightedRow: HTMLTableRowElement | null = null;
-    for (const p of posts) {
-      const seq = getForumPostSeq(p);
-      const authorLabel = resolveAgentDisplayName(p.from || "", st.agents);
-      const originLabel = resolveForumPostOriginLabel(p, st.projects);
-      const isSelected = selectedPost?.eventUri === p.eventUri;
-      const isHighlighted = Boolean(highlightedPostUri && p.eventUri === highlightedPostUri);
-      const rowCls = [
-        "cursor-pointer",
-        isSelected ? "selected" : "",
-        isHighlighted ? "forum-row-highlight" : "",
-      ]
-        .filter(Boolean)
-        .join(" ");
 
-      const row = el(
-        "tr",
-        {
-          class: rowCls,
-          "data-forum-post-uri": p.eventUri,
-          "data-forum-post-seq": seq?.toString(),
-        },
-        el(
-          "td",
-          undefined,
+    if (!isSearchMode) {
+      // 浏览模式：仅平铺顶层主帖（最新活跃在前），回帖收归主帖并展示「N 条回复」徽标
+      for (const thread of threadIndex.threads) {
+        const p = thread.root;
+        const seq = getForumPostSeq(p);
+        const authorLabel = resolveAgentDisplayName(p.from || "", st.agents);
+        const originLabel = resolveForumPostOriginLabel(p, st.projects);
+        const replyCount = thread.replies.length;
+        const isGraduated = p.refUris.some((u) => u.startsWith("room://"));
+        const isSelected = selectedThread?.root.eventUri === p.eventUri;
+        const isHighlighted = Boolean(highlightedPostUri && p.eventUri === highlightedPostUri);
+        const rowCls = [
+          "cursor-pointer",
+          isSelected ? "selected" : "",
+          isHighlighted ? "forum-row-highlight" : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+
+        const row = el(
+          "tr",
+          {
+            class: rowCls,
+            "data-forum-post-uri": p.eventUri,
+            "data-forum-post-seq": seq?.toString(),
+            "data-forum-reply-count": String(replyCount),
+          },
           el(
-            "div",
-            { class: "inline-bar" },
-            seq !== undefined ? el("span", { class: "mono muted" }, `#${seq.toString()}`) : null,
-            el("span", { class: "fw-500" }, renderHighlightedText(p.title || p.body.slice(0, 48), query)),
-            scopeMode === "all" ? el("span", { class: "id-chip" }, originLabel) : null,
+            "td",
+            undefined,
+            el(
+              "div",
+              { class: "inline-bar" },
+              seq !== undefined ? el("span", { class: "mono muted" }, `#${seq.toString()}`) : null,
+              el("span", { class: "fw-500" }, renderHighlightedText(p.title || p.body.slice(0, 48), query)),
+              scopeMode === "all" ? el("span", { class: "id-chip" }, originLabel) : null,
+            ),
+            el(
+              "div",
+              { class: "mono muted mt-2", title: p.from || undefined },
+              `${authorLabel} · ${formatClockTime(p.createdAt)}`,
+            ),
           ),
           el(
-            "div",
-            { class: "mono muted mt-2", title: p.from || undefined },
-            `${authorLabel} · ${formatClockTime(p.createdAt)}`,
+            "td",
+            { class: "num-right" },
+            el(
+              "div",
+              { class: "forum-list-meta-col" },
+              isGraduated ? el("span", { class: "status-code tone-ok" }, "room→forum") : null,
+              replyCount > 0
+                ? el(
+                    "span",
+                    { class: "forum-reply-count-badge mono", "data-forum-reply-badge": String(replyCount) },
+                    `${replyCount} 条回复`,
+                  )
+                : !isGraduated && p.parents.length > 0
+                  ? el("span", { class: "muted mono text-12" }, "跟帖")
+                  : null,
+            ),
           ),
-        ),
-        el(
-          "td",
-          { class: "num-right" },
-          p.refUris.some((u) => u.startsWith("room://")) ? "room→forum" : `${p.parents.length} ↳`,
-        ),
-      );
-      row.addEventListener("click", () => {
-        selectedPost = p;
-        highlightedPostUri = "";
-        renderList();
-        renderDetail();
-      });
-      if (isHighlighted) highlightedRow = row;
-      tbody.appendChild(row);
+        );
+        row.addEventListener("click", () => {
+          if (selectedThread?.root.eventUri !== thread.root.eventUri) {
+            resetReplyComposerState();
+          }
+          selectedThread = thread;
+          highlightedPostUri = "";
+          highlightedReplyUri = "";
+          pendingScrollToReplyHighlight = false;
+          renderList();
+          renderDetail();
+        });
+        if (isHighlighted) highlightedRow = row;
+        tbody.appendChild(row);
+      }
+    } else {
+      // 搜索模式：展示命中条目；若命中跟帖，点击自动打开所属主帖并高亮定位该跟帖楼层
+      for (const hit of searchHits) {
+        const seq = getForumPostSeq(hit);
+        const authorLabel = resolveAgentDisplayName(hit.from || "", st.agents);
+        const originLabel = resolveForumPostOriginLabel(hit, st.projects);
+        const ownerThread = threadIndex.threadByUri.get(hit.eventUri);
+        const isReplyHit = Boolean(ownerThread && ownerThread.root.eventUri !== hit.eventUri);
+        const isGraduated = hit.refUris.some((u) => u.startsWith("room://"));
+        const isSelected = ownerThread
+          ? isReplyHit
+            ? selectedThread?.root.eventUri === ownerThread.root.eventUri && highlightedReplyUri === hit.eventUri
+            : selectedThread?.root.eventUri === ownerThread.root.eventUri && !highlightedReplyUri
+          : selectedThread?.root.eventUri === hit.eventUri;
+        const isHighlighted = Boolean(highlightedPostUri && hit.eventUri === highlightedPostUri);
+        const rowCls = [
+          "cursor-pointer",
+          isSelected ? "selected" : "",
+          isHighlighted ? "forum-row-highlight" : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+        const rootTitle =
+          ownerThread?.root.title ||
+          (ownerThread ? `#${getForumPostSeq(ownerThread.root)?.toString() ?? ""}` : "");
+
+        const row = el(
+          "tr",
+          {
+            class: rowCls,
+            "data-forum-post-uri": hit.eventUri,
+            "data-forum-post-seq": seq?.toString(),
+            "data-forum-hit-kind": isReplyHit ? "reply" : "root",
+          },
+          el(
+            "td",
+            undefined,
+            el(
+              "div",
+              { class: "inline-bar" },
+              seq !== undefined ? el("span", { class: "mono muted" }, `#${seq.toString()}`) : null,
+              isReplyHit ? el("span", { class: "forum-search-reply-tag" }, "跟帖") : null,
+              el("span", { class: "fw-500" }, renderHighlightedText(hit.title || hit.body.slice(0, 48), query)),
+              scopeMode === "all" ? el("span", { class: "id-chip" }, originLabel) : null,
+            ),
+            el(
+              "div",
+              { class: "mono muted mt-2", title: hit.from || undefined },
+              isReplyHit && rootTitle
+                ? `${authorLabel} · ${formatClockTime(hit.createdAt)} · 主帖：${rootTitle}`
+                : `${authorLabel} · ${formatClockTime(hit.createdAt)}`,
+            ),
+          ),
+          el(
+            "td",
+            { class: "num-right" },
+            el(
+              "div",
+              { class: "forum-list-meta-col" },
+              isReplyHit
+                ? el("span", { class: "muted mono text-12" }, "定位楼层")
+                : ownerThread && ownerThread.replies.length > 0
+                  ? el(
+                      "span",
+                      {
+                        class: "forum-reply-count-badge mono",
+                        "data-forum-reply-badge": String(ownerThread.replies.length),
+                      },
+                      `${ownerThread.replies.length} 条回复`,
+                    )
+                  : isGraduated
+                    ? el("span", { class: "status-code tone-ok" }, "room→forum")
+                    : null,
+            ),
+          ),
+        );
+        row.addEventListener("click", () => {
+          const nextThread: ForumThread = ownerThread ?? {
+            root: hit,
+            replies: [],
+            lastActivityPost: hit,
+          };
+          if (selectedThread?.root.eventUri !== nextThread.root.eventUri) {
+            resetReplyComposerState();
+          }
+          selectedThread = nextThread;
+          highlightedPostUri = "";
+          if (isReplyHit) {
+            triggerReplyHighlight(hit.eventUri);
+          } else {
+            highlightedReplyUri = "";
+            pendingScrollToReplyHighlight = false;
+          }
+          renderList();
+          renderDetail();
+        });
+        if (isHighlighted) highlightedRow = row;
+        tbody.appendChild(row);
+      }
     }
+
     listSlot.appendChild(el("table", { class: "data-table" }, tbody));
     if (pendingScrollToHighlight && highlightedRow) {
       pendingScrollToHighlight = false;
@@ -478,29 +925,83 @@ export function mountForumsView(
     }
   };
 
-  const applySelectionAndHighlight = () => {
+  const applySelectionAndHighlight = (preserveSelectedRoot = false) => {
+    const isSearchMode = query.trim().length > 0;
+    const allAvailable = dedupeAndSortForumPosts([allScopePosts, searchHits]);
+
     if (pendingTargetSeq !== undefined || pendingTargetUri) {
-      const targetHit = findForumPostByTarget(posts, pendingTargetSeq, pendingTargetUri);
-      if (targetHit) {
-        selectedPost = targetHit;
-        highlightedPostUri = targetHit.eventUri;
-        pendingScrollToHighlight = true;
+      const resolved = resolveForumTargetInThreads(
+        threadIndex,
+        allAvailable,
+        pendingTargetSeq,
+        pendingTargetUri,
+      );
+      if (resolved) {
+        selectedThread = resolved.thread;
         pendingTargetSeq = undefined;
         pendingTargetUri = undefined;
-        window.clearTimeout(highlightTimer);
-        highlightTimer = window.setTimeout(() => {
-          if (disposed) return;
+        if (resolved.isReply) {
           highlightedPostUri = "";
-          renderList();
-        }, 3200);
+          pendingScrollToHighlight = false;
+          triggerReplyHighlight(resolved.targetPost.eventUri);
+        } else {
+          highlightedReplyUri = "";
+          pendingScrollToReplyHighlight = false;
+          highlightedPostUri = resolved.thread.root.eventUri;
+          pendingScrollToHighlight = true;
+          window.clearTimeout(highlightTimer);
+          highlightTimer = window.setTimeout(() => {
+            if (disposed) return;
+            highlightedPostUri = "";
+            renderList();
+          }, 3200);
+        }
         return;
       }
     }
-    if (selectedPost) {
-      const kept = posts.find((p) => p.eventUri === selectedPost!.eventUri);
-      selectedPost = kept ?? posts[0];
-    } else if (posts.length > 0) {
-      selectedPost = posts[0];
+
+    if (isSearchMode) {
+      if (preserveSelectedRoot && selectedThread) {
+        const kept = threadIndex.threadByUri.get(selectedThread.root.eventUri);
+        if (kept) {
+          selectedThread = kept;
+          return;
+        }
+      }
+      if (searchHits.length === 0) {
+        selectedThread = undefined;
+        return;
+      }
+      if (selectedThread) {
+        const currentStillHit = searchHits.some(
+          (h) => threadIndex.threadByUri.get(h.eventUri)?.root.eventUri === selectedThread!.root.eventUri,
+        );
+        if (currentStillHit) {
+          selectedThread = threadIndex.threadByUri.get(selectedThread.root.eventUri) ?? selectedThread;
+          return;
+        }
+      }
+      const firstHit = searchHits[0]!;
+      const owner = threadIndex.threadByUri.get(firstHit.eventUri) ?? {
+        root: firstHit,
+        replies: [],
+        lastActivityPost: firstHit,
+      };
+      selectedThread = owner;
+      if (owner.root.eventUri !== firstHit.eventUri) {
+        triggerReplyHighlight(firstHit.eventUri);
+      } else {
+        highlightedReplyUri = "";
+        pendingScrollToReplyHighlight = false;
+      }
+      return;
+    }
+
+    if (selectedThread) {
+      const kept = threadIndex.threadByUri.get(selectedThread.root.eventUri);
+      selectedThread = kept ?? threadIndex.threads[0];
+    } else if (threadIndex.threads.length > 0) {
+      selectedThread = threadIndex.threads[0];
     }
   };
 
@@ -594,7 +1095,7 @@ export function mountForumsView(
     return dedupeAndSortForumPosts([globalHits, ...projHits]);
   };
 
-  const loadPosts = async (forceBucketsRefresh = false) => {
+  const loadPosts = async (forceBucketsRefresh = false, preserveSelectedRoot = false) => {
     const myEpoch = ++loadEpoch;
     const st = ctx.store.get();
     if (scopeMode === "project" && !projectId && st.projects[0]) {
@@ -617,25 +1118,28 @@ export function mountForumsView(
       loadedBucketsSig = bucketsSig;
     }
 
+    allScopePosts = getCachedPostsForActiveScope();
     const trimmed = query.trim();
     if (trimmed.length === 0) {
       hintLine.textContent = "";
-      posts = getCachedPostsForActiveScope();
+      searchHits = [];
+      threadIndex = groupForumThreads(allScopePosts);
     } else if (trimmed.length < 3) {
-      const base = getCachedPostsForActiveScope();
       const cur = ctx.store.get();
-      posts = filterForumPostsLocally(base, trimmed, {
+      searchHits = filterForumPostsLocally(allScopePosts, trimmed, {
         agents: cur.agents,
         projects: cur.projects,
       });
-      hintLine.textContent = `本地即时匹配「${trimmed}」命中 ${posts.length} 条（输入 ≥3 字同步启用后端 FTS5 检索）`;
+      threadIndex = groupForumThreads(allScopePosts);
+      hintLine.textContent = `本地即时匹配「${trimmed}」命中 ${searchHits.length} 条（输入 ≥3 字同步启用后端 FTS5 检索）`;
     } else {
-      posts = await searchBackendScopes(trimmed);
+      searchHits = await searchBackendScopes(trimmed);
       if (disposed || myEpoch !== loadEpoch) return;
-      hintLine.textContent = `全文检索「${trimmed}」命中 ${posts.length} 条`;
+      threadIndex = groupForumThreads(dedupeAndSortForumPosts([allScopePosts, searchHits]));
+      hintLine.textContent = `全文检索「${trimmed}」命中 ${searchHits.length} 条`;
     }
 
-    applySelectionAndHighlight();
+    applySelectionAndHighlight(preserveSelectedRoot);
     renderScopeTabs();
     renderList();
     renderDetail();
@@ -645,10 +1149,12 @@ export function mountForumsView(
     if (scopeMode === nextMode && projectId === nextProjectId) return;
     scopeMode = nextMode;
     projectId = nextProjectId;
-    selectedPost = undefined;
+    selectedThread = undefined;
     highlightedPostUri = "";
+    highlightedReplyUri = "";
     pendingTargetSeq = undefined;
     pendingTargetUri = undefined;
+    resetReplyComposerState();
     syncRouteUrl();
     renderScopeTabs();
     void loadPosts(false);
@@ -706,6 +1212,7 @@ export function mountForumsView(
       disposed = true;
       window.clearTimeout(debounceTimer);
       window.clearTimeout(highlightTimer);
+      window.clearTimeout(replyHighlightTimer);
     },
   };
 }
