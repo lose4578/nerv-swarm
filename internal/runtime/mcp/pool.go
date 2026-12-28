@@ -25,9 +25,24 @@ type directMessageReader interface {
 	ReadDirectMessages(ctx context.Context, viewer *nervv1.Principal, req *nervv1.ReadDirectMessagesRequest) (*nervv1.ReadDirectMessagesResponse, error)
 }
 
-// swarmProjectResolver 为可选扩展接口：支持 swarm_ctl(status/list) 查询 Swarm 关联的 project_id。
+// swarmProjectResolver 为可选扩展接口：支持 swarm_ctl(status/list) 与 forum_* 推导 Swarm 关联的 project_id。
 type swarmProjectResolver interface {
 	GetSwarmProjectID(ctx context.Context, caller *nervv1.Principal, swarmID string) string
+}
+
+// externalCallerResolver 为可选扩展接口：支持外部宿主 Coordinator 经 MCP 能力路径调用时还原真实主体与 SwarmID。
+type externalCallerResolver interface {
+	ResolveExternalCaller(ctx context.Context, agentID string) (*nervv1.Principal, string, bool)
+}
+
+// pendingCardResolver 为可选扩展接口：支持 swarm_ctl(status/list) 显式标注成员的未决审批卡阻塞态。
+type pendingCardResolver interface {
+	ListOpenCardsForSwarm(ctx context.Context, caller *nervv1.Principal, swarmID string) ([]PendingCardBrief, error)
+}
+
+// roomLister 为可选扩展接口：支持 room_ctl(action="list") 列出当前可见活跃会议室。
+type roomLister interface {
+	ListRooms(ctx context.Context, caller *nervv1.Principal, projectID string) ([]*nervv1.RoomSummary, error)
 }
 
 // SwarmEnvelopePolicy 定义 Gatekeeper swarm_ctl(add) 的 Owner Profile 包络约束。
@@ -318,7 +333,7 @@ func (p *Pool) executeTool(ctx context.Context, ep string, attr CallAttribution,
 
 	switch toolName {
 	case "board_post":
-		return p.toolBoardPost(ctx, attr, rawArgs)
+		return p.toolBoardPost(ctx, ep, attr, rawArgs)
 	case "board_read":
 		return p.toolBoardRead(ctx, attr, rawArgs)
 	case "swarm_park":
@@ -331,6 +346,8 @@ func (p *Pool) executeTool(ctx context.Context, ep string, attr CallAttribution,
 		return p.toolArtifactPut(ctx, attr, rawArgs)
 	case "lease_op":
 		return p.toolLeaseOp(ctx, attr, rawArgs)
+	case "nerv_skill":
+		return p.toolNervSkill(rawArgs)
 	case "forum_browse":
 		return p.toolForumBrowse(ctx, attr, rawArgs)
 	case "forum_search":
@@ -358,7 +375,17 @@ func (p *Pool) executeTool(ctx context.Context, ep string, attr CallAttribution,
 	}
 }
 
-func (p *Pool) toolBoardPost(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
+func (p *Pool) toolNervSkill(rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	return ExecuteNervSkill(args.Name)
+}
+
+func (p *Pool) toolBoardPost(ctx context.Context, ep string, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
 	var args struct {
 		ScopeRef string   `json:"scope_ref"`
 		Selector string   `json:"selector"`
@@ -394,13 +421,26 @@ func (p *Pool) toolBoardPost(ctx context.Context, attr CallAttribution, rawArgs 
 	if err != nil {
 		return nil, err
 	}
-	scopeRef := args.ScopeRef
+	scopeRef := strings.TrimSpace(args.ScopeRef)
 	if scopeRef == "" {
 		scopeRef = fmt.Sprintf("board://%s/%s/1", p.authorityID, swarmID)
 	}
 	parsed, err := spi.ParseScopeRef(scopeRef)
 	if err != nil {
 		return nil, err
+	}
+	if parsed.StreamKey.GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_FORUM_PROJECT ||
+		parsed.StreamKey.GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_FORUM_GLOBAL {
+		if ep == PathWorker || ep == PathWorkerSearch {
+			return nil, spi.NewError(
+				nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED,
+				`worker 无论坛写入权限，严禁对 board_post 传 scope_ref="forum://..."；请先在主板汇报结论，由 gardener 或 coordinator 通过 forum_post 发布`,
+			)
+		}
+		return nil, spi.NewError(
+			nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF,
+			`严禁对 board_post 传 scope_ref="forum://..."，请改用专用工具 forum_post`,
+		)
 	}
 
 	opID, err := p.deriveOpID(ctx, attr, "board_post", rawArgs)
@@ -451,10 +491,14 @@ func (p *Pool) toolBoardRead(ctx context.Context, attr CallAttribution, rawArgs 
 		ScopeRef string   `json:"scope_ref"`
 		Selector string   `json:"selector"`
 		Seqs     []uint64 `json:"seqs"`
+		Tail     uint32   `json:"tail"`
 		Limit    uint32   `json:"limit"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, err
+	}
+	if len(args.Seqs) > 0 && args.Tail > 0 {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "board_read 不能同时指定 seqs 与 tail")
 	}
 	if args.Limit == 0 {
 		args.Limit = 20
@@ -464,14 +508,14 @@ func (p *Pool) toolBoardRead(ctx context.Context, attr CallAttribution, rawArgs 
 	if err != nil {
 		return nil, err
 	}
-	scopeRef := args.ScopeRef
+	scopeRef := strings.TrimSpace(args.ScopeRef)
 	if scopeRef == "" && swarmID != "" {
 		scopeRef = fmt.Sprintf("board://%s/%s/1", p.authorityID, swarmID)
 	}
 
 	selector := strings.TrimSpace(args.Selector)
 	if strings.HasPrefix(selector, "dm.") {
-		return p.readDirectMessagesViaBoardRead(ctx, attr, principal, scopeRef, swarmID, selector, args.Seqs, args.Limit)
+		return p.readDirectMessagesViaBoardRead(ctx, attr, principal, scopeRef, swarmID, selector, args.Seqs, args.Tail, args.Limit)
 	}
 
 	// 定点 seqs[] 拉取：直走 CollabEngine.ReadMessages，绝不推进服务端增量游标！
@@ -488,15 +532,45 @@ func (p *Pool) toolBoardRead(ctx context.Context, attr CallAttribution, rawArgs 
 		if err != nil {
 			return nil, err
 		}
+		head := p.computeHeadSeq(ctx, scopeRef, resp.GetAppliedThrough(), resp.GetMessages())
 		return map[string]any{
 			"messages":        resp.GetMessages(),
+			"head":            head,
 			"applied_through": resp.GetAppliedThrough(),
 			"room_state":      resp.GetRoomState(),
 			"cursor_advanced": false,
 		}, nil
 	}
 
-	// 不带 seqs：按已与入箱解耦的模型可见读游标（read_cursor_seq）翻页未读批次，模型无需手填 since；
+	// tail=N 拉取最近 N 条（升序返回，不推进服务端读游标，解决重生或半路入群读空问题）。
+	if args.Tail > 0 {
+		if p.collab == nil {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "CollabEngine 未装配")
+		}
+		resp, err := p.collab.ReadMessages(ctx, &nervv1.ReadMessagesRequest{
+			ScopeRef: scopeRef,
+			Channel:  selector,
+			Latest:   true,
+			Limit:    args.Tail,
+		})
+		if err != nil {
+			return nil, err
+		}
+		msgs := resp.GetMessages()
+		if len(msgs) > int(args.Tail) {
+			msgs = msgs[len(msgs)-int(args.Tail):]
+		}
+		head := p.computeHeadSeq(ctx, scopeRef, resp.GetAppliedThrough(), msgs)
+		return map[string]any{
+			"messages":        msgs,
+			"head":            head,
+			"applied_through": resp.GetAppliedThrough(),
+			"room_state":      resp.GetRoomState(),
+			"cursor_advanced": false,
+		}, nil
+	}
+
+	// 不带 seqs/tail：按已与入箱解耦的模型可见读游标（read_cursor_seq）翻页未读批次，模型无需手填 since；
 	// 子代理读绝不推进父会话游标，且生成读响应绝不推进 acknowledged_coverage。
 	if p.collab != nil {
 		var afterRef *nervv1.EventRef
@@ -528,8 +602,10 @@ func (p *Pool) toolBoardRead(ctx context.Context, attr CallAttribution, rawArgs 
 				advanced = true
 			}
 		}
+		head := p.computeHeadSeq(ctx, scopeRef, resp.GetAppliedThrough(), resp.GetMessages())
 		return map[string]any{
 			"messages":        resp.GetMessages(),
+			"head":            head,
 			"applied_through": resp.GetAppliedThrough(),
 			"room_state":      resp.GetRoomState(),
 			"subagent_read":   attr.IsSubagent,
@@ -541,8 +617,15 @@ func (p *Pool) toolBoardRead(ctx context.Context, attr CallAttribution, rawArgs 
 		if err != nil {
 			return nil, err
 		}
+		var head uint64
+		for _, f := range frames {
+			if s := f.GetEventRef().GetSeq(); s > head {
+				head = s
+			}
+		}
 		return map[string]any{
 			"frames":          frames,
+			"head":            head,
 			"scope_ref":       scopeRef,
 			"subagent_read":   attr.IsSubagent,
 			"cursor_advanced": false,
@@ -600,11 +683,15 @@ func (p *Pool) toolSwarmPark(ctx context.Context, attr CallAttribution, rawArgs 
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	out := map[string]any{
 		"status":          string(res.Status),
 		"wait_generation": res.WaitGeneration,
 		"frames":          res.Frames,
-	}, nil
+	}
+	if strings.EqualFold(string(res.Status), "quiet") {
+		out["hint"] = "45 秒有界心跳窗口到期无新消息，属正常心跳状态；若仍在等待请直接续调 swarm_park"
+	}
+	return out, nil
 }
 
 func (p *Pool) toolDMSend(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
@@ -783,7 +870,7 @@ func (p *Pool) toolLeaseOp(ctx context.Context, attr CallAttribution, rawArgs js
 	return map[string]any{"lease": rec, "result": res}, nil
 }
 
-func (p *Pool) toolForumBrowse(ctx context.Context, _ CallAttribution, rawArgs json.RawMessage) (any, error) {
+func (p *Pool) toolForumBrowse(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
 	if p.collab == nil {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "CollabEngine 未装配")
 	}
@@ -794,7 +881,7 @@ func (p *Pool) toolForumBrowse(ctx context.Context, _ CallAttribution, rawArgs j
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, err
 	}
-	scopeRef, err := p.normalizeForumScopeRef(args.Scope)
+	scopeRef, err := p.resolveForumScopeRef(ctx, attr, args.Scope)
 	if err != nil {
 		return nil, err
 	}
@@ -804,7 +891,7 @@ func (p *Pool) toolForumBrowse(ctx context.Context, _ CallAttribution, rawArgs j
 	return p.collab.ReadMessages(ctx, &nervv1.ReadMessagesRequest{ScopeRef: scopeRef, Limit: args.Limit})
 }
 
-func (p *Pool) toolForumSearch(ctx context.Context, _ CallAttribution, rawArgs json.RawMessage) (any, error) {
+func (p *Pool) toolForumSearch(ctx context.Context, attr CallAttribution, rawArgs json.RawMessage) (any, error) {
 	if p.collab == nil {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "CollabEngine 未装配")
 	}
@@ -816,7 +903,7 @@ func (p *Pool) toolForumSearch(ctx context.Context, _ CallAttribution, rawArgs j
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, err
 	}
-	scopeRef, err := p.normalizeForumScopeRef(args.Scope)
+	scopeRef, err := p.resolveForumScopeRef(ctx, attr, args.Scope)
 	if err != nil {
 		return nil, err
 	}
@@ -837,7 +924,7 @@ func (p *Pool) toolForumPost(ctx context.Context, attr CallAttribution, rawArgs 
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, err
 	}
-	scopeRef, err := p.normalizeForumScopeRef(args.Scope)
+	scopeRef, err := p.resolveForumScopeRef(ctx, attr, args.Scope)
 	if err != nil {
 		return nil, err
 	}
@@ -948,6 +1035,7 @@ func (p *Pool) toolSwarmCtl(ctx context.Context, attr CallAttribution, rawArgs j
 		Model          string `json:"model"`
 		Effort         string `json:"effort"`
 		WorkDir        string `json:"work_dir"`
+		Workspace      string `json:"workspace"`
 		PermissionMode string `json:"permission_mode"`
 		Role           string `json:"role"`
 		SteerBody      string `json:"steer_body"`
@@ -983,16 +1071,113 @@ func (p *Pool) toolSwarmCtl(ctx context.Context, attr CallAttribution, rawArgs j
 		}, nil
 
 	case "status", "list":
-		projectID := ""
+		projectID := p.resolveSwarmProjectID(ctx, attr, principal, swarmID)
+		headSeq := p.boardHeadSeq(ctx, swarmID)
+		var openCards []PendingCardBrief
+		cardByAgent := make(map[string]PendingCardBrief)
+		cardByInstance := make(map[string]PendingCardBrief)
 		if ctl != nil {
-			if pr, ok := ctl.(swarmProjectResolver); ok && swarmID != "" {
-				projectID = pr.GetSwarmProjectID(ctx, principal, swarmID)
+			if cr, ok := ctl.(pendingCardResolver); ok && swarmID != "" {
+				if cards, cErr := cr.ListOpenCardsForSwarm(ctx, principal, swarmID); cErr == nil && len(cards) > 0 {
+					openCards = cards
+					for _, c := range cards {
+						if c.AgentID != "" {
+							cardByAgent[c.AgentID] = c
+						}
+						if c.InstanceID != "" {
+							cardByInstance[c.InstanceID] = c
+						}
+					}
+				}
 			}
+		}
+
+		buildMemberSummary := func(ag *nervv1.Agent, mSwarmID, mProjectID, effort, workDir, permMode string) (map[string]any, string) {
+			tokens := ag.GetDisplayMeta().GetTokens()
+			wsMode := strings.TrimSpace(tokens["workspace_mode"])
+			if wsMode == "" {
+				wsMode = "inherit"
+			}
+			wtPath := strings.TrimSpace(tokens["worktree_path"])
+			wtBranch := strings.TrimSpace(tokens["worktree_branch"])
+			wtFallback := strings.TrimSpace(tokens["workspace_fallback_reason"])
+
+			var pendingCard *PendingCardBrief
+			if c, ok := cardByAgent[ag.GetAgentId()]; ok {
+				cp := c
+				pendingCard = &cp
+			} else if inst := strings.TrimSpace(ag.GetInstanceId()); inst != "" {
+				if c, ok := cardByInstance[inst]; ok {
+					cp := c
+					pendingCard = &cp
+				}
+			}
+
+			stateLabel := compactRuntimeState(ag.GetRuntimeState())
+			if pendingCard != nil {
+				stateLabel = fmt.Sprintf("blocked(pending_card=%s)", pendingCard.CardID)
+			} else if ag.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_BLOCKED && ag.GetBlockedReason() != "" {
+				stateLabel = fmt.Sprintf("blocked(%s)", ag.GetBlockedReason())
+			}
+
+			entry := map[string]any{
+				"agent_id":        ag.GetAgentId(),
+				"name":            ag.GetName(),
+				"swarm_id":        mSwarmID,
+				"project_id":      mProjectID,
+				"node_id":         ag.GetNodeId(),
+				"role":            ag.GetRole(),
+				"harness":         ag.GetHarness(),
+				"model":           ag.GetModel(),
+				"effort":          effort,
+				"work_dir":        workDir,
+				"permission_mode": permMode,
+				"workspace_mode":  wsMode,
+				"ownership":       ag.GetOwnership().String(),
+				"runtime_state":   ag.GetRuntimeState().String(),
+				"state":           stateLabel,
+				"turn_open":       ag.GetTurnOpen(),
+				"quiesce_state":   ag.GetQuiesceState().String(),
+				"blocked_reason":  ag.GetBlockedReason(),
+			}
+			if wtPath != "" {
+				entry["worktree_path"] = wtPath
+			}
+			if wtBranch != "" {
+				entry["worktree_branch"] = wtBranch
+			}
+			if wtFallback != "" {
+				entry["workspace_fallback_reason"] = wtFallback
+			}
+			if pendingCard != nil {
+				entry["pending_card"] = pendingCard.CardID
+				if pendingCard.Summary != "" {
+					entry["pending_card_summary"] = pendingCard.Summary
+				}
+			}
+
+			displayName := ag.GetName()
+			if displayName == "" {
+				displayName = ag.GetAgentId()
+			}
+			line := fmt.Sprintf("%s(%s) %s", displayName, ag.GetRole(), stateLabel)
+			if wtBranch != "" {
+				line += " worktree=" + wtBranch
+			} else if wsMode != "inherit" {
+				line += " workspace=" + wsMode
+			}
+			return entry, line
+		}
+
+		var summaries []map[string]any
+		var briefLines []string
+		if ctl != nil {
 			members, err := ctl.ListMembers(ctx, principal, swarmID)
 			if err != nil {
 				return nil, err
 			}
-			summaries := make([]map[string]any, 0, len(members))
+			summaries = make([]map[string]any, 0, len(members))
+			briefLines = make([]string, 0, len(members))
 			for _, ag := range members {
 				mSwarmID := ag.GetSwarmId()
 				if mSwarmID == "" {
@@ -1005,78 +1190,54 @@ func (p *Pool) toolSwarmCtl(ctx context.Context, attr CallAttribution, rawArgs j
 					}
 				}
 				tokens := ag.GetDisplayMeta().GetTokens()
-				summaries = append(summaries, map[string]any{
-					"agent_id":        ag.GetAgentId(),
-					"name":            ag.GetName(),
-					"swarm_id":        mSwarmID,
-					"project_id":      mProjectID,
-					"node_id":         ag.GetNodeId(),
-					"role":            ag.GetRole(),
-					"harness":         ag.GetHarness(),
-					"model":           ag.GetModel(),
-					"effort":          tokens["effort"],
-					"work_dir":        tokens["work_dir"],
-					"permission_mode": tokens["permission_mode"],
-					"ownership":       ag.GetOwnership().String(),
-					"runtime_state":   ag.GetRuntimeState().String(),
-					"turn_open":       ag.GetTurnOpen(),
-					"quiesce_state":   ag.GetQuiesceState().String(),
-					"blocked_reason":  ag.GetBlockedReason(),
-				})
+				entry, line := buildMemberSummary(ag, mSwarmID, mProjectID, tokens["effort"], tokens["work_dir"], tokens["permission_mode"])
+				summaries = append(summaries, entry)
+				briefLines = append(briefLines, line)
 			}
-			return map[string]any{
-				"swarm_id":   swarmID,
-				"project_id": projectID,
-				"members":    summaries,
-			}, nil
+		} else {
+			agents, err := p.runner.ListAgents(ctx)
+			if err != nil {
+				return nil, err
+			}
+			summaries = make([]map[string]any, 0, len(agents))
+			briefLines = make([]string, 0, len(agents))
+			for _, a := range agents {
+				tokens := a.Agent.GetDisplayMeta().GetTokens()
+				effort := tokens["effort"]
+				if effort == "" {
+					effort = a.Effort
+				}
+				workDir := tokens["work_dir"]
+				if workDir == "" {
+					workDir = a.WorkDir
+				}
+				permMode := tokens["permission_mode"]
+				if permMode == "" && a.PermissionMode != 0 {
+					permMode = a.PermissionMode.String()
+				}
+				mSwarmID := a.Agent.GetSwarmId()
+				if mSwarmID == "" {
+					mSwarmID = swarmID
+				}
+				entry, line := buildMemberSummary(a.Agent, mSwarmID, projectID, effort, workDir, permMode)
+				summaries = append(summaries, entry)
+				briefLines = append(briefLines, line)
+			}
 		}
-		agents, err := p.runner.ListAgents(ctx)
-		if err != nil {
-			return nil, err
-		}
-		summaries := make([]map[string]any, 0, len(agents))
-		for _, a := range agents {
-			tokens := a.Agent.GetDisplayMeta().GetTokens()
-			effort := tokens["effort"]
-			if effort == "" {
-				effort = a.Effort
-			}
-			workDir := tokens["work_dir"]
-			if workDir == "" {
-				workDir = a.WorkDir
-			}
-			permMode := tokens["permission_mode"]
-			if permMode == "" && a.PermissionMode != 0 {
-				permMode = a.PermissionMode.String()
-			}
-			mSwarmID := a.Agent.GetSwarmId()
-			if mSwarmID == "" {
-				mSwarmID = swarmID
-			}
-			summaries = append(summaries, map[string]any{
-				"agent_id":        a.Agent.GetAgentId(),
-				"name":            a.Agent.GetName(),
-				"swarm_id":        mSwarmID,
-				"project_id":      projectID,
-				"node_id":         a.Agent.GetNodeId(),
-				"role":            a.Agent.GetRole(),
-				"harness":         a.Agent.GetHarness(),
-				"model":           a.Agent.GetModel(),
-				"effort":          effort,
-				"work_dir":        workDir,
-				"permission_mode": permMode,
-				"ownership":       a.Agent.GetOwnership().String(),
-				"runtime_state":   a.Agent.GetRuntimeState().String(),
-				"turn_open":       a.Agent.GetTurnOpen(),
-				"quiesce_state":   a.Agent.GetQuiesceState().String(),
-				"blocked_reason":  a.Agent.GetBlockedReason(),
-			})
-		}
-		return map[string]any{
+		out := map[string]any{
 			"swarm_id":   swarmID,
 			"project_id": projectID,
+			"head":       headSeq,
 			"members":    summaries,
-		}, nil
+			"summary":    strings.Join(briefLines, " | "),
+		}
+		if projectID != "" {
+			out["forum_scope"] = "project." + strings.TrimPrefix(projectID, "project.")
+		}
+		if len(openCards) > 0 {
+			out["pending_cards"] = openCards
+		}
+		return out, nil
 
 	case "add":
 		// 严格执行 Owner Profile 包络限制：超最大人数或非白名单模板强制转主权待签卡。
@@ -1112,8 +1273,14 @@ func (p *Pool) toolSwarmCtl(ctx context.Context, attr CallAttribution, rawArgs j
 		if err != nil {
 			return nil, err
 		}
+		wsMode := strings.ToLower(strings.TrimSpace(args.Workspace))
+		switch wsMode {
+		case "", "inherit", "worktree", "share":
+		default:
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 swarm_ctl.workspace=%q（可选：inherit | worktree）", args.Workspace)
+		}
 		if ctl == nil {
-			return map[string]any{"status": "admitted_within_profile_envelope", "name": args.Name, "template": args.Template}, nil
+			return map[string]any{"status": "admitted_within_profile_envelope", "name": args.Name, "template": args.Template, "workspace": wsMode}, nil
 		}
 		opID, err := p.deriveOpID(ctx, attr, "swarm_ctl", rawArgs)
 		if err != nil {
@@ -1142,6 +1309,7 @@ func (p *Pool) toolSwarmCtl(ctx context.Context, attr CallAttribution, rawArgs j
 			Model:          strings.TrimSpace(args.Model),
 			Effort:         strings.TrimSpace(args.Effort),
 			WorkDir:        strings.TrimSpace(args.WorkDir),
+			Workspace:      wsMode,
 			PermissionMode: permMode,
 			Template:       strings.TrimSpace(args.Template),
 			Brief:          args.Brief,
@@ -1246,7 +1414,10 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 		Action       string   `json:"action"`
 		RoomID       string   `json:"room_id"`
 		Rhythm       string   `json:"rhythm"`
+		Kind         string   `json:"kind"` // 兼容别名（等价于 rhythm）
+		Topic        string   `json:"topic"`
 		Participants []string `json:"participants"`
+		Round        uint32   `json:"round"`
 		Rounds       uint32   `json:"rounds"`
 		Deadline     string   `json:"deadline"`
 		TargetForum  string   `json:"target_forum"`
@@ -1257,21 +1428,69 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, err
 	}
+	rhythm := strings.TrimSpace(args.Rhythm)
+	if rhythm == "" {
+		rhythm = strings.TrimSpace(args.Kind)
+	}
 	// Wave 1 显式拒绝 moderated 持麦模式与授麦动作。
-	if args.Rhythm == "moderated" || args.Action == "grant_floor" || args.Action == "revoke_floor" {
+	if rhythm == "moderated" || args.Action == "grant_floor" || args.Action == "revoke_floor" {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "Wave 1 未启用 moderated 持麦模式")
 	}
 
-	principal, _, err := p.resolveCallerIdentity(ctx, attr)
+	principal, swarmID, err := p.resolveCallerIdentity(ctx, attr)
 	if err != nil {
 		return nil, err
 	}
+	roundNum := args.Round
+	if roundNum == 0 {
+		roundNum = args.Rounds
+	}
+
+	if args.Action == "list" {
+		ctl := p.swarmController()
+		lister, ok := ctl.(roomLister)
+		if !ok || lister == nil {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "当前控制器不支持列出会议室（room_ctl.list）")
+		}
+		rooms, err := lister.ListRooms(ctx, principal, "")
+		if err != nil {
+			return nil, err
+		}
+		items := make([]map[string]any, 0, len(rooms))
+		for _, rm := range rooms {
+			if rm == nil {
+				continue
+			}
+			item := map[string]any{
+				"room_id":        rm.GetConfig().GetScopeId(),
+				"room_scope_ref": rm.GetRoomScopeRef(),
+				"topic":          rm.GetConfig().GetTopic(),
+				"rhythm":         rm.GetConfig().GetRhythm().String(),
+				"project_id":     rm.GetProjectId(),
+				"closed":         rm.GetClosed(),
+			}
+			if st := rm.GetState(); st != nil {
+				item["round"] = st.GetRound()
+				item["phase"] = st.GetPhase().String()
+			}
+			if parts := rm.GetConfig().GetParticipants(); len(parts) > 0 {
+				ids := make([]string, 0, len(parts))
+				for _, pt := range parts {
+					ids = append(ids, pt.GetParticipantId())
+				}
+				item["participants"] = ids
+			}
+			items = append(items, item)
+		}
+		return map[string]any{"rooms": items}, nil
+	}
+
 	opID, err := p.deriveOpID(ctx, attr, "room_ctl", rawArgs)
 	if err != nil {
 		return nil, err
 	}
 
-	roomID := args.RoomID
+	roomID := strings.TrimSpace(args.RoomID)
 	if roomID == "" {
 		roomID = fmt.Sprintf("room-%d", p.now().Unix())
 	}
@@ -1291,58 +1510,146 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 	}
 	switch args.Action {
 	case "create":
+		effRhythm := rhythm
+		if effRhythm == "" {
+			effRhythm = "free_floor"
+		}
+		if effRhythm != "free_floor" && effRhythm != "blind_round" {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 room_ctl.rhythm=%q（可选：free_floor | blind_round）", effRhythm)
+		}
 		cfg := &nervv1.ScopeConfig{
 			Preset:         "room_free_floor",
 			ScopeKind:      nervv1.ScopeKind_SCOPE_KIND_ROOM,
 			ScopeId:        roomID,
+			Topic:          strings.TrimSpace(args.Topic),
 			MembershipMode: nervv1.MembershipMode_MEMBERSHIP_MODE_EXPLICIT_INVITE,
 			WakePolicy:     nervv1.WakePolicy_WAKE_POLICY_MENTIONS_ONLY,
 			Rhythm:         nervv1.RoomRhythm_ROOM_RHYTHM_FREE_FLOOR,
 			EscrowEnabled:  false,
 		}
-		if args.Rhythm == "blind_round" {
+		if effRhythm == "blind_round" {
 			cfg.Preset = "room_blind_round"
 			cfg.WakePolicy = nervv1.WakePolicy_WAKE_POLICY_ALL_MEMBERS
 			cfg.Rhythm = nervv1.RoomRhythm_ROOM_RHYTHM_BLIND_ROUND
 			cfg.EscrowEnabled = true
 		}
-		for _, pid := range args.Participants {
-			trimmed := strings.TrimSpace(pid)
+
+		seen := make(map[string]struct{}, len(args.Participants)+1)
+		voterIDs := make([]string, 0, len(args.Participants))
+		resolvedIDs := make([]string, 0, len(args.Participants)+1)
+		callerIncluded := false
+
+		for _, rawPID := range args.Participants {
+			trimmed := strings.TrimSpace(rawPID)
 			if trimmed == "" {
 				continue
 			}
-			role := nervv1.RoomRole_ROOM_ROLE_VOTER
-			if trimmed == principal.GetSubjectId() {
-				role = nervv1.RoomRole_ROOM_ROLE_MODERATOR
+			canonID, resolvedAg := p.resolveParticipantAgent(ctx, principal, swarmID, trimmed)
+			if _, dup := seen[canonID]; dup {
+				continue
 			}
-			cfg.Participants = append(cfg.Participants, p.buildRoomParticipant(ctx, principal, trimmed, role))
+			seen[canonID] = struct{}{}
+			role := nervv1.RoomRole_ROOM_ROLE_VOTER
+			if canonID == principal.GetSubjectId() {
+				role = nervv1.RoomRole_ROOM_ROLE_MODERATOR
+				callerIncluded = true
+			}
+			cfg.Participants = append(cfg.Participants, p.buildRoomParticipantWithAgent(ctx, principal, canonID, resolvedAg, role))
+			voterIDs = append(voterIDs, canonID)
+			resolvedIDs = append(resolvedIDs, canonID)
+		}
+		// 若创建者未在 participants 列出自己，自动以 MODERATOR 加入，避免后续 open_round/reveal/close 报 AUTH_DENIED。
+		if !callerIncluded && principal.GetSubjectId() != "" {
+			cfg.Participants = append(cfg.Participants, p.buildRoomParticipantWithAgent(ctx, principal, principal.GetSubjectId(), nil, nervv1.RoomRole_ROOM_ROLE_MODERATOR))
+			resolvedIDs = append(resolvedIDs, principal.GetSubjectId())
 		}
 		if err := spi.ValidateScopeConfig(cfg); err != nil {
 			return nil, err
 		}
-		payloadBytes, err := proto.Marshal(&nervv1.RoomCreatedEvent{Config: cfg})
+		projectID := p.resolveSwarmProjectID(ctx, attr, principal, swarmID)
+		payloadBytes, err := proto.Marshal(&nervv1.RoomCreatedEvent{Config: cfg, ProjectId: projectID})
 		if err != nil {
 			return nil, err
 		}
-		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.RoomCreatedEvent", payloadBytes)
+		createRes, err := p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.RoomCreatedEvent", payloadBytes)
+		if err != nil {
+			return nil, err
+		}
+		roomRef, _ := spi.FormatScopeRef(sk)
+		out := map[string]any{
+			"status":         "created",
+			"room_id":        roomID,
+			"room_scope_ref": roomRef,
+			"rhythm":         effRhythm,
+			"topic":          cfg.Topic,
+			"participants":   resolvedIDs,
+			"result":         createRes,
+		}
+		// blind_round 建房成功后自动开启第 1 轮，把 6 步盲评流程压缩为 3 步。
+		if effRhythm == "blind_round" && createRes.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED && len(voterIDs) > 0 {
+			spec := &nervv1.BlindRoundOpenSpec{
+				Round:       1,
+				PhaseRev:    1,
+				PromptRef:   cfg.Topic,
+				Voters:      voterIDs,
+				MinQuorum:   uint32(len(voterIDs)),
+				OnShortfall: nervv1.ShortfallPolicy_SHORTFALL_POLICY_VOID,
+				EarlyReveal: nervv1.EarlyRevealPolicy_EARLY_REVEAL_POLICY_NONE,
+			}
+			if args.Deadline != "" {
+				ts, parseErr := time.Parse(time.RFC3339, args.Deadline)
+				if parseErr != nil {
+					return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 deadline（须为 RFC3339）: %v", parseErr)
+				}
+				spec.Deadline = timestamppb.New(ts)
+			}
+			openBytes, err := proto.Marshal(&nervv1.RoomRoundOpenedEvent{Spec: spec})
+			if err != nil {
+				return nil, err
+			}
+			openRes, err := p.submitEnvelope(ctx, principal, opID+":open_round_1", sk, "", nil, nil, nil, "nerv.v1.RoomRoundOpenedEvent", openBytes)
+			if err != nil {
+				return nil, err
+			}
+			out["round_opened"] = uint32(1)
+			out["voters"] = voterIDs
+			out["open_round_result"] = openRes
+		}
+		return out, nil
 
 	case "open_round":
-		roundNum := args.Rounds
 		if roundNum == 0 {
 			roundNum = 1
+		}
+		voters := make([]string, 0, len(args.Participants))
+		seen := make(map[string]struct{}, len(args.Participants))
+		for _, rawPID := range args.Participants {
+			trimmed := strings.TrimSpace(rawPID)
+			if trimmed == "" {
+				continue
+			}
+			canonID, _ := p.resolveParticipantAgent(ctx, principal, swarmID, trimmed)
+			if _, dup := seen[canonID]; dup {
+				continue
+			}
+			seen[canonID] = struct{}{}
+			voters = append(voters, canonID)
 		}
 		spec := &nervv1.BlindRoundOpenSpec{
 			Round:       roundNum,
 			PhaseRev:    1,
-			Voters:      args.Participants,
-			MinQuorum:   uint32(len(args.Participants)),
+			PromptRef:   strings.TrimSpace(args.Topic),
+			Voters:      voters,
+			MinQuorum:   uint32(len(voters)),
 			OnShortfall: nervv1.ShortfallPolicy_SHORTFALL_POLICY_VOID,
 			EarlyReveal: nervv1.EarlyRevealPolicy_EARLY_REVEAL_POLICY_NONE,
 		}
 		if args.Deadline != "" {
-			if ts, err := time.Parse(time.RFC3339, args.Deadline); err == nil {
-				spec.Deadline = timestamppb.New(ts)
+			ts, parseErr := time.Parse(time.RFC3339, args.Deadline)
+			if parseErr != nil {
+				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 deadline（须为 RFC3339）: %v", parseErr)
 			}
+			spec.Deadline = timestamppb.New(ts)
 		}
 		payloadBytes, err := proto.Marshal(&nervv1.RoomRoundOpenedEvent{Spec: spec})
 		if err != nil {
@@ -1351,11 +1658,22 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.RoomRoundOpenedEvent", payloadBytes)
 
 	case "reveal_round":
-		payloadBytes, err := proto.Marshal(&nervv1.RoomRoundRevealedEvent{Round: args.Rounds})
+		if roundNum == 0 {
+			roundNum = 1
+		}
+		roomRef, err := spi.FormatScopeRef(sk)
 		if err != nil {
 			return nil, err
 		}
-		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.RoomRoundRevealedEvent", payloadBytes)
+		payloadBytes, err := proto.Marshal(&nervv1.ControlRoomRequest{
+			RoomScopeRef: roomRef,
+			Action:       nervv1.RoomControlAction_ROOM_CONTROL_ACTION_REVEAL_ROUND,
+			Round:        roundNum,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.ControlRoomRequest", payloadBytes)
 
 	case "void_round":
 		// B-09：void_round 仅作废当前盲评轮次（phase -> VOIDED），严禁提交 RoomArchivedEvent 归档整个会议室；
@@ -1367,7 +1685,7 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 		payloadBytes, err := proto.Marshal(&nervv1.ControlRoomRequest{
 			RoomScopeRef: roomRef,
 			Action:       nervv1.RoomControlAction_ROOM_CONTROL_ACTION_VOID_ROUND,
-			Round:        args.Rounds,
+			Round:        roundNum,
 			SummaryBody:  args.SummaryBody,
 		})
 		if err != nil {
@@ -1380,7 +1698,7 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 		if err != nil {
 			return nil, err
 		}
-		targetRef, err := p.normalizeForumScopeRef(args.TargetForum)
+		targetRef, err := p.resolveForumScopeRef(ctx, attr, args.TargetForum)
 		if err != nil {
 			return nil, err
 		}
@@ -1414,12 +1732,18 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 			return nil, err
 		}
 		parts := make([]*nervv1.RoomParticipant, 0, len(args.Participants))
+		seen := make(map[string]struct{}, len(args.Participants))
 		for _, pid := range args.Participants {
 			trimmed := strings.TrimSpace(pid)
 			if trimmed == "" {
 				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "room_ctl invite 的 participant_id 不能为空")
 			}
-			parts = append(parts, p.buildRoomParticipant(ctx, principal, trimmed, nervv1.RoomRole_ROOM_ROLE_VOTER))
+			canonID, resolvedAg := p.resolveParticipantAgent(ctx, principal, swarmID, trimmed)
+			if _, dup := seen[canonID]; dup {
+				continue
+			}
+			seen[canonID] = struct{}{}
+			parts = append(parts, p.buildRoomParticipantWithAgent(ctx, principal, canonID, resolvedAg, nervv1.RoomRole_ROOM_ROLE_VOTER))
 		}
 		payloadBytes, err := proto.Marshal(&nervv1.ControlRoomRequest{
 			RoomScopeRef: roomRef,
@@ -1451,8 +1775,59 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 	}
 }
 
-// buildRoomParticipant 构造带完整 Principal（含 OwnerId）的会议室参会者记录。
-func (p *Pool) buildRoomParticipant(ctx context.Context, caller *nervv1.Principal, pid string, role nervv1.RoomRole) *nervv1.RoomParticipant {
+// resolveParticipantAgent 将会议室参会者标识（成员 name 或 agent_id）解析为规范 agent_id 与对应 Agent 快照。
+func (p *Pool) resolveParticipantAgent(ctx context.Context, caller *nervv1.Principal, swarmID, raw string) (string, *nervv1.Agent) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == caller.GetSubjectId() {
+		return trimmed, nil
+	}
+	if ctl := p.swarmController(); ctl != nil {
+		if members, err := ctl.ListMembers(ctx, caller, swarmID); err == nil {
+			var byName *nervv1.Agent
+			for _, ag := range members {
+				if ag == nil {
+					continue
+				}
+				if ag.GetAgentId() == trimmed {
+					return ag.GetAgentId(), ag
+				}
+				if ag.GetName() == trimmed {
+					if byName == nil || ag.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+						byName = ag
+					}
+				}
+			}
+			if byName != nil {
+				return byName.GetAgentId(), byName
+			}
+		}
+	}
+	if p.runner != nil {
+		if rec, err := p.runner.GetAgent(ctx, trimmed); err == nil && rec != nil && rec.Agent != nil {
+			return rec.Agent.GetAgentId(), rec.Agent
+		}
+		if agents, err := p.runner.ListAgents(ctx); err == nil {
+			var byName *nervv1.Agent
+			for _, a := range agents {
+				if a.Agent == nil {
+					continue
+				}
+				if a.Agent.GetName() == trimmed {
+					if byName == nil || a.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+						byName = a.Agent
+					}
+				}
+			}
+			if byName != nil {
+				return byName.GetAgentId(), byName
+			}
+		}
+	}
+	return trimmed, nil
+}
+
+// buildRoomParticipantWithAgent 构造带完整 Principal（含 OwnerId）的会议室参会者记录。
+func (p *Pool) buildRoomParticipantWithAgent(ctx context.Context, caller *nervv1.Principal, pid string, resolved *nervv1.Agent, role nervv1.RoomRole) *nervv1.RoomParticipant {
 	partPrincipal := &nervv1.Principal{
 		Issuer:    caller.GetIssuer(),
 		SubjectId: pid,
@@ -1461,6 +1836,20 @@ func (p *Pool) buildRoomParticipant(ctx context.Context, caller *nervv1.Principa
 	}
 	if pid == caller.GetSubjectId() {
 		partPrincipal = proto.Clone(caller).(*nervv1.Principal)
+	} else if resolved != nil {
+		ownerID := resolved.GetOwnerId()
+		if ownerID == "" {
+			ownerID = caller.GetOwnerId()
+		}
+		partPrincipal = &nervv1.Principal{
+			Issuer:     p.authorityID,
+			SubjectId:  resolved.GetAgentId(),
+			Kind:       nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT,
+			OwnerId:    ownerID,
+			NodeId:     resolved.GetNodeId(),
+			InstanceId: resolved.GetInstanceId(),
+			RunEpoch:   resolved.GetRunEpoch(),
+		}
 	} else if p.runner != nil {
 		if rec, err := p.runner.GetAgent(ctx, pid); err == nil && rec != nil && rec.Agent != nil {
 			ownerID := rec.Agent.GetOwnerId()
@@ -1561,6 +1950,7 @@ func (p *Pool) readDirectMessagesViaBoardRead(
 	principal *nervv1.Principal,
 	scopeRef, swarmID, selector string,
 	seqs []uint64,
+	tail uint32,
 	limit uint32,
 ) (any, error) {
 	if p.collab == nil {
@@ -1618,14 +2008,40 @@ func (p *Pool) readDirectMessagesViaBoardRead(
 				matched = append(matched, m)
 			}
 		}
+		head := p.computeHeadSeq(ctx, scopeRef, resp.GetAppliedThrough(), resp.GetMessages())
 		return map[string]any{
 			"messages":        matched,
+			"head":            head,
 			"applied_through": resp.GetAppliedThrough(),
 			"cursor_advanced": false,
 		}, nil
 	}
 
-	// 未指定 seqs：使用独立私信读游标（<scopeRef>#<canonDMChannel>）拉取未读私信，与公开看板游标隔离。
+	// tail=N 拉取最近 N 条私信（不推进私信游标）。
+	if tail > 0 {
+		resp, err := dmReader.ReadDirectMessages(ctx, principal, &nervv1.ReadDirectMessagesRequest{
+			SwarmId: dmSwarmID,
+			Peer:    peer,
+			Latest:  true,
+			Limit:   tail,
+		})
+		if err != nil {
+			return nil, err
+		}
+		msgs := resp.GetMessages()
+		if len(msgs) > int(tail) {
+			msgs = msgs[len(msgs)-int(tail):]
+		}
+		head := p.computeHeadSeq(ctx, scopeRef, resp.GetAppliedThrough(), msgs)
+		return map[string]any{
+			"messages":        msgs,
+			"head":            head,
+			"applied_through": resp.GetAppliedThrough(),
+			"cursor_advanced": false,
+		}, nil
+	}
+
+	// 未指定 seqs/tail：使用独立私信读游标（<scopeRef>#<canonDMChannel>）拉取未读私信，与公开看板游标隔离。
 	dmCursorScope := scopeRef + "#" + canonChannel
 	var afterRef *nervv1.EventRef
 	if p.runner != nil && attr.AgentID != "" {
@@ -1654,8 +2070,10 @@ func (p *Pool) readDirectMessagesViaBoardRead(
 			advanced = true
 		}
 	}
+	head := p.computeHeadSeq(ctx, scopeRef, resp.GetAppliedThrough(), resp.GetMessages())
 	return map[string]any{
 		"messages":        resp.GetMessages(),
+		"head":            head,
 		"applied_through": resp.GetAppliedThrough(),
 		"subagent_read":   attr.IsSubagent,
 		"cursor_advanced": advanced,
@@ -1876,6 +2294,13 @@ func (p *Pool) resolveCallerIdentity(ctx context.Context, attr CallAttribution) 
 			}, rec.Agent.GetSwarmId(), nil
 		}
 	}
+	if attr.AgentID != "" {
+		if ext, ok := p.swarmController().(externalCallerResolver); ok && ext != nil {
+			if pr, sid, found := ext.ResolveExternalCaller(ctx, attr.AgentID); found && pr != nil {
+				return pr, sid, nil
+			}
+		}
+	}
 	sub := attr.AgentID
 	if sub == "" {
 		sub = "anonymous-agent"
@@ -1889,6 +2314,104 @@ func (p *Pool) resolveCallerIdentity(ctx context.Context, attr CallAttribution) 
 		InstanceId: attr.InstanceID,
 		RunEpoch:   attr.RunEpoch,
 	}, "default-swarm", nil
+}
+
+func (p *Pool) resolveSwarmProjectID(ctx context.Context, attr CallAttribution, principal *nervv1.Principal, swarmID string) string {
+	if ctl := p.swarmController(); ctl != nil {
+		if pr, ok := ctl.(swarmProjectResolver); ok && swarmID != "" {
+			if pid := strings.TrimSpace(pr.GetSwarmProjectID(ctx, principal, swarmID)); pid != "" {
+				return pid
+			}
+		}
+	}
+	if p.runner != nil && attr.AgentID != "" {
+		if rec, err := p.runner.GetAgent(ctx, attr.AgentID); err == nil && rec != nil && rec.Agent != nil {
+			if pid := strings.TrimSpace(rec.Agent.GetDisplayMeta().GetTokens()["project_id"]); pid != "" {
+				return pid
+			}
+		}
+	}
+	return ""
+}
+
+func (p *Pool) resolveForumScopeRef(ctx context.Context, attr CallAttribution, rawScope string) (string, error) {
+	scope := strings.TrimSpace(rawScope)
+	if scope == "" {
+		principal, swarmID, err := p.resolveCallerIdentity(ctx, attr)
+		if err != nil {
+			return "", err
+		}
+		projectID := p.resolveSwarmProjectID(ctx, attr, principal, swarmID)
+		if projectID == "" {
+			return "", spi.NewError(
+				nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF,
+				`当前 Swarm 未绑定 project_id，无法自动推导默认论坛作用域；请显式传入 scope（如 "project.<id>" 或 "global"）`,
+			)
+		}
+		scope = "project." + strings.TrimPrefix(projectID, "project.")
+	}
+	return p.normalizeForumScopeRef(scope)
+}
+
+func (p *Pool) computeHeadSeq(ctx context.Context, scopeRef string, appliedThrough []*nervv1.EventRef, msgs []*nervv1.BoardMessage) uint64 {
+	var head uint64
+	for _, ref := range appliedThrough {
+		if s := ref.GetSeq(); s > head {
+			head = s
+		}
+	}
+	for _, m := range msgs {
+		if s := m.GetRef().GetSeq(); s > head {
+			head = s
+		}
+	}
+	if head == 0 && p.collab != nil && scopeRef != "" {
+		if parsed, err := spi.ParseScopeRef(scopeRef); err == nil && parsed.StreamKey != nil {
+			if ref, err := p.collab.AppliedThrough(ctx, parsed.StreamKey); err == nil && ref != nil && ref.GetSeq() > head {
+				head = ref.GetSeq()
+			}
+		}
+	}
+	return head
+}
+
+func (p *Pool) boardHeadSeq(ctx context.Context, swarmID string) uint64 {
+	if p.collab == nil || strings.TrimSpace(swarmID) == "" {
+		return 0
+	}
+	sk := &nervv1.StreamKey{
+		AuthorityId: p.authorityID,
+		ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_SWARM,
+		ScopeId:     swarmID,
+		HomeEpoch:   1,
+	}
+	if ref, err := p.collab.AppliedThrough(ctx, sk); err == nil && ref != nil {
+		return ref.GetSeq()
+	}
+	return 0
+}
+
+func compactRuntimeState(st nervv1.RuntimeState) string {
+	switch st {
+	case nervv1.RuntimeState_RUNTIME_STATE_WORKING:
+		return "working"
+	case nervv1.RuntimeState_RUNTIME_STATE_ARMED:
+		return "armed"
+	case nervv1.RuntimeState_RUNTIME_STATE_WAITING:
+		return "waiting"
+	case nervv1.RuntimeState_RUNTIME_STATE_SUBMITTING:
+		return "submitting"
+	case nervv1.RuntimeState_RUNTIME_STATE_RECONCILING:
+		return "reconciling"
+	case nervv1.RuntimeState_RUNTIME_STATE_BLOCKED:
+		return "blocked"
+	case nervv1.RuntimeState_RUNTIME_STATE_SUSPENDED:
+		return "suspended"
+	case nervv1.RuntimeState_RUNTIME_STATE_DEAD:
+		return "dead"
+	default:
+		return "unknown"
+	}
 }
 
 func (p *Pool) deriveOpID(ctx context.Context, attr CallAttribution, toolName string, rawArgs json.RawMessage) (string, error) {

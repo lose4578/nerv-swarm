@@ -85,7 +85,7 @@ func (w *stubWorkspace) CheckArtifactReachable(context.Context, string, string) 
 }
 
 func TestStaticEndpointToolCountsGoldenHashesAndSchemaHygiene(t *testing.T) {
-	// 1. 严格校验 4 个 Wave 1 活跃端点工具数：7 / 8 / 10 / 13。
+	// 1. 严格校验 4 个 Wave 1 活跃端点工具数：7 / 8 / 10 / 13（lease_op 迁至 operator 保留，全员增极轻 nerv_skill）。
 	wantCounts := map[string]int{
 		PathWorker:       7,
 		PathWorkerSearch: 8,
@@ -183,13 +183,13 @@ func TestTurn0RoleCardsHardLimitsAndSkillSingleSource(t *testing.T) {
 	}
 
 	// 超限自定义角色卡必须被硬拒绝。
-	tooManyLines := "1\n2\n3\n4\n5\n6"
+	tooManyLines := strings.TrimSuffix(strings.Repeat("line\n", RoleCardMaxLines+1), "\n")
 	if _, err := RenderTurn0Header("worker", nervv1.PromptMode_PROMPT_MODE_CUSTOM, tooManyLines); err == nil {
-		t.Fatalf("6 行角色卡必须被拒绝")
+		t.Fatalf("超过 %d 行的角色卡必须被拒绝", RoleCardMaxLines)
 	}
 	tooLong := strings.Repeat("a", RoleCardMaxBytes+1)
 	if _, err := RenderTurn0Header("worker", nervv1.PromptMode_PROMPT_MODE_CUSTOM, tooLong); err == nil {
-		t.Fatalf("超 480 字节角色卡必须被拒绝")
+		t.Fatalf("超过 %d 字节的角色卡必须被拒绝", RoleCardMaxBytes)
 	}
 
 	// 单一真源校验：nervctl --skill 导出文本必须包含全部 6 张内置角色卡与卫生句。
@@ -344,7 +344,7 @@ func TestDualStackHTTPOriginGuardBridgeOpIDAndToolDispatch(t *testing.T) {
 		t.Fatalf("同 tool_call_id 变更参数必须报 IDEMPOTENCY_CONFLICT")
 	}
 
-	// 6. Gatekeeper 特有校验：grant_direct_link（2人 Room）、lease_op(publish)、swarm_ctl 包络/禁 PID、room_ctl 禁 moderated。
+	// 6. Gatekeeper 特有校验：lease_op 已统一迁至 operator 端点（worker/gatekeeper 均瘦身移出）、grant_direct_link（2人 Room）、swarm_ctl 包络/禁 PID、room_ctl 禁 moderated。
 	hdrsLease := map[string]string{
 		HeaderAgentID:    "w1",
 		HeaderInstanceID: "inst-1",
@@ -353,8 +353,11 @@ func TestDualStackHTTPOriginGuardBridgeOpIDAndToolDispatch(t *testing.T) {
 		HeaderTurnID:     "turn-1",
 		HeaderToolCallID: "tc-100",
 	}
-	if resp := callTool(PathWorker, `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"lease_op","arguments":{"action":"publish","repo_id":"repo-1","target_ref":"refs/heads/main"}}}`, hdrsLease); resp.Error != nil || ws.publishCalls != 1 {
-		t.Fatalf("lease_op(publish) 应直连 WorkspaceManager.PublishRef: resp=%+v publishCalls=%d", resp, ws.publishCalls)
+	if resp := callTool(PathWorker, `{"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"lease_op","arguments":{"action":"publish","repo_id":"repo-1","target_ref":"refs/heads/main"}}}`, hdrsLease); resp.Error == nil {
+		t.Fatalf("worker 端点瘦身后严禁再暴露 lease_op")
+	}
+	if resp := callTool(PathGatekeeper, `{"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":"lease_op","arguments":{"action":"publish","repo_id":"repo-1","target_ref":"refs/heads/main"}}}`, hdrsLease); resp.Error == nil {
+		t.Fatalf("gatekeeper 端点瘦身后严禁再暴露 lease_op（已迁至 operator）")
 	}
 	if resp := callTool(PathGatekeeper, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"grant_direct_link","arguments":{"peer_ref":"bob-coord","ttl":300,"max_msgs":10}}}`, nil); resp.Error != nil {
 		t.Fatalf("grant_direct_link 合法参数应成功: %+v", resp.Error)
@@ -402,10 +405,11 @@ func TestDualStackHTTPOriginGuardBridgeOpIDAndToolDispatch(t *testing.T) {
 		t.Fatalf("父会话二次 board_read 应自动携带服务端游标 after_seq=5，实际 %d", collab.lastAfterSeq)
 	}
 
-	// 7. 显式开启 Wave 2 /mcp/v1/operator 开关后按需挂载，且不影响 Wave 1 GoldenHashes 纯净性。
+	// 7. 显式开启 Wave 2 /mcp/v1/operator 开关后按需挂载（含迁入的 lease_op），且不影响 Wave 1 GoldenHashes 纯净性。
 	opPool, err := NewPool(PoolConfig{
 		AuthorityID:            "hub-alice",
 		NodeID:                 "node-1",
+		Workspace:              ws,
 		EnableOperatorEndpoint: true,
 	})
 	if err != nil {
@@ -415,6 +419,16 @@ func TestDualStackHTTPOriginGuardBridgeOpIDAndToolDispatch(t *testing.T) {
 	opPool.ServeHTTP(recOpOn, httptest.NewRequest(http.MethodPost, PathOperator, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)))
 	if recOpOn.Code != http.StatusOK {
 		t.Fatalf("显式开启后 /mcp/v1/operator 应返回 200，实际 %d", recOpOn.Code)
+	}
+	recLeaseOp := httptest.NewRecorder()
+	reqLeaseOp := httptest.NewRequest(http.MethodPost, PathOperator, strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"lease_op","arguments":{"action":"publish","repo_id":"repo-1","target_ref":"refs/heads/main"}}}`))
+	for k, v := range hdrsLease {
+		reqLeaseOp.Header.Set(k, v)
+	}
+	opPool.ServeHTTP(recLeaseOp, reqLeaseOp)
+	var leaseOpResp rpcResponse
+	if err := json.Unmarshal(recLeaseOp.Body.Bytes(), &leaseOpResp); err != nil || leaseOpResp.Error != nil || ws.publishCalls != 1 {
+		t.Fatalf("operator lease_op(publish) 应直连 WorkspaceManager.PublishRef: err=%v resp=%+v publishCalls=%d", err, leaseOpResp, ws.publishCalls)
 	}
 	if gh, _ := GoldenHashes(); len(gh) != 4 {
 		t.Fatalf("GoldenHashes 必须保持 Wave 1 的 4 活跃端点纯净，实际 %d", len(gh))

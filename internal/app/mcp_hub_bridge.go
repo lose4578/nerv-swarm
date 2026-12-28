@@ -1016,11 +1016,110 @@ func (c *appSwarmController) GetSwarmProjectID(ctx context.Context, caller *nerv
 	return ""
 }
 
+// ResolveExternalCaller 为 MCP Pool 还原外部宿主 Coordinator 的真实 Principal 与 SwarmId。
+func (c *appSwarmController) ResolveExternalCaller(ctx context.Context, agentID string) (*nervv1.Principal, string, bool) {
+	if c == nil || c.backend == nil || c.backend.kvStore() == nil {
+		return nil, "", false
+	}
+	sub := strings.TrimSpace(agentID)
+	if sub == "" {
+		return nil, "", false
+	}
+	var kvAg nervv1.Agent
+	if err := c.backend.getProtoKV(ctx, kvBucketAgents, sub, &kvAg); err != nil || !isExternalHostAgent(&kvAg) {
+		return nil, "", false
+	}
+	ownerID := kvAg.GetOwnerId()
+	if ownerID == "" {
+		ownerID = c.backend.cfg.OwnerID
+	}
+	return &nervv1.Principal{
+		Issuer:     c.backend.cfg.AuthorityID,
+		SubjectId:  kvAg.GetAgentId(),
+		Kind:       nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT,
+		OwnerId:    ownerID,
+		NodeId:     kvAg.GetNodeId(),
+		InstanceId: kvAg.GetInstanceId(),
+		RunEpoch:   kvAg.GetRunEpoch(),
+	}, kvAg.GetSwarmId(), true
+}
+
+// ListOpenCardsForSwarm 返回与目标 Swarm 成员关联的未决审批卡摘要，供 swarm_ctl(status/list) 显式标注阻塞态。
+func (c *appSwarmController) ListOpenCardsForSwarm(ctx context.Context, caller *nervv1.Principal, swarmID string) ([]mcp.PendingCardBrief, error) {
+	if c == nil || c.backend == nil {
+		return nil, nil
+	}
+	caller, swarmID = c.resolveExternalCaller(ctx, caller, swarmID)
+	authCtx := ctx
+	if caller != nil {
+		authCtx = gateway.WithAuthContext(ctx, gateway.AuthContext{Principal: caller})
+	}
+	members, err := c.ListMembers(ctx, caller, swarmID)
+	if err != nil {
+		return nil, err
+	}
+	agentByInstance := make(map[string]string, len(members))
+	for _, ag := range members {
+		if inst := strings.TrimSpace(ag.GetInstanceId()); inst != "" {
+			agentByInstance[inst] = ag.GetAgentId()
+		}
+	}
+	inbox, err := c.backend.ListInbox(authCtx, &nervv1.ListInboxRequest{IncludeResolved: false})
+	if err != nil {
+		return nil, err
+	}
+	var out []mcp.PendingCardBrief
+	for _, item := range inbox.GetItems() {
+		card := item.GetCard()
+		if card == nil || card.GetState() != nervv1.CardState_CARD_STATE_OPEN {
+			continue
+		}
+		inst := strings.TrimSpace(card.GetRequestKey().GetInstanceId())
+		agID := ""
+		if inst != "" {
+			matchedAgent, ok := agentByInstance[inst]
+			if !ok {
+				continue
+			}
+			agID = matchedAgent
+		}
+		out = append(out, mcp.PendingCardBrief{
+			CardID:     card.GetCardId(),
+			Kind:       card.GetKind().String(),
+			AgentID:    agID,
+			InstanceID: inst,
+			ActionType: card.GetActionType(),
+			Summary:    card.GetOperatorSummaryUnsigned(),
+			ShortCode:  card.GetShortCode(),
+		})
+	}
+	return out, nil
+}
+
+// ListRooms 列出当前调用方可见的活跃会议室摘要，供 room_ctl(action="list") 透传。
+func (c *appSwarmController) ListRooms(ctx context.Context, caller *nervv1.Principal, projectID string) ([]*nervv1.RoomSummary, error) {
+	if c == nil || c.backend == nil {
+		return nil, nil
+	}
+	caller, _ = c.resolveExternalCaller(ctx, caller, "")
+	resp, err := c.backend.ListRooms(ctx, caller, &nervv1.ListRoomsRequest{
+		ProjectId:     strings.TrimSpace(projectID),
+		IncludeClosed: false,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.GetRooms(), nil
+}
+
 func (c *appSwarmController) StartWorker(ctx context.Context, req mcp.SwarmWorkerStartRequest) (*nervv1.Agent, *nervv1.OpResult, error) {
 	caller, swarmID := c.resolveExternalCaller(ctx, req.Caller, req.SwarmID)
 	authCtx := ctx
 	if caller != nil {
 		authCtx = gateway.WithAuthContext(ctx, gateway.AuthContext{Principal: caller})
+	}
+	if ws := strings.TrimSpace(req.Workspace); ws != "" {
+		authCtx = WithWorkspaceMode(authCtx, ws)
 	}
 	// 保留空 node_id / harness / work_dir / model / effort / permission_mode，交由 StartAgent 统一执行同 Swarm 默认值继承与推导。
 	resp, err := c.backend.StartAgent(authCtx, &nervv1alpha1.StartAgentRequest{

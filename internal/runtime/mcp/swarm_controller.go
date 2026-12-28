@@ -21,6 +21,17 @@ type SwarmNodeInfo struct {
 	Models    []*nervv1alpha1.HarnessModelCatalog `json:"models,omitempty"`
 }
 
+// PendingCardBrief 描述关联 Swarm 成员的未决审批卡精简视图，供 swarm_ctl(status/list) 直出阻塞态。
+type PendingCardBrief struct {
+	CardID     string `json:"card_id"`
+	Kind       string `json:"kind"`
+	AgentID    string `json:"agent_id,omitempty"`
+	InstanceID string `json:"instance_id,omitempty"`
+	ActionType string `json:"action_type,omitempty"`
+	Summary    string `json:"summary,omitempty"`
+	ShortCode  string `json:"short_code,omitempty"`
+}
+
 // SwarmWorkerStartRequest 描述 Gatekeeper swarm_ctl(add) 的跨节点声明式拉起参数。
 type SwarmWorkerStartRequest struct {
 	OpKey          *nervv1.OpKey
@@ -33,6 +44,7 @@ type SwarmWorkerStartRequest struct {
 	Model          string
 	Effort         string
 	WorkDir        string
+	Workspace      string // 工作区隔离模式："inherit" | "worktree" | "share"
 	PermissionMode nervv1alpha1.PermissionMode
 	Template       string
 	Brief          string
