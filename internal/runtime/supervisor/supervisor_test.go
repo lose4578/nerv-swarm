@@ -3,8 +3,10 @@ package supervisor
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -3367,5 +3369,216 @@ func TestReconcileOnStartupPurgesDeadAndExpiredPendingRequests(t *testing.T) {
 	}
 	if !sawStale || !sawExpired {
 		t.Fatalf("上报卡片终态不符: sawStale=%v sawExpired=%v results=%+v", sawStale, sawExpired, results)
+	}
+}
+
+func TestReportPendingRequestClosedPersistsAndRetriesOnReconnect(t *testing.T) {
+	ctx := context.Background()
+	drv := newSupMockDriver("codex")
+	sup, runner, _, bus := setupSupervisorEnv(t, drv, nil, 10)
+
+	// 1. 模拟节点与 Hub 瞬断：ReportPendingRequestClosed 必须先落盘 runtime_card_results(reported=0)，并返回发布错误。
+	bus.mu.Lock()
+	bus.publishErr = spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "simulated hub disconnect")
+	bus.mu.Unlock()
+
+	rk := makeValidRequestKey("inst-retry-1", 1, 1, 1)
+	cardID := delivery.DeterministicNativeCardID(rk)
+	err := sup.ReportPendingRequestClosed(ctx, []delivery.PendingRequestClosure{{
+		AgentID:    "ag-retry",
+		CardID:     cardID,
+		RequestKey: rk,
+		FinalState: nervv1.CardState_CARD_STATE_CANCELLED,
+		Reason:     "turn cancelled during hub outage",
+		ClosedAt:   time.Date(2026, 12, 28, 12, 10, 0, 0, time.UTC),
+	}})
+	if err == nil {
+		t.Fatalf("Hub 瞬断时 ReportPendingRequestClosed 应返回发布错误")
+	}
+
+	unreported, err := runner.ListUnreportedCardResults(ctx)
+	if err != nil || len(unreported) != 1 || unreported[0].GetCardId() != cardID || unreported[0].GetFinalState() != nervv1.CardState_CARD_STATE_CANCELLED {
+		t.Fatalf("瞬断失败后必须留在 runtime_card_results 待重试，实际 unreported=%+v err=%v", unreported, err)
+	}
+	if len(bus.cardResults()) != 0 {
+		t.Fatalf("瞬断期间不应有成功上报记录，实际 %+v", bus.cardResults())
+	}
+
+	// 2. 保护首条终态：若已有已持久化终态（如 APPLIED），迟到清理回调绝不可覆写原终态。
+	rkApplied := makeValidRequestKey("inst-retry-1", 1, 1, 1)
+	rkApplied.NativeRequestId = "req-already-applied"
+	appliedCardID := delivery.DeterministicNativeCardID(rkApplied)
+	if err := runner.RecordCardResultWithState(ctx, "", nil, nil, nil, &nervv1.CardResultReportedEvent{
+		CardId:     appliedCardID,
+		CardRev:    1,
+		NodeId:     "node-1",
+		FinalState: nervv1.CardState_CARD_STATE_APPLIED,
+		Detail:     "permission reply applied",
+	}); err != nil {
+		t.Fatalf("预置 APPLIED 失败: %v", err)
+	}
+	if err := runner.MarkCardResultReported(ctx, appliedCardID, 1); err != nil {
+		t.Fatalf("标记已上报失败: %v", err)
+	}
+
+	// 3. 恢复 ControlBus 连接：迟到清理回调不覆写也不重发 APPLIED，且 ReconcileOnStartup 自动补报瞬断期间未上报的 CANCELLED。
+	bus.mu.Lock()
+	bus.publishErr = nil
+	bus.mu.Unlock()
+
+	if err := sup.ReportPendingRequestClosed(ctx, []delivery.PendingRequestClosure{{
+		AgentID:    "ag-retry",
+		CardID:     appliedCardID,
+		RequestKey: rkApplied,
+		FinalState: nervv1.CardState_CARD_STATE_CANCELLED,
+		Reason:     "late cleanup",
+	}}); err != nil {
+		t.Fatalf("已回报 APPLIED 卡的迟到清理不应报错: %v", err)
+	}
+	if saved, found, reported, lErr := runner.LoadCardResult(ctx, appliedCardID, 1); lErr != nil || !found || !reported || saved.GetFinalState() != nervv1.CardState_CARD_STATE_APPLIED {
+		t.Fatalf("迟到清理绝不可覆写 APPLIED 终态: saved=%+v found=%v reported=%v err=%v", saved, found, reported, lErr)
+	}
+
+	if err := sup.ReconcileOnStartup(ctx); err != nil {
+		t.Fatalf("恢复后 ReconcileOnStartup 补报失败: %v", err)
+	}
+	results := bus.cardResults()
+	if len(results) != 1 || results[0].GetCardId() != cardID || results[0].GetFinalState() != nervv1.CardState_CARD_STATE_CANCELLED {
+		t.Fatalf("ReconcileOnStartup 应精准补报 1 条 CANCELLED，实际 %+v", results)
+	}
+	if left, err := runner.ListUnreportedCardResults(ctx); err != nil || len(left) != 0 {
+		t.Fatalf("补报成功后 runtime_card_results 不应残留未上报记录: left=%+v err=%v", left, err)
+	}
+
+	// 二次 ReconcileOnStartup 严格幂等，绝不重复上报。
+	if err := sup.ReconcileOnStartup(ctx); err != nil {
+		t.Fatalf("二次 ReconcileOnStartup 失败: %v", err)
+	}
+	if len(bus.cardResults()) != 1 {
+		t.Fatalf("二次 ReconcileOnStartup 不应重复上报，实际 %d 条", len(bus.cardResults()))
+	}
+}
+
+func TestReconcileOnStartupPropagatesPurgePendingError(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	nowMu := sync.Mutex{}
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	openWithInject := func(t *testing.T) (*Supervisor, *delivery.Runner, func()) {
+		t.Helper()
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "local-state.db")
+		db, err := localstore.OpenLocalState(ctx, localstore.LocalStateConfig{
+			Path:       dbPath,
+			Anchor:     localstore.NewFileAnchor(filepath.Join(dir, "anchor.json")),
+			Migrations: delivery.Migrations(),
+		})
+		if err != nil {
+			t.Fatalf("OpenLocalState 失败: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+
+		drv := newSupMockDriver("codex")
+		runner, err := delivery.NewRunner(delivery.Config{
+			NodeID:      "node-1",
+			AuthorityID: "hub-alice",
+			Store:       db,
+			Drivers:     &supRegistry{drivers: map[string]spi.HarnessDriver{"codex": drv}},
+			Now:         nowFn,
+		})
+		if err != nil {
+			t.Fatalf("NewRunner 失败: %v", err)
+		}
+		t.Cleanup(func() { _ = runner.Close() })
+
+		sup, err := New(Config{
+			NodeID:      "node-1",
+			AuthorityID: "hub-alice",
+			Store:       db,
+			Runner:      runner,
+			Drivers:     &supRegistry{drivers: map[string]spi.HarnessDriver{"codex": drv}},
+			ControlBus:  &mockControlBus{},
+			Now:         nowFn,
+		})
+		if err != nil {
+			t.Fatalf("supervisor.New 失败: %v", err)
+		}
+		inject := func() {
+			rawDB, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatalf("sql.Open 失败: %v", err)
+			}
+			defer rawDB.Close()
+			if _, err := rawDB.ExecContext(ctx, `
+CREATE TRIGGER test_fail_purge_pending
+BEFORE DELETE ON runtime_pending_requests
+BEGIN
+	SELECT RAISE(ABORT, 'injected purge pending error');
+END;`); err != nil {
+				t.Fatalf("注入 SQLite 触发器失败: %v", err)
+			}
+		}
+		return sup, runner, inject
+	}
+
+	// 1. DEAD Agent 清理挂起请求失败时必须上抛错误
+	sup1, runner1, inject1 := openWithInject(t)
+	agDead, _, err := runner1.StartAgent(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:sw-err1", OpId: "s-err-dead",
+	}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{AgentId: "ag-err-dead", SwarmId: "sw-err1", OwnerId: "alice", NodeId: "node-1", Harness: "codex", PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE},
+	})
+	if err != nil {
+		t.Fatalf("StartAgent 失败: %v", err)
+	}
+	if err := runner1.UpdateAgentBlockState(ctx, "ag-err-dead", nervv1.RuntimeState_RUNTIME_STATE_DEAD, nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED, ""); err != nil {
+		t.Fatalf("置 DEAD 失败: %v", err)
+	}
+	if err := runner1.AttachCardToPendingRequest(ctx, "ag-err-dead", "card-err-dead", spi.PendingNativeRequest{
+		RequestKey: makeValidRequestKey(agDead.GetInstanceId(), agDead.GetRunEpoch(), 1, 1),
+		Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+		Summary:    "orphan",
+	}); err != nil {
+		t.Fatalf("预置挂起请求失败: %v", err)
+	}
+	inject1()
+	if err := sup1.ReconcileOnStartup(ctx); err == nil || !strings.Contains(err.Error(), "injected purge pending error") {
+		t.Fatalf("DEAD 路径 PurgePendingRequests 报错必须上抛，实际 err=%v", err)
+	}
+
+	// 2. 存活 Agent 清理过期挂起请求失败时同样必须上抛错误
+	sup2, runner2, inject2 := openWithInject(t)
+	agAlive, _, err := runner2.StartAgent(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:sw-err2", OpId: "s-err-alive",
+	}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{AgentId: "ag-err-alive", SwarmId: "sw-err2", OwnerId: "alice", NodeId: "node-1", Harness: "codex", PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE},
+	})
+	if err != nil {
+		t.Fatalf("StartAgent 失败: %v", err)
+	}
+	if err := runner2.HandleDriverFact(ctx, "ag-err-alive", spi.DriverFact{
+		Offset: 1,
+		Kind:   spi.FactNativeRequestPending,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: makeValidRequestKey(agAlive.GetInstanceId(), agAlive.GetRunEpoch(), 1, 1),
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+			Summary:    "expired",
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(time.Minute),
+		},
+	}); err != nil {
+		t.Fatalf("写入即将过期请求失败: %v", err)
+	}
+	nowMu.Lock()
+	now = now.Add(2 * time.Minute)
+	nowMu.Unlock()
+	inject2()
+	if err := sup2.ReconcileOnStartup(ctx); err == nil || !strings.Contains(err.Error(), "injected purge pending error") {
+		t.Fatalf("ALIVE 过期路径 PurgePendingRequests 报错必须上抛，实际 err=%v", err)
 	}
 }

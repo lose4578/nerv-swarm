@@ -3035,3 +3035,70 @@ func TestPendingRequestTTLCardIDAndLifecycleCleanupCallback(t *testing.T) {
 		t.Fatalf("StopScope 应清理挂起请求并上报 CANCELLED，实际 %+v", got)
 	}
 }
+
+// TestProactiveCancelDispatchesMidTurnOfferedMessages 验证审查发现 #4（runner.go）：
+// 主动 CancelTurn 触发 FactTurnClosed(ABORTED) 回到 WAITING 时，仅作废被取消回合批次，
+// 且若本回合中途已有新到的 offered 消息，必须自动触发 shouldDispatch 立即派发新消息而非滞留在 WAITING。
+func TestProactiveCancelDispatchesMidTurnOfferedMessages(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 13, 30, 0, 0, time.UTC)
+	drv := newMockDriver("codex")
+	runner, _ := openTestRunner(t, drv, func() time.Time { return now })
+
+	if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:sw-cdisp", OpId: "s-cdisp",
+	}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{
+			AgentId: "w-cdisp", SwarmId: "sw-cdisp", OwnerId: "alice", NodeId: "node-1",
+			Harness: "codex", Role: "worker", PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE,
+		},
+	}); err != nil {
+		t.Fatalf("StartAgent 失败: %v", err)
+	}
+
+	// 1. 第 1 条消息入箱触发首轮派发，并进入 WORKING。
+	if err := runner.EnqueueEvent(ctx, "w-cdisp", makeBoardFrame(1, "alice", "old-task-1")); err != nil {
+		t.Fatalf("EnqueueEvent(#1) 失败: %v", err)
+	}
+	if err := runner.HandleDriverFact(ctx, "w-cdisp", spi.DriverFact{Offset: 1, Kind: spi.FactTurnOpened, TurnID: "tc-old"}); err != nil {
+		t.Fatalf("FactTurnOpened 失败: %v", err)
+	}
+	drv.mu.Lock()
+	beforeSubmits := drv.submitCalls
+	drv.mu.Unlock()
+	if beforeSubmits != 1 {
+		t.Fatalf("首轮应触发 1 次 SubmitTurn，实际 %d", beforeSubmits)
+	}
+
+	// 2. 回合中途到达第 2 条新消息（此时 turn_open=true，暂留 offered）。
+	if err := runner.EnqueueEvent(ctx, "w-cdisp", makeBoardFrame(2, "alice", "new-task-2")); err != nil {
+		t.Fatalf("EnqueueEvent(#2) 失败: %v", err)
+	}
+
+	// 3. 主动 CancelTurn -> FactTurnClosed(ABORTED)：应作废 #1 并立即派发中途新到的 #2。
+	if _, err := runner.CancelTurn(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "coord", TargetScope: "agent:w-cdisp", OpId: "cancel-old",
+	}, "w-cdisp", "tc-old"); err != nil {
+		t.Fatalf("CancelTurn 失败: %v", err)
+	}
+	if err := runner.HandleDriverFact(ctx, "w-cdisp", spi.DriverFact{
+		Offset: 2, Kind: spi.FactTurnClosed, TurnID: "tc-old",
+		CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED,
+	}); err != nil {
+		t.Fatalf("FactTurnClosed(ABORTED) 失败: %v", err)
+	}
+
+	drv.mu.Lock()
+	afterSubmits := drv.submitCalls
+	lastPayload := ""
+	if len(drv.submittedFrames) > 0 {
+		lastPayload = string(drv.submittedFrames[len(drv.submittedFrames)-1].GetPayload())
+	}
+	drv.mu.Unlock()
+	if afterSubmits != 2 {
+		t.Fatalf("主动取消后存在中途新到 offered 消息必须立即触发二次 SubmitTurn，实际 submitCalls=%d", afterSubmits)
+	}
+	if !strings.Contains(lastPayload, "new-task-2") || strings.Contains(lastPayload, "old-task-1") {
+		t.Fatalf("二次派发应仅携带新消息 new-task-2（旧消息已作废），实际 payload=%q", lastPayload)
+	}
+}

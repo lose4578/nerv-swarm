@@ -868,3 +868,218 @@ func TestCancelActiveAutoTasksBySwarmAndAssignee(t *testing.T) {
 		t.Fatalf("EnsureDerivedTasks 绝不可复活已收口的 CANCELLED 任务: w1=%+v w2=%+v", tW1After, tW2After)
 	}
 }
+
+// TestCrossScopeDoneOwnerIsolationAndRebuildOrder 回归验证审查发现 #1：
+// 1. 跨 Owner 在会议室/论坛发送 DONE 并携带另一 Owner 看板的 parents 或 [task:<id>]（含同名 task_id 碰撞）绝不可关掉对方任务；
+// 2. 同 Owner 非负责人/非创建者 Agent 携带 parents 或 [task:<id>] 绝不可跨人兜底关掉其他 Agent 的未终态卡（同作用域与跨作用域均受保护）；
+// 3. 同 Owner 任务创建者与人类主控者可正常收口；
+// 4. RebuildProjection 即使传入 [roomSK, forumSK, boardSK]（Room/Forum 排在 Swarm 前），仍优先回放 Swarm 并 100% 闭环跨作用域 DONE。
+func TestCrossScopeDoneOwnerIsolationAndRebuildOrder(t *testing.T) {
+	ctx := context.Background()
+	curTime := time.Date(2026, 12, 28, 13, 0, 0, 0, time.UTC)
+	eng, _ := newTestEngine(t, "hub-iso", nil, func() time.Time { return curTime })
+
+	humanA := &nervv1.Principal{Issuer: "hub-iso", SubjectId: "human:alice", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, OwnerId: "owner_a"}
+	coordA := &nervv1.Principal{Issuer: "hub-iso", SubjectId: "agent_coord_a", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT, OwnerId: "owner_a"}
+	leanA := &nervv1.Principal{Issuer: "hub-iso", SubjectId: "agent_lean_a", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT, OwnerId: "owner_a"}
+	bystanderA := &nervv1.Principal{Issuer: "hub-iso", SubjectId: "agent_bystander_a", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT, OwnerId: "owner_a"}
+
+	ownerBHuman := &nervv1.Principal{Issuer: "hub-iso", SubjectId: "human:bob", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, OwnerId: "owner_b"}
+	agentB := &nervv1.Principal{Issuer: "hub-iso", SubjectId: "agent_b", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT, OwnerId: "owner_b"}
+	// 极端攻击：不同 Owner 下伪造与 Owner A 负责人相同的 subject_id
+	spoofedB := &nervv1.Principal{Issuer: "hub-iso", SubjectId: "agent_lean_a", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_AGENT, OwnerId: "owner_b"}
+
+	boardA := &nervv1.StreamKey{AuthorityId: "hub-iso", ScopeKind: nervv1.ScopeKind_SCOPE_KIND_SWARM, ScopeId: "sw-owner-a", HomeEpoch: 1}
+	boardB := &nervv1.StreamKey{AuthorityId: "hub-iso", ScopeKind: nervv1.ScopeKind_SCOPE_KIND_SWARM, ScopeId: "sw-owner-b", HomeEpoch: 1}
+	roomSK := &nervv1.StreamKey{AuthorityId: "hub-iso", ScopeKind: nervv1.ScopeKind_SCOPE_KIND_ROOM, ScopeId: "rm-iso", HomeEpoch: 1}
+	forumSK := &nervv1.StreamKey{AuthorityId: "hub-iso", ScopeKind: nervv1.ScopeKind_SCOPE_KIND_FORUM_PROJECT, ScopeId: "shared-forum", HomeEpoch: 1}
+
+	// 1. Owner A 看板派发多人同源任务 #1（leanA + boundA）以及权威任务 t_shared（与 Owner B 碰撞同 task_id）和 t_creator。
+	dispA := submitSwarmIntentAs(t, eng, boardA, coordA, "op-a-disp", "main", "board.post", []string{"agent_lean_a", "agent_bound_a"}, nil, PayloadMessagePosted, &nervv1.MessagePostedEvent{
+		Intent: nervv1.IntentKind_INTENT_KIND_MESSAGE,
+		Body:   "Owner A 多人派单",
+	})
+	dispARef := dispA.GetReceipt().GetEventRef()
+	leanTaskID := "auto_msg_sw-owner-a_" + formatUint(dispARef.GetSeq()) + "_agent_lean_a"
+	boundTaskID := "auto_msg_sw-owner-a_" + formatUint(dispARef.GetSeq()) + "_agent_bound_a"
+
+	curTime = curTime.Add(time.Second)
+	submitSwarmIntentAs(t, eng, boardA, coordA, "op-a-auth-shared", "main", "task.published", nil, nil, PayloadTaskPublished, &nervv1alpha1.SwarmTask{
+		TaskId:          "t_shared",
+		SwarmId:         "sw-owner-a",
+		Title:           "Owner A 权威卡",
+		AssigneeAgentId: "agent_lean_a",
+	})
+	submitSwarmIntentAs(t, eng, boardA, coordA, "op-a-auth-human", "main", "task.published", nil, nil, PayloadTaskPublished, &nervv1alpha1.SwarmTask{
+		TaskId:          "t_human_close",
+		SwarmId:         "sw-owner-a",
+		Title:           "待人类主控者收口卡",
+		AssigneeAgentId: "agent_bound_a",
+	})
+
+	// Owner B 看板也发消息并建同名权威卡 t_shared。
+	curTime = curTime.Add(time.Second)
+	submitSwarmIntentAs(t, eng, boardB, agentB, "op-b-hello", "main", "board.post", nil, nil, PayloadMessagePosted, &nervv1.MessagePostedEvent{
+		Intent: nervv1.IntentKind_INTENT_KIND_MESSAGE,
+		Body:   "Owner B 看板初始化",
+	})
+	submitSwarmIntentAs(t, eng, boardB, agentB, "op-b-auth-shared", "main", "task.published", nil, nil, PayloadTaskPublished, &nervv1alpha1.SwarmTask{
+		TaskId:          "t_shared",
+		SwarmId:         "sw-owner-b",
+		Title:           "Owner B 权威卡",
+		AssigneeAgentId: "agent_b",
+	})
+
+	// 创建共享会议室（包含双方成员以模拟跨 Owner 协作室）。
+	curTime = curTime.Add(time.Second)
+	if r, err := eng.Submit(ctx, makeSignedIntent(t, roomSK, coordA, "op-rm-create", PayloadRoomCreated, &nervv1.RoomCreatedEvent{
+		Config: &nervv1.ScopeConfig{
+			Preset:         "room_free_floor",
+			ScopeKind:      nervv1.ScopeKind_SCOPE_KIND_ROOM,
+			ScopeId:        "rm-iso",
+			MembershipMode: nervv1.MembershipMode_MEMBERSHIP_MODE_EXPLICIT_INVITE,
+			WakePolicy:     nervv1.WakePolicy_WAKE_POLICY_MENTIONS_ONLY,
+			Rhythm:         nervv1.RoomRhythm_ROOM_RHYTHM_FREE_FLOOR,
+			Participants: []*nervv1.RoomParticipant{
+				{ParticipantId: coordA.GetSubjectId(), Principal: coordA, Role: nervv1.RoomRole_ROOM_ROLE_MODERATOR},
+				{ParticipantId: leanA.GetSubjectId(), Principal: leanA, Role: nervv1.RoomRole_ROOM_ROLE_VOTER},
+				{ParticipantId: bystanderA.GetSubjectId(), Principal: bystanderA, Role: nervv1.RoomRole_ROOM_ROLE_VOTER},
+				{ParticipantId: agentB.GetSubjectId(), Principal: agentB, Role: nervv1.RoomRole_ROOM_ROLE_VOTER},
+			},
+		},
+	}, nil)); err != nil || r.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("创建会议室失败: %+v err=%v", r, err)
+	}
+
+	// 2. 跨 Owner 攻击：Owner B 的 agentB、ownerBHuman 与伪造同 subject_id 的 spoofedB 在论坛/会议室引用 Owner A 的 parents 与 [task:t_shared]。
+	curTime = curTime.Add(time.Second)
+	if _, err := eng.Submit(ctx, makeSignedIntent(t, forumSK, agentB, "op-f-b-attack", PayloadMessagePosted, &nervv1.MessagePostedEvent{
+		Intent: nervv1.IntentKind_INTENT_KIND_DONE,
+		Body:   "跨 Owner 关闭 [task:t_shared]",
+	}, func(e *nervv1.CanonicalEnvelope) {
+		e.Parents = []*nervv1.EventRef{dispARef}
+	})); err != nil {
+		t.Fatalf("forum agentB DONE 失败: %v", err)
+	}
+	curTime = curTime.Add(time.Second)
+	if _, err := eng.Submit(ctx, makeSignedIntent(t, forumSK, ownerBHuman, "op-f-bh-attack", PayloadMessagePosted, &nervv1.MessagePostedEvent{
+		Intent: nervv1.IntentKind_INTENT_KIND_DONE,
+		Body:   "跨 Owner 人类也不可越权关 Owner A [task:t_shared] [task:t_human_close]",
+	}, func(e *nervv1.CanonicalEnvelope) {
+		e.Parents = []*nervv1.EventRef{dispARef}
+	})); err != nil {
+		t.Fatalf("forum ownerBHuman DONE 失败: %v", err)
+	}
+	curTime = curTime.Add(time.Second)
+	if _, err := eng.Submit(ctx, makeSignedIntent(t, forumSK, spoofedB, "op-f-spoof-attack", PayloadMessagePosted, &nervv1.MessagePostedEvent{
+		Intent: nervv1.IntentKind_INTENT_KIND_DONE,
+		Body:   "伪造同 subject_id 跨 Owner 越权关 [task:t_shared]",
+	}, func(e *nervv1.CanonicalEnvelope) {
+		e.Parents = []*nervv1.EventRef{dispARef}
+	})); err != nil {
+		t.Fatalf("forum spoofedB DONE 失败: %v", err)
+	}
+
+	// Owner B 自己的 t_shared 正常关闭，而 Owner A 全部卡片必须纹丝不动！
+	if tb, _ := eng.GetTask(ctx, "sw-owner-b", "t_shared"); tb.GetStatus() != nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE {
+		t.Fatalf("Owner B 自己的 t_shared 应已关闭: %+v", tb)
+	}
+	for _, id := range []string{leanTaskID, boundTaskID, "t_shared", "t_human_close"} {
+		if tk, _ := eng.GetTask(ctx, "sw-owner-a", id); tk.GetStatus() != nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_IN_PROGRESS {
+			t.Fatalf("跨 Owner DONE 绝不可关闭 Owner A 任务 %s: %+v", id, tk)
+		}
+	}
+
+	// 3. 同 Owner 非负责人/非创建者 Agent（bystanderA）在会议室与看板均不可跨人兜底关掉 leanA / boundA 的卡。
+	curTime = curTime.Add(time.Second)
+	if _, err := eng.Submit(ctx, makeSignedIntent(t, roomSK, bystanderA, "op-rm-bystander", PayloadMessagePosted, &nervv1.MessagePostedEvent{
+		Intent: nervv1.IntentKind_INTENT_KIND_DONE,
+		Body:   "旁观者尝试跨作用域关他人卡 [task:t_shared]",
+	}, func(e *nervv1.CanonicalEnvelope) {
+		e.Parents = []*nervv1.EventRef{dispARef}
+	})); err != nil {
+		t.Fatalf("room bystanderA DONE 失败: %v", err)
+	}
+	curTime = curTime.Add(time.Second)
+	submitSwarmIntentAs(t, eng, boardA, bystanderA, "op-board-bystander", "main", "board.post", nil, []*nervv1.EventRef{dispARef}, PayloadMessagePosted, &nervv1.MessagePostedEvent{
+		Intent: nervv1.IntentKind_INTENT_KIND_DONE,
+		Body:   "旁观者同看板尝试关他人卡 [task:t_shared]",
+	})
+	for _, id := range []string{leanTaskID, boundTaskID, "t_shared", "t_human_close"} {
+		if tk, _ := eng.GetTask(ctx, "sw-owner-a", id); tk.GetStatus() != nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_IN_PROGRESS {
+			t.Fatalf("非负责人/非创建者 Agent 绝不可兜底关掉他人任务 %s: %+v", id, tk)
+		}
+	}
+
+	// 4. 合法同 Owner 收口：leanA 在会议室经 parents 收口自己的 leanTaskID，coordA（创建者）在论坛经 [task:t_shared] 收口，humanA 在论坛收口 t_human_close。
+	curTime = curTime.Add(time.Second)
+	rmLeanDone, err := eng.Submit(ctx, makeSignedIntent(t, roomSK, leanA, "op-rm-lean-done", PayloadMessagePosted, &nervv1.MessagePostedEvent{
+		Intent: nervv1.IntentKind_INTENT_KIND_DONE,
+		Body:   "leanA 会议室交付完成",
+	}, func(e *nervv1.CanonicalEnvelope) {
+		e.Parents = []*nervv1.EventRef{dispARef}
+	}))
+	if err != nil || rmLeanDone.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("leanA 会议室 DONE 失败: %+v err=%v", rmLeanDone, err)
+	}
+	curTime = curTime.Add(time.Second)
+	if _, err := eng.Submit(ctx, makeSignedIntent(t, forumSK, coordA, "op-f-coord-done", PayloadMessagePosted, &nervv1.MessagePostedEvent{
+		Intent: nervv1.IntentKind_INTENT_KIND_DONE,
+		Body:   "创建者收口 [task:t_shared]",
+	}, nil)); err != nil {
+		t.Fatalf("coordA 论坛 DONE 失败: %v", err)
+	}
+	curTime = curTime.Add(time.Second)
+	if _, err := eng.Submit(ctx, makeSignedIntent(t, forumSK, humanA, "op-f-human-done", PayloadMessagePosted, &nervv1.MessagePostedEvent{
+		Intent: nervv1.IntentKind_INTENT_KIND_DONE,
+		Body:   "人类主控者收口 [task:t_human_close]",
+	}, nil)); err != nil {
+		t.Fatalf("humanA 论坛 DONE 失败: %v", err)
+	}
+
+	if tk, _ := eng.GetTask(ctx, "sw-owner-a", leanTaskID); tk.GetStatus() != nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE {
+		t.Fatalf("leanA 自己的任务应闭环 DONE: %+v", tk)
+	}
+	if tk, _ := eng.GetTask(ctx, "sw-owner-a", boundTaskID); tk.GetStatus() != nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_IN_PROGRESS {
+		t.Fatalf("boundA 任务不应被 leanA 误关: %+v", tk)
+	}
+	if tk, _ := eng.GetTask(ctx, "sw-owner-a", "t_shared"); tk.GetStatus() != nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE {
+		t.Fatalf("创建者 coordA 应能跨作用域收口 t_shared: %+v", tk)
+	}
+	if tk, _ := eng.GetTask(ctx, "sw-owner-a", "t_human_close"); tk.GetStatus() != nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE {
+		t.Fatalf("同 Owner 人类主控者应能跨作用域收口 t_human_close: %+v", tk)
+	}
+
+	// 5. RebuildProjection 逆序传入 [roomSK, forumSK, boardA, boardB]：必须自动优先回放 Swarm，结果与重建前 100% 位级一致！
+	beforeA, err := eng.ListTasks(ctx, &nervv1alpha1.ListTasksRequest{SwarmId: "sw-owner-a", IncludeCancelled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeB, err := eng.ListTasks(ctx, &nervv1alpha1.ListTasksRequest{SwarmId: "sw-owner-b", IncludeCancelled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reverseOrder := []*nervv1.StreamKey{roomSK, forumSK, boardA, boardB}
+	if err := eng.RebuildProjection(ctx, reverseOrder); err != nil {
+		t.Fatalf("逆序 RebuildProjection 失败: %v", err)
+	}
+	// 确认不原地篡改调用方传入的 streams 切片顺序。
+	if reverseOrder[0] != roomSK || reverseOrder[2] != boardA {
+		t.Fatalf("RebuildProjection 不得原地篡改调用方 streams 切片")
+	}
+	afterA, _ := eng.ListTasks(ctx, &nervv1alpha1.ListTasksRequest{SwarmId: "sw-owner-a", IncludeCancelled: true})
+	afterB, _ := eng.ListTasks(ctx, &nervv1alpha1.ListTasksRequest{SwarmId: "sw-owner-b", IncludeCancelled: true})
+	if len(afterA.GetTasks()) != len(beforeA.GetTasks()) || len(afterB.GetTasks()) != len(beforeB.GetTasks()) {
+		t.Fatalf("逆序重建任务数失配: A=%d/%d B=%d/%d", len(afterA.GetTasks()), len(beforeA.GetTasks()), len(afterB.GetTasks()), len(beforeB.GetTasks()))
+	}
+	for i := range beforeA.GetTasks() {
+		if !proto.Equal(beforeA.GetTasks()[i], afterA.GetTasks()[i]) {
+			t.Fatalf("逆序重建 Owner A 第 %d 张任务不一致:\n前: %+v\n后: %+v", i, beforeA.GetTasks()[i], afterA.GetTasks()[i])
+		}
+	}
+	for i := range beforeB.GetTasks() {
+		if !proto.Equal(beforeB.GetTasks()[i], afterB.GetTasks()[i]) {
+			t.Fatalf("逆序重建 Owner B 第 %d 张任务不一致:\n前: %+v\n后: %+v", i, beforeB.GetTasks()[i], afterB.GetTasks()[i])
+		}
+	}
+}

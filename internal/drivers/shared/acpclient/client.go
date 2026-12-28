@@ -1643,14 +1643,25 @@ func isManagedNervMCPPermission(tc acpPermissionToolCall) bool {
 }
 
 // shouldAutoApproveACPPermission 判定该 ACP 权限协商是否应直接同步自动放行：
-// 1. 受管协作 MCP（ServerName == "nerv"，后端已按静态角色代理 /a/<token>/mcp/v1/<role> 做最小权限隔离）；
-// 2. 纯只读操作（kind == "read"）；
+// 1. 受管协作 MCP（ServerName == "nerv"，后端已按静态角色代理 /a/<token>/mcp/v1/<role> 做最小权限隔离）全档位自动放行；
+// 2. 纯只读操作（kind == "read"）仅在 READ_ONLY / AUTO_WORKSPACE / FULL_AUTO 档位自动放行，
+//    在 PERMISSION_MODE_ASK 及未指定等需人工确认的档位保持走人工确认；
 // 其他操作（包括 READ_ONLY 下非 nerv 的 execute shell 命令与外部 MCP）一律保持人工审批隔离。
-func shouldAutoApproveACPPermission(_ nervv1alpha1.PermissionMode, tc acpPermissionToolCall) bool {
+func shouldAutoApproveACPPermission(mode nervv1alpha1.PermissionMode, tc acpPermissionToolCall) bool {
 	if isManagedNervMCPPermission(tc) {
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(tc.Kind), "read")
+	if !strings.EqualFold(strings.TrimSpace(tc.Kind), "read") {
+		return false
+	}
+	switch mode {
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY,
+		nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE,
+		nervv1alpha1.PermissionMode_PERMISSION_MODE_FULL_AUTO:
+		return true
+	default:
+		return false
+	}
 }
 
 func selectACPAllowOnceOption(options []acpPermissionOption) (string, bool) {

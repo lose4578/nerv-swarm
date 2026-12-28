@@ -476,13 +476,77 @@ INSERT OR IGNORE INTO collab_tasks (
 	return nil
 }
 
+func isHumanTaskCloser(kind nervv1.PrincipalKind, sender, ownerID string) bool {
+	if kind == nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN {
+		return true
+	}
+	if kind != nervv1.PrincipalKind_PRINCIPAL_KIND_UNSPECIFIED {
+		return false
+	}
+	s := strings.TrimSpace(sender)
+	if s == "" {
+		return false
+	}
+	if owner := strings.TrimSpace(ownerID); owner != "" && s == owner {
+		return true
+	}
+	low := strings.ToLower(s)
+	return strings.HasPrefix(low, "human:") || strings.HasPrefix(low, "owner_")
+}
+
+// targetSwarmOwnerMatchesTx 通过目标 Swarm 投影消息严格校验跨作用域发件人与目标 Swarm/源消息的 owner_id 一致性；
+// 无法证明同 Owner 时一律失败关闭（fail-closed），杜绝跨 Owner 误关或越权关任务。
+func targetSwarmOwnerMatchesTx(
+	ctx context.Context,
+	tx *localstore.ProjectionTx,
+	targetStreamKey, sourceEventURI, expectedOwnerID string,
+) (bool, error) {
+	owner := strings.TrimSpace(expectedOwnerID)
+	if targetStreamKey == "" || owner == "" {
+		return false, nil
+	}
+	if sourceEventURI != "" {
+		var msgOwner string
+		err := tx.QueryRow(ctx, `
+SELECT owner_id FROM collab_messages
+WHERE stream_key = ? AND event_uri = ?
+LIMIT 1`,
+			targetStreamKey, sourceEventURI,
+		).Scan(&msgOwner)
+		if err == nil {
+			return strings.TrimSpace(msgOwner) == owner, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+	}
+	var streamOwner string
+	err := tx.QueryRow(ctx, `
+SELECT owner_id FROM collab_messages
+WHERE stream_key = ? AND owner_id != ''
+ORDER BY seq ASC
+LIMIT 1`,
+		targetStreamKey,
+	).Scan(&streamOwner)
+	if err == nil {
+		return strings.TrimSpace(streamOwner) == owner, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return false, err
+}
+
 // closeTasksBySourceEventURITx 按 (stream_key, source_event_uri) 推进对应任务卡至 DONE：
-// 若同源消息存在明确分配给 sender 的专属卡（多人同源派单场景），仅推进 sender 自己的任务卡以免误关他人任务；
-// 否则（如人类代结单、无负责人或历史名称卡）按 source_event_uri 兜底推进该源下未终态任务。
+// 1. 若同源消息存在分配给 sender 的专属卡，仅推进 sender 自己的任务卡，避免多人同源派单误关他人任务；
+// 2. 否则仅允许同 Owner 人类主控者、任务创建者（created_by == sender）或未指派任务收口，
+//    严禁非负责人 Agent 跨人兜底关掉其他 Agent 负责的未终态卡。
 func closeTasksBySourceEventURITx(
 	ctx context.Context,
 	tx *localstore.ProjectionTx,
-	targetStreamKey, sourceURI, sender, resultEventURI string,
+	targetStreamKey, sourceURI, sender string,
+	humanCloser bool,
+	resultEventURI string,
 	tsNs int64,
 	doneInt, cancelledInt int32,
 	backfillMode bool,
@@ -518,23 +582,23 @@ WHERE stream_key = ? AND source_event_uri = ? AND assignee_agent_id = ? AND stat
 		}
 	}
 
-	var res sql.Result
-	var err error
-	if backfillMode {
-		res, err = tx.Exec(ctx, `
-UPDATE collab_tasks
-SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
-WHERE stream_key = ? AND source_event_uri = ? AND status NOT IN (?, ?) AND updated_at_unix_ns <= ?`,
-			doneInt, resultEventURI, tsNs, targetStreamKey, sourceURI, doneInt, cancelledInt, tsNs,
-		)
-	} else {
-		res, err = tx.Exec(ctx, `
-UPDATE collab_tasks
-SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
-WHERE stream_key = ? AND source_event_uri = ? AND status NOT IN (?, ?)`,
-			doneInt, resultEventURI, tsNs, targetStreamKey, sourceURI, doneInt, cancelledInt,
-		)
+	conds := []string{"stream_key = ?", "source_event_uri = ?", "status NOT IN (?, ?)"}
+	args := []any{doneInt, resultEventURI, tsNs, targetStreamKey, sourceURI, doneInt, cancelledInt}
+	if !humanCloser {
+		if sender == "" {
+			return false, nil
+		}
+		conds = append(conds, "(created_by = ? OR assignee_agent_id = '')")
+		args = append(args, sender)
 	}
+	if backfillMode {
+		conds = append(conds, "updated_at_unix_ns <= ?")
+		args = append(args, tsNs)
+	}
+	res, err := tx.Exec(ctx, fmt.Sprintf(`
+UPDATE collab_tasks
+SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
+WHERE %s`, strings.Join(conds, " AND ")), args...)
 	if err != nil {
 		return false, err
 	}
@@ -544,7 +608,8 @@ WHERE stream_key = ? AND source_event_uri = ? AND status NOT IN (?, ?)`,
 
 // applyCrossScopeDoneToTasksTx 处理会议室或论坛中发布的 DONE 消息：
 // 当其 parents 指向 board:// 看板任务的 source_event_uri，或正文/标题显式携带 [task:<id>] 时，
-// 跨作用域闭环结单对应看板任务并记录 result_event_uri，绝不在 Swarm 看板派生新卡。
+// 严格校验目标 Swarm/消息的 owner_id 与发件人一致且发件人具备收口资格，再跨作用域闭环结单并记录 result_event_uri，
+// 绝不在 Swarm 看板派生新卡，也绝不跨 Owner 或跨人误关他人任务。
 func applyCrossScopeDoneToTasksTx(
 	ctx context.Context,
 	tx *localstore.ProjectionTx,
@@ -555,9 +620,14 @@ func applyCrossScopeDoneToTasksTx(
 	if !isDoneMessage(rec.intent, rec.body) {
 		return nil
 	}
+	sender := strings.TrimSpace(rec.sender)
+	ownerID := strings.TrimSpace(rec.ownerID)
+	if sender == "" || ownerID == "" {
+		return nil
+	}
 	doneInt := int32(nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE)
 	cancelledInt := int32(nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_CANCELLED)
-	sender := strings.TrimSpace(rec.sender)
+	humanCloser := isHumanTaskCloser(rec.principalKind, sender, ownerID)
 
 	for _, uri := range rec.parentURIs {
 		parsed, err := spi.ParseEventRefURI(uri)
@@ -568,28 +638,90 @@ func applyCrossScopeDoneToTasksTx(
 		if onlyTargetStreamKey != "" && boardSKID != onlyTargetStreamKey {
 			continue
 		}
-		if _, err := closeTasksBySourceEventURITx(ctx, tx, boardSKID, uri, sender, rec.eventURI, rec.tsNs, doneInt, cancelledInt, backfillMode); err != nil {
+		sameOwner, err := targetSwarmOwnerMatchesTx(ctx, tx, boardSKID, uri, ownerID)
+		if err != nil {
+			return err
+		}
+		if !sameOwner {
+			continue
+		}
+		if _, err := closeTasksBySourceEventURITx(ctx, tx, boardSKID, uri, sender, humanCloser, rec.eventURI, rec.tsNs, doneInt, cancelledInt, backfillMode); err != nil {
 			return err
 		}
 	}
 
 	for _, tid := range extractTaskMarkerIDs(rec.title, rec.body) {
 		conds := []string{"task_id = ?", "status NOT IN (?, ?)"}
-		args := []any{doneInt, rec.eventURI, rec.tsNs, tid, doneInt, cancelledInt}
+		qArgs := []any{tid, doneInt, cancelledInt}
 		if onlyTargetStreamKey != "" {
 			conds = append(conds, "stream_key = ?")
-			args = append(args, onlyTargetStreamKey)
+			qArgs = append(qArgs, onlyTargetStreamKey)
 		}
 		if backfillMode {
 			conds = append(conds, "updated_at_unix_ns <= ?")
-			args = append(args, rec.tsNs)
+			qArgs = append(qArgs, rec.tsNs)
 		}
-		query := fmt.Sprintf(`
+		type taskCandidate struct {
+			streamKey      string
+			sourceEventURI string
+			assignee       string
+			createdBy      string
+		}
+		rows, err := tx.Query(ctx, fmt.Sprintf(`
+SELECT stream_key, source_event_uri, assignee_agent_id, created_by
+FROM collab_tasks
+WHERE %s`, strings.Join(conds, " AND ")), qArgs...)
+		if err != nil {
+			return err
+		}
+		var candidates []taskCandidate
+		for rows.Next() {
+			var c taskCandidate
+			if err := rows.Scan(&c.streamKey, &c.sourceEventURI, &c.assignee, &c.createdBy); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			candidates = append(candidates, c)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+
+		for _, c := range candidates {
+			sameOwner, err := targetSwarmOwnerMatchesTx(ctx, tx, c.streamKey, c.sourceEventURI, ownerID)
+			if err != nil {
+				return err
+			}
+			if !sameOwner {
+				continue
+			}
+			assignee := strings.TrimSpace(c.assignee)
+			createdBy := strings.TrimSpace(c.createdBy)
+			if !humanCloser && assignee != "" && assignee != sender && createdBy != sender {
+				continue
+			}
+			if backfillMode {
+				_, err = tx.Exec(ctx, `
 UPDATE collab_tasks
 SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
-WHERE %s`, strings.Join(conds, " AND "))
-		if _, err := tx.Exec(ctx, query, args...); err != nil {
-			return err
+WHERE stream_key = ? AND task_id = ? AND status NOT IN (?, ?) AND updated_at_unix_ns <= ?`,
+					doneInt, rec.eventURI, rec.tsNs, c.streamKey, tid, doneInt, cancelledInt, rec.tsNs,
+				)
+			} else {
+				_, err = tx.Exec(ctx, `
+UPDATE collab_tasks
+SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
+WHERE stream_key = ? AND task_id = ? AND status NOT IN (?, ?)`,
+					doneInt, rec.eventURI, rec.tsNs, c.streamKey, tid, doneInt, cancelledInt,
+				)
+			}
+			if err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -605,12 +737,13 @@ func applyDoneToTasksTx(
 	doneInt := int32(nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE)
 	cancelledInt := int32(nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_CANCELLED)
 	taskIDs := extractTaskMarkerIDs(rec.title, rec.body)
+	humanCloser := isHumanTaskCloser(rec.principalKind, sender, rec.ownerID)
 
 	// 1. 显式关联优先：parents 命中 source_event_uri 或正文/标题携带 [task:<id>]。
 	explicitMatched := false
 	explicitMarkerExisted := false
 	for _, uri := range rec.parentURIs {
-		matched, err := closeTasksBySourceEventURITx(ctx, tx, rec.streamKey, uri, sender, rec.eventURI, rec.tsNs, doneInt, cancelledInt, backfillMode)
+		matched, err := closeTasksBySourceEventURITx(ctx, tx, rec.streamKey, uri, sender, humanCloser, rec.eventURI, rec.tsNs, doneInt, cancelledInt, backfillMode)
 		if err != nil {
 			return err
 		}
@@ -629,23 +762,23 @@ func applyDoneToTasksTx(
 			return err
 		}
 
-		var res sql.Result
-		var err error
-		if backfillMode {
-			res, err = tx.Exec(ctx, `
-UPDATE collab_tasks
-SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
-WHERE stream_key = ? AND task_id = ? AND status NOT IN (?, ?) AND updated_at_unix_ns <= ?`,
-				doneInt, rec.eventURI, rec.tsNs, rec.streamKey, tid, doneInt, cancelledInt, rec.tsNs,
-			)
-		} else {
-			res, err = tx.Exec(ctx, `
-UPDATE collab_tasks
-SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
-WHERE stream_key = ? AND task_id = ? AND status NOT IN (?, ?)`,
-				doneInt, rec.eventURI, rec.tsNs, rec.streamKey, tid, doneInt, cancelledInt,
-			)
+		conds := []string{"stream_key = ?", "task_id = ?", "status NOT IN (?, ?)"}
+		args := []any{doneInt, rec.eventURI, rec.tsNs, rec.streamKey, tid, doneInt, cancelledInt}
+		if !humanCloser {
+			if sender == "" {
+				continue
+			}
+			conds = append(conds, "(assignee_agent_id = ? OR created_by = ? OR assignee_agent_id = '')")
+			args = append(args, sender, sender)
 		}
+		if backfillMode {
+			conds = append(conds, "updated_at_unix_ns <= ?")
+			args = append(args, rec.tsNs)
+		}
+		res, err := tx.Exec(ctx, fmt.Sprintf(`
+UPDATE collab_tasks
+SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
+WHERE %s`, strings.Join(conds, " AND ")), args...)
 		if err != nil {
 			return err
 		}

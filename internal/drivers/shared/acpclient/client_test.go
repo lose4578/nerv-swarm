@@ -947,3 +947,120 @@ verify:
 		t.Fatalf("第 3 条普通命令活动不符: %+v", acts[2])
 	}
 }
+
+func TestShouldAutoApproveACPPermissionByMode(t *testing.T) {
+	nervMCP := acpPermissionToolCall{
+		Name:     "call_mcp_tool",
+		Kind:     "execute",
+		RawInput: json.RawMessage(`{"ServerName":"nerv","ToolName":"board_read"}`),
+	}
+	nervMCPPrefixed := acpPermissionToolCall{
+		Name: "mcp__nerv__board_post",
+		Kind: "execute",
+	}
+	readTool := acpPermissionToolCall{
+		Name: "read_file",
+		Kind: "read",
+	}
+	execTool := acpPermissionToolCall{
+		Name: "run_command",
+		Kind: "execute",
+	}
+	extMCP := acpPermissionToolCall{
+		Name:     "call_mcp_tool",
+		Kind:     "execute",
+		RawInput: json.RawMessage(`{"ServerName":"external","ToolName":"delete_all"}`),
+	}
+
+	cases := []struct {
+		mode     nervv1alpha1.PermissionMode
+		wantRead bool
+	}{
+		{nervv1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED, false},
+		{nervv1alpha1.PermissionMode_PERMISSION_MODE_ASK, false},
+		{nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY, true},
+		{nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE, true},
+		{nervv1alpha1.PermissionMode_PERMISSION_MODE_FULL_AUTO, true},
+	}
+
+	for _, tc := range cases {
+		if !shouldAutoApproveACPPermission(tc.mode, nervMCP) {
+			t.Fatalf("mode=%v 下受管 nerv MCP(call_mcp_tool) 必须自动放行", tc.mode)
+		}
+		if !shouldAutoApproveACPPermission(tc.mode, nervMCPPrefixed) {
+			t.Fatalf("mode=%v 下受管 mcp__nerv__* 必须自动放行", tc.mode)
+		}
+		if got := shouldAutoApproveACPPermission(tc.mode, readTool); got != tc.wantRead {
+			t.Fatalf("mode=%v 下 kind=read 自动放行判定不符: got=%v want=%v", tc.mode, got, tc.wantRead)
+		}
+		if shouldAutoApproveACPPermission(tc.mode, execTool) {
+			t.Fatalf("mode=%v 下非 nerv execute 绝不能自动放行", tc.mode)
+		}
+		if shouldAutoApproveACPPermission(tc.mode, extMCP) {
+			t.Fatalf("mode=%v 下外部 MCP 绝不能自动放行", tc.mode)
+		}
+	}
+}
+
+func TestACPClient_AskModeRequiresManualApprovalForRead(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	recFile := filepath.Join(t.TempDir(), "perm-ask-rec.json")
+	eng := NewEngine(Config{
+		DriverName:    "antigravity",
+		DefaultBinary: exe,
+		StateRootDir:  t.TempDir(),
+		OwnerID:       "owner-ask",
+		NodeID:        "node-ask",
+	})
+
+	h, res, err := eng.Spawn(ctx, testOpKey("acp-perm-ask-spawn"), spi.SpawnSpec{
+		InstanceID:     "acp-perm-ask-1",
+		RunEpoch:       1,
+		Binary:         exe,
+		WorkDir:        t.TempDir(),
+		PermissionMode: nervv1alpha1.PermissionMode_PERMISSION_MODE_ASK,
+		ExtraEnv: map[string]string{
+			"NERV_MOCK_ACPCLIENT_HELPER": "1",
+			"MOCK_ACPCLIENT_RECORD_FILE": recFile,
+		},
+	})
+	if err != nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("Spawn(ASK) 失败: res=%+v err=%v", res, err)
+	}
+	t.Cleanup(func() {
+		_, _ = eng.Close(context.Background(), h, testOpKey("acp-perm-ask-close"), spi.CloseTerminateOwned)
+	})
+
+	stream, err := eng.StreamEvents(ctx, h, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+
+	// 1. ASK 档位下受管 nerv MCP 仍自动放行
+	if sub, err := eng.SubmitTurn(ctx, h, testOpKey("ask-nerv-mcp"), &nervv1.DeliveryFrame{
+		DeliveryId: "d-ask-nerv",
+		Payload:    []byte("PERM_NERV_MCP"),
+	}); err != nil || sub.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("SubmitTurn(PERM_NERV_MCP) 失败: res=%+v err=%v", sub, err)
+	}
+	waitTurnCloseNoPending(t, stream, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED)
+
+	// 2. ASK 档位下普通 kind="read" 必须进入人工确认（发射 FactNativeRequestPending 并留在 pendingPerms）
+	if sub, err := eng.SubmitTurn(ctx, h, testOpKey("ask-read-only"), &nervv1.DeliveryFrame{
+		DeliveryId: "d-ask-read",
+		Payload:    []byte("PERM_READ_ONLY"),
+	}); err != nil || sub.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("SubmitTurn(PERM_READ_ONLY) 失败: res=%+v err=%v", sub, err)
+	}
+	waitPendingFact(t, stream, "jetski-acp-front:read")
+	if pending, err := eng.ListPending(ctx, h); err != nil || len(pending) != 1 {
+		t.Fatalf("ASK 档位下 kind=read 必须进入 pendingPerms 等待人工审批: pending=%+v err=%v", pending, err)
+	}
+}

@@ -393,7 +393,9 @@ func (s *Supervisor) ReconcileOnStartup(ctx context.Context) error {
 		state := rec.Agent.GetRuntimeState()
 		if state == nervv1.RuntimeState_RUNTIME_STATE_DEAD || state == nervv1.RuntimeState_RUNTIME_STATE_SUSPENDED {
 			// 已终止/挂起的旧实例仍可能残留崩溃前未收口的 runtime_pending_requests，启动对账同步清理并通知上层。
-			_, _ = s.runner.PurgePendingRequests(ctx, rec.Agent.GetAgentId(), false, nervv1.CardState_CARD_STATE_STALE, "reconcile startup: agent already dead or suspended")
+			if _, err := s.runner.PurgePendingRequests(ctx, rec.Agent.GetAgentId(), false, nervv1.CardState_CARD_STATE_STALE, "reconcile startup: agent already dead or suspended"); err != nil {
+				return err
+			}
 			continue
 		}
 
@@ -420,7 +422,9 @@ func (s *Supervisor) ReconcileOnStartup(ctx context.Context) error {
 		}
 
 		// 清理存活 Agent 本地已超过 expires_at 的过期原生权限/提问请求并触发上层关闭通知。
-		_, _ = s.runner.PurgePendingRequests(ctx, rec.Agent.GetAgentId(), true, nervv1.CardState_CARD_STATE_EXPIRED, "reconcile startup: pending request expired")
+		if _, err := s.runner.PurgePendingRequests(ctx, rec.Agent.GetAgentId(), true, nervv1.CardState_CARD_STATE_EXPIRED, "reconcile startup: pending request expired"); err != nil {
+			return err
+		}
 
 		// 对 WORKING / SUBMITTING / ARMED / RECONCILING 先切 RECONCILING 核查在途 OpKey 与原生状态。
 		switch state {
@@ -1700,8 +1704,9 @@ func (s *Supervisor) HandleTriggerFire(ctx context.Context, ev *nervv1.TriggerFi
 	return res, nil
 }
 
-// ReportPendingRequestClosed 将节点运行时清理的挂起原生请求批量转换为 card.result 上报至 Hub，
-// 供 Wave 2（internal/app）接入 Runner.SetOnPendingRequestClosed 实现 OPEN -> CANCELLED/EXPIRED/STALE 收口。
+// ReportPendingRequestClosed 将节点运行时清理的挂起原生请求先落盘至 runtime_card_results，
+// 再经 ControlBus 上报 card.result 并在确认发布成功后标记已上报；
+// 若节点与 Hub 瞬断导致发布失败，未上报记录留在 runtime_card_results 中由 ListUnreportedCardResults 启动对账幂等补报。
 func (s *Supervisor) ReportPendingRequestClosed(ctx context.Context, closures []delivery.PendingRequestClosure) error {
 	var firstErr error
 	for _, c := range closures {
@@ -1728,7 +1733,23 @@ func (s *Supervisor) ReportPendingRequestClosed(ctx context.Context, closures []
 			Detail:     c.Reason,
 			ReportedAt: timestamppb.New(closedAt),
 		}
-		if err := s.publishCardResult(ctx, ev); err != nil && firstErr == nil {
+		if err := s.runner.RecordCardResultWithState(ctx, "", nil, nil, nil, ev); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		// 以本地首条已落盘终态为唯一真相源（防止迟到清理覆盖已记录的 APPLIED 终态）。
+		authoritative := ev
+		if savedEv, found, _, lErr := s.runner.LoadCardResult(ctx, ev.GetCardId(), ev.GetCardRev()); lErr != nil {
+			if firstErr == nil {
+				firstErr = lErr
+			}
+			continue
+		} else if found {
+			authoritative = savedEv
+		}
+		if err := s.publishAndMarkCardResult(ctx, authoritative); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

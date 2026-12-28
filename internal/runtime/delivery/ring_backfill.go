@@ -398,34 +398,71 @@ func (p *ringActivityParser) consumeCodexNotif(method string, params json.RawMes
 	}
 }
 
+type ringCodexItem struct {
+	ID               string          `json:"id"`
+	Type             string          `json:"type"`
+	Status           string          `json:"status"`
+	Text             string          `json:"text"`
+	Server           string          `json:"server"`
+	Tool             string          `json:"tool"`
+	Name             string          `json:"name"`
+	CallID           string          `json:"call_id"`
+	CallIDCamel      string          `json:"callId"`
+	Action           string          `json:"action"`
+	Query            string          `json:"query"`
+	Prompt           string          `json:"prompt"`
+	Message          string          `json:"message"`
+	Input            json.RawMessage `json:"input"`
+	Arguments        json.RawMessage `json:"arguments"`
+	Result           json.RawMessage `json:"result"`
+	ContentItems     json.RawMessage `json:"contentItems"`
+	Success          *bool           `json:"success"`
+	Error            json.RawMessage `json:"error"`
+	Command          json.RawMessage `json:"command"`
+	Cwd              string          `json:"cwd"`
+	ExitCode         *int            `json:"exitCode"`
+	AggregatedOutput string          `json:"aggregatedOutput"`
+	Output           json.RawMessage `json:"output"`
+	Stdout           string          `json:"stdout"`
+	Stderr           string          `json:"stderr"`
+	DurationMs       int64           `json:"durationMs"`
+	Summary          json.RawMessage `json:"summary"`
+	Content          json.RawMessage `json:"content"`
+	Changes          []struct {
+		Path string          `json:"path"`
+		Kind json.RawMessage `json:"kind"`
+		Diff string          `json:"diff"`
+	} `json:"changes"`
+}
+
+func formatFirstCallSourceRef(ids ...string) string {
+	for _, id := range ids {
+		if ref := formatCallSourceRef(id); ref != "" {
+			return ref
+		}
+	}
+	return ""
+}
+
+func mapRingCodexStatus(raw string, failed bool) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "failed", "error":
+		return "error"
+	case "declined", "cancelled", "canceled", "interrupted", "aborted":
+		return "aborted"
+	case "inprogress", "in_progress", "running", "pending":
+		return "running"
+	}
+	if failed {
+		return "error"
+	}
+	return "ok"
+}
+
 func (p *ringActivityParser) consumeCodexItem(params json.RawMessage, completed bool, ts int64) {
 	var wp struct {
-		TurnID string `json:"turnId"`
-		Item   struct {
-			ID               string          `json:"id"`
-			Type             string          `json:"type"`
-			Status           string          `json:"status"`
-			Text             string          `json:"text"`
-			Server           string          `json:"server"`
-			Tool             string          `json:"tool"`
-			Arguments        json.RawMessage `json:"arguments"`
-			Result           json.RawMessage `json:"result"`
-			Error            json.RawMessage `json:"error"`
-			Command          json.RawMessage `json:"command"`
-			Cwd              string          `json:"cwd"`
-			ExitCode         *int            `json:"exitCode"`
-			AggregatedOutput string          `json:"aggregatedOutput"`
-			Output           string          `json:"output"`
-			Stdout           string          `json:"stdout"`
-			Stderr           string          `json:"stderr"`
-			Summary          json.RawMessage `json:"summary"`
-			Content          json.RawMessage `json:"content"`
-			Changes          []struct {
-				Path string          `json:"path"`
-				Kind json.RawMessage `json:"kind"`
-				Diff string          `json:"diff"`
-			} `json:"changes"`
-		} `json:"item"`
+		TurnID string        `json:"turnId"`
+		Item   ringCodexItem `json:"item"`
 	}
 	if json.Unmarshal(params, &wp) != nil || wp.Item.Type == "" {
 		return
@@ -434,6 +471,7 @@ func (p *ringActivityParser) consumeCodexItem(params json.RawMessage, completed 
 		p.activeTurnID = wp.TurnID
 	}
 	it := wp.Item
+	callRef := formatFirstCallSourceRef(it.CallID, it.CallIDCamel, it.ID)
 	switch it.Type {
 	case "agentMessage":
 		if completed && it.Text != "" && !p.turnEmittedTxt {
@@ -481,14 +519,11 @@ func (p *ringActivityParser) consumeCodexItem(params json.RawMessage, completed 
 		}
 		if !completed {
 			args := strings.TrimSpace(string(it.Arguments))
-			p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL, name, "调用 "+name, args, "running", formatCallSourceRef(it.ID), ts)
+			p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL, name, "调用 "+name, args, "running", callRef, ts)
 			return
 		}
 		errTxt := extractRingError(it.Error)
-		st := "ok"
-		if errTxt != "" || strings.EqualFold(it.Status, "failed") {
-			st = "error"
-		}
+		st := mapRingCodexStatus(it.Status, errTxt != "")
 		detail := extractRingMCPResult(it.Result)
 		if errTxt != "" {
 			detail = errTxt
@@ -497,7 +532,16 @@ func (p *ringActivityParser) consumeCodexItem(params json.RawMessage, completed 
 		if detail != "" {
 			summary = fmt.Sprintf("%s -> %s", name, truncateActivityUTF8(singleLineActivity(detail), 180))
 		}
-		p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT, name, summary, detail, st, formatCallSourceRef(it.ID), ts)
+		p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT, name, summary, detail, st, callRef, ts)
+
+	case "custom_tool_call", "customToolCall", "dynamicToolCall", "dynamic_tool_call", "function_call", "functionCall":
+		p.consumeCodexGenericToolItem(it, completed, callRef, "", ts)
+
+	case "subAgentActivity", "sub_agent_activity", "collabAgentToolCall", "collabToolCall":
+		p.consumeCodexGenericToolItem(it, completed, callRef, "subagent", ts)
+
+	case "sleep":
+		p.consumeCodexSleepItem(it, completed, callRef, ts)
 
 	case "commandExecution":
 		cmd := extractRingCommand(it.Command)
@@ -507,14 +551,14 @@ func (p *ringActivityParser) consumeCodexItem(params json.RawMessage, completed 
 		}
 		if !completed {
 			p.flushAll()
-			p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND, title, "执行命令: "+truncateActivityUTF8(cmd, 180), cmd, "running", formatCallSourceRef(it.ID), ts)
+			p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND, title, "执行命令: "+truncateActivityUTF8(cmd, 180), cmd, "running", callRef, ts)
 			return
 		}
 		p.flushReasoning()
 		p.flushOutput()
 		out := strings.TrimSpace(it.AggregatedOutput)
 		if out == "" {
-			out = strings.TrimSpace(it.Output)
+			out = extractRingRawText(it.Output)
 		}
 		if out == "" {
 			out = strings.TrimSpace(strings.TrimSpace(it.Stdout) + "\n" + strings.TrimSpace(it.Stderr))
@@ -551,7 +595,7 @@ func (p *ringActivityParser) consumeCodexItem(params json.RawMessage, completed 
 		} else if cmd != "" {
 			detail = "$ " + cmd
 		}
-		p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND, title, fmt.Sprintf("命令结束 (%s): %s", exitLabel, truncateActivityUTF8(cmd, 160)), detail, st, formatCallSourceRef(it.ID), ts)
+		p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND, title, fmt.Sprintf("命令结束 (%s): %s", exitLabel, truncateActivityUTF8(cmd, 160)), detail, st, callRef, ts)
 
 	case "fileChange":
 		if !completed && len(it.Changes) == 0 {
@@ -571,12 +615,90 @@ func (p *ringActivityParser) consumeCodexItem(params json.RawMessage, completed 
 		if len(paths) > 0 {
 			title = truncateActivityUTF8(strings.Join(paths, ", "), 120)
 		}
-		st := "ok"
-		if !completed {
-			st = "running"
+		st := "running"
+		if completed {
+			st = mapRingCodexStatus(it.Status, extractRingError(it.Error) != "")
 		}
-		p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_FILE_CHANGE, title, "修改文件: "+title, strings.Join(diffs, "\n"), st, formatCallSourceRef(it.ID), ts)
+		p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_FILE_CHANGE, title, "修改文件: "+title, strings.Join(diffs, "\n"), st, callRef, ts)
 	}
+}
+
+func (p *ringActivityParser) consumeCodexGenericToolItem(it ringCodexItem, completed bool, callRef, fallbackTitle string, ts int64) {
+	p.flushAll()
+	toolName := strings.TrimSpace(it.Name)
+	if toolName == "" {
+		srv := strings.TrimSpace(it.Server)
+		tl := strings.TrimSpace(it.Tool)
+		if srv != "" && tl != "" {
+			toolName = srv + "." + tl
+		} else if tl != "" {
+			toolName = tl
+		} else if srv != "" {
+			toolName = srv
+		}
+	}
+	if toolName == "" {
+		toolName = strings.TrimSpace(it.Action)
+	}
+	if toolName == "" {
+		toolName = fallbackTitle
+	}
+	if toolName == "" {
+		toolName = strings.TrimSpace(it.Type)
+	}
+
+	if !completed {
+		argsText := extractRingToolInput(it)
+		summary := "调用工具 " + toolName
+		if argsText != "" && argsText != "{}" {
+			summary = fmt.Sprintf("调用 %s(%s)", toolName, truncateActivityUTF8(singleLineActivity(argsText), 180))
+		}
+		p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL, toolName, summary, argsText, "running", callRef, ts)
+		return
+	}
+
+	errTxt := extractRingError(it.Error)
+	st := mapRingCodexStatus(it.Status, errTxt != "" || (it.Success != nil && !*it.Success))
+	resTxt := extractRingGenericToolResult(it)
+	detail := resTxt
+	summary := fmt.Sprintf("工具 %s 完成", toolName)
+	if st == "error" {
+		if errTxt != "" {
+			detail = errTxt
+		}
+		if detail != "" {
+			summary = fmt.Sprintf("工具 %s 失败: %s", toolName, truncateActivityUTF8(singleLineActivity(detail), 180))
+		} else {
+			summary = fmt.Sprintf("工具 %s 失败", toolName)
+		}
+	} else if st == "aborted" {
+		summary = fmt.Sprintf("工具 %s 中止", toolName)
+	} else if resTxt != "" {
+		summary = fmt.Sprintf("%s -> %s", toolName, truncateActivityUTF8(singleLineActivity(resTxt), 180))
+	}
+	p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT, toolName, summary, detail, st, callRef, ts)
+}
+
+func (p *ringActivityParser) consumeCodexSleepItem(it ringCodexItem, completed bool, callRef string, ts int64) {
+	p.flushAll()
+	detail := extractRingToolInput(it)
+	if it.DurationMs > 0 && detail == "" {
+		detail = fmt.Sprintf("%dms", it.DurationMs)
+	}
+	if !completed {
+		summary := "等待休眠"
+		if detail != "" {
+			summary = "等待休眠: " + truncateActivityUTF8(singleLineActivity(detail), 160)
+		}
+		p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL, "sleep", summary, detail, "running", callRef, ts)
+		return
+	}
+	st := mapRingCodexStatus(it.Status, extractRingError(it.Error) != "")
+	summary := fmt.Sprintf("等待休眠结束 (%s)", st)
+	if it.DurationMs > 0 {
+		summary = fmt.Sprintf("等待休眠结束 (%s, %dms)", st, it.DurationMs)
+	}
+	p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT, "sleep", summary, detail, st, callRef, ts)
 }
 
 func (p *ringActivityParser) consumeACPUpdate(params json.RawMessage, ts int64) {
@@ -751,12 +873,15 @@ func (p *ringActivityParser) consumeTypedFrame(typ string, raw []byte, ts int64)
 		var frame struct {
 			Message struct {
 				Content []struct {
-					Type     string          `json:"type"`
-					ID       string          `json:"id"`
-					Name     string          `json:"name"`
-					Text     string          `json:"text"`
-					Thinking string          `json:"thinking"`
-					Input    json.RawMessage `json:"input"`
+					Type      string          `json:"type"`
+					ID        string          `json:"id"`
+					ToolUseID string          `json:"tool_use_id"`
+					Name      string          `json:"name"`
+					Text      string          `json:"text"`
+					Thinking  string          `json:"thinking"`
+					Input     json.RawMessage `json:"input"`
+					Content   json.RawMessage `json:"content"`
+					IsError   bool            `json:"is_error"`
 				} `json:"content"`
 			} `json:"message"`
 		}
@@ -765,7 +890,17 @@ func (p *ringActivityParser) consumeTypedFrame(typ string, raw []byte, ts int64)
 				switch b.Type {
 				case "tool_use":
 					p.flushAll()
-					p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL, b.Name, "调用 "+b.Name, string(b.Input), "running", formatCallSourceRef(b.ID), ts)
+					kind := nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL
+					switch strings.ToLower(strings.TrimSpace(b.Name)) {
+					case "bash", "shell", "command":
+						kind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND
+					case "edit", "write", "multiedit", "notebookedit":
+						kind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_FILE_CHANGE
+					}
+					p.appendItemWithRef(kind, b.Name, "调用 "+b.Name, string(b.Input), "running", formatCallSourceRef(b.ID), ts)
+				case "tool_result":
+					p.flushAll()
+					p.appendClaudeToolResult(b.ToolUseID, b.Content, b.IsError, ts)
 				case "thinking":
 					if b.Thinking != "" && p.reasoningBuf.Len() == 0 {
 						p.appendItem(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_REASONING, "思考推理", truncateActivityUTF8(singleLineActivity(b.Thinking), 240), b.Thinking, "ok", ts)
@@ -775,6 +910,26 @@ func (p *ringActivityParser) consumeTypedFrame(typ string, raw []byte, ts int64)
 						p.appendItem(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_OUTPUT, "助手输出", truncateActivityUTF8(singleLineActivity(b.Text), 240), b.Text, "ok", ts)
 					}
 				}
+			}
+		}
+	case "user":
+		var frame struct {
+			Message struct {
+				Content []struct {
+					Type      string          `json:"type"`
+					ToolUseID string          `json:"tool_use_id"`
+					Content   json.RawMessage `json:"content"`
+					IsError   bool            `json:"is_error"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(raw, &frame) == nil {
+			for _, b := range frame.Message.Content {
+				if b.Type != "tool_result" {
+					continue
+				}
+				p.flushAll()
+				p.appendClaudeToolResult(b.ToolUseID, b.Content, b.IsError, ts)
 			}
 		}
 	case "result":
@@ -926,6 +1081,65 @@ func extractRingError(raw json.RawMessage) string {
 	return string(trimmed)
 }
 
+func (p *ringActivityParser) appendClaudeToolResult(toolUseID string, content json.RawMessage, isError bool, ts int64) {
+	outText := extractRingMCPResult(content)
+	status := "ok"
+	if isError {
+		status = "error"
+	}
+	title := "工具结果"
+	if id := strings.TrimSpace(toolUseID); id != "" {
+		title = "工具结果 " + id
+	}
+	summary := truncateActivityUTF8(singleLineActivity(outText), 200)
+	if summary == "" {
+		if isError {
+			summary = "工具调用返回错误"
+		} else {
+			summary = "工具调用完成"
+		}
+	}
+	p.appendItemWithRef(
+		nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT,
+		title, summary, outText, status, formatCallSourceRef(toolUseID), ts,
+	)
+}
+
+func extractRingRawText(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return ""
+	}
+	var asStr string
+	if json.Unmarshal(trimmed, &asStr) == nil {
+		return strings.TrimSpace(asStr)
+	}
+	return string(trimmed)
+}
+
+func extractRingToolInput(it ringCodexItem) string {
+	for _, raw := range []json.RawMessage{it.Arguments, it.Input} {
+		if t := extractRingRawText(raw); t != "" {
+			return t
+		}
+	}
+	for _, s := range []string{it.Prompt, it.Message, it.Query, it.Text} {
+		if t := strings.TrimSpace(s); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func extractRingGenericToolResult(it ringCodexItem) string {
+	for _, raw := range []json.RawMessage{it.Result, it.ContentItems, it.Output, it.Content} {
+		if t := extractRingMCPResult(raw); t != "" {
+			return t
+		}
+	}
+	return strings.TrimSpace(it.Text)
+}
+
 func extractRingMCPResult(raw json.RawMessage) string {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
@@ -934,6 +1148,9 @@ func extractRingMCPResult(raw json.RawMessage) string {
 	var asStr string
 	if json.Unmarshal(trimmed, &asStr) == nil {
 		return strings.TrimSpace(asStr)
+	}
+	if listText := extractRingTextList(trimmed, ""); listText != "" {
+		return listText
 	}
 	var obj struct {
 		Content []struct {

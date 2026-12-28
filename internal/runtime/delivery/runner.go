@@ -1353,14 +1353,26 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 					rec.Agent.BlockedReason = "stop_locked"
 				}
 			} else if closedByCancel {
-				// 主动 CancelTurn 触发的 ABORTED：作废被取消回合批次并回到干净 WAITING，不误落 redelivery_pending。
+				// 主动 CancelTurn 触发的 ABORTED：作废被取消回合批次并回到干净 WAITING，不误落 redelivery_pending；
+				// 同时检查本回合中途新入箱的 offered 待件，非空则事务外继续触发出站派发。
 				if err := discardActiveDeliveryTx(ctx, tx, agentID, turnID, rec.ActiveDeliveryID, now); err != nil {
 					return err
 				}
 				rec.ActiveDeliveryID = ""
+				rec.RedeliveryCount = 0
+				pending, err := queryPendingInboxTx(ctx, tx, agentID, rec.Watches, rec.MentionsOnly, false, rec.Agent.GetSwarmId())
+				if err != nil {
+					return err
+				}
+				if rec.WaitGeneration == 0 {
+					rec.WaitGeneration++
+				}
 				rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_WAITING
 				rec.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED
 				rec.Agent.BlockedReason = ""
+				if len(pending) > 0 {
+					shouldDispatch = true
+				}
 			} else {
 				switch fact.CloseReason {
 				case nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED:

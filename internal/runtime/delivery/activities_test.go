@@ -483,3 +483,141 @@ func TestAgentActivitiesCallIDInPlaceMergeAndRetentionLimit(t *testing.T) {
 		t.Fatalf("第 3 条离散 JSON chunk 合并异常: %+v", items[2])
 	}
 }
+
+// TestHolderRingColdStartBackfillCodexExtendedAndClaudeToolResult 验证审查发现 #4（ring_backfill.go）：
+// 1. Codex 冷启动回捞优先提取 call_id / callId 再回退 id 生成 call:<id>，与 codex/activity.go 完全对齐；
+// 2. 覆盖 Codex 新增扩展 item（custom_tool_call / dynamicToolCall / subAgentActivity / sleep）起止就地合并；
+// 3. 覆盖 Claude stream-json 的 tool_use 与 user 帧 tool_result 按 call:<tool_use_id> 提取并就地合并。
+func TestHolderRingColdStartBackfillCodexExtendedAndClaudeToolResult(t *testing.T) {
+	ctx := context.Background()
+	writeSeg := func(t *testing.T, frames []any) string {
+		t.Helper()
+		holderDir := t.TempDir()
+		ringDir := filepath.Join(holderDir, "ring")
+		if err := os.MkdirAll(ringDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		segFile, err := os.Create(filepath.Join(ringDir, "ring-000001.seg"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		baseTS := time.Now().Add(-time.Minute).UnixNano()
+		for i, obj := range frames {
+			payload, _ := json.Marshal(obj)
+			frame := &holderv1.DownstreamEventFrame{
+				Offset:           uint64(i + 1),
+				Channel:          holderv1.OutputChannel_OUTPUT_CHANNEL_STDOUT,
+				FramingMode:      holderv1.FramingMode_FRAMING_MODE_NDJSON,
+				Payload:          payload,
+				RecordedAtUnixNs: baseTS + int64(i)*int64(time.Millisecond),
+			}
+			pb, _ := proto.Marshal(frame)
+			var hdr [4]byte
+			binary.BigEndian.PutUint32(hdr[:], uint32(len(pb)))
+			_, _ = segFile.Write(hdr[:])
+			_, _ = segFile.Write(pb)
+		}
+		_ = segFile.Close()
+		return filepath.Join(holderDir, "holder.sock")
+	}
+
+	// 1. Codex：call_id / callId 优先于 id + 扩展 item（custom_tool_call / dynamicToolCall / subAgentActivity / sleep）
+	rCodex, _ := newTestActivityRunner(t)
+	codexUDS := writeSeg(t, []any{
+		map[string]any{"id": 1, "result": map[string]any{"thread": map[string]any{"id": "thr-ext"}}},
+		map[string]any{"method": "turn/started", "params": map[string]any{"threadId": "thr-ext", "turn": map[string]any{"id": "t-ext-1"}}},
+		// mcpToolCall：call_id 优先于 id，且起止 id 不同但同 call_id 应就地合并
+		map[string]any{"method": "item/started", "params": map[string]any{"threadId": "thr-ext", "turnId": "t-ext-1", "item": map[string]any{"id": "item-m-start", "call_id": "cid-mcp-1", "type": "mcpToolCall", "server": "nerv", "tool": "board_read", "arguments": map[string]any{"limit": 5}}}},
+		map[string]any{"method": "item/completed", "params": map[string]any{"threadId": "thr-ext", "turnId": "t-ext-1", "item": map[string]any{"id": "item-m-done", "call_id": "cid-mcp-1", "type": "mcpToolCall", "server": "nerv", "tool": "board_read", "status": "completed", "result": map[string]any{"text": "read ok"}}}},
+		// custom_tool_call：callId 优先于 id
+		map[string]any{"method": "item/started", "params": map[string]any{"threadId": "thr-ext", "turnId": "t-ext-1", "item": map[string]any{"id": "item-ct-1", "callId": "cid-custom-2", "type": "custom_tool_call", "name": "apply_patch", "input": "*** Begin Patch"}}},
+		map[string]any{"method": "item/completed", "params": map[string]any{"threadId": "thr-ext", "turnId": "t-ext-1", "item": map[string]any{"id": "item-ct-1", "callId": "cid-custom-2", "type": "custom_tool_call", "name": "apply_patch", "status": "completed", "output": "patched 1 file"}}},
+		// subAgentActivity
+		map[string]any{"method": "item/started", "params": map[string]any{"threadId": "thr-ext", "turnId": "t-ext-1", "item": map[string]any{"id": "item-sub-3", "call_id": "cid-sub-3", "type": "subAgentActivity", "action": "search_code", "prompt": "find auth"}}},
+		map[string]any{"method": "item/completed", "params": map[string]any{"threadId": "thr-ext", "turnId": "t-ext-1", "item": map[string]any{"id": "item-sub-3", "call_id": "cid-sub-3", "type": "subAgentActivity", "action": "search_code", "status": "completed", "result": "found 3 matches"}}},
+		// sleep
+		map[string]any{"method": "item/started", "params": map[string]any{"threadId": "thr-ext", "turnId": "t-ext-1", "item": map[string]any{"id": "item-slp-4", "call_id": "cid-sleep-4", "type": "sleep", "durationMs": 500}}},
+		map[string]any{"method": "item/completed", "params": map[string]any{"threadId": "thr-ext", "turnId": "t-ext-1", "item": map[string]any{"id": "item-slp-4", "call_id": "cid-sleep-4", "type": "sleep", "durationMs": 500, "status": "completed"}}},
+		map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": "thr-ext", "turn": map[string]any{"id": "t-ext-1", "status": "completed"}}},
+	})
+	seedTestAgentRecord(t, rCodex, "ag-codex-ext", "codex", codexUDS)
+
+	codexItems, _, _, src, err := rCodex.ListAgentActivities(ctx, "ag-codex-ext", 0, 100, "")
+	if err != nil || src != "holder_ring" {
+		t.Fatalf("Codex 扩展回捞失败: src=%q len=%d err=%v", src, len(codexItems), err)
+	}
+	byRef := make(map[string]*nervv1alpha1.AgentActivityItem)
+	for _, it := range codexItems {
+		if ref := it.GetSourceRef(); ref != "" {
+			if _, dup := byRef[ref]; dup {
+				t.Fatalf("同一 %s 起止未就地合并，出现重复条目: %+v", ref, codexItems)
+			}
+			byRef[ref] = it
+		}
+	}
+	for _, want := range []struct {
+		ref    string
+		title  string
+		detail string
+	}{
+		{"call:cid-mcp-1", "nerv.board_read", "read ok"},
+		{"call:cid-custom-2", "apply_patch", "patched 1 file"},
+		{"call:cid-sub-3", "search_code", "found 3 matches"},
+		{"call:cid-sleep-4", "sleep", "500ms"},
+	} {
+		it := byRef[want.ref]
+		if it == nil {
+			t.Fatalf("缺少 Codex 回捞条目 %s，实际 refs=%v", want.ref, byRef)
+		}
+		if it.GetStatus() != "ok" || it.GetTitle() != want.title || !strings.Contains(it.GetDetail(), want.detail) {
+			t.Fatalf("Codex 回捞条目 %s 字段不符: %+v", want.ref, it)
+		}
+	}
+
+	// 2. Claude：assistant tool_use + user tool_result 按 call:<tool_use_id> 提取并就地合并
+	rClaude, _ := newTestActivityRunner(t)
+	claudeUDS := writeSeg(t, []any{
+		map[string]any{
+			"type": "assistant",
+			"message": map[string]any{
+				"content": []any{
+					map[string]any{"type": "tool_use", "id": "tu-cl-1", "name": "Bash", "input": map[string]any{"command": "go test ./..."}},
+					map[string]any{"type": "tool_use", "id": "tu-cl-2", "name": "Read", "input": map[string]any{"path": "README.md"}},
+				},
+			},
+		},
+		map[string]any{
+			"type": "user",
+			"message": map[string]any{
+				"content": []any{
+					map[string]any{"type": "tool_result", "tool_use_id": "tu-cl-1", "content": "PASS ok 0.2s", "is_error": false},
+					map[string]any{"type": "tool_result", "tool_use_id": "tu-cl-2", "content": []any{map[string]any{"text": "file not found"}}, "is_error": true},
+				},
+			},
+		},
+		map[string]any{"type": "result", "subtype": "success", "is_error": false},
+	})
+	seedTestAgentRecord(t, rClaude, "ag-claude-ring", "claude", claudeUDS)
+
+	claudeItems, _, _, cSrc, err := rClaude.ListAgentActivities(ctx, "ag-claude-ring", 0, 100, "")
+	if err != nil || cSrc != "holder_ring" {
+		t.Fatalf("Claude 回捞失败: src=%q len=%d err=%v", cSrc, len(claudeItems), err)
+	}
+	claudeByRef := make(map[string]*nervv1alpha1.AgentActivityItem)
+	for _, it := range claudeItems {
+		if ref := it.GetSourceRef(); ref != "" {
+			if _, dup := claudeByRef[ref]; dup {
+				t.Fatalf("Claude %s 的 tool_use/tool_result 未就地合并: %+v", ref, claudeItems)
+			}
+			claudeByRef[ref] = it
+		}
+	}
+	c1 := claudeByRef["call:tu-cl-1"]
+	c2 := claudeByRef["call:tu-cl-2"]
+	if c1 == nil || c1.GetStatus() != "ok" || c1.GetKind() != nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT || !strings.Contains(c1.GetDetail(), "PASS ok 0.2s") {
+		t.Fatalf("Claude call:tu-cl-1 合并结果不符: %+v", c1)
+	}
+	if c2 == nil || c2.GetStatus() != "error" || !strings.Contains(c2.GetDetail(), "file not found") {
+		t.Fatalf("Claude call:tu-cl-2 错误结果不符: %+v", c2)
+	}
+}

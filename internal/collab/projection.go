@@ -293,11 +293,23 @@ INSERT OR REPLACE INTO collab_messages (
 }
 
 // RebuildProjection 一键删库重建 projection.db：仅从 AuthorityLog 重放已决事件，外部副作用增量严格为 0（T1）。
+// 回放前按 SCOPE_KIND_SWARM 优先稳定排序（先回放 Swarm 看板流再回放 Room/Forum 流），确保跨作用域 DONE 绝不因流顺序漏闭环。
 func (e *Engine) RebuildProjection(ctx context.Context, streams []*nervv1.StreamKey) error {
 	if err := e.cfg.Projection.Reset(ctx); err != nil {
 		return err
 	}
+	ordered := make([]*nervv1.StreamKey, 0, len(streams))
 	for _, sk := range streams {
+		if sk != nil && sk.GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_SWARM {
+			ordered = append(ordered, sk)
+		}
+	}
+	for _, sk := range streams {
+		if sk == nil || sk.GetScopeKind() != nervv1.ScopeKind_SCOPE_KIND_SWARM {
+			ordered = append(ordered, sk)
+		}
+	}
+	for _, sk := range ordered {
 		events, err := e.cfg.AuthorityLog.Read(ctx, sk, 0, 100000)
 		if err != nil {
 			return err

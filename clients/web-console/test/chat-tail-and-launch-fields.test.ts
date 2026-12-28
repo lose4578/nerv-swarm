@@ -605,3 +605,210 @@ test("agent-launch-fields：首次异步探测完成前用户已手动选择 sdk
 
   handle.destroy();
 });
+
+test("mergeChatMembersWithStore：按 (runEpoch, stopEpoch) 字典序比较代次，消除交叉代次误判", () => {
+  // 场景 1：store 重生至更高 runEpoch=2、stopEpoch=0，local 仍为旧代 runEpoch=1、stopEpoch=5 -> 必须以 store 为准
+  const localOlderRunHigherStop = create(AgentSchema, {
+    agentId: "ag-cross",
+    swarmId: "sw-c",
+    name: "worker-1",
+    role: "worker",
+    runEpoch: 1n,
+    stopEpoch: 5n,
+    runtimeState: RuntimeState.BLOCKED,
+  });
+  const storeRespawned = create(AgentSchema, {
+    agentId: "ag-cross",
+    swarmId: "sw-c",
+    name: "worker-1",
+    role: "worker",
+    runEpoch: 2n,
+    stopEpoch: 0n,
+    runtimeState: RuntimeState.WAITING,
+  });
+  const liveMap1 = new Map<string, LiveAgentPresenceSnapshot>([
+    [
+      "ag-cross",
+      {
+        runtimeState: RuntimeState.BLOCKED,
+        turnOpen: false,
+        quiesceState: QuiesceState.IDLE,
+        blockedKind: BlockedKind.NONE,
+        runEpoch: 1n,
+        stopEpoch: 5n,
+      },
+    ],
+  ]);
+  const res1 = mergeChatMembersWithStore(
+    [localOlderRunHigherStop],
+    [storeRespawned],
+    "sw-c",
+    liveMap1,
+  );
+  assert.equal(res1[0].runEpoch, 2n, "store 更高 runEpoch 即使 stopEpoch 更低也必须胜出");
+  assert.equal(res1[0].stopEpoch, 0n);
+  assert.equal(res1[0].runtimeState, RuntimeState.WAITING);
+  assert.equal(liveMap1.has("ag-cross"), false, "store 更高代次胜出时应清理旧 livePresence 缓存");
+
+  // 场景 2：local 为更高 runEpoch=2、stopEpoch=0，store 仍为旧代 runEpoch=1、stopEpoch=5 -> 必须保留 local
+  const liveMap2 = new Map<string, LiveAgentPresenceSnapshot>();
+  const res2 = mergeChatMembersWithStore(
+    [storeRespawned],
+    [localOlderRunHigherStop],
+    "sw-c",
+    liveMap2,
+  );
+  assert.equal(res2[0].runEpoch, 2n, "local 更高 runEpoch 即使 stopEpoch 更低也必须保留");
+  assert.equal(res2[0].runtimeState, RuntimeState.WAITING);
+
+  // 场景 3：runEpoch 相等时再比较 stopEpoch，高 stopEpoch 胜出
+  const storeHigherStop = create(AgentSchema, {
+    ...storeRespawned,
+    runEpoch: 2n,
+    stopEpoch: 3n,
+    runtimeState: RuntimeState.BLOCKED,
+  });
+  const res3 = mergeChatMembersWithStore([storeRespawned], [storeHigherStop], "sw-c", new Map());
+  assert.equal(res3[0].stopEpoch, 3n, "同 runEpoch 时更高 stopEpoch 的 store 必须胜出");
+  assert.equal(res3[0].runtimeState, RuntimeState.BLOCKED);
+
+  // 场景 4：livePresence 处于更高 runEpoch=2、stopEpoch=0 时，旧代 store(runEpoch=1, stopEpoch=5, DEAD) 不得覆写 live
+  const storeSameAsLocalDead = create(AgentSchema, {
+    ...localOlderRunHigherStop,
+    runtimeState: RuntimeState.DEAD,
+  });
+  const liveMap4 = new Map<string, LiveAgentPresenceSnapshot>([
+    [
+      "ag-cross",
+      {
+        runtimeState: RuntimeState.WORKING,
+        turnOpen: true,
+        quiesceState: QuiesceState.ACTIVE,
+        blockedKind: BlockedKind.NONE,
+        runEpoch: 2n,
+        stopEpoch: 0n,
+      },
+    ],
+  ]);
+  const res4 = mergeChatMembersWithStore(
+    [localOlderRunHigherStop],
+    [storeSameAsLocalDead],
+    "sw-c",
+    liveMap4,
+  );
+  assert.equal(res4[0].runtimeState, RuntimeState.WORKING, "旧代 DEAD store 不得覆盖更高 runEpoch 的实时 WORKING");
+  assert.equal(liveMap4.has("ag-cross"), true);
+});
+
+test("startTail：断流前已收到帧（receivedAny=true）时当次 setTimeout 立即重置为初始退避时长", async () => {
+  installFakeDom();
+  const scheduledDelays: number[] = [];
+  const win = (globalThis as unknown as { window: { setTimeout: typeof setTimeout } }).window;
+  const origSetTimeout = win.setTimeout;
+  win.setTimeout = ((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+    if (typeof delay === "number" && (delay === 20 || delay === 40 || delay === 80)) {
+      scheduledDelays.push(delay);
+    }
+    return origSetTimeout(fn, delay, ...args);
+  }) as typeof setTimeout;
+
+  const project = create(ProjectSchema, { projectId: "proj-bo", name: "退避测试" });
+  const swarm = create(SwarmSchema, { swarmId: "sw-bo", projectId: "proj-bo" });
+  const worker = create(AgentSchema, {
+    agentId: "ag-bo",
+    swarmId: "sw-bo",
+    name: "lead",
+    role: "coordinator",
+    runtimeState: RuntimeState.WAITING,
+  });
+  const sk = create(StreamKeySchema, {
+    authorityId: "hub-1",
+    kind: ScopeKind.SWARM,
+    scopeId: "sw-bo",
+    epoch: 1n,
+  });
+
+  let attempts = 0;
+  const store = createStore({
+    ...createInitialConsoleState("dark"),
+    authorityId: "hub-1",
+    principal: create(PrincipalSchema, { ownerId: "owner-1", subjectId: "owner-1" }),
+    projects: [project],
+    swarms: [swarm],
+    agents: [worker],
+  });
+
+  const ctx = {
+    origin: "https://console.example",
+    clientId: "test-tail-backoff-reset",
+    store,
+    ledger: new OpLedger(10),
+    clients: {
+      swarm: { getSwarmSnapshot: async () => ({ swarm, agents: [worker] }) },
+      collab: {
+        listChannels: async () => ({ channels: [] }),
+        readMessages: async () => ({ messages: [] }),
+        readDirectMessages: async () => ({ messages: [] }),
+      },
+      stream: {
+        tailScope: async function* (_req: unknown, callOpts?: { signal?: AbortSignal }) {
+          attempts += 1;
+          if (attempts <= 2) {
+            // 前两次无帧直接失败：退避依次为 20ms -> 40ms，并把下次传入的 backoffMs 推升到 80ms
+            throw new Error(`fail-${attempts}`);
+          }
+          if (attempts === 3) {
+            // 第 3 次先收到有效帧（receivedAny=true）再断流：当次 setTimeout 必须立刻重置为 20ms 而非沿用 80ms！
+            yield create(TailScopeResponseSchema, {
+              subscriptionId: "sub-reset",
+              frame: {
+                case: "message",
+                value: create(BoardMessageSchema, {
+                  eventUri: "board://hub-1/sw-bo/1#1",
+                  from: "ag-bo",
+                  body: "健康帧后断流",
+                  ref: create(EventRefSchema, { streamKey: sk, seq: 1n }),
+                }),
+              },
+            });
+            throw new Error("drop-after-frame");
+          }
+          await new Promise<void>((resolve) => {
+            if (callOpts?.signal?.aborted) resolve();
+            else callOpts?.signal?.addEventListener("abort", () => resolve());
+          });
+        },
+        updateDraft: async () => ({}),
+      },
+    },
+    v1alpha1: {},
+    navigate: () => {},
+    openDrawer: () => {},
+    closeDrawer: () => {},
+    openStopGate: () => {},
+    openPalette: () => {},
+    openQuickOperator: () => {},
+    pushToast: () => {},
+    makeOpKey: (s: string, id?: string) =>
+      createOpKey({ issuer: "hub-1", subjectId: "owner-1", targetScope: s, opId: id }),
+    executeOp: async <T,>(_l: string, _k: unknown, fn: () => Promise<T>) => fn(),
+  } as unknown as AppContext;
+
+  const host = new FakeNode("div");
+  const handle = mountChatView(host as unknown as HTMLElement, ctx, {
+    swarmId: "sw-bo",
+    tailReconnectInitialMs: 20,
+    tailReconnectMaxMs: 80,
+  });
+  try {
+    await tick(180);
+    assert.equal(attempts, 4, "应完成 2 次无帧退避 + 1 次收帧后立即重置退避重连");
+    assert.deepEqual(
+      scheduledDelays.slice(0, 3),
+      [20, 40, 20],
+      "收帧后断流当次 setTimeout 延迟必须立即重置为初始值 20ms，而不是沿用退避后的 80ms",
+    );
+  } finally {
+    handle.destroy();
+  }
+});

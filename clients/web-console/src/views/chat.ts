@@ -124,11 +124,24 @@ export interface LiveAgentPresenceSnapshot {
   readonly stopEpoch: bigint;
 }
 
+function compareAgentEpoch(
+  a: { readonly runEpoch: bigint; readonly stopEpoch: bigint },
+  b: { readonly runEpoch: bigint; readonly stopEpoch: bigint },
+): -1 | 0 | 1 {
+  if (a.runEpoch !== b.runEpoch) {
+    return a.runEpoch > b.runEpoch ? 1 : -1;
+  }
+  if (a.stopEpoch !== b.stopEpoch) {
+    return a.stopEpoch > b.stopEpoch ? 1 : -1;
+  }
+  return 0;
+}
+
 /**
  * 将 store 中的 Swarm 成员与本地实时 members 合理合并：
  * - 新增成员立即并入，保证刚拉起 Agent 后实时解除阻断；
  * - 仅存在于本地的动态成员保留（仅限当前 swarmId）；
- * - 共存成员若 store 的 runEpoch/stopEpoch 更新或已进入终态 DEAD 则以 store 为准，
+ * - 共存成员按 (runEpoch, stopEpoch) 字典序比较代次，若 store 更新或同代已进入终态 DEAD 则以 store 为准，
  *   否则在存在本地实时 agentPresence 时合并 store 元数据并保留本地实时运行态，防止陈旧快照覆盖实时态。
  */
 export function mergeChatMembersWithStore(
@@ -153,12 +166,9 @@ export function mergeChatMembersWithStore(
       continue;
     }
 
-    const storeNewerEpoch =
-      storeAg.runEpoch > localAg.runEpoch || storeAg.stopEpoch > localAg.stopEpoch;
-    const localNewerEpoch =
-      localAg.runEpoch > storeAg.runEpoch || localAg.stopEpoch > storeAg.stopEpoch;
+    const epochCmp = compareAgentEpoch(storeAg, localAg);
 
-    if (localNewerEpoch) {
+    if (epochCmp < 0) {
       merged.push({
         ...storeAg,
         ...localAg,
@@ -171,7 +181,7 @@ export function mergeChatMembersWithStore(
       continue;
     }
 
-    if (storeNewerEpoch) {
+    if (epochCmp > 0) {
       livePresenceByAgent.delete(storeAg.agentId);
       merged.push(storeAg);
       continue;
@@ -179,10 +189,12 @@ export function mergeChatMembersWithStore(
 
     const live = livePresenceByAgent.get(storeAg.agentId);
     if (live) {
+      const liveCmp = compareAgentEpoch(storeAg, live);
       const storeSupersedesLive =
-        storeAg.runEpoch > live.runEpoch ||
-        storeAg.stopEpoch > live.stopEpoch ||
-        (storeAg.runtimeState === RuntimeState.DEAD && live.runtimeState !== RuntimeState.DEAD);
+        liveCmp > 0 ||
+        (liveCmp === 0 &&
+          storeAg.runtimeState === RuntimeState.DEAD &&
+          live.runtimeState !== RuntimeState.DEAD);
       if (storeSupersedesLive) {
         livePresenceByAgent.delete(storeAg.agentId);
         merged.push(storeAg);
@@ -2417,9 +2429,8 @@ export function mountChatView(
         // 非主动取消导致的断流统一进入下方有界退避重连
       }
       if (disposed || ac.signal.aborted || myEpoch !== loadEpoch) return;
-      const nextBackoff = receivedAny
-        ? tailReconnectInitialMs
-        : Math.min(tailReconnectMaxMs, backoffMs * 2);
+      if (receivedAny) backoffMs = tailReconnectInitialMs;
+      const nextBackoff = Math.min(tailReconnectMaxMs, backoffMs * 2);
       tailReconnectTimer = window.setTimeout(() => {
         tailReconnectTimer = 0;
         if (disposed || ac.signal.aborted || myEpoch !== loadEpoch) return;
