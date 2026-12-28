@@ -696,6 +696,7 @@ func (t *Transport) SendBeacon(ctx context.Context, beacon *nervv1.NodeBeacon) e
 }
 
 // WatchBeacons 订阅网格节点心跳信标流。
+// 使用同步订阅并在单一消费者协程内收发与关闭 ch，彻底消除 ctx.Done() 关 channel 与 NATS 回调写 channel 之间的数据竞态。
 func (t *Transport) WatchBeacons(ctx context.Context) (<-chan *nervv1.NodeBeacon, error) {
 	t.mu.RLock()
 	conn := t.seqConn
@@ -704,17 +705,7 @@ func (t *Transport) WatchBeacons(ctx context.Context) (<-chan *nervv1.NodeBeacon
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "MeshTransport 尚未启动")
 	}
 
-	ch := make(chan *nervv1.NodeBeacon, 32)
-	sub, err := conn.Subscribe(beaconSubjectPrefix+">", func(msg *nats.Msg) {
-		var b nervv1.NodeBeacon
-		if err := proto.Unmarshal(msg.Data, &b); err != nil {
-			return
-		}
-		select {
-		case ch <- &b:
-		case <-ctx.Done():
-		}
-	})
+	sub, err := conn.SubscribeSync(beaconSubjectPrefix + ">")
 	if err != nil {
 		return nil, err
 	}
@@ -723,10 +714,25 @@ func (t *Transport) WatchBeacons(ctx context.Context) (<-chan *nervv1.NodeBeacon
 		return nil, err
 	}
 
+	ch := make(chan *nervv1.NodeBeacon, 32)
 	go func() {
-		<-ctx.Done()
-		_ = sub.Unsubscribe()
-		close(ch)
+		defer close(ch)
+		defer func() { _ = sub.Unsubscribe() }()
+		for {
+			msg, err := sub.NextMsgWithContext(ctx)
+			if err != nil {
+				return
+			}
+			var b nervv1.NodeBeacon
+			if err := proto.Unmarshal(msg.Data, &b); err != nil {
+				continue
+			}
+			select {
+			case ch <- &b:
+			case <-ctx.Done():
+				return
+			}
+		}
 	}()
 	return ch, nil
 }

@@ -75,11 +75,20 @@ func (h *FederationMtlsHandler) SyncAuthorizedStream(
 	if err := spi.ValidateStreamKey(req.Msg.GetStreamKey()); err != nil {
 		return gateway.ToConnectError(err)
 	}
+	if ctx.Err() != nil {
+		return nil
+	}
 	ch, err := h.backend.SyncAuthorizedStream(ctx, peer, req.Msg)
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			return nil
+		}
 		return gateway.ToConnectError(err)
 	}
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -87,7 +96,13 @@ func (h *FederationMtlsHandler) SyncAuthorizedStream(
 			if !ok {
 				return nil
 			}
+			if ctx.Err() != nil {
+				return nil
+			}
 			if err := stream.Send(frame); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
 				return err
 			}
 		}

@@ -71,11 +71,20 @@ func (h *MeshHandler) WatchNodeBeacons(ctx context.Context, req *connect.Request
 	if h.backend == nil {
 		return connect.NewError(connect.CodeUnimplemented, errors.New("MeshBackend 未配置"))
 	}
+	if ctx.Err() != nil {
+		return nil
+	}
 	ch, err := h.backend.WatchNodeBeacons(ctx, req.Msg)
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			return nil
+		}
 		return gateway.ToConnectError(err)
 	}
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -83,7 +92,13 @@ func (h *MeshHandler) WatchNodeBeacons(ctx context.Context, req *connect.Request
 			if !ok {
 				return nil
 			}
+			if ctx.Err() != nil {
+				return nil
+			}
 			if err := stream.Send(ev); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
 				return err
 			}
 		}

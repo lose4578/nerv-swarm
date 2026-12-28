@@ -142,6 +142,7 @@ func (a *App) runAgentSpawn(ctx context.Context, g *GlobalConfig, args []string)
 	fs := newFlagSet("agent spawn")
 	bindGlobalFlags(fs, g, true)
 	var swarmID, nodeID, harness, model, role, name, task, profileName, expectedDigest string
+	var workDir, permissionModeRaw, effort string
 	fs.StringVar(&swarmID, "swarm", "", "目标 Swarm ID（必填）")
 	fs.StringVar(&nodeID, "node", "", "目标执行节点 ID")
 	fs.StringVar(&harness, "harness", "sdk", "驱动名称（claude/codex/antigravity(agy)/opencode/acp/pi/dsh/sdk）")
@@ -151,11 +152,18 @@ func (a *App) runAgentSpawn(ctx context.Context, g *GlobalConfig, args []string)
 	fs.StringVar(&task, "task", "", "可选初始任务正文")
 	fs.StringVar(&profileName, "profile", "local", "Owner Profile 名称")
 	fs.StringVar(&expectedDigest, "expected-profile-digest", "", "期望的 Profile SHA-256 摘要")
+	fs.StringVar(&workDir, "work-dir", "", "目标节点上的工作目录（支持 ~ 展开）")
+	fs.StringVar(&permissionModeRaw, "permission-mode", "", "Agent 权限档位（read_only/ask/auto_workspace/full_auto）")
+	fs.StringVar(&effort, "effort", "", "推理强度档位（如 low/medium/high/xhigh/max）")
 	if _, err := parseFlagsInterleaved(fs, args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(swarmID) == "" {
 		return NewCLIError(ExitInvalidArgument, "invalid_argument", "agent spawn 缺少 --swarm", "用法: nervctl agent spawn --swarm <id> [--node <n>] [--harness <h>] [--role <r>]", "")
+	}
+	permMode, err := parsePermissionModeFlag(permissionModeRaw)
+	if err != nil {
+		return err
 	}
 	harness = normalizeHarnessName(harness)
 	opKey, err := g.NewOpKey(fmt.Sprintf("%s/swarm/%s", g.Issuer, swarmID))
@@ -177,6 +185,9 @@ func (a *App) runAgentSpawn(ctx context.Context, g *GlobalConfig, args []string)
 		ProfileName:           profileName,
 		ExpectedProfileDigest: expectedDigest,
 		InitialTaskBody:       task,
+		WorkDir:               strings.TrimSpace(workDir),
+		PermissionMode:        permMode,
+		Effort:                strings.TrimSpace(effort),
 	}))
 	if err != nil {
 		return err
@@ -191,6 +202,32 @@ func (a *App) runAgentSpawn(ctx context.Context, g *GlobalConfig, args []string)
 		{"节点", resp.Msg.GetAgent().GetNodeId()},
 		{"角色", resp.Msg.GetAgent().GetRole()},
 	})
+}
+
+func parsePermissionModeFlag(raw string) (nervv1alpha1.PermissionMode, error) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	norm = strings.TrimPrefix(norm, "permission_mode_")
+	norm = strings.ReplaceAll(norm, "-", "_")
+	switch norm {
+	case "", "unspecified":
+		return nervv1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED, nil
+	case "read_only":
+		return nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY, nil
+	case "ask":
+		return nervv1alpha1.PermissionMode_PERMISSION_MODE_ASK, nil
+	case "auto_workspace":
+		return nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE, nil
+	case "full_auto":
+		return nervv1alpha1.PermissionMode_PERMISSION_MODE_FULL_AUTO, nil
+	default:
+		return nervv1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED, NewCLIError(
+			ExitInvalidArgument,
+			"invalid_argument",
+			fmt.Sprintf("不支持的 --permission-mode 取值: %q", raw),
+			"支持: read_only | ask | auto_workspace | full_auto",
+			"",
+		)
+	}
 }
 
 func normalizeHarnessName(raw string) string {

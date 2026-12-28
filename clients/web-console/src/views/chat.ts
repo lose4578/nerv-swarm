@@ -106,9 +106,120 @@ interface ChatMountOptions {
   readonly compactDrawer?: boolean;
   /** 非抽屉主对话视图切换当前活跃 Swarm/DM/任务看板/图谱标签时同步回告外壳，保持顶栏 STOP、面包屑与 URL 单源一致。 */
   readonly onContextChange?: (swarmId: string, dmPeer?: string, tab?: string) => void;
+  /** 可选覆盖 TailScope 异常断流自动重连退避下限/上限（默认 1000ms / 15000ms，单测可传入更短值）。 */
+  readonly tailReconnectInitialMs?: number;
+  readonly tailReconnectMaxMs?: number;
 }
 
 const DRAFT_HARD_CAP_MS = 60_000;
+const TAIL_RECONNECT_INITIAL_MS = 1000;
+const TAIL_RECONNECT_MAX_MS = 15_000;
+
+export interface LiveAgentPresenceSnapshot {
+  readonly runtimeState: RuntimeState;
+  readonly turnOpen: boolean;
+  readonly quiesceState: Agent["quiesceState"];
+  readonly blockedKind: Agent["blockedKind"];
+  readonly runEpoch: bigint;
+  readonly stopEpoch: bigint;
+}
+
+/**
+ * 将 store 中的 Swarm 成员与本地实时 members 合理合并：
+ * - 新增成员立即并入，保证刚拉起 Agent 后实时解除阻断；
+ * - 仅存在于本地的动态成员保留（仅限当前 swarmId）；
+ * - 共存成员若 store 的 runEpoch/stopEpoch 更新或已进入终态 DEAD 则以 store 为准，
+ *   否则在存在本地实时 agentPresence 时合并 store 元数据并保留本地实时运行态，防止陈旧快照覆盖实时态。
+ */
+export function mergeChatMembersWithStore(
+  localMembers: readonly Agent[],
+  storeSwarmAgents: readonly Agent[],
+  swarmId: string,
+  livePresenceByAgent: Map<string, LiveAgentPresenceSnapshot>,
+): Agent[] {
+  const localById = new Map<string, Agent>();
+  for (const ag of localMembers) {
+    if (ag.agentId) localById.set(ag.agentId, ag);
+  }
+  const storeIds = new Set<string>();
+  const merged: Agent[] = [];
+
+  for (const storeAg of storeSwarmAgents) {
+    if (!storeAg.agentId) continue;
+    storeIds.add(storeAg.agentId);
+    const localAg = localById.get(storeAg.agentId);
+    if (!localAg) {
+      merged.push(storeAg);
+      continue;
+    }
+
+    const storeNewerEpoch =
+      storeAg.runEpoch > localAg.runEpoch || storeAg.stopEpoch > localAg.stopEpoch;
+    const localNewerEpoch =
+      localAg.runEpoch > storeAg.runEpoch || localAg.stopEpoch > storeAg.stopEpoch;
+
+    if (localNewerEpoch) {
+      merged.push({
+        ...storeAg,
+        ...localAg,
+        name: localAg.name || storeAg.name,
+        nodeId: localAg.nodeId || storeAg.nodeId,
+        harness: localAg.harness || storeAg.harness,
+        model: localAg.model || storeAg.model,
+        ownerId: localAg.ownerId || storeAg.ownerId,
+      });
+      continue;
+    }
+
+    if (storeNewerEpoch) {
+      livePresenceByAgent.delete(storeAg.agentId);
+      merged.push(storeAg);
+      continue;
+    }
+
+    const live = livePresenceByAgent.get(storeAg.agentId);
+    if (live) {
+      const storeSupersedesLive =
+        storeAg.runEpoch > live.runEpoch ||
+        storeAg.stopEpoch > live.stopEpoch ||
+        (storeAg.runtimeState === RuntimeState.DEAD && live.runtimeState !== RuntimeState.DEAD);
+      if (storeSupersedesLive) {
+        livePresenceByAgent.delete(storeAg.agentId);
+        merged.push(storeAg);
+      } else {
+        merged.push({
+          ...storeAg,
+          runtimeState: live.runtimeState,
+          turnOpen: live.turnOpen,
+          quiesceState: live.quiesceState,
+          blockedKind: live.blockedKind,
+        });
+      }
+      continue;
+    }
+
+    if (localAg.runtimeState === RuntimeState.DEAD && storeAg.runtimeState !== RuntimeState.DEAD) {
+      merged.push({
+        ...storeAg,
+        runtimeState: localAg.runtimeState,
+        turnOpen: localAg.turnOpen,
+        quiesceState: localAg.quiesceState,
+        blockedKind: localAg.blockedKind,
+      });
+      continue;
+    }
+
+    merged.push(storeAg);
+  }
+
+  for (const localAg of localMembers) {
+    if (!localAg.agentId || storeIds.has(localAg.agentId)) continue;
+    if (swarmId && localAg.swarmId && localAg.swarmId !== swarmId) continue;
+    merged.push(localAg);
+  }
+
+  return merged;
+}
 
 export interface ChatViewHandle {
   readonly destroy: () => void;
@@ -317,12 +428,19 @@ export function mountChatView(
     return encodeDmChannel(me, peer);
   };
 
+  const tailReconnectInitialMs = Math.max(10, opts.tailReconnectInitialMs ?? TAIL_RECONNECT_INITIAL_MS);
+  const tailReconnectMaxMs = Math.max(
+    tailReconnectInitialMs,
+    opts.tailReconnectMaxMs ?? TAIL_RECONNECT_MAX_MS,
+  );
   let activeChannel = opts.dmPeer ? formatDmChannel(opts.dmPeer) : "main";
   let messages: BoardMessage[] = [];
   let hasOlder = false;
   let loadingOlder = false;
   let members: Agent[] = [];
   let membersLoaded = false;
+  let lastSyncedStoreAgents: readonly Agent[] | null = null;
+  const livePresenceByAgent = new Map<string, LiveAgentPresenceSnapshot>();
   let channels: ChannelInfo[] = [];
   let channelsLoaded = false;
   let currentChannelSelect: HTMLSelectElement | null = null;
@@ -340,6 +458,7 @@ export function mountChatView(
   let attachedRefs: string[] = [];
   let slashPreview = "";
   let streamAbort: AbortController | null = null;
+  let tailReconnectTimer = 0;
   let dmAwaitingPrincipal = false;
 
   // LivePreview 实时 WatchSurfaceDetail 订阅状态
@@ -1102,6 +1221,8 @@ export function mountChatView(
             if (res.swarmId !== activeSwarmId) {
               members = [];
               membersLoaded = false;
+              lastSyncedStoreAgents = null;
+              livePresenceByAgent.clear();
               channels = [];
               channelsLoaded = false;
               loadedSwarmHomeStream = undefined;
@@ -1171,6 +1292,8 @@ export function mountChatView(
         if (switchedSwarm) {
           members = [];
           membersLoaded = false;
+          lastSyncedStoreAgents = null;
+          livePresenceByAgent.clear();
           channels = [];
           channelsLoaded = false;
           loadedSwarmHomeStream = undefined;
@@ -2146,30 +2269,55 @@ export function mountChatView(
     }
   };
 
-  // 先建流缓冲 → 后拉快照（消除首屏快照与尾随之间的丢帧窗口）
+  const stopTail = () => {
+    streamAbort?.abort();
+    streamAbort = null;
+    if (tailReconnectTimer) {
+      window.clearTimeout(tailReconnectTimer);
+      tailReconnectTimer = 0;
+    }
+  };
+
+  // 先建流缓冲 → 后拉快照（消除首屏快照与尾随之间的丢帧窗口）；断流后按有界指数退避自动重连并补齐增量
   const startTail = (
     myEpoch: number,
     scope: string,
     target: { blocked: boolean; tailChannel: string; readKind: "dm" | "board" },
     onLiveMessage?: (m: BoardMessage) => void,
+    backoffMs = tailReconnectInitialMs,
+    isReconnect = false,
   ) => {
-    streamAbort?.abort();
+    stopTail();
     if (!scope || disposed || myEpoch !== loadEpoch) return;
     if (target.blocked) return;
 
     const ac = new AbortController();
     streamAbort = ac;
+
+    let afterRef: BoardMessage["ref"] | undefined;
+    if (isReconnect) {
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        if (messages[i].ref) {
+          afterRef = messages[i].ref;
+          break;
+        }
+      }
+    }
+
     void (async () => {
+      let receivedAny = false;
       try {
         for await (const frame of ctx.clients.stream.tailScope(
           {
             scopeRef: scope,
             channel: target.tailChannel,
             maxBufferItems: 100,
+            ...(afterRef ? { afterRef } : {}),
           },
           { signal: ac.signal },
         )) {
-          if (disposed || ac.signal.aborted || myEpoch !== loadEpoch) break;
+          if (disposed || ac.signal.aborted || myEpoch !== loadEpoch) return;
+          receivedAny = true;
           if (frame.frame.case === "message") {
             const msg = frame.frame.value;
             if (onLiveMessage) {
@@ -2228,15 +2376,25 @@ export function mountChatView(
                 .getSwarmSnapshot({ swarmId: snapSwarmId })
                 .then((snap) => {
                   if (disposed || myEpoch !== loadEpoch || activeSwarmId !== snapSwarmId || !snap) return;
-                  members = snap.agents;
+                  members = mergeChatMembersWithStore(members, snap.agents, snapSwarmId, livePresenceByAgent);
                   membersLoaded = true;
-                  ctx.store.update((prev) => mergeSwarmAgentsIntoState(prev, snapSwarmId, snap.agents));
+                  ctx.store.update((prev) => mergeSwarmAgentsIntoState(prev, snapSwarmId, members));
+                  lastSyncedStoreAgents = ctx.store.get().agents;
                 })
                 .catch(() => undefined);
             }
             if (updatedAgent) {
               const merged = updatedAgent;
+              livePresenceByAgent.set(merged.agentId, {
+                runtimeState: merged.runtimeState,
+                turnOpen: merged.turnOpen,
+                quiesceState: merged.quiesceState,
+                blockedKind: merged.blockedKind,
+                runEpoch: merged.runEpoch,
+                stopEpoch: merged.stopEpoch,
+              });
               ctx.store.update((prev) => mergeSwarmAgentsIntoState(prev, activeSwarmId, [merged]));
+              lastSyncedStoreAgents = ctx.store.get().agents;
             }
             renderMessages(false);
             renderContextPanel();
@@ -2252,12 +2410,21 @@ export function mountChatView(
             ensureDraftTick();
           } else if (frame.frame.case === "missed") {
             if (myEpoch === loadEpoch) void loadScope();
-            break;
+            return;
           }
         }
       } catch {
-        // 断流或取消时静默收尾
+        // 非主动取消导致的断流统一进入下方有界退避重连
       }
+      if (disposed || ac.signal.aborted || myEpoch !== loadEpoch) return;
+      const nextBackoff = receivedAny
+        ? tailReconnectInitialMs
+        : Math.min(tailReconnectMaxMs, backoffMs * 2);
+      tailReconnectTimer = window.setTimeout(() => {
+        tailReconnectTimer = 0;
+        if (disposed || ac.signal.aborted || myEpoch !== loadEpoch) return;
+        startTail(myEpoch, scope, target, onLiveMessage, nextBackoff, true);
+      }, backoffMs);
     })();
   };
 
@@ -2294,8 +2461,7 @@ export function mountChatView(
       cliHint.classList.add("hidden");
     }
 
-    streamAbort?.abort();
-    streamAbort = null;
+    stopTail();
     loadingOlder = false;
     if (scopeChanged) {
       window.clearTimeout(draftIdleTimer);
@@ -2347,10 +2513,11 @@ export function mountChatView(
       ]);
       if (disposed || myEpoch !== loadEpoch) return;
       if (snapRes) {
-        members = snapRes.agents;
+        members = mergeChatMembersWithStore(members, snapRes.agents, reqSwarmId, livePresenceByAgent);
         membersLoaded = true;
         if (snapRes.swarm?.homeStream) loadedSwarmHomeStream = snapRes.swarm.homeStream;
-        ctx.store.update((prev) => mergeSwarmAgentsIntoState(prev, reqSwarmId, snapRes.agents));
+        ctx.store.update((prev) => mergeSwarmAgentsIntoState(prev, reqSwarmId, members));
+        lastSyncedStoreAgents = ctx.store.get().agents;
       }
       if (chanRes) {
         channels = chanRes.channels;
@@ -2413,9 +2580,10 @@ export function mountChatView(
 
     snapshotDone = true;
     if (snapRes) {
-      members = snapRes.agents;
+      members = mergeChatMembersWithStore(members, snapRes.agents, reqSwarmId, livePresenceByAgent);
       membersLoaded = true;
-      ctx.store.update((prev) => mergeSwarmAgentsIntoState(prev, reqSwarmId, snapRes.agents));
+      ctx.store.update((prev) => mergeSwarmAgentsIntoState(prev, reqSwarmId, members));
+      lastSyncedStoreAgents = ctx.store.get().agents;
       if (snapRes.swarm?.homeStream) {
         loadedSwarmHomeStream = snapRes.swarm.homeStream;
         const authoritativeScope = currentScopeRef();
@@ -2839,14 +3007,18 @@ export function mountChatView(
         void loadScope();
         return;
       }
-      if (activeSwarmId) {
+      if (activeSwarmId && (!membersLoaded || st.agents !== lastSyncedStoreAgents)) {
         const storeSwarmAgents = st.agents.filter((a) => a.swarmId === activeSwarmId);
         if (storeSwarmAgents.length > 0) {
-          const storeIds = new Set(storeSwarmAgents.map((a) => a.agentId));
-          const extraLocal = members.filter((a) => !storeIds.has(a.agentId));
-          members = [...storeSwarmAgents, ...extraLocal];
+          members = mergeChatMembersWithStore(
+            members,
+            storeSwarmAgents,
+            activeSwarmId,
+            livePresenceByAgent,
+          );
           membersLoaded = true;
         }
+        lastSyncedStoreAgents = st.agents;
       }
       renderSidebar();
       renderHeader();
@@ -2860,7 +3032,7 @@ export function mountChatView(
     },
     destroy: () => {
       disposed = true;
-      streamAbort?.abort();
+      stopTail();
       livePreviewAbort?.abort();
       taskBoardHandle?.destroy();
       taskBoardHandle = null;

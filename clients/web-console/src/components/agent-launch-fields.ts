@@ -224,6 +224,7 @@ export function createAgentLaunchFields(
 
   let disposed = false;
   let probeSeq = 0;
+  let userSelectedHarness = false;
   let catalogs: HarnessModelCatalog[] = [];
   let selectedPermissionMode: PermissionMode =
     opts.initialPermissionMode ?? PermissionMode.AUTO_WORKSPACE;
@@ -573,28 +574,30 @@ export function createAgentLaunchFields(
       });
       if (disposed || seq !== probeSeq) return;
       const installedFromRpc = (res?.harnesses ?? []).filter((h) => h.installed);
+      const preserveHarness = refresh || (userSelectedHarness && harnessSelect.value.trim() !== "");
       if (installedFromRpc.length > 0) {
         applyCatalogs(
           installedFromRpc,
           `已探测 ${installedFromRpc.length} 个已安装驱动（节点 ${nodeId}）`,
-          refresh,
+          preserveHarness,
         );
       } else if (fallback.length > 0) {
         applyCatalogs(
           fallback,
           `节点 ${nodeId} 探测为空，已回退心跳上报的 ${fallback.length} 个驱动`,
-          refresh,
+          preserveHarness,
         );
       } else {
         applyCatalogs([], `节点 ${nodeId} 暂未检测到已安装驱动`, false);
       }
     } catch {
       if (disposed || seq !== probeSeq) return;
+      const preserveHarness = refresh || (userSelectedHarness && harnessSelect.value.trim() !== "");
       if (fallback.length > 0) {
         applyCatalogs(
           fallback,
           `模型探测暂不可用，已回退节点 ${nodeId} 心跳驱动列表（${fallback.length} 个）`,
-          refresh,
+          preserveHarness,
         );
       } else {
         applyCatalogs([], `节点 ${nodeId} 驱动探测失败且无心跳驱动记录`, false);
@@ -608,6 +611,7 @@ export function createAgentLaunchFields(
 
   // 事件绑定
   nodeSelect.addEventListener("change", () => {
+    userSelectedHarness = false;
     void refreshModels(false);
   });
 
@@ -633,6 +637,7 @@ export function createAgentLaunchFields(
   workDirInput.addEventListener("input", emitChange);
 
   harnessSelect.addEventListener("change", () => {
+    userSelectedHarness = harnessSelect.value.trim() !== "";
     renderModelsForCurrentHarness();
     emitChange();
   });

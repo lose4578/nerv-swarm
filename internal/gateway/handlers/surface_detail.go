@@ -57,14 +57,23 @@ func (h *SurfaceDetailHandler) WatchSurfaceDetail(
 			return gateway.ToConnectError(err)
 		}
 	}
+	if ctx.Err() != nil {
+		return nil
+	}
 	ch, cleanup, err := h.backend.WatchSurfaceDetail(ctx, viewer, req.Msg)
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			return nil
+		}
 		return gateway.ToConnectError(err)
 	}
 	if cleanup != nil {
 		defer cleanup()
 	}
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -72,7 +81,13 @@ func (h *SurfaceDetailHandler) WatchSurfaceDetail(
 			if !ok {
 				return nil
 			}
+			if ctx.Err() != nil {
+				return nil
+			}
 			if err := stream.Send(frame); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
 				return err
 			}
 		}

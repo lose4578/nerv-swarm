@@ -2,6 +2,7 @@ package clitui
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -213,6 +214,15 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	}
 
 	if err != nil {
+		var helpErr *helpRequestedError
+		if errors.As(err, &helpErr) {
+			a.printSubcommandHelp(helpErr.fs)
+			return ExitOK
+		}
+		if errors.Is(err, flag.ErrHelp) {
+			a.printHelp()
+			return ExitOK
+		}
 		cliErr := ErrorFromRPC(err, "")
 		WriteError(a.IO, ResolveFormat(g, a.IO), cliErr)
 		return cliErr.Code
@@ -324,12 +334,51 @@ func bindGlobalFlags(fs *flag.FlagSet, g *GlobalConfig, includeEndpoint bool) {
 	}, "owner", "主权者标识")
 }
 
+// helpRequestedError 携带触发 --help/-h 的子命令 FlagSet，供 App.Run 输出对应选项说明并以 0 退出。
+type helpRequestedError struct {
+	fs *flag.FlagSet
+}
+
+func (e *helpRequestedError) Error() string { return flag.ErrHelp.Error() }
+func (e *helpRequestedError) Unwrap() error { return flag.ErrHelp }
+
+func (a *App) printSubcommandHelp(fs *flag.FlagSet) {
+	if fs == nil {
+		a.printHelp()
+		return
+	}
+	fmt.Fprintf(a.IO.Out, "用法: nervctl %s [选项]\n\n选项:\n", fs.Name())
+	fs.VisitAll(func(f *flag.Flag) {
+		type boolFlagger interface{ IsBoolFlag() bool }
+		isBool := false
+		if bf, ok := f.Value.(boolFlagger); ok && bf.IsBoolFlag() {
+			isBool = true
+		}
+		prefix := "--"
+		if len(f.Name) == 1 {
+			prefix = "-"
+		}
+		flagSpec := prefix + f.Name
+		if !isBool {
+			flagSpec += " <value>"
+		}
+		if f.DefValue != "" && (!isBool || f.DefValue != "false") {
+			fmt.Fprintf(a.IO.Out, "  %-28s %s（默认: %s）\n", flagSpec, f.Usage, f.DefValue)
+		} else {
+			fmt.Fprintf(a.IO.Out, "  %-28s %s\n", flagSpec, f.Usage)
+		}
+	})
+}
+
 // parseFlagsInterleaved 支持位置参数与 flag 任意交错（解决标准库 flag 遇位置参数即停止的问题）。
 func parseFlagsInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
 	var pos []string
 	var flagArgs []string
 
 	isBoolFlag := func(name string) bool {
+		if name == "h" || name == "help" {
+			return true
+		}
 		f := fs.Lookup(name)
 		if f == nil {
 			return false
@@ -361,6 +410,9 @@ func parseFlagsInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
 	}
 
 	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil, &helpRequestedError{fs: fs}
+		}
 		return nil, NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("参数解析失败: %v", err), "请检查命令行选项拼写与取值", "")
 	}
 	return pos, nil

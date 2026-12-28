@@ -82,6 +82,8 @@ type Server struct {
 	loginLimiter      *loginRateLimiter
 	supportedFeatures map[string]struct{}
 	services          []string
+	shutdownCtx       context.Context
+	shutdownCancel    context.CancelFunc
 	mu                sync.Mutex
 	httpServer        *http.Server
 	tcbServer         *http.Server
@@ -150,6 +152,7 @@ func New(cfg gateway.Config, deps Deps) *Server {
 		mux.Handle(p, h)
 	}
 
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:               cfg,
 		deps:              deps,
@@ -159,6 +162,8 @@ func New(cfg gateway.Config, deps Deps) *Server {
 		loginLimiter:      newLoginRateLimiter(loginRateLimitWindow, loginRateLimitMax),
 		supportedFeatures: featSet,
 		services:          services,
+		shutdownCtx:       shutdownCtx,
+		shutdownCancel:    shutdownCancel,
 	}
 
 	handlerOpts := []connect.HandlerOption{
@@ -243,8 +248,34 @@ func (s *Server) UDSHandler() http.Handler {
 	return s.wrapHandler(true, false)
 }
 
+// listenerBaseContext 将单监听器运行期上下文与网关级 shutdownCtx 绑定，
+// 任一侧取消均立即取消该监听器上所有在途请求与长流 RPC 的 r.Context()。
+func (s *Server) listenerBaseContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	baseCtx, cancel := context.WithCancel(s.shutdownCtx)
+	stop := context.AfterFunc(ctx, cancel)
+	return baseCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// shutdownHTTPServer 优先执行优雅关闭，若超时或返回错误则强制 Close 兜底，防止长流无限挂起。
+func shutdownHTTPServer(ctx context.Context, srv *http.Server) error {
+	if srv == nil {
+		return nil
+	}
+	if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		_ = srv.Close()
+		return err
+	}
+	return nil
+}
+
 // ServeTCB 在独立 net.Listener 上启动 TCB 隔离 origin 服务器并在 ctx 取消时优雅关闭（S-04）。
 func (s *Server) ServeTCB(ctx context.Context, ln net.Listener) error {
+	baseCtx, baseCancel := s.listenerBaseContext(ctx)
+	defer baseCancel()
+
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(true)
@@ -253,6 +284,7 @@ func (s *Server) ServeTCB(ctx context.Context, ln net.Listener) error {
 		Handler:           s.TCBHandler(),
 		Protocols:         &protocols,
 		ReadHeaderTimeout: 15 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
 	s.mu.Lock()
 	s.tcbServer = srv
@@ -273,7 +305,7 @@ func (s *Server) ServeTCB(ctx context.Context, ln net.Listener) error {
 	case <-ctx.Done():
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shutCtx)
+		_ = shutdownHTTPServer(shutCtx, srv)
 		return <-errCh
 	}
 }
@@ -288,6 +320,7 @@ func (s *Server) NewHTTPServer(addr string) *http.Server {
 		Handler:           s.Handler(),
 		Protocols:         &protocols,
 		ReadHeaderTimeout: 15 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return s.shutdownCtx },
 	}
 }
 
@@ -302,7 +335,11 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 
 // Serve 在既有 net.Listener 上提供 HTTP/h2c 网关服务。
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	baseCtx, baseCancel := s.listenerBaseContext(ctx)
+	defer baseCancel()
+
 	srv := s.NewHTTPServer(ln.Addr().String())
+	srv.BaseContext = func(net.Listener) context.Context { return baseCtx }
 	s.mu.Lock()
 	s.httpServer = srv
 	s.mu.Unlock()
@@ -322,7 +359,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	case <-ctx.Done():
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shutCtx)
+		_ = shutdownHTTPServer(shutCtx, srv)
 		return <-errCh
 	}
 }
@@ -343,6 +380,9 @@ func (s *Server) ListenAndServeUDS(ctx context.Context, sockPath string) error {
 		return fmt.Errorf("设置 UDS 权限失败: %w", err)
 	}
 
+	baseCtx, baseCancel := s.listenerBaseContext(ctx)
+	defer baseCancel()
+
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(true)
@@ -350,6 +390,7 @@ func (s *Server) ListenAndServeUDS(ctx context.Context, sockPath string) error {
 		Handler:           s.UDSHandler(),
 		Protocols:         &protocols,
 		ReadHeaderTimeout: 15 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
 	s.mu.Lock()
 	s.udsServer = srv
@@ -371,13 +412,17 @@ func (s *Server) ListenAndServeUDS(ctx context.Context, sockPath string) error {
 	case <-ctx.Done():
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shutCtx)
+		_ = shutdownHTTPServer(shutCtx, srv)
 		return <-errCh
 	}
 }
 
-// Shutdown 优雅关闭全部正在运行的 HTTP 与 UDS 监听器。
+// Shutdown 优雅关闭全部正在运行的 HTTP、TCB 与 UDS 监听器。
 func (s *Server) Shutdown(ctx context.Context) error {
+	// 立即取消网关级上下文并关闭流中枢，一步解除所有在途长流 RPC 阻塞。
+	if s.shutdownCancel != nil {
+		s.shutdownCancel()
+	}
 	if s.hub != nil {
 		s.hub.Close()
 	}
@@ -388,18 +433,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Unlock()
 
 	var firstErr error
-	if httpSrv != nil {
-		if err := httpSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			firstErr = err
-		}
-	}
-	if tcbSrv != nil {
-		if err := tcbSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) && firstErr == nil {
-			firstErr = err
-		}
-	}
-	if udsSrv != nil {
-		if err := udsSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) && firstErr == nil {
+	for _, srv := range []*http.Server{httpSrv, tcbSrv, udsSrv} {
+		if err := shutdownHTTPServer(ctx, srv); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
