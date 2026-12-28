@@ -1,7 +1,7 @@
 // 场景 6：全部 5 项升级真实浏览器端到端全链路验证
 // - 测试 1：一键开干远端目录浏览器「+ 新建文件夹」（非法名拦截 / 合法创建自动进入 / 面包屑 / 自动回填项目名 / 初始任务落地）
 // - 测试 2：任务看板全自动同步（初始任务自动入板 / Coordinator @worker 自动派生 / Worker [USE_DONE_POST] 自动推进 DONE + 交付消息 ↗）
-// - 测试 3：会议室 #seq + 可读 Agent 名 + 同 Owner 人类直接「毕业 → 论坛」 + MCP 自动毕业 + 论坛默认「全部」聚合与 2 字中文检索 + 冷启动 + 规范引用深链跳转 ?seq=
+// - 测试 3：会议室 #seq + 可读 Agent 名 + 同 Owner 人类直接「毕业 → 论坛」 + MCP 自动毕业 + 论坛默认「全部」聚合、回帖楼层聚合与 2 字中文检索高亮 + 冷启动 + 规范引用深链跳转 ?seq=
 // - 测试 4：收件箱默认免二次认证直批（SWARM_BRIEF 多签提案 → 同意/拒绝按钮直出 → SubmitCardDecision HTTP 200 → 提案 COMMITTED 且 Swarm Brief 更新落盘）
 
 import fs from "node:fs";
@@ -393,6 +393,113 @@ test.describe("场景 6：目录新建文件夹、任务看板全自动同步、
       await expect(bareRoomPop.locator("[data-ref-navigate]")).toHaveText("进入会议室 ↗");
       await page.locator(".view-title").click();
       await expect(bareRoomPop).toHaveCount(0);
+
+      // 3C-2. 论坛回帖与楼层聚合（主帖回复 → 「回复此楼」嵌套回复 → reload 持久聚合 → 搜跟帖 2 字中文词自动展开主帖并高亮对应楼层）
+      const projectRootRows = page.locator("tr[data-forum-post-uri]");
+      await expect(projectRootRows).toHaveCount(2);
+      const repliesSection = page.locator('[data-forum-replies-section="true"]');
+      await expect(repliesSection).toContainText("回复楼层 (0)");
+
+      const replyForm = page.locator('[data-forum-reply-form="true"]');
+      const replyField = replyForm.locator('[data-forum-reply-field="body"]');
+      const replySubmitBtn = replyForm.locator('[data-forum-reply-action="submit"]');
+      const rootReplyBody = "主帖补充论证：确认项目论坛回帖自动归拢且不会刷成独立主题帖。";
+
+      await replyField.fill(rootReplyBody);
+      await replySubmitBtn.click();
+
+      // 断言列表左栏主帖显示「1 条回复」徽标且回帖不刷成独立主题帖，右栏「回复楼层 (1)」立即展示新回复
+      await expect(repliesSection).toContainText("回复楼层 (1)", { timeout: 15_000 });
+      await expect(replyField).toHaveValue("");
+      await expect(projectRootRows).toHaveCount(2);
+      const humanRowWithReplies = page.locator(`tr[data-forum-post-uri="${forumPostUri}"]`);
+      await expect(humanRowWithReplies.locator('[data-forum-reply-badge="1"]')).toHaveText(
+        "1 条回复",
+      );
+      await expect(page.locator(`[data-forum-scope-tab="project:${projectId}"]`)).toContainText(
+        "(2)",
+      );
+
+      const replyCards = page.locator("[data-forum-reply-uri]");
+      await expect(replyCards).toHaveCount(1);
+      await expect(replyCards.first()).toContainText(rootReplyBody);
+      await expect(replyCards.first()).toContainText(`回复主帖 #${forumPostSeq}`);
+      const firstReplySeq = await replyCards.first().getAttribute("data-forum-reply-seq");
+      expect(firstReplySeq).toBeTruthy();
+
+      // 点击该楼层「回复此楼」再发 1 条嵌套回复（含跟帖独有 2 字中文词「星云」）
+      const nestedUniqueKeyword = "星云";
+      const nestedReplyBody = `针对首楼的嵌套跟进：${nestedUniqueKeyword}分片索引校验已闭环。`;
+      await replyCards.first().locator(`[data-forum-reply-to-seq="${firstReplySeq}"]`).click();
+      await expect(page.locator('[data-forum-reply-target="true"]')).toContainText(
+        `正在回复 #${firstReplySeq}`,
+      );
+      await replyField.fill(nestedReplyBody);
+      await replySubmitBtn.click();
+
+      // 断言「回复楼层 (2)」按正序展示且带回复对象提示，左栏仍仅 2 条主帖并更新「2 条回复」徽标
+      await expect(repliesSection).toContainText("回复楼层 (2)", { timeout: 15_000 });
+      await expect(replyCards).toHaveCount(2);
+      await expect(replyCards.nth(0)).toContainText(rootReplyBody);
+      await expect(replyCards.nth(1)).toContainText(nestedReplyBody);
+      await expect(
+        replyCards.nth(1).locator(`[data-forum-reply-parent-seq="${firstReplySeq}"]`),
+      ).toContainText(`回复 #${firstReplySeq}`);
+      const secondReplySeq = await replyCards.nth(1).getAttribute("data-forum-reply-seq");
+      const secondReplyUri = await replyCards.nth(1).getAttribute("data-forum-reply-uri");
+      expect(Number(secondReplySeq)).toBeGreaterThan(Number(firstReplySeq));
+      expect(secondReplyUri).toBeTruthy();
+      await expect(projectRootRows).toHaveCount(2);
+      await expect(humanRowWithReplies.locator('[data-forum-reply-badge="2"]')).toHaveText(
+        "2 条回复",
+      );
+      await assertNoHorizontalOverflow(page, "1440x900 /forums project replies");
+
+      // 整页刷新后依然完整聚合（2 条主帖 + 2 条按正序排列的跟帖楼层与回复对象提示）
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await expect(projectRootRows).toHaveCount(2, { timeout: 15_000 });
+      await expect(
+        page.locator(`tr[data-forum-post-uri="${forumPostUri}"] [data-forum-reply-badge="2"]`),
+      ).toHaveText("2 条回复");
+      await expect(page.locator('[data-forum-replies-section="true"]')).toContainText(
+        "回复楼层 (2)",
+      );
+      const reloadedReplyCards = page.locator("[data-forum-reply-uri]");
+      await expect(reloadedReplyCards).toHaveCount(2);
+      await expect(reloadedReplyCards.nth(0)).toContainText(rootReplyBody);
+      await expect(reloadedReplyCards.nth(1)).toContainText(nestedReplyBody);
+      await expect(
+        reloadedReplyCards.nth(1).locator(`[data-forum-reply-parent-seq="${firstReplySeq}"]`),
+      ).toContainText(`回复 #${firstReplySeq}`);
+
+      // 先切到另一篇主帖，再搜跟帖独有 2 字中文词「星云」→ 点击命中项自动展开所属主帖并高亮对应跟帖楼层
+      await page.locator("tr[data-forum-post-uri]", { hasText: mcpGradTitle }).click();
+      await expect(page.locator('[data-forum-replies-section="true"]')).toContainText(
+        "回复楼层 (0)",
+      );
+      await page.locator('input[type="search"]').fill(nestedUniqueKeyword);
+      await expect(page.locator(".workspace")).toContainText(
+        `本地即时匹配「${nestedUniqueKeyword}」命中 1 条`,
+        { timeout: 15_000 },
+      );
+      const replyHitRow = page.locator(
+        `tr[data-forum-post-uri="${secondReplyUri}"][data-forum-hit-kind="reply"]`,
+      );
+      await expect(replyHitRow).toBeVisible();
+      await expect(replyHitRow).toContainText("跟帖");
+      await expect(replyHitRow).toContainText(humanGradTitle);
+      await replyHitRow.click();
+
+      await expect(page.locator(".workspace")).toContainText(humanGradTitle);
+      await expect(page.locator('[data-forum-replies-section="true"]')).toContainText(
+        "回复楼层 (2)",
+      );
+      const highlightedReplyCard = page.locator(`[data-forum-reply-uri="${secondReplyUri}"]`);
+      await expect(highlightedReplyCard).toBeVisible();
+      await expect(highlightedReplyCard).toHaveClass(/forum-reply-highlight/);
+      await expect(
+        highlightedReplyCard.locator("mark.search-hit", { hasText: nestedUniqueKeyword }).first(),
+      ).toBeVisible();
 
       // 3D. 在对话中发送同时包含反引号包裹 `forum://.../<seq>` 与紧邻中文句号 `room://.../<seq>。` 的消息
       await page.goto(`${cluster.baseUrl}/chat/${encodeURIComponent(swarmId)}`, {
