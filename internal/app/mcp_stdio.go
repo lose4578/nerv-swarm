@@ -39,6 +39,12 @@ const (
 	defaultMCPStdioListenAddr  = "127.0.0.1:7420"
 	defaultMCPStdioWaitTimeout = 10 * time.Second
 	defaultMCPStdioParkTimeout = 45 * time.Second
+
+	// Codex 0.180.0 tui_extensions_statusline 原生多行状态栏协议常量。
+	statuslineResourceURI  = "ui://nerv/statusline"
+	statuslineResourceName = "statusline"
+	statuslineToolTitle    = "NERV Swarm"
+	statuslineProbeTimeout = 300 * time.Millisecond
 )
 
 // MCPStdioLauncher 用于在未发现运行中控制面时后台静默拉起本机 nervd standalone（测试可注入替身）。
@@ -171,10 +177,11 @@ type MCPStdioServer struct {
 	outMu  sync.Mutex
 	out    io.Writer
 
-	mu            sync.Mutex
-	unlocked      bool
-	clients       *stdioClients
-	directBackend *appBackend
+	mu             sync.Mutex
+	unlocked       bool
+	clients        *stdioClients
+	passiveClients *stdioClients
+	directBackend  *appBackend
 
 	// 绑定会话状态（首次 nerv_swarm 自举成功后冻结）。
 	authorityID string
@@ -335,7 +342,8 @@ func (s *MCPStdioServer) handleFrame(ctx context.Context, raw []byte) error {
 			"protocolVersion": negotiated,
 			"serverInfo":      map[string]any{"name": "nerv-mcp-stdio", "version": "1.0.0"},
 			"capabilities": map[string]any{
-				"tools": map[string]any{"listChanged": true},
+				"tools":     map[string]any{"listChanged": true},
+				"resources": map[string]any{},
 			},
 		})
 
@@ -346,17 +354,34 @@ func (s *MCPStdioServer) handleFrame(ctx context.Context, raw []byte) error {
 		return s.writeResult(req.ID, map[string]any{})
 
 	case "resources/list":
-		return s.writeResult(req.ID, map[string]any{"resources": []any{}})
+		return s.writeResult(req.ID, map[string]any{
+			"resources": []map[string]any{
+				{
+					"name":        statuslineResourceName,
+					"title":       statuslineToolTitle,
+					"uri":         statuslineResourceURI,
+					"description": "NERV Swarm 实时多行声明式状态栏",
+					"mimeType":    "application/json",
+				},
+			},
+		})
 
 	case "resources/templates/list":
 		return s.writeResult(req.ID, map[string]any{"resourceTemplates": []any{}})
+
+	case "resources/read":
+		return s.handleResourcesRead(ctx, req)
 
 	case "prompts/list":
 		return s.writeResult(req.ID, map[string]any{"prompts": []any{}})
 
 	case "tools/list":
 		specs := s.currentToolSpecs()
-		return s.writeResult(req.ID, json.RawMessage(mcp.MarshalToolsListResult(specs, false)))
+		rawTools, err := marshalStdioToolsListResult(specs)
+		if err != nil {
+			return s.writeError(req.ID, -32603, "序列化 tools/list 失败: "+err.Error(), nil)
+		}
+		return s.writeResult(req.ID, json.RawMessage(rawTools))
 
 	case "tools/call":
 		return s.handleToolsCall(ctx, req)
@@ -374,7 +399,7 @@ func nervSwarmToolSpec() mcp.ToolSpec {
 		Name:        "nerv_swarm",
 		Description: "仅在用户调用 /nerv 或要求拉起/管理 NERV 集群时调用；首次自动连接 Hub 或自启本机 nervd，原地绑定 Coordinator 并解锁完整协作工具。",
 		Properties: []mcp.ToolProperty{
-			{Name: "action", Type: "string", Description: "start(建群解锁)|status|add(派成员)|title|retire|kill(不可逆)|stop", Enum: []string{"add", "kill", "retire", "start", "status", "stop", "title"}},
+			{Name: "action", Type: "string", Description: "start(建群解锁)|attach(附着)|status|add(派成员)|title|retire|kill(不可逆)|stop", Enum: []string{"add", "attach", "kill", "retire", "start", "status", "stop", "title"}},
 			{Name: "brief", Type: "string", Description: "start 目标或 add 公开简报"},
 			{Name: "harness", Type: "string", Description: "add 驱动（省略继承）"},
 			{Name: "model", Type: "string", Description: "add 模型（省略继承）"},
@@ -382,13 +407,54 @@ func nervSwarmToolSpec() mcp.ToolSpec {
 			{Name: "node_id", Type: "string", Description: "add 节点（省略默认本机）"},
 			{Name: "permission_mode", Type: "string", Description: "add 权限（省略按角色默认）", Enum: []string{"ask", "auto_workspace", "full_auto", "read_only"}},
 			{Name: "role", Type: "string", Description: "add 角色（默认 worker）", Enum: []string{"doc-gardener", "envoy", "monitor", "verifier", "worker"}},
-			{Name: "swarm_id", Type: "string", Description: "start 附着已有 Swarm ID"},
+			{Name: "swarm_id", Type: "string", Description: "start/attach 附着已有 Swarm ID"},
 			{Name: "title", Type: "string", Description: "start/title 群标题"},
 			{Name: "work_dir", Type: "string", Description: "工作目录（省略默认当前目录）"},
 			{Name: "workspace", Type: "string", Description: "inherit(默认)|worktree", Enum: []string{"inherit", "worktree"}},
 		},
 		Required: []string{"action"},
 	}
+}
+
+// marshalStdioToolsListResult 在规范 tools/list 输出中为 nerv_swarm 附加 Codex tui_extensions_statusline 入口元数据。
+func marshalStdioToolsListResult(specs []mcp.ToolSpec) ([]byte, error) {
+	base := mcp.MarshalToolsListResult(specs, false)
+	var wrap struct {
+		Tools []json.RawMessage `json:"tools"`
+	}
+	if err := json.Unmarshal(base, &wrap); err != nil {
+		return nil, err
+	}
+	for i, rawTool := range wrap.Tools {
+		var peek struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(rawTool, &peek); err != nil || peek.Name != "nerv_swarm" {
+			continue
+		}
+		var toolObj map[string]any
+		if err := json.Unmarshal(rawTool, &toolObj); err != nil {
+			return nil, err
+		}
+		toolObj["title"] = statuslineToolTitle
+		toolObj["_meta"] = map[string]any{
+			"openai/ui": map[string]any{
+				"entrypoints": []map[string]string{
+					{
+						"type":        "statusline",
+						"resourceUri": statuslineResourceURI,
+					},
+				},
+			},
+		}
+		patched, err := json.Marshal(toolObj)
+		if err != nil {
+			return nil, err
+		}
+		wrap.Tools[i] = patched
+		break
+	}
+	return json.Marshal(wrap)
 }
 
 var unlockedCoordinatorToolNames = map[string]bool{
@@ -558,6 +624,8 @@ func (s *MCPStdioServer) ensureConnected(ctx context.Context) (*stdioClients, er
 			return nil, err
 		}
 		s.mu.Lock()
+		oldPassive := s.passiveClients
+		s.passiveClients = nil
 		s.clients = cli
 		s.directBackend = backend
 		if s.authorityID == "" {
@@ -573,6 +641,7 @@ func (s *MCPStdioServer) ensureConnected(ctx context.Context) (*stdioClients, er
 			s.nodeID = nodeID
 		}
 		s.mu.Unlock()
+		closeStdioClient(oldPassive)
 		return cli, nil
 	}
 
@@ -695,11 +764,14 @@ func (s *MCPStdioServer) tryConnectEndpoint(
 		return nil, err
 	}
 	s.mu.Lock()
+	oldPassive := s.passiveClients
+	s.passiveClients = nil
 	s.clients = cli
 	s.authorityID = issuer
 	s.ownerID = owner
 	s.subjectID = subject
 	s.mu.Unlock()
+	closeStdioClient(oldPassive)
 	return cli, nil
 }
 
@@ -1020,7 +1092,18 @@ func (s *MCPStdioServer) execNervSwarm(ctx context.Context, rawArgs json.RawMess
 	case "", "start":
 		return s.bootstrapSwarm(ctx, args.SwarmID, args.Title, args.Brief, args.WorkDir)
 
+	case "attach":
+		targetSwarmID := strings.TrimSpace(args.SwarmID)
+		if targetSwarmID == "" {
+			targetSwarmID = strings.TrimSpace(s.opts.SwarmID)
+		}
+		if targetSwarmID == "" {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "nerv_swarm(attach) 必须提供 swarm_id")
+		}
+		return s.bootstrapSwarm(ctx, targetSwarmID, args.Title, args.Brief, args.WorkDir)
+
 	case "status":
+		hostHints := detectTerminalHostHints()
 		s.mu.Lock()
 		bound := s.unlocked
 		s.mu.Unlock()
@@ -1043,9 +1126,10 @@ func (s *MCPStdioServer) execNervSwarm(ctx context.Context, rawArgs json.RawMess
 				})
 			}
 			return map[string]any{
-				"status":   "connected_unbound",
-				"endpoint": cli.endpoint,
-				"swarms":   items,
+				"status":         "connected_unbound",
+				"endpoint":       cli.endpoint,
+				"swarms":         items,
+				"open_board_tui": hostHints.OpenBoardTUI,
 			}, nil
 		}
 		res, err := s.execBoundTool(ctx, "swarm_ctl", []byte(`{"action":"status"}`))
@@ -1061,6 +1145,7 @@ func (s *MCPStdioServer) execNervSwarm(ctx context.Context, rawArgs json.RawMess
 				m["title"] = s.swarmTitle
 			}
 			s.mu.Unlock()
+			m["open_board_tui"] = hostHints.OpenBoardTUI
 		}
 		return res, nil
 
@@ -1131,10 +1216,11 @@ func (s *MCPStdioServer) execNervSwarm(ctx context.Context, rawArgs json.RawMess
 		openBoard := s.consoleURL
 		s.mu.Unlock()
 		return map[string]any{
-			"status":     "updated",
-			"swarm_id":   swarmID,
-			"title":      title,
-			"open_board": openBoard,
+			"status":         "updated",
+			"swarm_id":       swarmID,
+			"title":          title,
+			"open_board":     openBoard,
+			"open_board_tui": detectTerminalHostHints().OpenBoardTUI,
 		}, nil
 
 	case "kill", "retire":
@@ -1427,6 +1513,7 @@ func (s *MCPStdioServer) sessionSummaryLocked(status string) map[string]any {
 		"node_id":        s.nodeID,
 		"work_dir":       s.workDir,
 		"open_board":     s.consoleURL,
+		"open_board_tui": detectTerminalHostHints().OpenBoardTUI,
 		"tools_unlocked": s.unlocked,
 	}
 	if s.clients != nil {
@@ -2909,4 +2996,658 @@ func (s *MCPStdioServer) resolveEventRefsRPC(ctx context.Context, cli *stdioClie
 		out = append(out, ref)
 	}
 	return out, nil
+}
+
+// ---------------- 宿主感知终端看板提示与 Codex 0.180.0 原生声明式多行 statusline ----------------
+
+type terminalHostHints struct {
+	Host             string
+	OpenBoardTUI     string
+	StatuslineAction string
+}
+
+// detectTerminalHostHints 按优先级（HERDR_ENV=1 → HC_TERMINAL_ID → TMUX → plain）
+// 返回宿主感知的终端看板打开提示与状态栏快捷键短提示。
+func detectTerminalHostHints() terminalHostHints {
+	switch {
+	case strings.TrimSpace(os.Getenv("HERDR_ENV")) == "1":
+		return terminalHostHints{
+			Host:             "herdr",
+			OpenBoardTUI:     "在 herdr 内按 prefix+alt+n 弹窗或运行 nervctl board --split",
+			StatuslineAction: "herdr: prefix+alt+n | nervctl board --split",
+		}
+	case strings.TrimSpace(os.Getenv("HC_TERMINAL_ID")) != "":
+		return terminalHostHints{
+			Host:             "hc",
+			OpenBoardTUI:     "运行 nervctl board（或 nervctl board --bg）",
+			StatuslineAction: "nervctl board (--bg)",
+		}
+	case strings.TrimSpace(os.Getenv("TMUX")) != "":
+		return terminalHostHints{
+			Host:             "tmux",
+			OpenBoardTUI:     "在 tmux 内按 Alt+N / prefix+N 弹窗或运行 nervctl board --popup",
+			StatuslineAction: "tmux: Alt+N / prefix+N | nervctl board --popup",
+		}
+	default:
+		return terminalHostHints{
+			Host:             "plain",
+			OpenBoardTUI:     "运行 nervctl board 打开交互终端看板",
+			StatuslineAction: "nervctl board",
+		}
+	}
+}
+
+// codexStatuslineState 对应 Codex 0.180.0 statusline.d.ts 的 params._meta["com.openai/codex-statusline-state"] 快照。
+type codexStatuslineState struct {
+	App struct {
+		CLIVersion          string `json:"cli_version"`
+		UIExtensionsVersion int    `json:"ui_extensions_version"`
+	} `json:"app"`
+	Thread struct {
+		ID    string `json:"id"`
+		Name  string `json:"name"`
+		Agent struct {
+			State string `json:"state"`
+		} `json:"agent"`
+		Model struct {
+			DisplayName    string `json:"display_name"`
+			ReasoningLevel string `json:"reasoning_level"`
+		} `json:"model"`
+		Workspace struct {
+			CWD string `json:"cwd"`
+		} `json:"workspace"`
+		Usage struct {
+			Context struct {
+				UsedPercentage *float64 `json:"used_percentage"`
+			} `json:"context"`
+		} `json:"usage"`
+	} `json:"thread"`
+}
+
+type statuslineSnapshot struct {
+	Connected      bool
+	HasActiveSwarm bool
+	Bound          bool
+	SwarmID        string
+	SwarmTitle     string
+	SwarmCount     int
+	TotalAgents    int
+	ActiveAgents   int
+	WorkingAgents  int
+	BlockedAgents  int
+	PendingCards   int
+	ConsoleURL     string
+}
+
+// Codex 0.180.0 声明式 UI 树原语（严格遵循 ~/.codex/skills/.system/create-statusline/references/statusline.d.ts v1）。
+type uiContainerNode struct {
+	Type     string `json:"type"`
+	Props    any    `json:"props,omitempty"`
+	Children []any  `json:"children"`
+}
+
+type uiIconProps struct {
+	Name   string `json:"name"`
+	Inline bool   `json:"inline,omitempty"`
+}
+
+type uiIconNode struct {
+	Type  string      `json:"type"`
+	Props uiIconProps `json:"props"`
+}
+
+type uiSpacerNode struct {
+	Type string `json:"type"`
+}
+
+type uiColProps struct {
+	Gap int `json:"gap"`
+}
+
+type uiRowProps struct {
+	Gap     int    `json:"gap"`
+	RowGap  *int   `json:"rowGap,omitempty"`
+	Wrap    string `json:"wrap,omitempty"`
+	Justify string `json:"justify,omitempty"`
+}
+
+type uiTextProps struct {
+	Color    string `json:"color,omitempty"`
+	Weight   string `json:"weight,omitempty"`
+	Italic   bool   `json:"italic,omitempty"`
+	MaxLines int    `json:"maxLines,omitempty"`
+}
+
+type uiBadgeProps struct {
+	Color string `json:"color,omitempty"`
+}
+
+type uiLinkProps struct {
+	Href  string `json:"href"`
+	Title string `json:"title,omitempty"`
+}
+
+func uiCol(gap int, children ...any) uiContainerNode {
+	if children == nil {
+		children = []any{}
+	}
+	return uiContainerNode{
+		Type:     "col",
+		Props:    uiColProps{Gap: gap},
+		Children: children,
+	}
+}
+
+func uiRow(gap, rowGap int, wrap string, children ...any) uiContainerNode {
+	if children == nil {
+		children = []any{}
+	}
+	rg := rowGap
+	return uiContainerNode{
+		Type: "row",
+		Props: uiRowProps{
+			Gap:    gap,
+			RowGap: &rg,
+			Wrap:   wrap,
+		},
+		Children: children,
+	}
+}
+
+func uiIcon(name string) uiIconNode {
+	return uiIconNode{
+		Type:  "icon",
+		Props: uiIconProps{Name: name},
+	}
+}
+
+func uiBadge(color, iconName, label string) uiContainerNode {
+	var children []any
+	if iconName != "" {
+		children = []any{uiIcon(iconName), label}
+	} else {
+		children = []any{label}
+	}
+	var props any
+	if color != "" {
+		props = uiBadgeProps{Color: color}
+	}
+	return uiContainerNode{
+		Type:     "badge",
+		Props:    props,
+		Children: children,
+	}
+}
+
+func uiText(color, weight string, maxLines int, content string) uiContainerNode {
+	var props any
+	if color != "" || weight != "" || maxLines > 0 {
+		props = uiTextProps{
+			Color:    color,
+			Weight:   weight,
+			MaxLines: maxLines,
+		}
+	}
+	return uiContainerNode{
+		Type:     "text",
+		Props:    props,
+		Children: []any{content},
+	}
+}
+
+func uiCode(content string) uiContainerNode {
+	return uiContainerNode{
+		Type:     "code",
+		Children: []any{content},
+	}
+}
+
+func uiLink(href, title, label string) uiContainerNode {
+	return uiContainerNode{
+		Type: "link",
+		Props: uiLinkProps{
+			Href:  href,
+			Title: title,
+		},
+		Children: []any{label},
+	}
+}
+
+func uiSpacer() uiSpacerNode {
+	return uiSpacerNode{Type: "spacer"}
+}
+
+func isValidStatuslineLinkHref(raw string) bool {
+	if len(raw) == 0 || len(raw) > 8192 {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return false
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+func (s *MCPStdioServer) handleResourcesRead(ctx context.Context, req stdioRPCRequest) error {
+	var params struct {
+		URI  string `json:"uri"`
+		Meta struct {
+			CodexState *codexStatuslineState `json:"com.openai/codex-statusline-state"`
+		} `json:"_meta"`
+	}
+	if len(req.Params) == 0 {
+		return s.writeError(req.ID, -32602, "缺少 resources/read 参数", nil)
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return s.writeError(req.ID, -32602, "非法 resources/read 参数: "+err.Error(), nil)
+	}
+	if params.URI != statuslineResourceURI {
+		return s.writeError(req.ID, -32602, fmt.Sprintf("未知资源 URI: %q", params.URI), nil)
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, statuslineProbeTimeout)
+	defer cancel()
+
+	snap := s.collectStatuslineSnapshot(probeCtx)
+	tree := buildCodexStatuslineUITree(snap, params.Meta.CodexState, detectTerminalHostHints())
+	treeJSON, err := json.Marshal(tree)
+	if err != nil {
+		return s.writeError(req.ID, -32603, "序列化 statusline UI 树失败: "+err.Error(), nil)
+	}
+	return s.writeResult(req.ID, map[string]any{
+		"contents": []map[string]any{
+			{
+				"uri":      statuslineResourceURI,
+				"mimeType": "application/json",
+				"text":     string(treeJSON),
+			},
+		},
+	})
+}
+
+func closeStdioClient(cli *stdioClients) {
+	if cli == nil || cli.httpClient == nil {
+		return
+	}
+	if tr, ok := cli.httpClient.Transport.(*http.Transport); ok {
+		tr.CloseIdleConnections()
+	}
+}
+
+func (s *MCPStdioServer) collectStatuslineSnapshot(ctx context.Context) statuslineSnapshot {
+	s.mu.Lock()
+	unlocked := s.unlocked
+	cli := s.clients
+	swarmID := s.swarmID
+	swarmTitle := s.swarmTitle
+	projectName := s.projectName
+	consoleURL := s.consoleURL
+	s.mu.Unlock()
+
+	if unlocked && cli != nil && swarmID != "" {
+		title := strings.TrimSpace(swarmTitle)
+		if title == "" {
+			title = strings.TrimSpace(projectName)
+		}
+		if title == "" {
+			title = swarmID
+		}
+		if consoleURL == "" {
+			consoleURL = BuildSwarmConsoleURL(cli.webBaseURL, swarmID)
+		}
+		snap := statuslineSnapshot{
+			Connected:      true,
+			HasActiveSwarm: true,
+			Bound:          true,
+			SwarmID:        swarmID,
+			SwarmTitle:     title,
+			SwarmCount:     1,
+			ConsoleURL:     consoleURL,
+		}
+		total, active, working, blocked, pending := fetchStatuslineSwarmCounts(ctx, cli, swarmID)
+		snap.TotalAgents = total
+		snap.ActiveAgents = active
+		snap.WorkingAgents = working
+		snap.BlockedAgents = blocked
+		snap.PendingCards = pending
+		return snap
+	}
+
+	// 未绑定会话时仅执行只读、有界超时的被动探测，绝不触发后台拉起 standalone。
+	passiveCli, swarms := s.probeControlPlanePassive(ctx)
+	if passiveCli == nil {
+		return statuslineSnapshot{Connected: false}
+	}
+	if len(swarms) == 0 {
+		return statuslineSnapshot{
+			Connected:      true,
+			HasActiveSwarm: false,
+			ConsoleURL:     passiveCli.webBaseURL,
+		}
+	}
+	primary := pickPrimarySwarm(swarms, strings.TrimSpace(s.opts.SwarmID))
+	title := strings.TrimSpace(primary.GetBrief().GetTitle())
+	if title == "" {
+		title = primary.GetSwarmId()
+	}
+	snap := statuslineSnapshot{
+		Connected:      true,
+		HasActiveSwarm: true,
+		SwarmID:        primary.GetSwarmId(),
+		SwarmTitle:     title,
+		SwarmCount:     len(swarms),
+		ConsoleURL:     BuildSwarmConsoleURL(passiveCli.webBaseURL, primary.GetSwarmId()),
+	}
+	total, active, working, blocked, pending := fetchStatuslineSwarmCounts(ctx, passiveCli, primary.GetSwarmId())
+	snap.TotalAgents = total
+	snap.ActiveAgents = active
+	snap.WorkingAgents = working
+	snap.BlockedAgents = blocked
+	snap.PendingCards = pending
+	return snap
+}
+
+func (s *MCPStdioServer) probeControlPlanePassive(ctx context.Context) (*stdioClients, []*nervv1.Swarm) {
+	listSwarms := func(cli *stdioClients) ([]*nervv1.Swarm, error) {
+		resp, err := cli.swarm.ListSwarms(ctx, connect.NewRequest(&nervv1.ListSwarmsRequest{}))
+		if err != nil {
+			return nil, err
+		}
+		return resp.Msg.GetSwarms(), nil
+	}
+
+	s.mu.Lock()
+	boundCli := s.clients
+	cachedPassive := s.passiveClients
+	s.mu.Unlock()
+
+	if boundCli != nil {
+		swarms, err := listSwarms(boundCli)
+		if err != nil {
+			return nil, nil
+		}
+		return boundCli, swarms
+	}
+	if cachedPassive != nil {
+		swarms, err := listSwarms(cachedPassive)
+		if err == nil {
+			return cachedPassive, swarms
+		}
+		s.mu.Lock()
+		if s.passiveClients == cachedPassive {
+			s.passiveClients = nil
+		}
+		s.mu.Unlock()
+		closeStdioClient(cachedPassive)
+		return nil, nil
+	}
+
+	tryCandidate := func(endpoint, token, issuer, subject, owner string, isLocal bool) (*stdioClients, []*nervv1.Swarm) {
+		if ctx.Err() != nil {
+			return nil, nil
+		}
+		if subject == "" {
+			subject = defaultStdioSubject(owner)
+		}
+		if owner == "" {
+			owner = "owner_local"
+			if strings.HasPrefix(subject, "owner_") {
+				owner = subject
+			}
+		}
+		if issuer == "" {
+			issuer = "hub-local"
+		}
+		cli, err := s.buildClients(endpoint, token, issuer, subject, owner, isLocal)
+		if err != nil {
+			return nil, nil
+		}
+		swarms, err := listSwarms(cli)
+		if err != nil {
+			closeStdioClient(cli)
+			return nil, nil
+		}
+		s.mu.Lock()
+		if s.passiveClients != nil {
+			closeStdioClient(s.passiveClients)
+		}
+		s.passiveClients = cli
+		s.mu.Unlock()
+		return cli, swarms
+	}
+
+	// 路径 0：同进程直连实例。
+	if s.opts.DirectNode != nil || s.opts.DirectHub != nil {
+		var listenURL, authorityID, ownerID string
+		if s.opts.DirectNode != nil {
+			listenURL = s.opts.DirectNode.ListenURL
+			authorityID = s.opts.DirectNode.Config.AuthorityID
+			ownerID = s.opts.DirectNode.Config.OwnerID
+		} else {
+			listenURL = s.opts.DirectHub.ListenURL
+			authorityID = s.opts.DirectHub.Config.AuthorityID
+			ownerID = s.opts.DirectHub.Config.OwnerID
+		}
+		return tryCandidate(listenURL, s.opts.Token, authorityID, defaultStdioSubject(ownerID), ownerID, true)
+	}
+
+	creds := s.loadCredentials()
+
+	// 路径 1：显式指定的端点（不可达直接返回，严禁回退或自动拉起 standalone）。
+	if explicitEP := strings.TrimSpace(s.opts.Endpoint); explicitEP != "" {
+		tok := strings.TrimSpace(s.opts.Token)
+		issuer, sub, owner := "", "", ""
+		if creds != nil {
+			if ent, ok := creds.Endpoints[strings.TrimRight(explicitEP, "/")]; ok {
+				if tok == "" {
+					tok = strings.TrimSpace(ent.Token)
+				}
+				issuer = strings.TrimSpace(ent.Issuer)
+				sub = strings.TrimSpace(ent.SubjectID)
+				owner = strings.TrimSpace(ent.OwnerID)
+			}
+		}
+		return tryCandidate(explicitEP, tok, issuer, sub, owner, isLocalEndpointURL(explicitEP))
+	}
+
+	// 路径 2：已登录远端 Hub。
+	if creds != nil && strings.TrimSpace(creds.CurrentEndpoint) != "" {
+		ep := strings.TrimSpace(creds.CurrentEndpoint)
+		ent := creds.Endpoints[strings.TrimRight(ep, "/")]
+		tok := strings.TrimSpace(s.opts.Token)
+		if tok == "" {
+			tok = strings.TrimSpace(ent.Token)
+		}
+		if cli, swarms := tryCandidate(ep, tok, ent.Issuer, ent.SubjectID, ent.OwnerID, isLocalEndpointURL(ep)); cli != nil {
+			return cli, swarms
+		}
+	}
+
+	// 路径 3：本机已运行的 nervd（仅探测已存在 UDS 与默认本地端口，绝不自动拉起）。
+	home := s.resolveHomeDir()
+	var localCandidates []string
+	if home != "" {
+		sock := filepath.Join(home, ".nerv", "nervd.sock")
+		if _, err := os.Stat(sock); err == nil {
+			localCandidates = append(localCandidates, "unix://"+sock)
+		}
+	}
+	if fbSock := fallbackRuntimeUDSPath(RoleStandalone, defaultDataDir(RoleStandalone)); fbSock != "" {
+		if _, err := os.Stat(fbSock); err == nil {
+			cand := "unix://" + fbSock
+			if !slices.Contains(localCandidates, cand) {
+				localCandidates = append(localCandidates, cand)
+			}
+		}
+	}
+	localCandidates = append(localCandidates, "http://"+defaultMCPStdioListenAddr)
+
+	for _, cand := range localCandidates {
+		if cli, swarms := tryCandidate(cand, s.opts.Token, "", "", "", true); cli != nil {
+			return cli, swarms
+		}
+	}
+	return nil, nil
+}
+
+func pickPrimarySwarm(swarms []*nervv1.Swarm, preferredID string) *nervv1.Swarm {
+	if len(swarms) == 0 {
+		return nil
+	}
+	if preferredID != "" {
+		for _, sw := range swarms {
+			if sw.GetSwarmId() == preferredID {
+				return sw
+			}
+		}
+	}
+	primary := swarms[0]
+	for _, sw := range swarms[1:] {
+		if sw.GetCreatedAt().AsTime().After(primary.GetCreatedAt().AsTime()) {
+			primary = sw
+		}
+	}
+	return primary
+}
+
+func fetchStatuslineSwarmCounts(ctx context.Context, cli *stdioClients, swarmID string) (total, active, working, blocked, pendingCards int) {
+	var (
+		wg         sync.WaitGroup
+		agents     []*nervv1.Agent
+		inboxItems []*nervv1.InboxItem
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if resp, err := cli.swarm.ListAgents(ctx, connect.NewRequest(&nervv1.ListAgentsRequest{SwarmId: swarmID})); err == nil && resp != nil {
+			agents = resp.Msg.GetAgents()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if resp, err := cli.inbox.ListInbox(ctx, connect.NewRequest(&nervv1.ListInboxRequest{IncludeResolved: false})); err == nil && resp != nil {
+			inboxItems = resp.Msg.GetItems()
+		}
+	}()
+	wg.Wait()
+	return aggregateSwarmStatuslineCounts(agents, inboxItems)
+}
+
+func aggregateSwarmStatuslineCounts(agents []*nervv1.Agent, inboxItems []*nervv1.InboxItem) (total, active, working, blocked, pendingCards int) {
+	instToAgent := make(map[string]string, len(agents))
+	for _, ag := range agents {
+		if inst := strings.TrimSpace(ag.GetInstanceId()); inst != "" {
+			instToAgent[inst] = ag.GetAgentId()
+		}
+	}
+	blockedByCard := make(map[string]bool)
+	for _, item := range inboxItems {
+		card := item.GetCard()
+		if card == nil || card.GetState() != nervv1.CardState_CARD_STATE_OPEN {
+			continue
+		}
+		inst := strings.TrimSpace(card.GetRequestKey().GetInstanceId())
+		if inst != "" {
+			agID, ok := instToAgent[inst]
+			if !ok {
+				continue
+			}
+			pendingCards++
+			blockedByCard[agID] = true
+		} else {
+			pendingCards++
+		}
+	}
+	for _, ag := range agents {
+		total++
+		st := ag.GetRuntimeState()
+		if st != nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+			active++
+		}
+		if st == nervv1.RuntimeState_RUNTIME_STATE_WORKING || st == nervv1.RuntimeState_RUNTIME_STATE_SUBMITTING {
+			working++
+		}
+		if st == nervv1.RuntimeState_RUNTIME_STATE_BLOCKED || blockedByCard[ag.GetAgentId()] {
+			blocked++
+		}
+	}
+	return total, active, working, blocked, pendingCards
+}
+
+func buildCodexStatuslineUITree(snap statuslineSnapshot, state *codexStatuslineState, hints terminalHostHints) uiContainerNode {
+	var row1Children []any
+	var row2Children []any
+
+	switch {
+	case snap.HasActiveSwarm:
+		badgeColor, badgeIcon := "success", "circle"
+		if snap.PendingCards > 0 || snap.BlockedAgents > 0 {
+			badgeColor, badgeIcon = "warning", "warning"
+		}
+		title := strings.TrimSpace(snap.SwarmTitle)
+		if title == "" {
+			title = snap.SwarmID
+		}
+		if !snap.Bound && snap.SwarmCount > 1 {
+			title = fmt.Sprintf("%s (+%d群)", title, snap.SwarmCount-1)
+		}
+		activeLabel := fmt.Sprintf("活跃 %d", snap.ActiveAgents)
+		if snap.WorkingAgents > 0 {
+			activeLabel = fmt.Sprintf("活跃 %d·运行 %d", snap.ActiveAgents, snap.WorkingAgents)
+		}
+
+		row1Children = append(row1Children,
+			uiBadge(badgeColor, badgeIcon, "NERV"),
+			uiText("status-thread", "bold", 1, title),
+			uiText("status-state", "", 0, activeLabel),
+		)
+		if snap.PendingCards > 0 {
+			row1Children = append(row1Children, uiBadge("danger", "clock", fmt.Sprintf("待审 %d", snap.PendingCards)))
+		} else {
+			row1Children = append(row1Children, uiText("status-metadata", "", 0, "待审 0"))
+		}
+		if snap.BlockedAgents > 0 {
+			row1Children = append(row1Children, uiBadge("warning", "error", fmt.Sprintf("阻塞 %d", snap.BlockedAgents)))
+		} else {
+			row1Children = append(row1Children, uiText("status-metadata", "", 0, "阻塞 0"))
+		}
+
+	case snap.Connected:
+		row1Children = append(row1Children,
+			uiBadge("info", "circle-dashed", "NERV 待命"),
+			uiText("status-metadata", "", 1, "暂无活跃 Swarm · 输入 /nerv 启动集群"),
+		)
+
+	default:
+		row1Children = append(row1Children,
+			uiBadge("secondary", "empty-circle", "NERV 未启群"),
+			uiText("status-metadata", "", 1, "守护进程未运行 · 输入 /nerv 启动集群"),
+		)
+	}
+
+	if isValidStatuslineLinkHref(snap.ConsoleURL) {
+		row2Children = append(row2Children, uiLink(snap.ConsoleURL, "打开 NERV Web Console", "Web Console"))
+	}
+	row2Children = append(row2Children,
+		uiText("status-metadata", "", 0, "面板"),
+		uiCode(hints.StatuslineAction),
+	)
+	if state != nil {
+		if modelName := strings.TrimSpace(state.Thread.Model.DisplayName); modelName != "" {
+			if runState := strings.TrimSpace(state.Thread.Agent.State); runState != "" {
+				modelName += " · " + runState
+			}
+			row2Children = append(row2Children, uiSpacer(), uiText("status-model", "", 0, modelName))
+		}
+	}
+
+	return uiCol(0,
+		uiRow(1, 0, "wrap", row1Children...),
+		uiRow(1, 0, "wrap", row2Children...),
+	)
 }

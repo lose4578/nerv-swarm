@@ -6,10 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -662,5 +667,683 @@ func TestMCPStdio_WorktreePassThroughAndStatusSummary(t *testing.T) {
 	rawSt, _ := json.Marshal(stRes)
 	if !strings.Contains(string(rawSt), `"workspace_mode":"worktree"`) || !strings.Contains(string(rawSt), `"worktree_branch":"nerv/`) {
 		t.Fatalf("swarm_ctl(status) 未展示真实创建的 worktree 信息: %s", rawSt)
+	}
+}
+
+// validateCodexStatuslineUITree 严格按 Codex 0.180.0 statusline.d.ts 与 ui-extensions-versioning.json (v1)
+// 校验声明式 UI 树的结构、原语、属性、枚举值、链接规范与硬上限（<=64KiB JSON、<=256 节点、<=16 深度、<=16KiB 文本）。
+func validateCodexStatuslineUITree(t *testing.T, rawJSON string) map[string]any {
+	t.Helper()
+	if len(rawJSON) == 0 || len(rawJSON) > 64*1024 {
+		t.Fatalf("statusline UI 树字节大小超限或为空: %dB", len(rawJSON))
+	}
+	var root any
+	if err := json.Unmarshal([]byte(rawJSON), &root); err != nil {
+		t.Fatalf("statusline UI 树不是合法 JSON: %v raw=%s", err, rawJSON)
+	}
+	validIcons := map[string]bool{
+		"check": true, "x": true, "error": true, "warning": true, "info": true, "clock": true,
+		"circle": true, "empty-circle": true, "circle-dashed": true,
+		"arrow-up": true, "arrow-down": true, "arrow-left": true, "arrow-right": true,
+		"timer": true, "branch": true, "code": true,
+	}
+	validBadgeColors := map[string]bool{
+		"secondary": true, "info": true, "success": true, "warning": true, "danger": true,
+	}
+	validElements := map[string]bool{
+		"text": true, "link": true, "row": true, "list": true, "list-item": true,
+		"spacer": true, "icon": true, "badge": true, "box": true, "col": true,
+		"bold": true, "italic": true, "underline": true, "code": true,
+	}
+
+	nodeCount := 0
+	textBytes := 0
+	var walk func(node any, depth int)
+	walk = func(node any, depth int) {
+		if node == nil {
+			return
+		}
+		if depth > 16 {
+			t.Fatalf("statusline UI 树深度 %d 超过 16 上限", depth)
+		}
+		nodeCount++
+		if nodeCount > 256 {
+			t.Fatalf("statusline UI 树节点数超过 256 上限")
+		}
+		switch v := node.(type) {
+		case string:
+			textBytes += len(v)
+			if textBytes > 16*1024 {
+				t.Fatalf("statusline UI 树文本字节数 %d 超过 16KiB 上限", textBytes)
+			}
+			return
+		case map[string]any:
+			typ, _ := v["type"].(string)
+			if !validElements[typ] {
+				t.Fatalf("statusline UI 树包含非法元素类型: %q", typ)
+			}
+			props, _ := v["props"].(map[string]any)
+			switch typ {
+			case "col":
+				if props == nil {
+					t.Fatalf("col 缺少 props.gap: %+v", v)
+				}
+				if gap, ok := props["gap"].(float64); !ok || gap < 0 {
+					t.Fatalf("col.props.gap 非法: %+v", props)
+				}
+			case "row":
+				if props == nil {
+					t.Fatalf("row 缺少 props.gap: %+v", v)
+				}
+				if gap, ok := props["gap"].(float64); !ok || gap < 0 {
+					t.Fatalf("row.props.gap 非法: %+v", props)
+				}
+				if wrap, ok := props["wrap"].(string); ok && wrap != "wrap" && wrap != "nowrap" {
+					t.Fatalf("row.props.wrap 非法: %q", wrap)
+				}
+			case "icon":
+				name, _ := props["name"].(string)
+				if !validIcons[name] {
+					t.Fatalf("icon.props.name 非法: %q", name)
+				}
+				return
+			case "spacer":
+				return
+			case "badge":
+				if props != nil {
+					if c, ok := props["color"].(string); ok && !validBadgeColors[c] {
+						t.Fatalf("badge.props.color 非法: %q", c)
+					}
+				}
+				children, ok := v["children"].([]any)
+				if !ok || len(children) == 0 || len(children) > 2 {
+					t.Fatalf("badge.children 必须为 1~2 项元组，实际: %+v", v["children"])
+				}
+				strCnt, iconCnt := 0, 0
+				for _, ch := range children {
+					switch c := ch.(type) {
+					case string:
+						strCnt++
+					case map[string]any:
+						if c["type"] != "icon" {
+							t.Fatalf("badge.children 非字符串项必须是 icon，实际: %+v", c)
+						}
+						iconCnt++
+					default:
+						t.Fatalf("badge.children 包含非法类型: %T", ch)
+					}
+					walk(ch, depth+1)
+				}
+				if strCnt > 1 || iconCnt > 1 {
+					t.Fatalf("badge.children 违反 [string]|[icon]|[icon,string]|[string,icon] 约束: str=%d icon=%d", strCnt, iconCnt)
+				}
+				return
+			case "link":
+				href, _ := props["href"].(string)
+				u, err := url.Parse(href)
+				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					t.Fatalf("link.props.href 必须为绝对 HTTP(S) URL，实际: %q", href)
+				}
+			}
+			children, ok := v["children"].([]any)
+			if !ok {
+				t.Fatalf("元素 %q 缺少 children 数组: %+v", typ, v)
+			}
+			for _, ch := range children {
+				walk(ch, depth+1)
+			}
+		default:
+			t.Fatalf("statusline UI 树节点类型非法: %T", node)
+		}
+	}
+
+	walk(root, 0)
+	rootMap, ok := root.(map[string]any)
+	if !ok {
+		t.Fatalf("statusline 根节点应为对象，实际 %T", root)
+	}
+	return rootMap
+}
+
+func readStatuslineUITree(t *testing.T, h *stdioTestHarness, id int, meta map[string]any) (string, map[string]any) {
+	t.Helper()
+	params := map[string]any{"uri": statuslineResourceURI}
+	if meta != nil {
+		params["_meta"] = meta
+	}
+	resp := h.call(id, "resources/read", params)
+	if resp.Error != nil {
+		t.Fatalf("resources/read(%s) 失败: %+v", statuslineResourceURI, resp.Error)
+	}
+	raw, _ := json.Marshal(resp.Result)
+	var out struct {
+		Contents []struct {
+			URI      string `json:"uri"`
+			MimeType string `json:"mimeType"`
+			Text     string `json:"text"`
+		} `json:"contents"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("解码 resources/read 结果失败: %v raw=%s", err, raw)
+	}
+	if len(out.Contents) != 1 {
+		t.Fatalf("resources/read 必须返回恰好 1 个资源内容，实际 %d: %s", len(out.Contents), raw)
+	}
+	c := out.Contents[0]
+	if c.URI != statuslineResourceURI || c.MimeType != "application/json" {
+		t.Fatalf("resources/read 元数据不符: uri=%q mimeType=%q", c.URI, c.MimeType)
+	}
+	return c.Text, validateCodexStatuslineUITree(t, c.Text)
+}
+
+// TestMCPStdio_CodexStatuslineLifecycleAndSchema 验证 Codex 0.180.0 tui_extensions_statusline 协议全链路：
+// 1. initialize 宣告 resources: {}；
+// 2. tools/list 在 nerv_swarm 上宣告 title 与 _meta["openai/ui"].entrypoints(type=statusline, resourceUri=ui://nerv/statusline)；
+// 3. resources/list 暴露 ui://nerv/statusline，非法 URI 被 -32602 拒绝；
+// 4. 未启群占位状态行、启群后多行状态（标题/活跃数/待审数/阻塞数/Web Console link/面板快捷键/Codex 线程上下文）；
+// 5. 守护进程未启与慢速挂起端点下严格 <500ms 快速返回占位状态行，且绝不触发后台拉起 standalone。
+func TestMCPStdio_CodexStatuslineLifecycleAndSchema(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	t.Setenv("HERDR_ENV", "1")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("TMUX", "")
+
+	reg := shared.NewRegistry()
+	if err := reg.Register("sdk", fakedriver.NewFakeDriver(fakedriver.Config{DriverName: "sdk"})); err != nil {
+		t.Fatalf("注册 sdk fake driver 失败: %v", err)
+	}
+	repoDir := initTestGitRepoForStdio(t, "codex-statusline-repo")
+	nodeInst, err := StartStandalone(ctx, CommonFlags{
+		DataDir:        t.TempDir(),
+		ListenAddr:     "127.0.0.1:0",
+		MCPListenAddr:  "127.0.0.1:0",
+		NATSAddr:       "127.0.0.1:0",
+		AuthorityID:    "hub-codex-sl",
+		NodeID:         "node-codex-sl",
+		OwnerID:        "owner_alice",
+		LocalTrustOnly: true,
+		NoWeb:          true,
+	}, reg)
+	if err != nil {
+		t.Fatalf("StartStandalone 失败: %v", err)
+	}
+	defer nodeInst.Close(context.Background())
+
+	var errBuf bytes.Buffer
+	srv := NewMCPStdioServer(MCPStdioOptions{
+		DirectNode: nodeInst,
+		WorkDir:    repoDir,
+		ErrOut:     &errBuf,
+	})
+	h := startStdioHarness(t, ctx, srv)
+
+	// 1. initialize 必须同时宣告 tools.listChanged=true 与 resources: {}
+	initResp := h.call(1, "initialize", map[string]any{"protocolVersion": "2025-06-18"})
+	if initResp.Error != nil {
+		t.Fatalf("initialize 失败: %+v", initResp.Error)
+	}
+	rawInit, _ := json.Marshal(initResp.Result)
+	if !strings.Contains(string(rawInit), `"resources":{}`) {
+		t.Fatalf("initialize 必须宣告 capabilities.resources: {}，实际: %s", rawInit)
+	}
+
+	// 2. tools/list 必须在 nerv_swarm 上声明 openai/ui statusline entrypoint
+	tlResp := h.call(2, "tools/list", nil)
+	if tlResp.Error != nil {
+		t.Fatalf("tools/list 失败: %+v", tlResp.Error)
+	}
+	rawTL, _ := json.Marshal(tlResp.Result)
+	var tlWrap struct {
+		Tools []struct {
+			Name  string         `json:"name"`
+			Title string         `json:"title"`
+			Meta  map[string]any `json:"_meta"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(rawTL, &tlWrap); err != nil {
+		t.Fatalf("解码 tools/list 失败: %v", err)
+	}
+	foundEntrypoint := false
+	for _, tl := range tlWrap.Tools {
+		if tl.Name != "nerv_swarm" {
+			continue
+		}
+		if tl.Title != statuslineToolTitle {
+			t.Fatalf("nerv_swarm.title 不符: got=%q want=%q", tl.Title, statuslineToolTitle)
+		}
+		rawMeta, _ := json.Marshal(tl.Meta)
+		if !strings.Contains(string(rawMeta), `"openai/ui"`) ||
+			!strings.Contains(string(rawMeta), `"type":"statusline"`) ||
+			!strings.Contains(string(rawMeta), `"resourceUri":"ui://nerv/statusline"`) {
+			t.Fatalf("nerv_swarm._meta 未正确声明 Codex statusline entrypoint: %s", rawMeta)
+		}
+		foundEntrypoint = true
+	}
+	if !foundEntrypoint {
+		t.Fatalf("tools/list 未找到 nerv_swarm 工具: %s", rawTL)
+	}
+
+	// 3. resources/list 必须暴露 ui://nerv/statusline，未知 URI 必须报 -32602
+	rlResp := h.call(3, "resources/list", nil)
+	if rlResp.Error != nil {
+		t.Fatalf("resources/list 失败: %+v", rlResp.Error)
+	}
+	rawRL, _ := json.Marshal(rlResp.Result)
+	if !strings.Contains(string(rawRL), `"uri":"ui://nerv/statusline"`) || !strings.Contains(string(rawRL), `"mimeType":"application/json"`) {
+		t.Fatalf("resources/list 缺少 ui://nerv/statusline: %s", rawRL)
+	}
+	badRead := h.call(4, "resources/read", map[string]any{"uri": "ui://nerv/nonexistent"})
+	if badRead.Error == nil || badRead.Error.Code != -32602 {
+		t.Fatalf("未知资源 URI 应返回 -32602，实际: %+v", badRead.Error)
+	}
+
+	// 4. 启群前（控制面在线但尚无活跃 Swarm）：返回多行待命占位状态树
+	idleText, idleTree := readStatuslineUITree(t, h, 5, nil)
+	if idleTree["type"] != "col" {
+		t.Fatalf("未启群 statusline 根应为 col 多行容器，实际: %+v", idleTree)
+	}
+	if !strings.Contains(idleText, "NERV 待命") || !strings.Contains(idleText, "暂无活跃 Swarm") || !strings.Contains(idleText, "prefix+alt+n") {
+		t.Fatalf("未启群待命 statusline 内容不完整: %s", idleText)
+	}
+
+	// 5. 启群并派发 1 个 Worker 后：返回完整活跃状态（标题、活跃数、待审数、阻塞数、Web Console link、面板快捷键、Codex 模型上下文）
+	startRes, rpcErr := h.callTool(6, "nerv_swarm", map[string]any{
+		"action": "start",
+		"title":  "Codex 状态栏验证群",
+	})
+	if rpcErr != nil {
+		t.Fatalf("nerv_swarm(start) 失败: %+v", rpcErr)
+	}
+	openBoard, _ := startRes["open_board"].(string)
+	if _, rpcErr := h.callTool(7, "nerv_swarm", map[string]any{
+		"action":  "add",
+		"name":    "sl-worker",
+		"role":    "worker",
+		"harness": "sdk",
+		"brief":   "statusline 测试执行者",
+	}); rpcErr != nil {
+		t.Fatalf("nerv_swarm(add) 失败: %+v", rpcErr)
+	}
+
+	codexMeta := map[string]any{
+		"com.openai/codex-statusline-state": map[string]any{
+			"app": map[string]any{
+				"cli_version":           "0.180.0",
+				"ui_extensions_version": 1,
+				"display_mode":          "standard",
+			},
+			"thread": map[string]any{
+				"id":   "thr_test_1",
+				"name": "statusline-check",
+				"agent": map[string]any{
+					"state": "working",
+				},
+				"model": map[string]any{
+					"display_name": "gpt-5.4",
+					"provider":     "openai",
+				},
+				"workspace": map[string]any{
+					"cwd": repoDir,
+				},
+			},
+		},
+	}
+	activeText, activeTree := readStatuslineUITree(t, h, 8, codexMeta)
+	if activeTree["type"] != "col" {
+		t.Fatalf("启群后 statusline 根应为 col 多行容器，实际: %+v", activeTree)
+	}
+	rows, _ := activeTree["children"].([]any)
+	if len(rows) < 2 {
+		t.Fatalf("启群后 statusline 应包含至少 2 行 row，实际: %d (%s)", len(rows), activeText)
+	}
+	for _, wantSub := range []string{
+		"Codex 状态栏验证群",
+		"活跃 2",
+		"待审 0",
+		"阻塞 0",
+		`"type":"link"`,
+		openBoard,
+		"prefix+alt+n",
+		"gpt-5.4 · working",
+	} {
+		if !strings.Contains(activeText, wantSub) {
+			t.Fatalf("活跃 statusline 缺少关键片段 %q: %s", wantSub, activeText)
+		}
+	}
+
+	// 5b. 解锁后再次调用 tools/list，nerv_swarm 必须依然保留 Codex statusline entrypoint（防重启/解锁丢失选择）
+	tlAfterResp := h.call(9, "tools/list", nil)
+	if tlAfterResp.Error != nil {
+		t.Fatalf("解锁后 tools/list 失败: %+v", tlAfterResp.Error)
+	}
+	rawTLAfter, _ := json.Marshal(tlAfterResp.Result)
+	if !strings.Contains(string(rawTLAfter), `"resourceUri":"ui://nerv/statusline"`) || !strings.Contains(string(rawTLAfter), `"title":"NERV Swarm"`) {
+		t.Fatalf("解锁后 tools/list 丢失 nerv_swarm statusline entrypoint: %s", rawTLAfter)
+	}
+
+	// 5c. 另一未绑定的独立 stdio 会话经 Endpoint 被动只读探测时，应自动展示已运行控制面的活跃 Swarm 且绝不触发 autostart
+	var passiveLaunches atomic.Int32
+	srvPassive := NewMCPStdioServer(MCPStdioOptions{
+		Endpoint: nodeInst.ListenURL,
+		HomeDir:  t.TempDir(),
+		Launcher: func(context.Context, string, string, string, string) error {
+			passiveLaunches.Add(1)
+			return nil
+		},
+		ErrOut: io.Discard,
+	})
+	hPassive := startStdioHarness(t, ctx, srvPassive)
+	passiveText, _ := readStatuslineUITree(t, hPassive, 1, nil)
+	if passiveLaunches.Load() != 0 {
+		t.Fatalf("被动读取运行中控制面 statusline 严禁触发 autostart，实际 %d", passiveLaunches.Load())
+	}
+	for _, wantSub := range []string{"Codex 状态栏验证群", "活跃 2", `"type":"link"`, openBoard} {
+		if !strings.Contains(passiveText, wantSub) {
+			t.Fatalf("被动探测活跃 Swarm statusline 缺少片段 %q: %s", wantSub, passiveText)
+		}
+	}
+
+	// 6. 校验存在待审批卡与阻塞成员时的告警徽章渲染（含严格 schema 校验）
+	warnTree := buildCodexStatuslineUITree(statuslineSnapshot{
+		Connected:      true,
+		HasActiveSwarm: true,
+		Bound:          true,
+		SwarmID:        "sw_warn",
+		SwarmTitle:     "告警群",
+		ActiveAgents:   3,
+		WorkingAgents:  1,
+		BlockedAgents:  1,
+		PendingCards:   2,
+		ConsoleURL:     "http://127.0.0.1:7420/chat/sw_warn",
+	}, nil, detectTerminalHostHints())
+	warnRaw, err := json.Marshal(warnTree)
+	if err != nil {
+		t.Fatalf("序列化告警 UI 树失败: %v", err)
+	}
+	validateCodexStatuslineUITree(t, string(warnRaw))
+	for _, wantSub := range []string{`"color":"warning"`, `"color":"danger"`, "待审 2", "阻塞 1", "活跃 3·运行 1"} {
+		if !strings.Contains(string(warnRaw), wantSub) {
+			t.Fatalf("告警 statusline 缺少预期片段 %q: %s", wantSub, warnRaw)
+		}
+	}
+
+	// 7. 验证聚合函数不会对同时 BLOCKED 且挂待审卡的同一 Agent 重复计数
+	total, active, working, blocked, pending := aggregateSwarmStatuslineCounts(
+		[]*nervv1.Agent{
+			{AgentId: "ag_1", InstanceId: "inst_1", RuntimeState: nervv1.RuntimeState_RUNTIME_STATE_BLOCKED},
+			{AgentId: "ag_2", InstanceId: "inst_2", RuntimeState: nervv1.RuntimeState_RUNTIME_STATE_WORKING},
+			{AgentId: "ag_3", InstanceId: "inst_3", RuntimeState: nervv1.RuntimeState_RUNTIME_STATE_DEAD},
+		},
+		[]*nervv1.InboxItem{
+			{Card: &nervv1.PendingConfirmationCard{
+				CardId:     "card_1",
+				State:      nervv1.CardState_CARD_STATE_OPEN,
+				RequestKey: &nervv1.RequestKey{InstanceId: "inst_1"},
+			}},
+			{Card: &nervv1.PendingConfirmationCard{
+				CardId:     "card_other_swarm",
+				State:      nervv1.CardState_CARD_STATE_OPEN,
+				RequestKey: &nervv1.RequestKey{InstanceId: "inst_other"},
+			}},
+			{Card: &nervv1.PendingConfirmationCard{
+				CardId: "card_applied",
+				State:  nervv1.CardState_CARD_STATE_APPLIED,
+			}},
+		},
+	)
+	if total != 3 || active != 2 || working != 1 || blocked != 1 || pending != 1 {
+		t.Fatalf("聚合计数不符: total=%d active=%d working=%d blocked=%d pending=%d", total, active, working, blocked, pending)
+	}
+}
+
+// TestMCPStdio_CodexStatuslineNoDaemonAndTimeoutGuard 验证：
+// 1. 守护进程未启（端口拒连）时快速返回占位状态行，严格 <500ms 且绝不触发后台拉起 standalone；
+// 2. 控制面挂起无响应时受 statuslineProbeTimeout 保护，严格 <500ms 返回占位状态行且绝不触发自动拉起。
+func TestMCPStdio_CodexStatuslineNoDaemonAndTimeoutGuard(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Setenv("HERDR_ENV", "")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("TMUX", "")
+
+	// 子用例 1：已关闭的本机端口，验证极速占位返回 + 零 autostart
+	t.Run("unreachable_no_autostart", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("分配临时端口失败: %v", err)
+		}
+		closedAddr := ln.Addr().String()
+		_ = ln.Close()
+
+		var launches atomic.Int32
+		srv := NewMCPStdioServer(MCPStdioOptions{
+			Endpoint: "http://" + closedAddr,
+			HomeDir:  t.TempDir(),
+			Launcher: func(context.Context, string, string, string, string) error {
+				launches.Add(1)
+				return nil
+			},
+			ErrOut: io.Discard,
+		})
+		h := startStdioHarness(t, ctx, srv)
+		start := time.Now()
+		text, _ := readStatuslineUITree(t, h, 1, nil)
+		elapsed := time.Since(start)
+
+		if launches.Load() != 0 {
+			t.Fatalf("resources/read 严禁触发后台拉起 standalone，实际触发 %d 次", launches.Load())
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("未启守护进程时 resources/read 耗时 %v 超过 500ms 上限", elapsed)
+		}
+		if !strings.Contains(text, "NERV 未启群") || !strings.Contains(text, "守护进程未运行") {
+			t.Fatalf("未启守护进程占位状态行内容不符: %s", text)
+		}
+	})
+
+	// 子用例 2：挂起慢速端点，验证 300ms 探测超时护栏确保总耗时 <500ms 且零 autostart
+	t.Run("slow_endpoint_timeout_guard", func(t *testing.T) {
+		slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+			w.WriteHeader(http.StatusGatewayTimeout)
+		}))
+		defer slowSrv.Close()
+
+		var launches atomic.Int32
+		srv := NewMCPStdioServer(MCPStdioOptions{
+			Endpoint: slowSrv.URL,
+			HomeDir:  t.TempDir(),
+			Launcher: func(context.Context, string, string, string, string) error {
+				launches.Add(1)
+				return nil
+			},
+			ErrOut: io.Discard,
+		})
+		h := startStdioHarness(t, ctx, srv)
+		start := time.Now()
+		text, _ := readStatuslineUITree(t, h, 1, nil)
+		elapsed := time.Since(start)
+
+		if launches.Load() != 0 {
+			t.Fatalf("慢速端点下 resources/read 严禁触发后台拉起 standalone，实际触发 %d 次", launches.Load())
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("慢速端点下 resources/read 耗时 %v 超过 500ms 硬上限", elapsed)
+		}
+		if !strings.Contains(text, "NERV 未启群") {
+			t.Fatalf("超时降级占位状态行内容不符: %s", text)
+		}
+	})
+}
+
+// TestMCPStdio_OpenBoardTUIHostAwarePriority 验证宿主感知 open_board_tui 提示：
+// 1. 严格遵循 HERDR_ENV=1 > HC_TERMINAL_ID > TMUX > plain 优先级；
+// 2. nerv_swarm(start / attach / status[未绑与已绑]) 均保留原 open_board（Web Console URL）并补充准确的 open_board_tui 字段；
+// 3. Codex statusline 同步体现当前终端宿主对应的面板快捷键提示。
+func TestMCPStdio_OpenBoardTUIHostAwarePriority(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// 先验证纯环境优先级链（含三者共存时的严格优先级）
+	priorityCases := []struct {
+		name     string
+		herdr    string
+		hc       string
+		tmux     string
+		wantHost string
+		wantTUI  string
+		wantCode string
+	}{
+		{
+			name:     "herdr_wins_over_hc_and_tmux",
+			herdr:    "1",
+			hc:       "t1m",
+			tmux:     "/tmp/tmux-1000/default,123,0",
+			wantHost: "herdr",
+			wantTUI:  "在 herdr 内按 prefix+alt+n 弹窗或运行 nervctl board --split",
+			wantCode: "prefix+alt+n",
+		},
+		{
+			name:     "hc_wins_over_tmux",
+			herdr:    "",
+			hc:       "t1m",
+			tmux:     "/tmp/tmux-1000/default,123,0",
+			wantHost: "hc",
+			wantTUI:  "运行 nervctl board（或 nervctl board --bg）",
+			wantCode: "nervctl board (--bg)",
+		},
+		{
+			name:     "tmux_when_no_herdr_or_hc",
+			herdr:    "0",
+			hc:       "",
+			tmux:     "/tmp/tmux-1000/default,123,0",
+			wantHost: "tmux",
+			wantTUI:  "在 tmux 内按 Alt+N / prefix+N 弹窗或运行 nervctl board --popup",
+			wantCode: "Alt+N / prefix+N",
+		},
+		{
+			name:     "plain_fallback",
+			herdr:    "",
+			hc:       "",
+			tmux:     "",
+			wantHost: "plain",
+			wantTUI:  "运行 nervctl board 打开交互终端看板",
+			wantCode: "nervctl board",
+		},
+	}
+
+	for _, tc := range priorityCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HERDR_ENV", tc.herdr)
+			t.Setenv("HC_TERMINAL_ID", tc.hc)
+			t.Setenv("TMUX", tc.tmux)
+			got := detectTerminalHostHints()
+			if got.Host != tc.wantHost || got.OpenBoardTUI != tc.wantTUI || !strings.Contains(got.StatuslineAction, tc.wantCode) {
+				t.Fatalf("detectTerminalHostHints 不符: got=%+v wantHost=%q wantTUI=%q wantCode~=%q", got, tc.wantHost, tc.wantTUI, tc.wantCode)
+			}
+		})
+	}
+
+	// 端到端验证 nerv_swarm(status 未绑 / start / status 已绑 / attach) 保留 open_board 并返回 open_board_tui
+	repoDir := initTestGitRepoForStdio(t, "host-aware-board-repo")
+	nodeInst, err := StartStandalone(ctx, CommonFlags{
+		DataDir:        t.TempDir(),
+		ListenAddr:     "127.0.0.1:0",
+		MCPListenAddr:  "127.0.0.1:0",
+		NATSAddr:       "127.0.0.1:0",
+		AuthorityID:    "hub-host-hints",
+		NodeID:         "node-host-hints",
+		OwnerID:        "owner_alice",
+		LocalTrustOnly: true,
+		NoWeb:          true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("StartStandalone 失败: %v", err)
+	}
+	defer nodeInst.Close(context.Background())
+
+	srv := NewMCPStdioServer(MCPStdioOptions{
+		DirectNode: nodeInst,
+		WorkDir:    repoDir,
+		ErrOut:     io.Discard,
+	})
+	h := startStdioHarness(t, ctx, srv)
+	if r := h.call(1, "initialize", map[string]any{}); r.Error != nil {
+		t.Fatalf("initialize 失败: %+v", r.Error)
+	}
+
+	// 1. 未绑状态下 nerv_swarm(status) 在 herdr 环境下返回 herdr 提示
+	t.Setenv("HERDR_ENV", "1")
+	t.Setenv("HC_TERMINAL_ID", "t1m")
+	t.Setenv("TMUX", "/tmp/tmux-1")
+	stUnbound, rpcErr := h.callTool(2, "nerv_swarm", map[string]any{"action": "status"})
+	if rpcErr != nil {
+		t.Fatalf("未绑 nerv_swarm(status) 失败: %+v", rpcErr)
+	}
+	wantHerdr := "在 herdr 内按 prefix+alt+n 弹窗或运行 nervctl board --split"
+	if stUnbound["open_board_tui"] != wantHerdr {
+		t.Fatalf("未绑 status open_board_tui 不符: got=%v want=%q", stUnbound["open_board_tui"], wantHerdr)
+	}
+
+	// 2. nerv_swarm(start) 在 tmux 环境下保留 Web Console open_board 并返回 tmux 提示
+	t.Setenv("HERDR_ENV", "")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("TMUX", "/tmp/tmux-1")
+	startRes, rpcErr := h.callTool(3, "nerv_swarm", map[string]any{
+		"action": "start",
+		"title":  "宿主感知看板群",
+	})
+	if rpcErr != nil {
+		t.Fatalf("nerv_swarm(start) 失败: %+v", rpcErr)
+	}
+	swarmID, _ := startRes["swarm_id"].(string)
+	openBoard, _ := startRes["open_board"].(string)
+	wantTmux := "在 tmux 内按 Alt+N / prefix+N 弹窗或运行 nervctl board --popup"
+	if !strings.Contains(openBoard, "/chat/"+swarmID) {
+		t.Fatalf("nerv_swarm(start) 必须保留 Web Console open_board，实际: %q", openBoard)
+	}
+	if startRes["open_board_tui"] != wantTmux {
+		t.Fatalf("start open_board_tui 不符: got=%v want=%q", startRes["open_board_tui"], wantTmux)
+	}
+
+	// 3. 已绑状态下 nerv_swarm(status) 切换至 hc 环境返回 hc 提示
+	t.Setenv("HERDR_ENV", "")
+	t.Setenv("HC_TERMINAL_ID", "t9k")
+	t.Setenv("TMUX", "/tmp/tmux-1")
+	stBound, rpcErr := h.callTool(4, "nerv_swarm", map[string]any{"action": "status"})
+	if rpcErr != nil {
+		t.Fatalf("已绑 nerv_swarm(status) 失败: %+v", rpcErr)
+	}
+	wantHC := "运行 nervctl board（或 nervctl board --bg）"
+	if stBound["open_board"] != openBoard || stBound["open_board_tui"] != wantHC {
+		t.Fatalf("已绑 status open_board/open_board_tui 不符: got=(%v, %v) want=(%q, %q)", stBound["open_board"], stBound["open_board_tui"], openBoard, wantHC)
+	}
+
+	// 4. 新建第二会话经 nerv_swarm(attach) 附着既有 Swarm，验证 open_board + open_board_tui
+	t.Setenv("HERDR_ENV", "1")
+	srv2 := NewMCPStdioServer(MCPStdioOptions{
+		DirectNode: nodeInst,
+		WorkDir:    repoDir,
+		ErrOut:     io.Discard,
+	})
+	h2 := startStdioHarness(t, ctx, srv2)
+	if r := h2.call(1, "initialize", map[string]any{}); r.Error != nil {
+		t.Fatalf("srv2 initialize 失败: %+v", r.Error)
+	}
+	attachRes, rpcErr := h2.callTool(2, "nerv_swarm", map[string]any{
+		"action":   "attach",
+		"swarm_id": swarmID,
+	})
+	if rpcErr != nil {
+		t.Fatalf("nerv_swarm(attach) 失败: %+v", rpcErr)
+	}
+	if attachRes["swarm_id"] != swarmID || attachRes["open_board"] != openBoard || attachRes["open_board_tui"] != wantHerdr {
+		t.Fatalf("attach 返回不符: got=%+v wantSwarm=%q wantBoard=%q wantTUI=%q", attachRes, swarmID, openBoard, wantHerdr)
 	}
 }
