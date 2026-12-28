@@ -2,6 +2,7 @@ package delivery
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
@@ -15,7 +16,171 @@ const (
 	DefaultFrameMaxBytes uint32 = 16384
 	// HandoffSchemaVersion 厂商无关交接快照规范版本。
 	HandoffSchemaVersion = "nerv.handoff/v1"
+
+	// MaxRoleCardLines / MaxRoleCardBytes / MaxRoleCardPayloadBytes 定义放宽后的 Turn-0 角色卡容量上限，
+	// 为 ~15–30 行的 L3 分层角色卡与首行 [self ...] 自描述环境头留出空间。
+	MaxRoleCardLines        = 60
+	MaxRoleCardBytes        = 4096
+	MaxRoleCardPayloadBytes = 6144
+
+	// MetaKeyProjectID / MetaKeyForumScope 为 Agent.DisplayMeta.Tokens 中透传项目与论坛作用域的标准键名。
+	MetaKeyProjectID  = "project_id"
+	MetaKeyForumScope = "forum_scope"
+	// EnvKeyProjectID / EnvKeyForumScope 为 SpawnSpec.ExtraEnv 中透传项目与论坛作用域的标准环境变量键名。
+	EnvKeyProjectID  = "NERV_PROJECT_ID"
+	EnvKeyForumScope = "NERV_FORUM_SCOPE"
 )
+
+// SelfContext 描述受管 Agent 在 Turn-0 角色卡首行注入的紧凑自描述环境上下文，
+// 让 Agent 出生第 1 秒即获知自身身份、归属 Swarm/项目、节点、工作目录、驱动模型与项目论坛作用域。
+type SelfContext struct {
+	AgentID    string
+	Name       string
+	Role       string
+	SwarmID    string
+	ProjectID  string
+	NodeID     string
+	WorkDir    string
+	Harness    string
+	Model      string
+	ForumScope string
+}
+
+// FormatSelfContextLine 将 SelfContext 格式化为紧凑单行环境头（自动跳过空字段；全空时返回空串）。
+// 若未显式指定 ForumScope 但存在 ProjectID，自动补齐 forum=project.<project_id>。
+func FormatSelfContextLine(ctx SelfContext) string {
+	projectID := sanitizeSelfContextValue(ctx.ProjectID)
+	forumScope := sanitizeSelfContextValue(ctx.ForumScope)
+	if forumScope == "" && projectID != "" {
+		forumScope = "project." + strings.TrimPrefix(projectID, "project.")
+	}
+
+	fields := []struct {
+		key string
+		val string
+	}{
+		{"id", sanitizeSelfContextValue(ctx.AgentID)},
+		{"name", sanitizeSelfContextValue(ctx.Name)},
+		{"role", sanitizeSelfContextValue(ctx.Role)},
+		{"swarm", sanitizeSelfContextValue(ctx.SwarmID)},
+		{"project", projectID},
+		{"node", sanitizeSelfContextValue(ctx.NodeID)},
+		{"cwd", sanitizeSelfContextValue(ctx.WorkDir)},
+		{"harness", sanitizeSelfContextValue(ctx.Harness)},
+		{"model", sanitizeSelfContextValue(ctx.Model)},
+		{"forum", forumScope},
+	}
+
+	var b strings.Builder
+	for _, f := range fields {
+		if f.val == "" {
+			continue
+		}
+		if b.Len() == 0 {
+			b.WriteString("[self")
+		}
+		b.WriteByte(' ')
+		b.WriteString(f.key)
+		b.WriteByte('=')
+		b.WriteString(formatSelfContextValue(f.val))
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+// BuildSelfContext 从 Agent 快照、SpawnSpec 与可选兜底 project_id 提取 Turn-0 自描述上下文。
+func BuildSelfContext(agent *nervv1.Agent, spawn spi.SpawnSpec, fallbackProjectID string) SelfContext {
+	tokens := agent.GetDisplayMeta().GetTokens()
+	workDir := strings.TrimSpace(spawn.WorkDir)
+	if workDir == "" {
+		workDir = strings.TrimSpace(tokens["work_dir"])
+	}
+	model := strings.TrimSpace(agent.GetModel())
+	if model == "" {
+		model = strings.TrimSpace(spawn.Model)
+	}
+	projectID := firstNonEmpty(
+		tokens[MetaKeyProjectID],
+		tokens["project"],
+		spawn.ExtraEnv[EnvKeyProjectID],
+		fallbackProjectID,
+	)
+	forumScope := firstNonEmpty(
+		tokens[MetaKeyForumScope],
+		tokens["forum"],
+		spawn.ExtraEnv[EnvKeyForumScope],
+	)
+	if forumScope == "" && projectID != "" {
+		forumScope = "project." + strings.TrimPrefix(projectID, "project.")
+	}
+	return SelfContext{
+		AgentID:    strings.TrimSpace(agent.GetAgentId()),
+		Name:       strings.TrimSpace(agent.GetName()),
+		Role:       strings.TrimSpace(agent.GetRole()),
+		SwarmID:    strings.TrimSpace(agent.GetSwarmId()),
+		ProjectID:  projectID,
+		NodeID:     strings.TrimSpace(agent.GetNodeId()),
+		WorkDir:    workDir,
+		Harness:    strings.TrimSpace(agent.GetHarness()),
+		Model:      model,
+		ForumScope: forumScope,
+	}
+}
+
+// ValidateRoleCard 校验单张角色卡是否满足放宽后的行数（<= MaxRoleCardLines）与字节数（<= MaxRoleCardBytes）上限。
+func ValidateRoleCard(card string) error {
+	trimmed := strings.TrimRight(card, "\r\n")
+	if strings.TrimSpace(trimmed) == "" {
+		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_PROFILE_POLICY_VIOLATION, "角色卡不能为空")
+	}
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) > MaxRoleCardLines {
+		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_PROFILE_POLICY_VIOLATION, "角色卡行数 %d 超出上限 %d", len(lines), MaxRoleCardLines)
+	}
+	if len(trimmed) > MaxRoleCardBytes {
+		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_PROFILE_POLICY_VIOLATION, "角色卡字节数 %d 超出上限 %d", len(trimmed), MaxRoleCardBytes)
+	}
+	return nil
+}
+
+// ValidateRoleCardPayload 校验 Turn-0 角色卡帧完整载荷是否满足 MaxRoleCardPayloadBytes 上限。
+func ValidateRoleCardPayload(payload string) error {
+	if len(payload) > MaxRoleCardPayloadBytes {
+		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_PROFILE_POLICY_VIOLATION, "Turn-0 角色卡载荷 %d 字节超出上限 %d", len(payload), MaxRoleCardPayloadBytes)
+	}
+	return nil
+}
+
+func sanitizeSelfContextValue(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if strings.ContainsAny(s, "\r\n\t") {
+		s = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(s)
+		s = strings.TrimSpace(s)
+	}
+	return s
+}
+
+func formatSelfContextValue(s string) string {
+	if strings.ContainsAny(s, " \"[]") {
+		return strconv.Quote(s)
+	}
+	return s
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
 
 // ValidateFrameAdmission 在入模前强制执行 authority_class 与出生锁定 trust_tier 准入红线（Doc 02 §4.6）。
 func ValidateFrameAdmission(agent *nervv1.Agent, frame *nervv1.DeliveryFrame) error {
@@ -84,6 +249,36 @@ func BuildPlatformRoleFrame(agent *nervv1.Agent, roleHeader string, briefBody st
 		BaselineRev:    agent.GetBaselineRev(),
 		Payload:        []byte(payload),
 	}
+}
+
+// BuildRoleCardFrame 组装带首行 [self ...] 自描述环境头的 Turn-0 角色卡帧（authority_class=PLATFORM），
+// 并校验角色卡行数/字节数及完整载荷容量上限。
+func BuildRoleCardFrame(agent *nervv1.Agent, selfCtx SelfContext, roleHeader string, briefBody string) (*nervv1.DeliveryFrame, error) {
+	trimmedRole := strings.TrimRight(roleHeader, "\r\n")
+	if strings.TrimSpace(trimmedRole) != "" {
+		if err := ValidateRoleCard(trimmedRole); err != nil {
+			return nil, err
+		}
+	}
+	selfLine := FormatSelfContextLine(selfCtx)
+	var header string
+	switch {
+	case selfLine != "" && strings.TrimSpace(trimmedRole) != "":
+		if strings.HasPrefix(strings.TrimLeft(trimmedRole, " \t"), "[self ") {
+			header = trimmedRole
+		} else {
+			header = selfLine + "\n" + trimmedRole
+		}
+	case strings.TrimSpace(trimmedRole) != "":
+		header = trimmedRole
+	default:
+		header = selfLine
+	}
+	frame := BuildPlatformRoleFrame(agent, header, briefBody)
+	if err := ValidateRoleCardPayload(string(frame.GetPayload())); err != nil {
+		return nil, err
+	}
+	return frame, nil
 }
 
 // BuildHandoffPeerFrame 将 handoff.json 的 optional_notes 强制以 authority_class=PEER 封装交付（Doc 02 §5.1）。

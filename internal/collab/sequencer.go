@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/nerv-project/nerv/internal/platform/localstore"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
@@ -673,13 +675,14 @@ func (e *Engine) decideCollabLocked(ctx context.Context, env *nervv1.CanonicalEn
 			roomRT = rr
 		}
 
-		// 定序期统一解析 ExplicitMentions 中的成员名称为规范 agent_id 写入 env.ResolvedMentions（同时覆盖 SWARM 与 ROOM）：
-		// - SWARM 额外执行 Layer 1 扇出预算分配，并将超额抑制结果写入 FanoutDecision（预算扣减推迟到落盘折叠阶段）；
+		// 定序期统一解析 ExplicitMentions 与消息正文 @<member> 为规范 agent_id 写入 env.ResolvedMentions（同时覆盖 SWARM 与 ROOM）：
+		// - ExplicitMentions 保持原有向后兼容语义，正文提取的 @<token> 仅在命中真实成员（MentionResolver 或室内参会者）时并入；
+		// - SWARM 统一执行 Layer 1 扇出预算分配与去重，并将超额抑制结果写入 FanoutDecision（预算扣减推迟到落盘折叠阶段）；
 		// - ROOM 按规范排序去重写入 ResolvedMentions，不消耗 Swarm 扇出预算。
-		if len(env.GetExplicitMentions()) > 0 {
-			switch env.GetTargetStream().GetScopeKind() {
-			case nervv1.ScopeKind_SCOPE_KIND_SWARM:
-				resolvedInputs := e.resolveExplicitMentionsLocked(ctx, env, scopeRef, nil)
+		switch env.GetTargetStream().GetScopeKind() {
+		case nervv1.ScopeKind_SCOPE_KIND_SWARM:
+			resolvedInputs := e.resolveMessageMentionsLocked(ctx, env, scopeRef, nil, msg.GetBody())
+			if len(resolvedInputs) > 0 {
 				rem, exists := e.fanoutBudgets[scopeRef]
 				if !exists {
 					rem = e.cfg.FanoutBudget
@@ -698,14 +701,14 @@ func (e *Engine) decideCollabLocked(ctx context.Context, env *nervv1.CanonicalEn
 						env.Payload = updatedPayload
 					}
 				}
-			case nervv1.ScopeKind_SCOPE_KIND_ROOM:
-				resolvedInputs := e.resolveExplicitMentionsLocked(ctx, env, scopeRef, roomRT)
-				if len(resolvedInputs) > 0 {
-					slices.Sort(resolvedInputs)
-					resolvedInputs = slices.Compact(resolvedInputs)
-					env.ResolvedMentions = resolvedInputs
-					env.MembershipRev = e.policySnap.MembershipRev
-				}
+			}
+		case nervv1.ScopeKind_SCOPE_KIND_ROOM:
+			resolvedInputs := e.resolveMessageMentionsLocked(ctx, env, scopeRef, roomRT, msg.GetBody())
+			if len(resolvedInputs) > 0 {
+				slices.Sort(resolvedInputs)
+				resolvedInputs = slices.Compact(resolvedInputs)
+				env.ResolvedMentions = resolvedInputs
+				env.MembershipRev = e.policySnap.MembershipRev
 			}
 		}
 		stampCommittedAtMeta(env, e.now().UnixNano())
@@ -738,58 +741,267 @@ func (e *Engine) decideCollabLocked(ctx context.Context, env *nervv1.CanonicalEn
 	}
 }
 
-// resolveExplicitMentionsLocked 在定序阶段将 ExplicitMentions 中的成员名称解析为规范 agent_id；
-// 未配置解析器或未命中时保留原始值（会议室中已匹配的 participant_id 会去除前导 "@" 规范化）。
-func (e *Engine) resolveExplicitMentionsLocked(ctx context.Context, env *nervv1.CanonicalEnvelope, scopeRef string, rr *roomRuntime) []string {
-	rawList := env.GetExplicitMentions()
-	if len(rawList) == 0 {
+// nonMemberBodyMentionTokens 列出消息正文中不应自动触发成员点名的广播词与常见语法注解标记。
+var nonMemberBodyMentionTokens = map[string]struct{}{
+	"all":             {},
+	"everyone":        {},
+	"here":            {},
+	"channel":         {},
+	"swarm":           {},
+	"placeholder":     {},
+	"param":           {},
+	"return":          {},
+	"returns":         {},
+	"throws":          {},
+	"deprecated":      {},
+	"override":        {},
+	"ts-ignore":       {},
+	"ts-expect-error": {},
+	"ts-nocheck":      {},
+	"media":           {},
+	"import":          {},
+	"keyframes":       {},
+	"charset":         {},
+	"font-face":       {},
+	"staticmethod":    {},
+	"classmethod":     {},
+	"abstractmethod":  {},
+	"dataclass":       {},
+}
+
+// ExtractBodyMentions 从消息正文中提取合法的 @<token> 候选成员名（不含前导 "@"）：
+// 1. 严格跳过围栏代码块（``` / ~~~）与行内反引号代码段（`...`）；
+// 2. 要求 @ 位于行首、空白或常见中英文标点之后，跳过邮箱（a@b.com）与作用域包（@types/node）；
+// 3. 跳过常见非成员广播/注解前缀，按首次出现顺序去重返回。
+func ExtractBodyMentions(body string) []string {
+	if !strings.ContainsRune(body, '@') {
 		return nil
 	}
+
+	var out []string
+	seen := make(map[string]struct{})
+	n := len(body)
+
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+
+	for i := 0; i < n; {
+		if i == 0 || body[i-1] == '\n' {
+			lineEnd := i
+			for lineEnd < n && body[lineEnd] != '\n' {
+				lineEnd++
+			}
+			line := strings.TrimSuffix(body[i:lineEnd], "\r")
+			trimmed := strings.TrimLeft(line, " \t")
+
+			if inFence {
+				if ch, cnt := leadingFenceRun(trimmed); ch == fenceChar && cnt >= fenceLen && strings.TrimSpace(trimmed[cnt:]) == "" {
+					inFence = false
+				}
+				i = lineEnd
+				if i < n && body[i] == '\n' {
+					i++
+				}
+				continue
+			}
+
+			if ch, cnt := leadingFenceRun(trimmed); cnt >= 3 {
+				if ch != '`' || !strings.ContainsRune(trimmed[cnt:], '`') {
+					inFence = true
+					fenceChar = ch
+					fenceLen = cnt
+					i = lineEnd
+					if i < n && body[i] == '\n' {
+						i++
+					}
+					continue
+				}
+			}
+		}
+
+		if body[i] == '`' {
+			ticks := 0
+			for i+ticks < n && body[i+ticks] == '`' {
+				ticks++
+			}
+			if closeIdx := findClosingBackticks(body, i+ticks, ticks); closeIdx >= 0 {
+				i = closeIdx + ticks
+				continue
+			}
+			i += ticks
+			continue
+		}
+
+		if body[i] == '@' && isValidMentionBefore(body, i) {
+			start := i + 1
+			if start < n && isASCIIAlphaNum(body[start]) {
+				end := start + 1
+				for end < n && isMentionTokenChar(body[end]) {
+					end++
+				}
+				// 跳过邮箱残段（@foo@bar.com）与 npm 作用域包（@types/node）。
+				if end < n && (body[end] == '@' || (body[end] == '/' && end+1 < n && isASCIIAlphaNum(body[end+1]))) {
+					i = end
+					continue
+				}
+				tok := strings.TrimRight(body[start:end], ".")
+				if tok != "" {
+					if _, skip := nonMemberBodyMentionTokens[strings.ToLower(tok)]; !skip {
+						if _, dup := seen[tok]; !dup {
+							seen[tok] = struct{}{}
+							out = append(out, tok)
+						}
+					}
+				}
+				i = end
+				continue
+			}
+		}
+
+		i++
+	}
+	return out
+}
+
+func leadingFenceRun(trimmedLine string) (byte, int) {
+	if len(trimmedLine) == 0 {
+		return 0, 0
+	}
+	ch := trimmedLine[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0
+	}
+	cnt := 0
+	for cnt < len(trimmedLine) && trimmedLine[cnt] == ch {
+		cnt++
+	}
+	return ch, cnt
+}
+
+func findClosingBackticks(s string, from, ticks int) int {
+	for i := from; i < len(s); {
+		if s[i] == '\n' && i+1 < len(s) && (s[i+1] == '\n' || (s[i+1] == '\r' && i+2 < len(s) && s[i+2] == '\n')) {
+			return -1
+		}
+		if s[i] != '`' {
+			i++
+			continue
+		}
+		cnt := 0
+		for i+cnt < len(s) && s[i+cnt] == '`' {
+			cnt++
+		}
+		if cnt == ticks {
+			return i
+		}
+		i += cnt
+	}
+	return -1
+}
+
+func isValidMentionBefore(s string, idx int) bool {
+	if idx == 0 {
+		return true
+	}
+	r, _ := utf8.DecodeLastRuneInString(s[:idx])
+	if r == utf8.RuneError {
+		return false
+	}
+	if unicode.IsSpace(r) {
+		return true
+	}
+	if unicode.IsPunct(r) || unicode.IsSymbol(r) {
+		switch r {
+		case '.', '_', '-', '+', '/', '\\', '@', '%', '=', '#', '$', '&':
+			return false
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func isMentionTokenChar(b byte) bool {
+	return isASCIIAlphaNum(b) || b == '_' || b == '-' || b == '.'
+}
+
+func (e *Engine) buildMentionResolveScopeLocked(env *nervv1.CanonicalEnvelope, scopeRef string, rr *roomRuntime) MentionResolveContext {
+	ownerID := strings.TrimSpace(env.GetPrincipal().GetOwnerId())
+	if ownerID == "" && rr != nil {
+		ownerID = rr.createdByOwnerID
+	}
+	var participantIDs []string
+	if rr != nil && len(rr.participants) > 0 {
+		participantIDs = make([]string, 0, len(rr.participants))
+		for pid := range rr.participants {
+			participantIDs = append(participantIDs, pid)
+		}
+		slices.Sort(participantIDs)
+	}
+	return MentionResolveContext{
+		Stream:         proto.Clone(env.GetTargetStream()).(*nervv1.StreamKey),
+		ScopeRef:       scopeRef,
+		OwnerID:        ownerID,
+		ParticipantIDs: participantIDs,
+	}
+}
+
+func resolveKnownMention(ctx context.Context, resolver MentionResolver, scope MentionResolveContext, rr *roomRuntime, clean string) (string, bool) {
+	if clean == "" {
+		return "", false
+	}
+	if resolver != nil {
+		if resolved, ok := resolver(ctx, scope, clean); ok {
+			if norm := strings.TrimPrefix(strings.TrimSpace(resolved), "@"); norm != "" {
+				return norm, true
+			}
+		}
+	}
+	if rr != nil {
+		if _, exists := rr.participants[clean]; exists {
+			return clean, true
+		}
+	}
+	return "", false
+}
+
+// resolveMessageMentionsLocked 在定序阶段合并解析 ExplicitMentions 与消息正文 @<member>：
+// 显式 ExplicitMentions 未命中时保留原始值保持向后兼容；正文提取的 token 仅在命中真实成员时并入。
+func (e *Engine) resolveMessageMentionsLocked(ctx context.Context, env *nervv1.CanonicalEnvelope, scopeRef string, rr *roomRuntime, body string) []string {
+	explicitRaw := env.GetExplicitMentions()
+	bodyTokens := ExtractBodyMentions(body)
+	if len(explicitRaw) == 0 && len(bodyTokens) == 0 {
+		return nil
+	}
+
 	resolver := e.mentionResolverFunc()
 	var resolveScope MentionResolveContext
 	if resolver != nil {
-		ownerID := strings.TrimSpace(env.GetPrincipal().GetOwnerId())
-		if ownerID == "" && rr != nil {
-			ownerID = rr.createdByOwnerID
-		}
-		var participantIDs []string
-		if rr != nil && len(rr.participants) > 0 {
-			participantIDs = make([]string, 0, len(rr.participants))
-			for pid := range rr.participants {
-				participantIDs = append(participantIDs, pid)
-			}
-			slices.Sort(participantIDs)
-		}
-		resolveScope = MentionResolveContext{
-			Stream:         proto.Clone(env.GetTargetStream()).(*nervv1.StreamKey),
-			ScopeRef:       scopeRef,
-			OwnerID:        ownerID,
-			ParticipantIDs: participantIDs,
-		}
+		resolveScope = e.buildMentionResolveScopeLocked(env, scopeRef, rr)
 	}
 
-	out := make([]string, 0, len(rawList))
-	for _, raw := range rawList {
+	out := make([]string, 0, len(explicitRaw)+len(bodyTokens))
+	for _, raw := range explicitRaw {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			continue
 		}
 		clean := strings.TrimPrefix(trimmed, "@")
-		if resolver != nil && clean != "" {
-			if resolved, ok := resolver(ctx, resolveScope, clean); ok {
-				if norm := strings.TrimPrefix(strings.TrimSpace(resolved), "@"); norm != "" {
-					out = append(out, norm)
-					continue
-				}
-			}
-		}
-		if rr != nil && clean != "" {
-			if _, exists := rr.participants[clean]; exists {
-				out = append(out, clean)
-				continue
-			}
+		if resolved, ok := resolveKnownMention(ctx, resolver, resolveScope, rr, clean); ok {
+			out = append(out, resolved)
+			continue
 		}
 		out = append(out, trimmed)
+	}
+	for _, tok := range bodyTokens {
+		if resolved, ok := resolveKnownMention(ctx, resolver, resolveScope, rr, tok); ok {
+			out = append(out, resolved)
+		}
 	}
 	return out
 }

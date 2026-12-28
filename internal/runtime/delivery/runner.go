@@ -94,6 +94,8 @@ type Config struct {
 	OnSurfaceDetailChunk func(ownerID string, chunk *nervv1alpha1.SurfaceDetailChunk)
 	EndpointMetaFunc     func(role nervv1.McpEndpointRole) (path string, sha256Hex string)
 	RoleHeaderFunc       func(role string, mode nervv1.PromptMode, custom string) (string, error)
+	// ProjectIDFunc 可选按 swarm_id 查询所属 project_id，供 Turn-0 [self ...] 补全 project 与 forum=project.<id>。
+	ProjectIDFunc func(ctx context.Context, swarmID string) string
 }
 
 // Runner 是 M4（runtime-mcp）独占双谓词投递状态机与 spi.AgentRunner 的完整实现。
@@ -120,6 +122,8 @@ type Runner struct {
 	onAgentStateChanged    func(agentID string)
 	endpointMetaFunc       func(role nervv1.McpEndpointRole) (path string, sha256Hex string)
 	roleHeaderFunc         func(role string, mode nervv1.PromptMode, custom string) (string, error)
+	projectIDMu            sync.RWMutex
+	projectIDFunc          func(ctx context.Context, swarmID string) string
 
 	// launchMu 与 STOP/CloseAdmission/权威版本推进共享最终出站起发串行边界（仅持微秒级校验锁，绝不跨网络/管道 I/O 持有）；
 	// inflight 追踪所有已放行尚未收口的驱动起发，startingAgents 按 agent_id 串行占位禁止同 Agent 并发/覆盖双启动（P0-04 + P0-05 + P1-12）。
@@ -280,6 +284,7 @@ func NewRunner(cfg Config) (*Runner, error) {
 		onStateChanged:         cfg.OnStateChanged,
 		endpointMetaFunc:       cfg.EndpointMetaFunc,
 		roleHeaderFunc:         cfg.RoleHeaderFunc,
+		projectIDFunc:          cfg.ProjectIDFunc,
 		inflight:               make(map[uint64]*OutboundLaunch),
 		startingAgents:         make(map[string]uint64),
 		minAgentResRev:         make(map[string]uint64),
@@ -314,6 +319,83 @@ func (r *Runner) SetOnPendingRequestClosed(fn func(ctx context.Context, closures
 	r.pendingCloseMu.Lock()
 	r.onPendingRequestClosed = fn
 	r.pendingCloseMu.Unlock()
+}
+
+// SetProjectIDFunc 线程安全地注册或替换 swarm_id -> project_id 查询回调，供 Turn-0 [self ...] 补全项目与论坛作用域。
+func (r *Runner) SetProjectIDFunc(fn func(ctx context.Context, swarmID string) string) {
+	r.projectIDMu.Lock()
+	r.projectIDFunc = fn
+	r.projectIDMu.Unlock()
+}
+
+func (r *Runner) resolveSelfContext(ctx context.Context, agent *nervv1.Agent, spawn spi.SpawnSpec) SelfContext {
+	selfCtx := BuildSelfContext(agent, spawn, "")
+	if selfCtx.ProjectID == "" && selfCtx.SwarmID != "" {
+		r.projectIDMu.RLock()
+		fn := r.projectIDFunc
+		r.projectIDMu.RUnlock()
+		if fn != nil {
+			if pid := strings.TrimSpace(fn(ctx, selfCtx.SwarmID)); pid != "" {
+				selfCtx = BuildSelfContext(agent, spawn, pid)
+			}
+		}
+	}
+	// 将解析到的 project_id / forum_scope 同步保留到 DisplayMeta.Tokens，确保 RespawnFromHandoff 换代后零丢失。
+	if agent != nil && (selfCtx.ProjectID != "" || selfCtx.ForumScope != "") {
+		if agent.DisplayMeta == nil {
+			agent.DisplayMeta = &nervv1.AgentDisplayMeta{}
+		}
+		if agent.DisplayMeta.Tokens == nil {
+			agent.DisplayMeta.Tokens = make(map[string]string)
+		}
+		if selfCtx.ProjectID != "" && strings.TrimSpace(agent.DisplayMeta.Tokens[MetaKeyProjectID]) == "" {
+			agent.DisplayMeta.Tokens[MetaKeyProjectID] = selfCtx.ProjectID
+		}
+		if selfCtx.ForumScope != "" && strings.TrimSpace(agent.DisplayMeta.Tokens[MetaKeyForumScope]) == "" {
+			agent.DisplayMeta.Tokens[MetaKeyForumScope] = selfCtx.ForumScope
+		}
+	}
+	return selfCtx
+}
+
+func inheritRespawnAgentIdentity(dst, old *nervv1.Agent) {
+	if dst == nil || old == nil {
+		return
+	}
+	if strings.TrimSpace(dst.Name) == "" {
+		dst.Name = old.GetName()
+	}
+	if strings.TrimSpace(dst.Role) == "" {
+		dst.Role = old.GetRole()
+	}
+	if strings.TrimSpace(dst.SwarmId) == "" {
+		dst.SwarmId = old.GetSwarmId()
+	}
+	if strings.TrimSpace(dst.NodeId) == "" {
+		dst.NodeId = old.GetNodeId()
+	}
+	if strings.TrimSpace(dst.Harness) == "" {
+		dst.Harness = old.GetHarness()
+	}
+	if strings.TrimSpace(dst.Model) == "" {
+		dst.Model = old.GetModel()
+	}
+	if dst.PromptMode == nervv1.PromptMode_PROMPT_MODE_UNSPECIFIED {
+		dst.PromptMode = old.GetPromptMode()
+	}
+	if oldTokens := old.GetDisplayMeta().GetTokens(); len(oldTokens) > 0 {
+		if dst.DisplayMeta == nil {
+			dst.DisplayMeta = &nervv1.AgentDisplayMeta{}
+		}
+		if dst.DisplayMeta.Tokens == nil {
+			dst.DisplayMeta.Tokens = make(map[string]string, len(oldTokens))
+		}
+		for k, v := range oldTokens {
+			if strings.TrimSpace(dst.DisplayMeta.Tokens[k]) == "" && strings.TrimSpace(v) != "" {
+				dst.DisplayMeta.Tokens[k] = v
+			}
+		}
+	}
 }
 
 // NotifyPendingRequestClosed 在事务提交后安全触发 OnPendingRequestClosed 回调（供 Supervisor 等复合事务调用方复用）。
@@ -635,6 +717,9 @@ func (r *Runner) StartAgent(ctx context.Context, key *nervv1.OpKey, spec spi.Age
 	if agent.GetNodeId() == "" {
 		agent.NodeId = r.nodeID
 	}
+	if strings.TrimSpace(agent.GetModel()) == "" && strings.TrimSpace(spec.SpawnSpec.Model) != "" {
+		agent.Model = strings.TrimSpace(spec.SpawnSpec.Model)
+	}
 	if agent.GetOwnership() == nervv1.OwnershipMode_OWNERSHIP_MODE_UNSPECIFIED {
 		agent.Ownership = nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED
 	}
@@ -679,6 +764,28 @@ func (r *Runner) StartAgent(ctx context.Context, key *nervv1.OpKey, spec spi.Age
 	if spawnSpec.McpEndpointURL == "" && spec.McpBaseURL != "" {
 		epPath := endpointPathForRole(agent.GetMcpRole())
 		spawnSpec.McpEndpointURL = strings.TrimRight(spec.McpBaseURL, "/") + epPath
+	}
+
+	// 预先构建并校验新生 Spawned 会话的 Turn-0 角色卡帧（首行注入 [self ...] 自描述环境头）；
+	// 避免角色卡非法时误拉起子进程再补偿关闭，且不在 SQLite 写事务内调用外部回调。
+	var turn0Frame *nervv1.DeliveryFrame
+	if agent.GetOwnership() == nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED && agent.GetPromptMode() != nervv1.PromptMode_PROMPT_MODE_NONE {
+		selfCtx := r.resolveSelfContext(ctx, agent, spawnSpec)
+		header := spec.RoleCard
+		if header == "" && r.roleHeaderFunc != nil {
+			h, hErr := r.roleHeaderFunc(agent.GetRole(), agent.GetPromptMode(), "")
+			if hErr != nil {
+				return nil, rejectedResult(key, spi.ErrorCodeOf(hErr), hErr.Error()), hErr
+			}
+			header = h
+		}
+		if strings.TrimSpace(header) != "" || FormatSelfContextLine(selfCtx) != "" {
+			f, fErr := BuildRoleCardFrame(agent, selfCtx, header, "")
+			if fErr != nil {
+				return nil, rejectedResult(key, spi.ErrorCodeOf(fErr), fErr.Error()), fErr
+			}
+			turn0Frame = f
+		}
 	}
 
 	// 3.5 (P0-04 + P0-05): 原子校验准入、STOP 锁与同 Agent 单活实例约束，并在调用驱动前独占该 agent_id 启动占位；
@@ -838,21 +945,10 @@ func (r *Runner) StartAgent(ctx context.Context, key *nervv1.OpKey, spec spi.Age
 				if err := saveOpResultTx(ctx, tx, key, agent.GetAgentId(), "start", agentInstanceTag(rec), opRes, now); err != nil {
 					return err
 				}
-				// 新生 Spawned 会话注入 Turn-0 单角色静态头（authority_class=PLATFORM）；Adopted/Bridged/prompt_mode=none 增量为 0。
-				if agent.GetOwnership() == nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED && agent.GetPromptMode() != nervv1.PromptMode_PROMPT_MODE_NONE {
-					header := spec.RoleCard
-					if header == "" && r.roleHeaderFunc != nil {
-						h, err := r.roleHeaderFunc(agent.GetRole(), agent.GetPromptMode(), "")
-						if err != nil {
-							return err
-						}
-						header = h
-					}
-					if header != "" {
-						turn0 := BuildPlatformRoleFrame(agent, header, "")
-						if _, _, err := enqueueInboxTx(ctx, tx, agent.GetAgentId(), turn0, true, now); err != nil {
-							return err
-						}
+				// 新生 Spawned 会话注入 Turn-0 自描述环境头与单角色静态头（authority_class=PLATFORM）；Adopted/Bridged/prompt_mode=none 增量为 0。
+				if turn0Frame != nil {
+					if _, _, err := enqueueInboxTx(ctx, tx, agent.GetAgentId(), turn0Frame, true, now); err != nil {
+						return err
 					}
 				}
 				if spec.Handoff != nil {
@@ -2604,6 +2700,9 @@ func (r *Runner) RespawnFromHandoff(ctx context.Context, key *nervv1.OpKey, agen
 		nextAgent.BlockedReason = ""
 		nextAgent.TurnOpen = false
 		nextAgent.QuiesceState = nervv1.QuiesceState_QUIESCE_STATE_QUIESCENT
+	} else {
+		nextAgent = proto.Clone(nextAgent).(*nervv1.Agent)
+		inheritRespawnAgentIdentity(nextAgent, oldRec.Agent)
 	}
 	if err := ValidateHandoffTrustNarrowing(handoff.GetTrustTier(), nextAgent.GetTrustTier()); err != nil {
 		return nil, rejectedResult(key, spi.ErrorCodeOf(err), err.Error()), err
