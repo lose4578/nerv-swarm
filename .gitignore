@@ -24,3 +24,7 @@ internal/gateway/webembed/tcb/*
 # Tauri Rust 本地构建与生成目录
 clients/app-tauri/src-tauri/target/
 clients/app-tauri/src-tauri/gen/
+
+# Web E2E 浏览器测试运行产物
+tests/web-e2e/test-results/
+tests/web-e2e/playwright-report/

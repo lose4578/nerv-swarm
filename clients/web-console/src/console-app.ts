@@ -32,7 +32,7 @@ import {
   type ToastNotice,
 } from "./context";
 import { clearChildren, el } from "./dom";
-import { checkAuthAndPromptIfNeeded, openTokenLoginModal } from "./shell/auth-gate";
+import { checkAuthAndPromptIfNeeded, logoutSession, openTokenLoginModal } from "./shell/auth-gate";
 import { createCommandPalette } from "./shell/palette";
 import { parseRoute, SECTION_TITLES, type NavSection, type RouteMatch } from "./shell/router";
 import { createStopGateModal } from "./shell/stop-gate";
@@ -135,6 +135,8 @@ export function mountConsoleApp(
     : parseRoute(window.location.pathname, window.location.search);
   let activeChatSwarmId = currentRoute.section === "chat" ? currentRoute.param || "" : "";
   let authNeedsLogin = false;
+  let hasAuthSession = false;
+  let streamsStarted = false;
   let cleanupView: (() => void) | undefined;
   let updateView: (() => void) | undefined;
   let cleanupDrawer: (() => void) | undefined;
@@ -551,15 +553,41 @@ export function mountConsoleApp(
           const b = el("button", { type: "button", class: "btn btn-signal btn-sm" }, "令牌登录");
           b.addEventListener("click", () => {
             void openTokenLoginModal(ctx, {
-              onAuthStateChange: (needs) => {
+              required: true,
+              onAuthStateChange: (needs, sessionActive) => {
                 authNeedsLogin = needs;
+                if (sessionActive !== undefined) hasAuthSession = sessionActive;
                 renderStatusbar();
               },
+            }).then((ok) => {
+              if (ok) startLiveData();
             });
           });
           return b;
         })()
-      : null;
+      : hasAuthSession
+        ? (() => {
+            const b = el(
+              "button",
+              { type: "button", class: "btn btn-ghost btn-sm", "data-auth-action": "logout" },
+              "登出",
+            );
+            b.addEventListener("click", () => {
+              void logoutSession(ctx, {
+                onLoggedOut: () => stopLiveData(),
+                onAuthStateChange: (needs, sessionActive) => {
+                  if (appDisposed) return;
+                  authNeedsLogin = needs;
+                  if (sessionActive !== undefined) hasAuthSession = sessionActive;
+                  renderStatusbar();
+                },
+              }).then((ok) => {
+                if (ok) startLiveData();
+              });
+            });
+            return b;
+          })()
+        : null;
 
     statusbar.append(
       el(
@@ -885,6 +913,23 @@ export function mountConsoleApp(
     })();
   };
 
+  const startLiveData = () => {
+    if (appDisposed || streamsStarted) return;
+    streamsStarted = true;
+    startSummaryStream();
+    startBeaconsStream();
+    void ctx.refreshAll();
+  };
+
+  const stopLiveData = () => {
+    streamsStarted = false;
+    l1SummaryAbort?.abort();
+    l1BeaconsAbort?.abort();
+    window.clearTimeout(summaryReconnectTimer);
+    window.clearTimeout(beaconsReconnectTimer);
+    ctx.store.update((prev) => ({ ...prev, connection: "disconnected" }));
+  };
+
   shell.append(rail, topbar, workspace, drawer, statusbar);
   clearChildren(root);
   root.append(shell, palette.element, stopGate.element, toastHost);
@@ -892,16 +937,22 @@ export function mountConsoleApp(
   renderChrome();
   mountActiveRoute();
   if (!opts.disableStreams) {
-    startSummaryStream();
-    startBeaconsStream();
-    void ctx.refreshAll();
-    void checkAuthAndPromptIfNeeded(ctx, {
-      onAuthStateChange: (needs) => {
-        if (appDisposed) return;
-        authNeedsLogin = needs;
-        renderStatusbar();
-      },
-    });
+    if (opts.clients) {
+      // 注入自定义/单测客户端时直接启动流，避免对虚拟 origin 发起真实网络 /auth/me 探测
+      startLiveData();
+    } else {
+      void checkAuthAndPromptIfNeeded(ctx, {
+        required: true,
+        onAuthStateChange: (needs, sessionActive) => {
+          if (appDisposed) return;
+          authNeedsLogin = needs;
+          if (sessionActive !== undefined) hasAuthSession = sessionActive;
+          renderStatusbar();
+        },
+      }).then((authed) => {
+        if (authed) startLiveData();
+      });
+    }
   }
   void EvidenceLevel;
 

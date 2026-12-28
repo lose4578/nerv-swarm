@@ -126,6 +126,7 @@ export function createAppContext(hooks: {
   const lookupTimers = new Set<number>();
   let disposed = false;
   let refreshSeq = 0;
+  let prefFetched = false;
 
   const pushToast = (notice: Omit<ToastNotice, "id">) => {
     hooks.onToast({
@@ -388,8 +389,9 @@ export function createAppContext(hooks: {
       };
     });
 
-    // 加载云端偏好（仅非 TCB 主控台）
-    if (mySeq === refreshSeq && store.get().prefRevision === 0n) {
+    // 加载云端偏好（仅非 TCB 主控台；每个 SPA 会话最多探测一次，避免新账号无文档时反复触发 NotFound 404）
+    if (mySeq === refreshSeq && !prefFetched && store.get().prefRevision === 0n) {
+      prefFetched = true;
       const prefRes = await settle(
         v1alpha1.preference.getUserPreferenceDoc({ namespace: "web-console.ui" }),
       );

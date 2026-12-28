@@ -1933,6 +1933,16 @@ export function mountChatView(
         void loadScope();
         return;
       }
+      // 同步 store 中当前 Swarm 的最新成员快照（确保在对话页内拉起/重启/终止 Agent 后立即解除无存活阻断并更新成员列表）
+      if (activeSwarmId) {
+        const storeSwarmAgents = st.agents.filter((a) => a.swarmId === activeSwarmId);
+        if (storeSwarmAgents.length > 0) {
+          const storeIds = new Set(storeSwarmAgents.map((a) => a.agentId));
+          const extraLocal = members.filter((a) => !storeIds.has(a.agentId));
+          members = [...storeSwarmAgents, ...extraLocal];
+          membersLoaded = true;
+        }
+      }
       renderSidebar();
       renderHeader();
       renderGuardBanners();

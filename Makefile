@@ -2,7 +2,7 @@
 BIN_DIR ?= bin
 PREFIX ?= $(HOME)/.local/bin
 
-.PHONY: proto proto-lint proto-gen build-web build-go build install test-go test-scenarios test-all typecheck-ts clean-sdk
+.PHONY: proto proto-lint proto-gen build-web build-go build install test-go test-scenarios test-web-e2e test-all typecheck-ts clean-sdk
 
 proto: proto-lint proto-gen
 
@@ -34,6 +34,10 @@ test-go:
 
 test-scenarios:
 	go test -race -count=1 -v -run '^TestScenario' ./internal/app
+
+test-web-e2e: build
+	@if [ ! -d tests/web-e2e/node_modules ]; then cd tests/web-e2e && npm install --no-audit --no-fund; fi
+	cd tests/web-e2e && npx playwright test
 
 typecheck-ts:
 	pnpm --filter @nerv/sdk-ts typecheck

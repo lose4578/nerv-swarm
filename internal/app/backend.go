@@ -387,9 +387,10 @@ func (b *appBackend) StartHubControlLoop(ctx context.Context) error {
 		}
 	}()
 
-	// Hub 侧（rt==nil）监听远端 Node 写回的 nerv_agents KV，实时向本机 StreamHub 广播 AgentPresence。
+	// Hub 侧（rt==nil）监听远端 Node 写回的 nerv_agents KV 与 stop_lock_holder KV，实时向本机 StreamHub 广播 AgentPresence 与 STOPPED 确认。
 	if b.rt == nil {
 		b.startHubAgentPresenceWatch(loopCtx)
+		b.startHubStopLockWatch(loopCtx)
 	}
 
 	return nil
@@ -1166,6 +1167,9 @@ func (b *appBackend) replayPendingControlStops(ctx context.Context, forceTakeove
 				continue
 			}
 			hasActive = true
+			if !forceTakeover && rec.ClaimExpiresAtUnixNs > 0 && nowNs < rec.ClaimExpiresAtUnixNs {
+				continue
+			}
 			var env nervv1.CanonicalEnvelope
 			if proto.Unmarshal(rec.PublishEnvPB, &env) != nil {
 				continue
@@ -4327,6 +4331,17 @@ func (b *appBackend) executeClaimedStop(
 
 	pendingRec.PublishEnvPB = nil
 	if err := b.commitControlOp(ctx, opKVKey, pendRev, pendingRec); err != nil {
+		// 若租约到期后已被后台 replayPendingControlStops 抢先发布并转为 PUBLISHED，且请求摘要一致，则直接返回幂等结果。
+		if spi.ErrorCodeOf(err) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+			if cur, gErr := kv.Get(ctx, kvBucketControlOps, opKVKey); gErr == nil {
+				var latest storedControlOp
+				if json.Unmarshal(cur.Value, &latest) == nil &&
+					latest.State == "PUBLISHED" &&
+					latest.RequestDigest == reqDigest {
+					return resp, nil
+				}
+			}
+		}
 		return nil, err
 	}
 	return resp, nil

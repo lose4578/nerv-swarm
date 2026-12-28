@@ -565,17 +565,9 @@ export function openAgentDetailDrawer(ctx: AppContext, agent: Agent): void {
       void loadExplain();
 
       return () => {
+        // 中止独立的 WatchSurfaceDetail 流后，服务端 defer cleanup() 会立即释放订阅；
+        // 不再在 abort 之后追发 UpdateSurfaceInterest，避免必现的 404 NOT_FOUND 竞态。
         l2Abort?.abort();
-        if (owned && interestRev > 0n) {
-          void ctx.v1alpha1.surfaceDetail
-            .updateSurfaceInterest({
-              subscriptionId: `l2-${ctx.clientId}-${agent.agentId}`,
-              interestRev: interestRev + 1n,
-              scopeRefs: [],
-              agentIds: [],
-            })
-            .catch(() => undefined);
-        }
         void lastExp;
       };
     },

@@ -97,19 +97,24 @@ export interface ModalShellHandle {
   readonly close: () => void;
 }
 
-/** 挂载统一结构化模态框外壳，供复合模态组件（如远端目录浏览器）复用。 */
+/** 挂载统一结构化模态框外壳，供复合模态组件（如远端目录浏览器与不可绕过登录门禁）复用。 */
 export function mountModalShell(opts: {
   title: string;
   badge?: string;
   boxClass?: string;
   container?: HTMLElement;
+  /** 默认 true；设为 false 时禁止 Esc / 遮罩点击 / 右上角关闭按钮绕过（用于强制鉴权门禁）。 */
+  dismissible?: boolean;
   onCancel: () => void;
 }): ModalShellHandle {
   const host = resolveModalHost(opts.container);
+  const dismissible = opts.dismissible !== false;
   const previouslyFocused = document.activeElement as HTMLElement | null;
   const titleId = `nerv-modal-title-${++modalIdSeq}`;
 
-  const closeBtn = el("button", { type: "button", class: "btn btn-ghost btn-sm", title: "关闭 (Esc)" }, "✕");
+  const closeBtn = dismissible
+    ? el("button", { type: "button", class: "btn btn-ghost btn-sm", title: "关闭 (Esc)" }, "✕")
+    : null;
   const titleEl = el("span", { id: titleId, class: "modal-title" }, opts.title);
   const header = el(
     "div",
@@ -143,7 +148,7 @@ export function mountModalShell(opts: {
     if (ev.key === "Escape") {
       ev.preventDefault();
       ev.stopPropagation();
-      opts.onCancel();
+      if (dismissible) opts.onCancel();
     }
   };
 
@@ -160,9 +165,11 @@ export function mountModalShell(opts: {
     }
   };
 
-  closeBtn.addEventListener("click", () => opts.onCancel());
+  if (closeBtn) {
+    closeBtn.addEventListener("click", () => opts.onCancel());
+  }
   backdrop.addEventListener("mousedown", (ev) => {
-    if (ev.target === backdrop) opts.onCancel();
+    if (dismissible && ev.target === backdrop) opts.onCancel();
   });
   if (typeof window !== "undefined") {
     window.addEventListener("keydown", onKeydown, true);
