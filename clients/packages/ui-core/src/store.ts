@@ -248,6 +248,74 @@ export function mergeBoardMessages(
   });
 }
 
+/**
+ * 将单个 Swarm 的实时成员快照或 agentPresence 合并回全局 ConsoleState.agents。
+ * - 动态拉起的子 Worker 会立刻写入全局 store.agents，消除跨页跳转或打开详情抽屉时的滞后竞态；
+ * - 完整保留其他 Swarm 的成员，且在核心展示字段未变化时返回原引用，避免无意义重绘。
+ */
+export function mergeSwarmAgentsIntoState(
+  state: ConsoleState,
+  swarmId: string,
+  incomingAgents: readonly Agent[],
+  opts?: { readonly replaceSwarm?: boolean },
+): ConsoleState {
+  if (!swarmId && incomingAgents.length === 0) return state;
+
+  const incomingById = new Map<string, Agent>();
+  for (const ag of incomingAgents) {
+    if (!ag.agentId) continue;
+    const normalized = swarmId && !ag.swarmId ? { ...ag, swarmId } : ag;
+    incomingById.set(ag.agentId, normalized);
+  }
+  if (incomingById.size === 0 && !opts?.replaceSwarm) return state;
+
+  const next: Agent[] = [];
+  const seen = new Set<string>();
+  for (const existing of state.agents) {
+    const updated = incomingById.get(existing.agentId);
+    if (updated) {
+      next.push(updated);
+      seen.add(existing.agentId);
+    } else if (opts?.replaceSwarm && swarmId && existing.swarmId === swarmId) {
+      continue;
+    } else {
+      next.push(existing);
+    }
+  }
+  for (const [id, ag] of incomingById) {
+    if (!seen.has(id)) next.push(ag);
+  }
+
+  if (next.length === state.agents.length) {
+    let unchanged = true;
+    for (let i = 0; i < next.length; i++) {
+      const a = state.agents[i];
+      const b = next[i];
+      if (
+        a.agentId !== b.agentId ||
+        a.swarmId !== b.swarmId ||
+        a.name !== b.name ||
+        a.role !== b.role ||
+        a.nodeId !== b.nodeId ||
+        a.ownerId !== b.ownerId ||
+        a.redacted !== b.redacted ||
+        a.runtimeState !== b.runtimeState ||
+        a.turnOpen !== b.turnOpen ||
+        a.quiesceState !== b.quiesceState ||
+        a.blockedKind !== b.blockedKind ||
+        a.runEpoch !== b.runEpoch ||
+        a.stopEpoch !== b.stopEpoch
+      ) {
+        unchanged = false;
+        break;
+      }
+    }
+    if (unchanged) return state;
+  }
+
+  return { ...state, agents: next };
+}
+
 /** 简易不可变订阅 Store，供 Web Console 各模块共享响应状态。 */
 export interface Store<T> {
   get(): T;

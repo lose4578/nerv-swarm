@@ -1,10 +1,11 @@
-// 模块 ②：主控 Agent 对话 & 蜂群看板（Command Chat & Swarm Board）— RFC-0003 v3 §4.2。
-// 覆盖：4 列因果脊线消息行 / 主对话 WorkerFold / 完整看板 / 频道管理 / G-24 私信读回 /
-// G-22 latest+before_ref 向上翻页 / G-23 draft_wait deferring 中性倒计时条 / 无框 LivePreview /
-// 结构化 @mention 自动补全 / RefChip & PutArtifact / 斜杠命令 + 真 nervctl 预览 / IME 守卫。
+// 模块 ②：主控 Agent 对话、AGY 风格任务看板、强隔离私信与蜂群内 Agent 图谱（4 正交标签）。
+// 覆盖：4 列因果脊线消息行 / 修复版主控精简 WorkerFold（含 DONE 折叠）/ 全部消息 / 频道管理 /
+// 真实 WatchSurfaceDetail LivePreview / 结构化任务看板 / G-24 私信读回 / G-22 向上翻页 /
+// G-23 draft_wait 倒计时条 / @mention 自动补全 / RefChip & PutArtifact / 斜杠命令 / IME 守卫。
 
 import { create } from "@bufbuild/protobuf";
 import {
+  AgentSchema,
   ChannelAction,
   ChannelInfoSchema,
   ChannelKind,
@@ -23,6 +24,7 @@ import {
   type DraftState,
   type StreamKey,
 } from "@nerv/sdk-ts";
+import { SurfaceChunkKind } from "@nerv/sdk-ts/v1alpha1";
 import {
   buildSwarmAgentGraph,
   clearConsoleStop,
@@ -36,7 +38,9 @@ import {
   formatClockTime,
   formatDurationMs,
   formatId,
+  isOwnedByPrincipal,
   mergeBoardMessages,
+  mergeSwarmAgentsIntoState,
   peerFromDmChannel,
   resolveSwarmDisplayName,
   resolveSwarmStopLock,
@@ -48,6 +52,12 @@ import {
   type SwarmAgentLayoutMode,
   type SwarmAgentNode,
 } from "@nerv/ui-core";
+import {
+  decodeSurfaceChunkText,
+  normalizeSurfaceChunkKind,
+  summarizeSurfaceChunkForPreview,
+  type LivePreviewSummary,
+} from "../components/agent-activity";
 import { icon } from "../components/icons";
 import { openFormModal } from "../components/modal";
 import {
@@ -70,15 +80,23 @@ import { clearChildren, el } from "../dom";
 import { openAgentDetailDrawer, openSpawnAgentDrawer } from "./agents";
 import { openCreateSwarmDrawer } from "./overview";
 import { renderSwarmEdgeInspector } from "./swarm-map";
+import {
+  mountTaskBoardPanel,
+  openEditBriefModal,
+  openPublishTaskModal,
+  type TaskBoardHandle,
+} from "./task-board";
 
-type ChatViewMode = "main" | "board" | "channel" | "dm" | "graph";
+export type ChatTabMode = "chat" | "tasks" | "dm" | "graph";
+export type ChatFeedViewMode = "compact" | "all";
+export type ChatTargetMode = ChatTabMode | "main" | "board" | "channel";
 
 interface ChatMountOptions {
   readonly swarmId?: string;
   readonly dmPeer?: string;
   readonly initialTab?: string;
   readonly compactDrawer?: boolean;
-  /** P1-02：非抽屉主对话视图切换当前活跃 Swarm/DM/图谱标签时同步回告外壳，保持顶栏 STOP、面包屑与 URL 单源一致。 */
+  /** 非抽屉主对话视图切换当前活跃 Swarm/DM/任务看板/图谱标签时同步回告外壳，保持顶栏 STOP、面包屑与 URL 单源一致。 */
   readonly onContextChange?: (swarmId: string, dmPeer?: string, tab?: string) => void;
 }
 
@@ -89,8 +107,36 @@ export interface ChatViewHandle {
   readonly update: () => void;
 }
 
+/** 兼容旧版 URL query（?tab=board / ?tab=channel）及新版 4 标签（?tab=tasks / ?tab=graph）的初始化映射。 */
+export function resolveInitialChatViewState(opts: {
+  dmPeer?: string;
+  initialTab?: string;
+}): {
+  readonly tab: ChatTabMode;
+  readonly feedViewMode: ChatFeedViewMode;
+  readonly focusChannelSelect: boolean;
+} {
+  if (opts.dmPeer) {
+    return { tab: "dm", feedViewMode: "compact", focusChannelSelect: false };
+  }
+  const t = (opts.initialTab || "").trim().toLowerCase();
+  if (t === "tasks") {
+    return { tab: "tasks", feedViewMode: "compact", focusChannelSelect: false };
+  }
+  if (t === "graph") {
+    return { tab: "graph", feedViewMode: "compact", focusChannelSelect: false };
+  }
+  if (t === "board") {
+    return { tab: "chat", feedViewMode: "all", focusChannelSelect: false };
+  }
+  if (t === "channel") {
+    return { tab: "chat", feedViewMode: "all", focusChannelSelect: true };
+  }
+  return { tab: "chat", feedViewMode: "compact", focusChannelSelect: false };
+}
+
 /**
- * P1-01 + R6-P1-01：公开频道名称归一化——严格排除空串与私信命名空间 `dm.*`，
+ * 公开频道名称归一化——严格排除空串与私信命名空间 `dm.*`，
  * 绝不因旧 `channels` 列表尚未包含刚新建的合法公开频道（如 `"arch"`）而将其强行重置回 `"main"`。
  */
 export function resolvePublicChannel(candidate: string): string {
@@ -100,12 +146,12 @@ export function resolvePublicChannel(candidate: string): string {
 }
 
 /**
- * S2-P0-02 + S2-P1-09 + P1-01：解析当前对话模式下的严格频道目标（导出供单测验证）：
+ * 解析当前对话模式下的严格频道目标（导出供单测验证）：
  * - 私信模式缺少收件人或主体时必须返回 blocked=true，严禁回落 "main" 公开频道；
  * - 公开频道模式严禁落入 `dm.*` 命名空间。
  */
 export function resolveChatTarget(params: {
-  mode: ChatViewMode;
+  mode: ChatTargetMode;
   activeChannel: string;
   dmPeer: string;
   mySubjectId?: string;
@@ -122,7 +168,7 @@ export function resolveChatTarget(params: {
   return {
     blocked: false,
     tailChannel:
-      params.mode === "board" || params.mode === "graph"
+      params.mode === "board" || params.mode === "graph" || params.mode === "tasks"
         ? ""
         : params.mode === "main"
           ? "main"
@@ -133,43 +179,121 @@ export function resolveChatTarget(params: {
 
 /**
  * 推导未显式 @ 提及时的默认自动唤醒目标 Agent（纯函数，导出供单测验证）：
- * - mode === "dm" 恒返 undefined（100% 守住私信禁止自动预选红线）；
- * - 存活成员 alive.length === 1 时，在 main / board / channel 下均默认 @ 该唯一 Agent；
- * - 存活成员 alive.length > 1 时，仅在 main 模式默认 @coordinator，board / channel 不自动唤醒。
+ * - dm / tasks / graph 恒返 undefined（100% 守住私信禁止自动预选红线）；
+ * - 存活成员 alive.length === 1 时，在公开对话下默认 @ 该唯一 Agent；
+ * - 存活成员 alive.length > 1 时，仅在 `#main` 主控精简模式（或兼容 `"main"`）默认 @coordinator，全部消息/自定义频道不自动唤醒。
  */
 export function resolveDefaultTargetAgent(
   members: readonly Agent[],
-  mode: ChatViewMode,
+  mode: ChatTargetMode,
+  feedViewMode: ChatFeedViewMode = "compact",
+  activeChannel = "main",
 ): Agent | undefined {
-  if (mode === "dm" || mode === "graph") return undefined;
+  if (mode === "dm" || mode === "graph" || mode === "tasks") return undefined;
   const alive = members.filter((a) => a.runtimeState !== RuntimeState.DEAD);
   if (alive.length === 0) return undefined;
   if (alive.length === 1) return alive[0];
-  if (mode === "main") {
+  if (
+    mode === "main" ||
+    (mode === "chat" && feedViewMode === "compact" && resolvePublicChannel(activeChannel) === "main")
+  ) {
     return alive.find((a) => a.role === "coordinator");
   }
   return undefined;
 }
 
-/** 渲染完整三栏或抽屉精简版主控对话视图，返回更新与清理句柄（取消 TailScope 流与定时器）。 */
+/** 识别消息语义徽标类型（任务发布 / DONE 交付 / 执行异常）。 */
+export function classifyMessageSemantics(m: BoardMessage): {
+  readonly isTaskPublish: boolean;
+  readonly isDone: boolean;
+  readonly isError: boolean;
+} {
+  const combined = `${m.title || ""}\n${m.body || ""}`;
+  return {
+    isTaskPublish: combined.includes("[任务发布]"),
+    isDone: m.intent === IntentKind.DONE,
+    isError: combined.includes("[执行异常]"),
+  };
+}
+
+function isCoordinatorSender(from: string, coord?: Agent): boolean {
+  if (!from || !coord) return false;
+  if (coord.agentId && from === coord.agentId) return true;
+  if (coord.name && (from === coord.name || from === `@${coord.name}` || from.includes(coord.name))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 修复 #143 WorkerFold 核心判定（导出供单测验证）：
+ * - 仅在 `tab="chat"`、`feedViewMode="compact"`、当前频道为 `#main` 且存在非主控子 Worker 时折叠；
+ * - 人类、Coordinator 与 `[任务发布]` 系统派发消息绝不折叠；
+ * - 子 Worker 的所有消息——**包含 `intent=DONE` 的交付汇报**——均统一纳入 WorkerFold 摘要卡，不再因 DONE 失效刷屏；
+ * - 仅单个存活 Agent 且无 Coordinator（单领路人模式）时不折叠。
+ */
+export function shouldFoldWorkerMessage(params: {
+  readonly message: BoardMessage;
+  readonly tab: ChatTabMode;
+  readonly feedViewMode: ChatFeedViewMode;
+  readonly activeChannel: string;
+  readonly members: readonly Agent[];
+  readonly coordinator?: Agent;
+  readonly isHuman: boolean;
+}): boolean {
+  if (params.tab !== "chat" || params.feedViewMode !== "compact") return false;
+  if (resolvePublicChannel(params.activeChannel) !== "main") return false;
+  if (params.isHuman) return false;
+
+  const alive = params.members.filter((a) => a.runtimeState !== RuntimeState.DEAD);
+  const coord = params.coordinator;
+  // 单领路人模式（无 coordinator 且存活成员 <= 1）绝不折叠其回复
+  if (!coord && alive.length <= 1) return false;
+  const hasNonCoordWorker = params.members.some(
+    (a) => a.role !== "coordinator" && (!coord?.agentId || a.agentId !== coord.agentId),
+  );
+  if (!hasNonCoordWorker) return false;
+
+  if (isCoordinatorSender(params.message.from || "", coord)) return false;
+  if (classifyMessageSemantics(params.message).isTaskPublish) return false;
+  return true;
+}
+
+/** 渲染完整三栏或抽屉精简版主控对话视图，返回更新与清理句柄（取消 TailScope / LivePreview 流与定时器）。 */
 export function mountChatView(
   container: HTMLElement,
   ctx: AppContext,
   opts: ChatMountOptions = {},
 ): ChatViewHandle {
   const st0 = ctx.store.get();
+  const initView = resolveInitialChatViewState({
+    dmPeer: opts.dmPeer,
+    initialTab: opts.initialTab,
+  });
+
   let activeSwarmId = opts.swarmId || st0.swarms[0]?.swarmId || st0.dashboard.swarms[0]?.swarmId || "";
-  let mode: ChatViewMode = opts.dmPeer ? "dm" : opts.initialTab === "graph" ? "graph" : "main";
+  let mode: ChatTabMode = initView.tab;
+  let feedViewMode: ChatFeedViewMode = initView.feedViewMode;
+  let pendingFocusChannelSelect = initView.focusChannelSelect;
   let dmPeer = opts.dmPeer || "";
+  let highlightedEventUri = "";
+
+  // 图谱视图状态
   let graphLayoutMode: SwarmAgentLayoutMode = "hierarchy";
   let graphIncludeDead = true;
   let graphSelectedEdgeId: string | null = null;
   let chatGraphHandle: SwarmGraphHandle | null = null;
   let chatGraphData: SwarmAgentGraph | null = null;
+
+  // 任务看板状态
+  let taskBoardHandle: TaskBoardHandle | null = null;
+  let taskBoardSwarmId = "";
+
+  // 流复用状态
   let loadedStreamSwarmId = "";
   let loadedStreamWasDm = false;
 
-  /** S2-P1-09：构造与后端 pkg/spi/collab.go 逐字节一致的 dm.v2.<hex(min)>_<hex(max)> 频道名。 */
+  /** 构造与后端 pkg/spi/collab.go 逐字节一致的 dm.v2.<hex(min)>_<hex(max)> 频道名。 */
   const formatDmChannel = (peerId: string): string => {
     const p = ctx.store.get().principal;
     const me = (p?.subjectId || p?.ownerId || "").trim();
@@ -185,6 +309,8 @@ export function mountChatView(
   let members: Agent[] = [];
   let membersLoaded = false;
   let channels: ChannelInfo[] = [];
+  let channelsLoaded = false;
+  let currentChannelSelect: HTMLSelectElement | null = null;
   let resumingStop = false;
   let resumeStatusMessage = "";
   let resumePendingCardId = "";
@@ -195,16 +321,19 @@ export function mountChatView(
   let activeDraftTarget: { scope: string; targetAgentId: string } | null = null;
   let lastDraftPingMs = 0;
   let draftIdleTimer = 0;
-  // P0 修复：selectedMentions 保存真实 agent_id 与展示名，RPC 严格发 agentId，界面展示 label
   let selectedMentions: Array<{ agentId: string; label: string }> = [];
   let attachedRefs: string[] = [];
   let slashPreview = "";
   let streamAbort: AbortController | null = null;
   let dmAwaitingPrincipal = false;
-  // R4-P1-03 + R4-P0-01 + R7-P1-01 + R8-P1-02 + R9-P1-02：
-  // loadEpoch 保护每次会话异步加载不乱序；userNavEpoch 仅在用户主动切群/切页签/切频道/切 DM/新建频道时递增；
-  // createChanSeq 为每次频道创建分配独立单调序号，防止多次创建回包逆序时旧创建抢回频道；
-  // draftsByScope 按会话/频道隔离草稿与令牌，切换频道绝不携带原频道输入草稿误投。
+
+  // LivePreview 实时 WatchSurfaceDetail 订阅状态
+  let livePreviewAbort: AbortController | null = null;
+  let livePreviewKey = "";
+  let livePreviewRev = 0n;
+  const livePreviewByAgent = new Map<string, LivePreviewSummary>();
+  const liveTokenTailByAgent = new Map<string, string>();
+
   let loadEpoch = 0;
   let userNavEpoch = 0;
   let createChanSeq = 0;
@@ -218,11 +347,9 @@ export function mountChatView(
     const ch =
       mode === "dm"
         ? dmPeer.trim()
-        : mode === "board"
-          ? ""
-          : mode === "main"
-            ? "main"
-            : resolvePublicChannel(activeChannel);
+        : mode === "chat"
+          ? resolvePublicChannel(activeChannel)
+          : mode;
     return `${activeSwarmId}|${mode}|${ch}`;
   };
   let activeDraftKey = computeDraftScopeKey();
@@ -236,7 +363,7 @@ export function mountChatView(
     opts.onContextChange?.(
       activeSwarmId,
       mode === "dm" ? dmPeer.trim() : "",
-      mode === "graph" ? "graph" : "",
+      mode === "graph" || mode === "tasks" ? mode : "",
     );
   };
   notifyContextChange();
@@ -251,8 +378,10 @@ export function mountChatView(
   const wrapper = el("div", { class: shellCls });
   const sidebarList = el("div", { class: "chat-sidebar-scroll" });
   const headerSlot = el("div", { class: "chat-header" });
+  const chatToolbarSlot = el("div", { class: "chat-toolbar", "data-chat-toolbar": "true" });
   const topBannerSlot = el("div", { "data-chat-top-banner": "true" });
   const msgSlot = el("div", { class: "chat-messages", "aria-live": "polite" });
+  const tasksSlot = el("div", { class: "chat-tasks-panel hidden", "data-chat-tasks-panel": "true" });
   const graphSlot = el("div", { class: "chat-graph-panel hidden", "data-chat-graph-panel": "true" });
   const graphControlsBar = el("div", { class: "chat-graph-controls" });
   const graphCanvasHost = el("div", { class: "chat-graph-canvas" });
@@ -331,8 +460,10 @@ export function mountChatView(
     "div",
     { class: "chat-main" },
     headerSlot,
+    chatToolbarSlot,
     topBannerSlot,
     msgSlot,
+    tasksSlot,
     graphSlot,
     draftSlot,
     composerBannerSlot,
@@ -342,8 +473,10 @@ export function mountChatView(
   if (opts.compactDrawer) {
     wrapper.append(
       headerSlot,
+      chatToolbarSlot,
       topBannerSlot,
       msgSlot,
+      tasksSlot,
       graphSlot,
       draftSlot,
       composerBannerSlot,
@@ -370,7 +503,8 @@ export function mountChatView(
   const currentScopeRef = (): string => {
     const st = ctx.store.get();
     const sw = st.swarms.find((s) => s.swarmId === activeSwarmId);
-    const homeStream = sw?.homeStream ?? (loadedSwarmHomeStream?.scopeId === activeSwarmId ? loadedSwarmHomeStream : undefined);
+    const homeStream =
+      sw?.homeStream ?? (loadedSwarmHomeStream?.scopeId === activeSwarmId ? loadedSwarmHomeStream : undefined);
     if (homeStream) {
       try {
         return formatScopeRef(homeStream);
@@ -391,23 +525,26 @@ export function mountChatView(
       : "";
   };
 
+  const getSwarmMembers = (): readonly Agent[] => {
+    if (membersLoaded) return members;
+    if (!activeSwarmId) return [];
+    return ctx.store.get().agents.filter((a) => a.swarmId === activeSwarmId);
+  };
+
   const coordinatorAgent = (): Agent | undefined => {
-    const alive = members.filter((a) => a.runtimeState !== RuntimeState.DEAD);
-    return (
-      alive.find((a) => a.role === "coordinator") ??
-      members.find((a) => a.role === "coordinator") ??
-      alive[0] ??
-      members[0]
-    );
+    const list = getSwarmMembers();
+    const alive = list.filter((a) => a.runtimeState !== RuntimeState.DEAD);
+    return alive.find((a) => a.role === "coordinator") ?? list.find((a) => a.role === "coordinator");
   };
 
   /** 将用户输入（agent_id 或 name）解析为权威 agent_id；重名时提示明确选择 ID。 */
   const resolveMemberAgentId = (raw: string): string | null => {
     const token = raw.trim().replace(/^@/, "");
     if (!token) return null;
-    const exactId = members.find((a) => a.agentId === token);
+    const list = getSwarmMembers();
+    const exactId = list.find((a) => a.agentId === token);
     if (exactId) return exactId.agentId;
-    const byName = members.filter((a) => a.name === token);
+    const byName = list.filter((a) => a.name === token);
     if (byName.length === 1) return byName[0].agentId;
     if (byName.length > 1) {
       ctx.pushToast({
@@ -421,8 +558,13 @@ export function mountChatView(
   };
 
   const memberDisplayLabel = (agentId: string): string => {
-    const hit = members.find((a) => a.agentId === agentId);
+    const hit = getSwarmMembers().find((a) => a.agentId === agentId);
     return hit?.name ? `${hit.name} (${formatId(hit.agentId, 6, 4)})` : agentId;
+  };
+
+  const memberShortName = (from: string): string => {
+    const hit = getSwarmMembers().find((a) => a.agentId === from || a.name === from);
+    return hit?.name || from || "worker";
   };
 
   const isHumanAuthor = (from: string): boolean => {
@@ -430,12 +572,6 @@ export function mountChatView(
     if (me?.subjectId && from.includes(me.subjectId)) return true;
     if (me?.ownerId && from.includes(me.ownerId)) return true;
     return from.includes("human") || from.includes("owner") || from === "you" || from === "@you";
-  };
-
-  const getSwarmMembers = (): readonly Agent[] => {
-    if (membersLoaded) return members;
-    if (!activeSwarmId) return [];
-    return ctx.store.get().agents.filter((a) => a.swarmId === activeSwarmId);
   };
 
   /** 统一判定当前 Swarm 的急停锁状态与存活 Agent 阻断态（驱动横幅、输入禁用与发送守卫）。 */
@@ -453,6 +589,164 @@ export function mountChatView(
       aliveCount === 0 &&
       (membersLoaded || deadCount > 0);
     return { stopLock, isStopLocked, aliveCount, deadCount, noAliveBlocked };
+  };
+
+  /** 同步对话区 WORKING/SUBMITTING Agent 的真实 L2 LivePreview 订阅。 */
+  const syncLivePreviewStream = () => {
+    if (disposed || mode !== "chat" || !activeSwarmId) {
+      livePreviewAbort?.abort();
+      livePreviewAbort = null;
+      livePreviewKey = "";
+      return;
+    }
+    if (typeof ctx.v1alpha1?.surfaceDetail?.watchSurfaceDetail !== "function") return;
+
+    const me = ctx.store.get().principal;
+    const workingIds = getSwarmMembers()
+      .filter(
+        (a) =>
+          (a.runtimeState === RuntimeState.WORKING || a.runtimeState === RuntimeState.SUBMITTING) &&
+          !a.redacted &&
+          isOwnedByPrincipal(a.ownerId, me),
+      )
+      .map((a) => a.agentId)
+      .sort();
+
+    const nextKey = workingIds.join(",");
+    if (nextKey === livePreviewKey) return;
+
+    livePreviewAbort?.abort();
+    livePreviewAbort = null;
+    livePreviewKey = nextKey;
+
+    // 清理已不再 WORKING 的旧预览缓存
+    const activeSet = new Set(workingIds);
+    for (const id of Array.from(livePreviewByAgent.keys())) {
+      if (!activeSet.has(id)) {
+        livePreviewByAgent.delete(id);
+        liveTokenTailByAgent.delete(id);
+      }
+    }
+
+    if (workingIds.length === 0) return;
+
+    const ac = new AbortController();
+    livePreviewAbort = ac;
+    livePreviewRev += 1n;
+    const subId = `chat-live-${ctx.clientId}-${activeSwarmId}`;
+
+    void (async () => {
+      try {
+        for await (const frame of ctx.v1alpha1.surfaceDetail.watchSurfaceDetail(
+          {
+            subscriptionId: subId,
+            interestRev: livePreviewRev,
+            scopeRefs: [],
+            agentIds: workingIds,
+            replayRecent: true,
+            afterSeq: 0n,
+          },
+          { signal: ac.signal },
+        )) {
+          if (disposed || ac.signal.aborted) break;
+          if (frame.frame.case !== "chunk") continue;
+          const chunk = frame.frame.value;
+          const agId = chunk.agentId || workingIds[0];
+          if (!agId) continue;
+
+          const kind = normalizeSurfaceChunkKind(chunk);
+          if (kind === SurfaceChunkKind.TOKEN_DELTA) {
+            const delta = decodeSurfaceChunkText(chunk);
+            if (delta) {
+              const merged = ((liveTokenTailByAgent.get(agId) || "") + delta).slice(-220);
+              liveTokenTailByAgent.set(agId, merged);
+              livePreviewByAgent.set(agId, { kindLabel: "💬 实时输出", text: merged.trim() });
+              if (mode === "chat") renderMessages(false);
+            }
+          } else {
+            const summary = summarizeSurfaceChunkForPreview(chunk);
+            if (summary) {
+              livePreviewByAgent.set(agId, summary);
+              if (mode === "chat") renderMessages(false);
+            }
+          }
+        }
+      } catch {
+        // 断流或取消时静默收尾，不干扰主对话
+      }
+    })();
+  };
+
+  /** 控制对话/任务看板/私信/图谱四大正交主区域的显隐。 */
+  const syncMainPanelsVisibility = () => {
+    const isChatOrDm = mode === "chat" || mode === "dm";
+    const isTasks = mode === "tasks";
+    const isGraph = mode === "graph";
+
+    chatToolbarSlot.classList.toggle("hidden", mode !== "chat");
+    msgSlot.classList.toggle("hidden", !isChatOrDm);
+    draftSlot.classList.toggle("hidden", !isChatOrDm);
+    composerBannerSlot.classList.toggle("hidden", !isChatOrDm);
+    composerWrap.classList.toggle("hidden", !isChatOrDm);
+    tasksSlot.classList.toggle("hidden", !isTasks);
+    graphSlot.classList.toggle("hidden", !isGraph);
+  };
+
+  const jumpToChatMessage = (channel: string, eventUri?: string) => {
+    userNavEpoch += 1;
+    const targetChan = resolvePublicChannel(channel || "main");
+    const needReload =
+      loadedStreamSwarmId !== activeSwarmId ||
+      loadedStreamWasDm ||
+      resolvePublicChannel(activeChannel) !== targetChan;
+    mode = "chat";
+    feedViewMode = "all";
+    activeChannel = targetChan;
+    highlightedEventUri = (eventUri || "").trim();
+    notifyContextChange();
+    syncMainPanelsVisibility();
+    renderHeader();
+    renderChatToolbar();
+    renderTokens();
+    if (needReload) {
+      void loadScope();
+    } else {
+      renderMessages(false);
+      syncLivePreviewStream();
+    }
+  };
+
+  const ensureTaskBoard = (refreshNow = false) => {
+    syncMainPanelsVisibility();
+    if (mode !== "tasks") return;
+
+    if (!activeSwarmId) {
+      taskBoardHandle?.destroy();
+      taskBoardHandle = null;
+      taskBoardSwarmId = "";
+      clearChildren(tasksSlot);
+      tasksSlot.appendChild(renderEmptyState("请先选择一个 Swarm 查看任务看板。"));
+      return;
+    }
+
+    if (!taskBoardHandle || taskBoardSwarmId !== activeSwarmId) {
+      taskBoardHandle?.destroy();
+      taskBoardSwarmId = activeSwarmId;
+      taskBoardHandle = mountTaskBoardPanel(tasksSlot, ctx, {
+        swarmId: activeSwarmId,
+        getMembers: () => getSwarmMembers(),
+        getChannels: () => channels,
+        isStopLocked: () => getStopAndAliveGuard().isStopLocked,
+        onJumpToMessage: jumpToChatMessage,
+        onOpenAgent: (ag) => openAgentDetailDrawer(ctx, ag),
+      });
+      return;
+    }
+
+    taskBoardHandle.update();
+    if (refreshNow) {
+      void taskBoardHandle.refresh();
+    }
   };
 
   const handleResumeSwarmStop = () => {
@@ -503,8 +797,10 @@ export function mountChatView(
         if (!disposed) {
           renderGuardBanners();
           renderHeader();
+          renderChatToolbar();
           renderContextPanel();
           renderTokens();
+          taskBoardHandle?.update();
         }
       }
     })();
@@ -642,7 +938,7 @@ export function mountChatView(
         : noAliveBlocked
           ? `当前项目暂无存活 Agent（已有 ${deadCount} 个已终止），请先拉起 Agent`
           : "输入消息… @ 提及成员（结构化门铃）· # 插入引用 · / 斜杠命令 · ⏎ 发送";
-    const defaultTarget = resolveDefaultTargetAgent(getSwarmMembers(), mode);
+    const defaultTarget = resolveDefaultTargetAgent(getSwarmMembers(), mode, feedViewMode, activeChannel);
     if (isStopLocked) {
       wakeHint.textContent = `当前项目已急停锁定（epoch #${stopLock!.stopEpoch.toString()}），恢复运行后方可发送`;
     } else if (dmBlocked) {
@@ -661,7 +957,7 @@ export function mountChatView(
     }
   };
 
-  // P2 + G-23：draft_wait 是系统让位给人类，采用中性灰 + 1px 倒计时底线；仅在 deferring=true 且剩余>0 时展示
+  // draft_wait 中性灰 + 1px 倒计时底线；仅在 deferring=true 且剩余>0 时展示
   const renderDraftBar = () => {
     clearChildren(draftSlot);
     if (!draftState?.active || !draftState.deferring || draftRemainingMs <= 0) return;
@@ -690,25 +986,45 @@ export function mountChatView(
     );
   };
 
-  // 每秒仅插值递减，绝不因继续打字重置服务端 60s 硬顶
-  const draftTick = window.setInterval(() => {
-    if (draftRemainingMs > 0) {
+  let draftTick = 0;
+  const ensureDraftTick = () => {
+    if (draftRemainingMs <= 0) {
+      if (draftTick) {
+        window.clearInterval(draftTick);
+        draftTick = 0;
+      }
+      return;
+    }
+    if (draftTick || disposed) return;
+    draftTick = window.setInterval(() => {
+      if (disposed || draftRemainingMs <= 0) {
+        window.clearInterval(draftTick);
+        draftTick = 0;
+        return;
+      }
       draftRemainingMs = Math.max(0, draftRemainingMs - 1000);
       renderDraftBar();
-    }
-  }, 1000);
+      if (draftRemainingMs <= 0) {
+        window.clearInterval(draftTick);
+        draftTick = 0;
+      }
+    }, 1000);
+  };
 
   const reportDraft = async (
     active: boolean,
     overrideTarget?: { scope: string; targetAgentId: string },
   ) => {
-    // S2-P0-02：私信模式未显式选定收件人时严禁上报活跃草稿（UpdateDraft）
     if (active && mode === "dm" && !dmPeer.trim()) return;
-    const target = overrideTarget ?? (active ? null : activeDraftTarget) ?? {
-      scope: currentScopeRef(),
-      targetAgentId:
-        mode === "dm" ? dmPeer.trim() : resolveDefaultTargetAgent(members, mode)?.agentId || "",
-    };
+    const target =
+      overrideTarget ??
+      (active ? null : activeDraftTarget) ?? {
+        scope: currentScopeRef(),
+        targetAgentId:
+          mode === "dm"
+            ? dmPeer.trim()
+            : resolveDefaultTargetAgent(getSwarmMembers(), mode, feedViewMode, activeChannel)?.agentId || "",
+      };
     if (!target.scope) return;
     if (active && draftSentActive && Date.now() - lastDraftPingMs < 5000) return;
     const reqEpoch = loadEpoch;
@@ -727,6 +1043,7 @@ export function mountChatView(
         draftState = res.state;
         draftRemainingMs = res.state.hardCapRemainingMs;
         renderDraftBar();
+        ensureDraftTick();
       }
     } catch {
       // 网关未启用 draft_wait 时静默忽略
@@ -738,7 +1055,7 @@ export function mountChatView(
     clearChildren(sidebarList);
     const st = ctx.store.get();
 
-    // Operator 入口（G-16）
+    // Operator 入口
     const opBtn = el(
       "button",
       { type: "button", class: "chat-conv-item" },
@@ -758,12 +1075,14 @@ export function mountChatView(
               members = [];
               membersLoaded = false;
               channels = [];
+              channelsLoaded = false;
               loadedSwarmHomeStream = undefined;
               resumeStatusMessage = "";
               resumePendingCardId = "";
+              highlightedEventUri = "";
             }
             activeSwarmId = res.swarmId;
-            mode = "main";
+            mode = "chat";
             activeChannel = resolvePublicChannel(res.channel || "main");
             dmPeer = "";
             notifyContextChange();
@@ -815,13 +1134,15 @@ export function mountChatView(
         userNavEpoch += 1;
         const switchedSwarm = sid !== activeSwarmId;
         activeSwarmId = sid;
-        mode = "main";
+        mode = "chat";
         activeChannel = "main";
         dmPeer = "";
+        highlightedEventUri = "";
         if (switchedSwarm) {
           members = [];
           membersLoaded = false;
           channels = [];
+          channelsLoaded = false;
           loadedSwarmHomeStream = undefined;
           resumeStatusMessage = "";
           resumePendingCardId = "";
@@ -832,10 +1153,11 @@ export function mountChatView(
       sidebarList.appendChild(btn);
     }
 
-    // 私信 DM 分组（来自 ListChannels kind=DM + 成员快捷发起）
+    // 私信 DM 分组
     sidebarList.appendChild(el("div", { class: "caps pad-section" }, "DIRECT (DM)"));
     const dmChans = channels.filter((c) => c.kind === ChannelKind.DM);
-    if (dmChans.length === 0 && members.length === 0) {
+    const listMembers = getSwarmMembers();
+    if (dmChans.length === 0 && listMembers.length === 0) {
       sidebarList.appendChild(el("div", { class: "muted pad-empty-sm" }, "暂无私信"));
     } else {
       for (const ch of dmChans) {
@@ -865,7 +1187,7 @@ export function mountChatView(
         });
         sidebarList.appendChild(btn);
       }
-      for (const ag of members) {
+      for (const ag of listMembers) {
         const label = ag.name || ag.agentId;
         const btn = el(
           "button",
@@ -891,13 +1213,8 @@ export function mountChatView(
   };
 
   const renderChatGraph = () => {
-    const isGraph = mode === "graph";
-    graphSlot.classList.toggle("hidden", !isGraph);
-    msgSlot.classList.toggle("hidden", isGraph);
-    draftSlot.classList.toggle("hidden", isGraph);
-    composerBannerSlot.classList.toggle("hidden", isGraph);
-    composerWrap.classList.toggle("hidden", isGraph);
-    if (!isGraph) return;
+    syncMainPanelsVisibility();
+    if (mode !== "graph") return;
 
     clearChildren(graphControlsBar);
     const hierBtn = el(
@@ -1019,6 +1336,189 @@ export function mountChatView(
     syncEdgeBar();
   };
 
+  /** 对话标签顶部紧凑工具条：频道切换器 + `+ 频道` + `[主控精简 | 全部消息]` + `+ 发布任务`。 */
+  const renderChatToolbar = () => {
+    const restoreChannelFocus = Boolean(
+      currentChannelSelect && document.activeElement === currentChannelSelect,
+    );
+    clearChildren(chatToolbarSlot);
+    currentChannelSelect = null;
+    syncMainPanelsVisibility();
+    if (mode !== "chat") return;
+
+    activeChannel = resolvePublicChannel(activeChannel);
+    const optionNames = new Set<string>(["main"]);
+    for (const c of channels) {
+      if (c.kind !== ChannelKind.DM && c.channel && !c.channel.startsWith("dm.")) {
+        optionNames.add(c.channel);
+      }
+    }
+    optionNames.add(activeChannel);
+
+    const chanSel = el(
+      "select",
+      { class: "select mono", "data-chat-channel-select": "true" },
+      ...Array.from(optionNames).map((chName) =>
+        el("option", { value: chName, selected: chName === activeChannel ? true : undefined }, `#${chName}`),
+      ),
+    ) as HTMLSelectElement;
+    chanSel.value = activeChannel;
+    chanSel.addEventListener("change", () => {
+      userNavEpoch += 1;
+      activeChannel = resolvePublicChannel(chanSel.value);
+      highlightedEventUri = "";
+      void loadScope();
+    });
+
+    const newChanBtn = el(
+      "button",
+      { type: "button", class: "btn btn-sm", "data-chat-action": "new-channel" },
+      "+ 频道",
+    );
+    newChanBtn.addEventListener("click", () => {
+      void (async () => {
+        if (!activeSwarmId) return;
+        const vals = await openFormModal({
+          title: "新建公开频道",
+          badge: "CREATE CHANNEL",
+          confirmLabel: "创建频道",
+          fields: [
+            {
+              name: "channel",
+              label: "频道名称",
+              placeholder: "例如 arch、impl、qa",
+              required: true,
+              mono: true,
+              hint: "公开频道名不可使用 dm. 前缀（保留给私信通道）。",
+            },
+          ],
+          validate: (v) => {
+            const trimmed = v.channel.trim();
+            if (!trimmed) return "请输入频道名称";
+            if (trimmed.startsWith("dm.")) return "公开频道名不可使用 dm. 前缀";
+            return null;
+          },
+        });
+        if (!vals || disposed || !activeSwarmId) return;
+        const name = vals.channel.trim();
+        const createdSwarmId = activeSwarmId;
+        const myCreateSeq = ++createChanSeq;
+        userNavEpoch += 1;
+        const createdNavEpoch = userNavEpoch;
+        const opKey = ctx.makeOpKey(createdSwarmId);
+        void ctx
+          .executeOp(`创建频道 #${name}`, opKey, () =>
+            ctx.clients.collab.manageChannel({
+              opKey,
+              swarmId: createdSwarmId,
+              channel: name,
+              action: ChannelAction.CREATE,
+            }),
+          )
+          .then((res) => {
+            if (disposed || activeSwarmId !== createdSwarmId) return;
+            if (!res || res.result?.status === OutcomeStatus.REJECTED) return;
+            const added = !channels.some((c) => c.channel === name);
+            if (added) {
+              channels = [
+                ...channels,
+                create(ChannelInfoSchema, { channel: name, kind: ChannelKind.TOPIC }),
+              ];
+            }
+            if (myCreateSeq !== createChanSeq || userNavEpoch !== createdNavEpoch) {
+              if (added && mode === "chat") renderChatToolbar();
+              return;
+            }
+            userNavEpoch += 1;
+            mode = "chat";
+            activeChannel = name;
+            void loadScope();
+          });
+      })();
+    });
+
+    const viewModeSwitch = el(
+      "div",
+      { class: "tabs", "data-chat-view-mode": feedViewMode },
+      ...(
+        [
+          ["compact", "主控精简"],
+          ["all", "全部消息"],
+        ] as Array<[ChatFeedViewMode, string]>
+      ).map(([vm, label]) => {
+        const b = el(
+          "button",
+          {
+            type: "button",
+            class: feedViewMode === vm ? "tab-btn active" : "tab-btn",
+            "data-chat-view-mode-btn": vm,
+          },
+          label,
+        );
+        b.addEventListener("click", () => {
+          if (feedViewMode === vm) return;
+          feedViewMode = vm;
+          renderChatToolbar();
+          renderMessages(false);
+          renderTokens();
+        });
+        return b;
+      }),
+    );
+
+    const { isStopLocked } = getStopAndAliveGuard();
+    const quickPublishBtn = activeSwarmId
+      ? (() => {
+          const b = el(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-primary btn-sm",
+              disabled: isStopLocked ? true : undefined,
+              "data-chat-action": "quick-publish-task",
+            },
+            "+ 发布任务",
+          ) as HTMLButtonElement;
+          b.disabled = isStopLocked;
+          b.addEventListener("click", () => {
+            openPublishTaskModal(ctx, {
+              swarmId: activeSwarmId,
+              members: getSwarmMembers(),
+              channels,
+              defaultChannel: activeChannel,
+              isStopLocked: getStopAndAliveGuard().isStopLocked,
+              onPublished: (res, channel) => {
+                void taskBoardHandle?.refresh();
+                ctx.pushToast({
+                  title: `已发布任务「${res.task?.title || "新任务"}」`,
+                  detail:
+                    res.boardSeq && res.boardSeq > 0n
+                      ? `已投放至 #${channel}（#${res.boardSeq.toString()}）`
+                      : `已投放至 #${channel}`,
+                  tone: "ok",
+                });
+                if (channel === activeChannel) {
+                  highlightedEventUri = res.task?.sourceEventUri || "";
+                }
+              },
+            });
+          });
+          return b;
+        })()
+      : null;
+
+    chatToolbarSlot.append(
+      el("div", { class: "inline-bar" }, chanSel, newChanBtn, viewModeSwitch),
+      el("div", { class: "inline-bar" }, quickPublishBtn),
+    );
+    currentChannelSelect = chanSel;
+
+    if (pendingFocusChannelSelect || restoreChannelFocus) {
+      if (channelsLoaded) pendingFocusChannelSelect = false;
+      if (typeof chanSel.focus === "function") chanSel.focus();
+    }
+  };
+
   const renderHeader = () => {
     clearChildren(headerSlot);
     const tabs = el(
@@ -1026,12 +1526,11 @@ export function mountChatView(
       { class: "tabs" },
       ...(
         [
-          ["main", "主对话"],
-          ["board", "看板 Board"],
-          ["channel", "频道"],
+          ["chat", "对话"],
+          ["tasks", "任务看板"],
           ["dm", "私信"],
           ["graph", "Agent 图谱"],
-        ] as Array<[ChatViewMode, string]>
+        ] as Array<[ChatTabMode, string]>
       ).map(([m, label]) => {
         const b = el(
           "button",
@@ -1046,128 +1545,59 @@ export function mountChatView(
           userNavEpoch += 1;
           const prevMode = mode;
           mode = m;
-          if (m === "main") activeChannel = "main";
-          if (m === "board") activeChannel = "";
-          // P1-01：从私信切回「频道」时同步重置为合法非 dm. 公开频道（默认 "main"），严禁残留 dm.v2.*
-          if (m === "channel") activeChannel = resolvePublicChannel(activeChannel);
-          if (m === "dm") {
-            // S2-P0-02：严禁在点击 DM 页签时自动预选 members[0]；且同步立即禁用输入/发送、停止草稿上报（不等异步快照返回）
-            activeChannel = dmPeer ? formatDmChannel(dmPeer) : "";
-            if (!dmPeer.trim() && draftSentActive) void reportDraft(false);
-          }
-          if (m === "graph") {
-            if (draftSentActive) void reportDraft(false);
+          if (m === "chat") {
+            activeChannel = resolvePublicChannel(activeChannel);
             notifyContextChange();
             renderHeader();
-            renderChatGraph();
-            // 复用当前对话已加载并实时订阅的成员与消息，避免重复拉流；仅当尚未加载当前群或刚从 DM 切来时才补拉全群消息
+            renderChatToolbar();
+            renderTokens();
             if (loadedStreamSwarmId === activeSwarmId && !loadedStreamWasDm && prevMode !== "dm") {
+              renderMessages(false);
+              syncLivePreviewStream();
               return;
             }
-            activeChannel = "";
             void loadScope();
             return;
           }
+          if (m === "tasks") {
+            if (draftSentActive) void reportDraft(false);
+            notifyContextChange();
+            renderHeader();
+            syncLivePreviewStream();
+            ensureTaskBoard(true);
+            if (loadedStreamSwarmId === activeSwarmId && !loadedStreamWasDm && prevMode !== "dm") {
+              return;
+            }
+            activeChannel = resolvePublicChannel(activeChannel);
+            void loadScope();
+            return;
+          }
+          if (m === "dm") {
+            activeChannel = dmPeer ? formatDmChannel(dmPeer) : "";
+            if (!dmPeer.trim() && draftSentActive) void reportDraft(false);
+            notifyContextChange();
+            syncLivePreviewStream();
+            syncMainPanelsVisibility();
+            renderHeader();
+            renderTokens();
+            void loadScope();
+            return;
+          }
+          // m === "graph"
+          if (draftSentActive) void reportDraft(false);
           notifyContextChange();
+          syncLivePreviewStream();
+          renderHeader();
           renderChatGraph();
-          renderTokens();
+          if (loadedStreamSwarmId === activeSwarmId && !loadedStreamWasDm && prevMode !== "dm") {
+            return;
+          }
+          activeChannel = "";
           void loadScope();
         });
         return b;
       }),
     );
-
-    const chanControls = el("div", { class: "inline-bar" });
-    if (mode === "channel") {
-      // P1-01 + R6-P1-01：排除 dm.* 同时保留新建公开频道，确保下拉框、Tail、Read、Post 严格单源同步
-      activeChannel = resolvePublicChannel(activeChannel);
-      const optionNames = new Set<string>(["main"]);
-      for (const c of channels) {
-        if (c.kind !== ChannelKind.DM && c.channel && !c.channel.startsWith("dm.")) {
-          optionNames.add(c.channel);
-        }
-      }
-      optionNames.add(activeChannel);
-      const sel = el(
-        "select",
-        { class: "select" },
-        ...Array.from(optionNames).map((chName) =>
-          el("option", { value: chName, selected: chName === activeChannel }, `#${chName}`),
-        ),
-      ) as HTMLSelectElement;
-      sel.value = activeChannel;
-      sel.addEventListener("change", () => {
-        userNavEpoch += 1;
-        activeChannel = resolvePublicChannel(sel.value);
-        void loadScope();
-      });
-      const newChanBtn = el("button", { type: "button", class: "btn btn-sm" }, "+ 频道");
-      newChanBtn.addEventListener("click", () => {
-        void (async () => {
-          if (!activeSwarmId) return;
-          const vals = await openFormModal({
-            title: "新建公开频道",
-            badge: "CREATE CHANNEL",
-            confirmLabel: "创建频道",
-            fields: [
-              {
-                name: "channel",
-                label: "频道名称",
-                placeholder: "例如 arch、impl、qa",
-                required: true,
-                mono: true,
-                hint: "公开频道名不可使用 dm. 前缀（保留给私信通道）。",
-              },
-            ],
-            validate: (v) => {
-              const trimmed = v.channel.trim();
-              if (!trimmed) return "请输入频道名称";
-              if (trimmed.startsWith("dm.")) return "公开频道名不可使用 dm. 前缀";
-              return null;
-            },
-          });
-          if (!vals || disposed || !activeSwarmId) return;
-          const name = vals.channel.trim();
-          const createdSwarmId = activeSwarmId;
-          // R8-P1-02 + R9-P1-02：每次新发起频道创建均分配独立单调 createChanSeq 并递增 userNavEpoch，
-          // 使仍在途的旧创建回包彻底失效（逆序晚到绝不抢回频道）；权威重挂不递增二者，仍保持 R8-P1-02 生效。
-          const myCreateSeq = ++createChanSeq;
-          userNavEpoch += 1;
-          const createdNavEpoch = userNavEpoch;
-          const opKey = ctx.makeOpKey(createdSwarmId);
-          void ctx
-            .executeOp(`创建频道 #${name}`, opKey, () =>
-              ctx.clients.collab.manageChannel({
-                opKey,
-                swarmId: createdSwarmId,
-                channel: name,
-                action: ChannelAction.CREATE,
-              }),
-            )
-            .then((res) => {
-              if (disposed || activeSwarmId !== createdSwarmId) return;
-              if (!res || res.result?.status === OutcomeStatus.REJECTED) return;
-              // R6-P1-01：后端创建成功即并入频道列表，即使该回包已过期不再抢焦点也便于手工切换
-              const added = !channels.some((c) => c.channel === name);
-              if (added) {
-                channels = [
-                  ...channels,
-                  create(ChannelInfoSchema, { channel: name, kind: ChannelKind.TOPIC }),
-                ];
-              }
-              if (myCreateSeq !== createChanSeq || userNavEpoch !== createdNavEpoch) {
-                if (added && mode === "channel") renderHeader();
-                return;
-              }
-              userNavEpoch += 1;
-              mode = "channel";
-              activeChannel = name;
-              void loadScope();
-            });
-        })();
-      });
-      chanControls.append(sel, newChanBtn);
-    }
 
     const stHeader = ctx.store.get();
     const { isStopLocked } = getStopAndAliveGuard();
@@ -1210,7 +1640,6 @@ export function mountChatView(
           : null,
         mode === "dm" ? el("span", { class: "mono muted" }, `→ DM ${dmPeer ? memberDisplayLabel(dmPeer) : "未选择"}`) : null,
         tabs,
-        chanControls,
       ),
     );
     if (activeSwarmId) {
@@ -1220,14 +1649,36 @@ export function mountChatView(
 
   // 4 列因果脊线消息行：脊线 24px | 头像 28px | 正文 max-720px | 时间+证据刻度 72px
   const renderMessageRow = (m: BoardMessage): HTMLElement => {
-    const isDone = m.intent === IntentKind.DONE;
+    const sem = classifyMessageSemantics(m);
     const hasCausal = m.parents.length > 0 || m.refUris.length > 0;
     const isHuman = isHumanAuthor(m.from || "");
     const evLevel = m.ref?.seq && m.ref.seq > 0n ? EvidenceLevel.COMMITTED : EvidenceLevel.UNSPECIFIED;
+    const isHighlighted = Boolean(highlightedEventUri && m.eventUri && m.eventUri === highlightedEventUri);
+
+    const rowCls = [
+      "msg-row",
+      sem.isDone ? "msg-done" : "",
+      sem.isTaskPublish ? "msg-task-publish" : "",
+      sem.isError ? "msg-error" : "",
+      isHighlighted ? "msg-row-highlight" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
 
     return el(
       "div",
-      { class: isDone ? "msg-row msg-done" : "msg-row" },
+      {
+        class: rowCls,
+        "data-msg-uri": m.eventUri || undefined,
+        "data-msg-seq": m.ref?.seq ? m.ref.seq.toString() : undefined,
+        "data-msg-kind": sem.isError
+          ? "error"
+          : sem.isTaskPublish
+            ? "task-publish"
+            : sem.isDone
+              ? "done"
+              : undefined,
+      },
       el("div", {
         class: hasCausal ? "msg-spine linked" : "msg-spine",
         title: hasCausal ? `因果链：${m.parents.length} 父事件 · ${m.refUris.length} 引用` : undefined,
@@ -1248,7 +1699,13 @@ export function mountChatView(
             ? el("span", { class: "mono muted" }, `→ ${m.explicitMentions.join(", ")}`)
             : null,
           m.channel ? el("span", { class: "mono muted" }, `#${m.channel}`) : null,
-          isDone ? renderStatusCode({ code: "DONE ✓", label: "任务完成", tone: "ok", needsHuman: false }) : null,
+          sem.isTaskPublish
+            ? renderStatusCode({ code: "任务发布", label: "结构化任务派发消息", tone: "signal", needsHuman: false })
+            : null,
+          sem.isDone ? renderStatusCode({ code: "DONE ✓", label: "任务交付完成", tone: "ok", needsHuman: false }) : null,
+          sem.isError
+            ? renderStatusCode({ code: "执行异常", label: "执行异常报告", tone: "danger", needsHuman: false })
+            : null,
           m.ref?.seq ? el("span", { class: "mono muted" }, `#${m.ref.seq.toString()}`) : null,
         ),
         el("div", { class: "msg-body" }, renderMarkdown(m.body || "(空消息)", refCb)),
@@ -1274,7 +1731,7 @@ export function mountChatView(
     const reqMode = mode;
     const reqDmPeer = dmPeer;
     const reqScope = currentScopeRef();
-    const reqChannel = reqMode === "board" ? "" : activeChannel;
+    const reqChannel = reqMode === "chat" ? resolvePublicChannel(activeChannel) : "";
     loadingOlder = true;
     const prevHeight = msgSlot.scrollHeight;
     try {
@@ -1325,7 +1782,12 @@ export function mountChatView(
       msgSlot.appendChild(olderBtn);
     }
 
-    if (messages.length === 0) {
+    const listMembers = getSwarmMembers();
+    const workingAgents = listMembers
+      .filter((a) => a.runtimeState === RuntimeState.WORKING || a.runtimeState === RuntimeState.SUBMITTING)
+      .sort((a, b) => (a.role === "coordinator" ? -1 : b.role === "coordinator" ? 1 : 0));
+
+    if (messages.length === 0 && (mode !== "chat" || workingAgents.length === 0)) {
       msgSlot.appendChild(
         renderEmptyState(
           mode === "dm"
@@ -1338,64 +1800,114 @@ export function mountChatView(
       return;
     }
 
-    const alive = members.filter((a) => a.runtimeState !== RuntimeState.DEAD);
     const coord = coordinatorAgent();
-    const coordName = coord?.name || "coordinator";
     let workerBuf: BoardMessage[] = [];
     const flushWorkers = () => {
       if (workerBuf.length === 0) return;
       const items = workerBuf.slice();
       workerBuf = [];
+      const senders = Array.from(new Set(items.map((x) => memberShortName(x.from || ""))));
+      const doneCount = items.filter((x) => x.intent === IntentKind.DONE).length;
+      const errCount = items.filter((x) => classifyMessageSemantics(x).isError).length;
+      const latestLine =
+        items[items.length - 1]?.body
+          ?.split("\n")
+          .map((l) => l.trim())
+          .find(Boolean) ?? "";
+      const preview = latestLine.length > 72 ? `${latestLine.slice(0, 72)}…` : latestLine;
+
       msgSlot.appendChild(
         el(
           "details",
-          { class: "worker-fold" },
-          el("summary", undefined, `▸ 展开 ${items.length} 条 Worker 协作消息`),
+          {
+            class: "worker-fold",
+            "data-worker-fold": "true",
+            "data-worker-fold-count": String(items.length),
+            "data-worker-fold-done": String(doneCount),
+          },
+          el(
+            "summary",
+            { class: "worker-fold-summary" },
+            el("span", { class: "mono fw-600" }, `▸ ${senders.join(", ")}`),
+            el("span", { class: "mono fg2" }, `· ${items.length} 条子代理消息`),
+            doneCount > 0
+              ? renderStatusCode({
+                  code: doneCount > 1 ? `${doneCount} DONE ✓` : "DONE ✓",
+                  label: "包含子代理交付汇报",
+                  tone: "ok",
+                  needsHuman: false,
+                })
+              : null,
+            errCount > 0
+              ? renderStatusCode({
+                  code: "执行异常",
+                  label: "包含执行异常",
+                  tone: "danger",
+                  needsHuman: false,
+                })
+              : null,
+            preview ? el("span", { class: "worker-fold-preview muted" }, preview) : null,
+          ),
           el("div", { class: "form-stack mt-8" }, ...items.map(renderMessageRow)),
         ),
       );
     };
 
     for (const m of messages) {
-      const isHumanOrCoord =
-        mode !== "main" ||
-        alive.length <= 1 ||
-        isHumanAuthor(m.from) ||
-        (coord?.agentId ? m.from === coord.agentId : false) ||
-        m.from.includes(coordName) ||
-        m.intent === IntentKind.DONE;
-      if (isHumanOrCoord) {
+      const fold = shouldFoldWorkerMessage({
+        message: m,
+        tab: mode,
+        feedViewMode,
+        activeChannel,
+        members: listMembers,
+        coordinator: coord,
+        isHuman: isHumanAuthor(m.from || ""),
+      });
+      if (fold) {
+        workerBuf.push(m);
+      } else {
         flushWorkers();
         msgSlot.appendChild(renderMessageRow(m));
-      } else {
-        workerBuf.push(m);
       }
     }
     flushWorkers();
 
-    // 无框 LivePreview 脊线行（无角标，明确标注「预览 · 未落板」）
-    if (coord && (coord.runtimeState === RuntimeState.WORKING || coord.runtimeState === RuntimeState.SUBMITTING)) {
-      msgSlot.appendChild(
-        el(
+    // 真实实时 LivePreview 脊线行（接入 WatchSurfaceDetail 最新思考/工具/输出摘要，点击可就地打开活动抽屉）
+    if (mode === "chat" && workingAgents.length > 0) {
+      for (const ag of workingAgents) {
+        const preview = livePreviewByAgent.get(ag.agentId);
+        const liveRow = el(
           "div",
-          { class: "msg-row" },
+          {
+            class: "msg-row cursor-pointer",
+            "data-live-preview-agent": ag.agentId,
+            title: "点击打开该 Agent 实时活动时间线抽屉",
+          },
           el("div", { class: "msg-spine live-preview" }),
-          el("div", { class: "msg-avatar" }, (coord.name || "C").slice(0, 1).toUpperCase()),
+          el("div", { class: "msg-avatar" }, (ag.name || ag.agentId || "A").slice(0, 1).toUpperCase()),
           el(
             "div",
             { class: "msg-content" },
             el(
               "div",
               { class: "msg-meta" },
-              el("strong", { class: "mono" }, coord.name || coord.agentId),
-              renderStatusCode(describeAgentState(coord.runtimeState, coord.blockedKind)),
+              el("strong", { class: "mono" }, ag.name || formatId(ag.agentId)),
+              renderStatusCode(describeAgentState(ag.runtimeState, ag.blockedKind)),
+              preview ? el("span", { class: "live-preview-kind mono" }, preview.kindLabel) : null,
               el("span", { class: "mono muted" }, "预览 · 未落板"),
             ),
-            el("div", { class: "mono muted" }, "正在处理中…", el("span", { class: "cursor-thin" })),
+            el(
+              "div",
+              { class: "mono fg2 text-12 live-preview-body" },
+              preview ? preview.text : "已连接实时流，等待驱动输出思考/工具/文本增量…",
+              el("span", { class: "cursor-thin" }),
+            ),
           ),
           el("div", { class: "msg-side" }, el("span", undefined, "LIVE")),
-        ),
-      );
+        );
+        liveRow.addEventListener("click", () => openAgentDetailDrawer(ctx, ag));
+        msgSlot.appendChild(liveRow);
+      }
     }
 
     if (scrollToBottom) {
@@ -1445,13 +1957,45 @@ export function mountChatView(
       );
     }
 
+    const editBriefCtxBtn = activeSwarmId
+      ? (() => {
+          const b = el(
+            "button",
+            { type: "button", class: "btn btn-sm", "data-chat-context-action": "edit-brief" },
+            "编辑目标",
+          );
+          b.addEventListener("click", () => void openEditBriefModal(ctx, activeSwarmId));
+          return b;
+        })()
+      : null;
+
+    const openTasksCtxBtn = activeSwarmId
+      ? (() => {
+          const b = el(
+            "button",
+            { type: "button", class: "btn btn-ghost btn-sm", "data-chat-context-action": "open-task-board" },
+            "任务看板 →",
+          );
+          b.addEventListener("click", () => {
+            userNavEpoch += 1;
+            mode = "tasks";
+            notifyContextChange();
+            renderHeader();
+            syncLivePreviewStream();
+            ensureTaskBoard(true);
+          });
+          return b;
+        })()
+      : null;
+
     contextSlot.appendChild(
       el(
         "div",
         undefined,
         el("div", { class: "caps" }, `BRIEF · REV ${sw?.brief?.rev?.toString() ?? "0"}`),
         el("div", { class: "mt-6 fw-600" }, sw?.brief?.title || "未设定 Brief 标题"),
-        el("div", { class: "fg2 mt-4 text-12" }, sw?.brief?.body || "可使用 /brief 发起多签提案更新目标文档。"),
+        el("div", { class: "fg2 mt-4 text-12" }, sw?.brief?.body || "点击下方「编辑目标」可视化更新团队目标。"),
+        activeSwarmId ? el("div", { class: "inline-bar mt-6" }, editBriefCtxBtn, openTasksCtxBtn) : null,
       ),
     );
 
@@ -1481,15 +2025,21 @@ export function mountChatView(
       ctx.navigate(`/map/${encodeURIComponent(activeSwarmId)}`),
     );
 
+    const listMembers = getSwarmMembers();
     const memberList = el("div", { class: "form-stack mt-6" });
-    for (const ag of members) {
+    for (const ag of listMembers) {
       const btn = el(
         "button",
-        { type: "button", class: "chat-conv-item" },
+        {
+          type: "button",
+          class: "chat-conv-item",
+          "data-chat-member-btn": ag.agentId,
+        },
         el("span", { class: "mono" }, ag.name || formatId(ag.agentId)),
         renderStatusCode(describeAgentState(ag.runtimeState, ag.blockedKind)),
       );
-      btn.addEventListener("click", () => ctx.navigate(`/agents/${encodeURIComponent(ag.agentId)}`));
+      // 根治 2A：直接就地打开 Agent 活动时间线抽屉，不跳离对话上下文
+      btn.addEventListener("click", () => openAgentDetailDrawer(ctx, ag));
       memberList.appendChild(btn);
     }
     contextSlot.appendChild(
@@ -1502,7 +2052,7 @@ export function mountChatView(
           el(
             "div",
             { class: "caps" },
-            deadCount > 0 ? `MEMBERS · ${members.length} (${deadCount} DEAD)` : `MEMBERS · ${members.length}`,
+            deadCount > 0 ? `MEMBERS · ${listMembers.length} (${deadCount} DEAD)` : `MEMBERS · ${listMembers.length}`,
           ),
           activeSwarmId ? el("div", { class: "inline-bar" }, fullMapCtxBtn, spawnCtxBtn) : null,
         ),
@@ -1523,7 +2073,7 @@ export function mountChatView(
     }
   };
 
-  // 先建流缓冲 → 后拉快照（消除首屏快照与尾随之间的丢帧窗口；直接使用 loadScope 已解析的 scope 与 target 保证 Tail/Read 完全一致）
+  // 先建流缓冲 → 后拉快照（消除首屏快照与尾随之间的丢帧窗口）
   const startTail = (
     myEpoch: number,
     scope: string,
@@ -1532,7 +2082,6 @@ export function mountChatView(
   ) => {
     streamAbort?.abort();
     if (!scope || disposed || myEpoch !== loadEpoch) return;
-    // S2-P0-02：私信未选收件人严禁发起 TailScope 订阅
     if (target.blocked) return;
 
     const ac = new AbortController();
@@ -1549,30 +2098,85 @@ export function mountChatView(
         )) {
           if (disposed || ac.signal.aborted || myEpoch !== loadEpoch) break;
           if (frame.frame.case === "message") {
+            const msg = frame.frame.value;
             if (onLiveMessage) {
-              onLiveMessage(frame.frame.value);
+              onLiveMessage(msg);
             } else {
-              messages = mergeBoardMessages(messages, [frame.frame.value]);
+              messages = mergeBoardMessages(messages, [msg]);
               renderMessages();
               renderContextPanel();
               if (mode === "graph") renderChatGraph();
+              if (mode === "tasks") {
+                const sem = classifyMessageSemantics(msg);
+                if (sem.isTaskPublish || sem.isDone) void taskBoardHandle?.refresh();
+              }
             }
           } else if (frame.frame.case === "agentPresence") {
             const p = frame.frame.value;
-            members = members.map((a) =>
-              a.agentId === p.agentId
-                ? { ...a, runtimeState: p.runtimeState, turnOpen: p.turnOpen, quiesceState: p.quiesceState, blockedKind: p.blockedKind }
-                : a,
-            );
+            let matched = false;
+            let updatedAgent: Agent | undefined;
+            members = members.map((a) => {
+              if (a.agentId !== p.agentId) return a;
+              matched = true;
+              updatedAgent = {
+                ...a,
+                runtimeState: p.runtimeState,
+                turnOpen: p.turnOpen,
+                quiesceState: p.quiesceState,
+                blockedKind: p.blockedKind,
+              };
+              return updatedAgent;
+            });
+            if (!matched && p.agentId) {
+              const fromStore = ctx.store.get().agents.find((a) => a.agentId === p.agentId);
+              updatedAgent = fromStore
+                ? {
+                    ...fromStore,
+                    swarmId: fromStore.swarmId || activeSwarmId,
+                    runtimeState: p.runtimeState,
+                    turnOpen: p.turnOpen,
+                    quiesceState: p.quiesceState,
+                    blockedKind: p.blockedKind,
+                  }
+                : create(AgentSchema, {
+                    agentId: p.agentId,
+                    swarmId: activeSwarmId,
+                    role: "worker",
+                    runtimeState: p.runtimeState,
+                    turnOpen: p.turnOpen,
+                    quiesceState: p.quiesceState,
+                    blockedKind: p.blockedKind,
+                  });
+              members = [...members, updatedAgent];
+              membersLoaded = true;
+              // 动态拉起的全新子 Worker：补拉一次快照以补齐名称/节点/驱动等完整元数据
+              const snapSwarmId = activeSwarmId;
+              void ctx.clients.swarm
+                .getSwarmSnapshot({ swarmId: snapSwarmId })
+                .then((snap) => {
+                  if (disposed || myEpoch !== loadEpoch || activeSwarmId !== snapSwarmId || !snap) return;
+                  members = snap.agents;
+                  membersLoaded = true;
+                  ctx.store.update((prev) => mergeSwarmAgentsIntoState(prev, snapSwarmId, snap.agents));
+                })
+                .catch(() => undefined);
+            }
+            if (updatedAgent) {
+              const merged = updatedAgent;
+              ctx.store.update((prev) => mergeSwarmAgentsIntoState(prev, activeSwarmId, [merged]));
+            }
             renderMessages(false);
             renderContextPanel();
             renderGuardBanners();
             renderTokens();
+            syncLivePreviewStream();
             if (mode === "graph") renderChatGraph();
+            if (mode === "tasks") taskBoardHandle?.update();
           } else if (frame.frame.case === "draftState") {
             draftState = frame.frame.value;
             draftRemainingMs = frame.frame.value.hardCapRemainingMs;
             renderDraftBar();
+            ensureDraftTick();
           } else if (frame.frame.case === "missed") {
             if (myEpoch === loadEpoch) void loadScope();
             break;
@@ -1596,8 +2200,6 @@ export function mountChatView(
     currentScopeKey = nextScopeKey;
     loadedScopeRef = scope;
 
-    // R9-P1-02：按会话/频道严格隔离未发送草稿与令牌（仅当会话/频道真正切换时保存旧草稿并恢复/清空目标草稿；
-    // 权威重挂不改变 draftScopeKey，故不会误清用户当前输入）
     const nextDraftKey = computeDraftScopeKey();
     if (nextDraftKey !== activeDraftKey) {
       if (textarea.value || selectedMentions.length > 0 || attachedRefs.length > 0) {
@@ -1629,16 +2231,19 @@ export function mountChatView(
       }
       draftState = undefined;
       draftRemainingMs = 0;
+      ensureDraftTick();
       renderDraftBar();
       messages = [];
       hasOlder = false;
     }
 
+    syncMainPanelsVisibility();
     renderHeader();
+    renderChatToolbar();
     renderSidebar();
     renderGuardBanners();
     renderChatGraph();
-    // S2-P0-02：在任何异步请求之前同步更新输入框/发送按钮禁用态
+    ensureTaskBoard(false);
     renderTokens();
     if (!reqSwarmId) {
       renderMessages();
@@ -1659,7 +2264,6 @@ export function mountChatView(
       myOwnerId: p?.ownerId,
     });
 
-    // S2-P0-02 + R2-P2-02：DM 模式未选收件人或主体尚未就绪时严禁订阅公开流、严禁读公开消息；仅拉取成员列表供选择
     if (target.blocked) {
       dmAwaitingPrincipal = reqMode === "dm" && reqDmPeer !== "" && !(p?.subjectId || p?.ownerId);
       messages = [];
@@ -1668,16 +2272,20 @@ export function mountChatView(
         ctx.clients.swarm.getSwarmSnapshot({ swarmId: reqSwarmId }).catch(() => undefined),
         ctx.clients.collab.listChannels({ swarmId: reqSwarmId }).catch(() => undefined),
       ]);
-      // R4-P1-03：仅允许当前最新代次写回视图，彻底丢弃乱序迟到的旧会话快照
       if (disposed || myEpoch !== loadEpoch) return;
       if (snapRes) {
         members = snapRes.agents;
         membersLoaded = true;
         if (snapRes.swarm?.homeStream) loadedSwarmHomeStream = snapRes.swarm.homeStream;
+        ctx.store.update((prev) => mergeSwarmAgentsIntoState(prev, reqSwarmId, snapRes.agents));
       }
-      if (chanRes) channels = chanRes.channels;
+      if (chanRes) {
+        channels = chanRes.channels;
+        channelsLoaded = true;
+      }
       renderSidebar();
       renderHeader();
+      renderChatToolbar();
       renderGuardBanners();
       renderMessages();
       renderContextPanel();
@@ -1697,6 +2305,10 @@ export function mountChatView(
         renderMessages();
         renderContextPanel();
         if (mode === "graph") renderChatGraph();
+        if (mode === "tasks") {
+          const sem = classifyMessageSemantics(msg);
+          if (sem.isTaskPublish || sem.isDone) void taskBoardHandle?.refresh();
+        }
       }
     });
 
@@ -1724,19 +2336,21 @@ export function mountChatView(
       ctx.clients.collab.listChannels({ swarmId: reqSwarmId }).catch(() => undefined),
       msgPromise,
     ]);
-    // R4-P1-03：切换 DM/频道/群组后彻底丢弃乱序迟到的旧历史响应，绝不覆盖当前会话消息
     if (disposed || myEpoch !== loadEpoch) return;
 
     snapshotDone = true;
     if (snapRes) {
       members = snapRes.agents;
       membersLoaded = true;
+      ctx.store.update((prev) => mergeSwarmAgentsIntoState(prev, reqSwarmId, snapRes.agents));
       if (snapRes.swarm?.homeStream) {
         loadedSwarmHomeStream = snapRes.swarm.homeStream;
-        // R7-P1-01：冷启动 GetCapabilities 未返回前若快照已携带真实权威 homeStream，立即以真实 scopeRef 重建 Read/Tail
         const authoritativeScope = currentScopeRef();
         if (authoritativeScope && authoritativeScope !== scope) {
-          if (chanRes) channels = chanRes.channels;
+          if (chanRes) {
+        channels = chanRes.channels;
+        channelsLoaded = true;
+      }
           void loadScope();
           return;
         }
@@ -1750,11 +2364,14 @@ export function mountChatView(
     loadedStreamWasDm = reqMode === "dm";
     renderSidebar();
     renderHeader();
+    renderChatToolbar();
     renderGuardBanners();
     renderMessages();
     renderChatGraph();
+    ensureTaskBoard(false);
     renderContextPanel();
     renderTokens();
+    syncLivePreviewStream();
   };
 
   // 自动补全（@ 提及 & # 引用）+ 斜杠命令真实 nervctl CLI 预览
@@ -1792,7 +2409,7 @@ export function mountChatView(
 
     if (atMatch) {
       const q = atMatch[1].toLowerCase();
-      const cands = members.filter(
+      const cands = getSwarmMembers().filter(
         (m) => (m.name || m.agentId).toLowerCase().includes(q) || m.role.toLowerCase().includes(q),
       );
       clearChildren(autoPop);
@@ -1857,7 +2474,6 @@ export function mountChatView(
     const text = textarea.value.trim();
     if (!text) return;
 
-    // 急停锁硬守卫：Swarm 处于 STOP 锁定态时严禁发消息或执行发送类指令
     const guard = getStopAndAliveGuard();
     if (guard.isStopLocked && guard.stopLock) {
       ctx.pushToast({
@@ -1868,14 +2484,15 @@ export function mountChatView(
       return;
     }
 
-    // R4-P0-01：在任何 await（含 reportDraft(false) 与 RPC）之前同步冻结全部发送上下文，严禁中途切群/切频道致正文误发至新目标
     const frozenEpoch = loadEpoch;
     const frozenMode = mode;
+    const frozenFeedMode = feedViewMode;
     const frozenSwarmId = activeSwarmId;
     const frozenChannel = activeChannel;
     const frozenDmPeer = dmPeer.trim();
     const frozenScope = currentScopeRef();
-    const frozenDefaultTargetId = resolveDefaultTargetAgent(members, frozenMode)?.agentId || "";
+    const frozenDefaultTargetId =
+      resolveDefaultTargetAgent(getSwarmMembers(), frozenMode, frozenFeedMode, frozenChannel)?.agentId || "";
     const frozenMentions =
       selectedMentions.length > 0
         ? selectedMentions.map((m) => m.agentId)
@@ -1884,17 +2501,12 @@ export function mountChatView(
           : [];
     const frozenRefs = attachedRefs.slice();
     const frozenDmLabel = frozenDmPeer ? memberDisplayLabel(frozenDmPeer) : "";
-    // P1-01 + R6-P1-01：公开频道发送目标严禁落入 dm.* 命名空间，同时完整保留新建公开频道名
-    const frozenPostChannel =
-      frozenMode === "board" || frozenMode === "main"
-        ? "main"
-        : resolvePublicChannel(frozenChannel);
+    const frozenPostChannel = resolvePublicChannel(frozenChannel);
     const frozenDraftTarget = {
       scope: frozenScope,
       targetAgentId: frozenMode === "dm" ? frozenDmPeer : frozenDefaultTargetId,
     };
 
-    // S2-P0-02：DM 未显式选定收件人时，在斜杠命令（含 /brief）与正文派发之前统一拦截（仅允许显式 /dm <member> 选人）
     if (frozenMode === "dm" && !frozenDmPeer) {
       const dmSelectMatch = text.match(/^\/dm\s+(\S+)$/);
       if (dmSelectMatch) {
@@ -1928,6 +2540,8 @@ export function mountChatView(
       if (cmd === "explain" && rest[0]) {
         const targetId = resolveMemberAgentId(rest[0]);
         if (!targetId) return;
+        const ag = getSwarmMembers().find((a) => a.agentId === targetId);
+        if (ag) return openAgentDetailDrawer(ctx, ag);
         return ctx.navigate(`/agents/${encodeURIComponent(targetId)}`);
       }
       if (cmd === "dm" && rest[0]) {
@@ -1970,7 +2584,6 @@ export function mountChatView(
             typedDelta: new TextEncoder().encode(JSON.stringify({ body: rest.join(" ") })),
           }),
         );
-        // R2-P0-04：严禁回落 openedCardIds[0]（可能属其他签字人），严格使用服务端针对当前主体返回的 myCardId
         const myCardId = (res?.myCardId ?? "").trim();
         if (myCardId) {
           ctx.pushToast({
@@ -1990,7 +2603,6 @@ export function mountChatView(
       }
     }
 
-    // S2-P0-02：发送前二次核验冻结后的会话模式与收件人；私信模式绝不允许回落到公开频道 postMessage！
     if (frozenMode === "dm") {
       if (!frozenDmPeer || !frozenSwarmId || !frozenScope) {
         ctx.pushToast({
@@ -2000,7 +2612,6 @@ export function mountChatView(
         });
         return;
       }
-      // 同步清空原会话输入框与附带令牌，防止 await 期间连按重发或切群后误清目标群草稿
       draftsByScope.delete(activeDraftKey);
       textarea.value = "";
       cliHint.classList.add("hidden");
@@ -2008,7 +2619,6 @@ export function mountChatView(
       attachedRefs = [];
       renderTokens();
       if (draftSentActive) await reportDraft(false, frozenDraftTarget);
-      // R2-P1-01：OpKey.target_scope 严格使用不含 home_epoch 的稳定作用域
       const opKey = ctx.makeOpKey(stableScopeFromURI(frozenScope));
 
       const res = await ctx.executeOp(`私信 ${frozenDmLabel}`, opKey, () =>
@@ -2028,7 +2638,6 @@ export function mountChatView(
     }
 
     if (!frozenScope || !frozenSwarmId) return;
-    // 无存活 Agent 硬守卫：非私信模式下绝不向空群或全 DEAD 群静默发空 mention 消息
     if (guard.noAliveBlocked) {
       ctx.pushToast({
         title: "当前项目暂无存活 Agent，已阻断发送",
@@ -2037,7 +2646,6 @@ export function mountChatView(
       });
       return;
     }
-    // P1-01：公开频道硬守卫——绝不允许向 dm.* 命名空间提交公开 PostMessage
     if (!frozenPostChannel || frozenPostChannel.startsWith("dm.")) {
       ctx.pushToast({
         title: "非法公开频道名，已拦截发送",
@@ -2047,7 +2655,6 @@ export function mountChatView(
       return;
     }
 
-    // 同步清空原会话输入框与附带令牌，严禁在 await 完成后误清已切换新群组的输入框
     draftsByScope.delete(activeDraftKey);
     textarea.value = "";
     cliHint.classList.add("hidden");
@@ -2055,10 +2662,7 @@ export function mountChatView(
     attachedRefs = [];
     renderTokens();
 
-    // 先等待清草稿（针对冻结原会话释放 draft_wait，再严格向冻结目标发送正文）
     if (draftSentActive) await reportDraft(false, frozenDraftTarget);
-
-    // R2-P1-01：OpKey.target_scope 严格使用不含 home_epoch 的稳定作用域
     const opKey = ctx.makeOpKey(stableScopeFromURI(frozenScope));
 
     const res = await ctx.executeOp("发送消息", opKey, () =>
@@ -2079,7 +2683,6 @@ export function mountChatView(
   };
 
   textarea.addEventListener("input", () => {
-    // S2-P0-02：DM 未选定收件人时禁止草稿上报与输入联想
     if (mode === "dm" && !dmPeer.trim()) {
       window.clearTimeout(draftIdleTimer);
       autoPop.classList.add("hidden");
@@ -2100,7 +2703,6 @@ export function mountChatView(
     if (draftSentActive) void reportDraft(false);
   });
 
-  // 严格 IME 守卫：中文输入法组字按回车绝不误发
   textarea.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
       ev.preventDefault();
@@ -2125,19 +2727,16 @@ export function mountChatView(
           return;
         }
       }
-      // R2-P2-02：冷启动直进 DM 时若主体信息稍后到达，立即自动补发 DM 历史读取与 TailScope
       if (dmAwaitingPrincipal && mode === "dm" && dmPeer && (st.principal?.subjectId || st.principal?.ownerId)) {
         activeChannel = formatDmChannel(dmPeer);
         void loadScope();
         return;
       }
-      // R7-P1-01：冷启动 GetCapabilities 或 ListSwarms 到达后，一旦真实 authorityId / homeStream 使当前 scopeRef 变化，立即重挂载 ReadMessages 与 TailScope
       const latestScopeRef = currentScopeRef();
       if (activeSwarmId && latestScopeRef && latestScopeRef !== loadedScopeRef) {
         void loadScope();
         return;
       }
-      // 同步 store 中当前 Swarm 的最新成员快照（确保在对话页内拉起/重启/终止 Agent 后立即解除无存活阻断并更新成员列表）
       if (activeSwarmId) {
         const storeSwarmAgents = st.agents.filter((a) => a.swarmId === activeSwarmId);
         if (storeSwarmAgents.length > 0) {
@@ -2149,17 +2748,24 @@ export function mountChatView(
       }
       renderSidebar();
       renderHeader();
+      renderChatToolbar();
       renderGuardBanners();
       renderContextPanel();
       renderChatGraph();
+      ensureTaskBoard(false);
       renderTokens();
+      syncLivePreviewStream();
     },
     destroy: () => {
       disposed = true;
       streamAbort?.abort();
+      livePreviewAbort?.abort();
+      taskBoardHandle?.destroy();
+      taskBoardHandle = null;
       chatGraphHandle?.destroy();
       chatGraphHandle = null;
-      window.clearInterval(draftTick);
+      if (draftTick) window.clearInterval(draftTick);
+      draftTick = 0;
       window.clearTimeout(draftIdleTimer);
       if (draftSentActive) void reportDraft(false);
     },

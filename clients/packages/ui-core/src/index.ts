@@ -153,6 +153,7 @@ export {
   formatBarrierSummary,
   isOwnedByPrincipal,
   mergeBoardMessages,
+  mergeSwarmAgentsIntoState,
   pushActivity,
   pushPulseSample,
   replaceActiveStops,
