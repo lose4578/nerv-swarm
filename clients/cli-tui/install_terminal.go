@@ -133,7 +133,7 @@ func resolveHerdrConfigPath(homeDir string, usingRealHome bool, probe TermHostPr
 	return filepath.Join(homeDir, ".config", "herdr", "config.toml")
 }
 
-// executeInstallHerdr 无损安装/卸载 herdr config.toml 与用户家目录轻插件清单，真实 $HOME 时强校验并热重载。
+// executeInstallHerdr 无损安装/卸载 herdr config.toml 与用户家目录轻插件清单，真实 $HOME 时先检后写原子落盘并热重载。
 func executeInstallHerdr(ctx context.Context, env terminalInstallEnv) ([]installChange, []string, error) {
 	cfgPath := resolveHerdrConfigPath(env.HomeDir, env.UsingRealHome, env.Probe)
 	pluginDir := filepath.Join(env.HomeDir, ".config", "nerv", "herdr-plugin")
@@ -142,14 +142,60 @@ func executeInstallHerdr(ctx context.Context, env terminalInstallEnv) ([]install
 	var changes []installChange
 	var notes []string
 
-	// 1. 手术式无损补丁 herdr config.toml
-	cfgCh, err := applyHerdrConfigChange(cfgPath, env.NervctlPath, env.Uninstall, env.DryRun)
+	var herdrBin string
+	var runner TermCommandRunner
+	if !env.DryRun && env.UsingRealHome {
+		if bin, lookErr := env.Probe.lookPath("herdr"); lookErr == nil && bin != "" {
+			herdrBin = bin
+			runner = env.Runner
+			if runner == nil {
+				runner = defaultTermCommandRunner{}
+			}
+		}
+	}
+
+	// 1. 手术式无损补丁 herdr config.toml：真实 $HOME 下先写同目录临时文件并以 HERDR_CONFIG_PATH=<tmp> 校验，通过后再原子替换。
+	var validateCfg func(tmpPath string) error
+	if herdrBin != "" {
+		validateCfg = func(tmpPath string) error {
+			checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			if err := runHerdrConfigCheck(checkCtx, runner, herdrBin, tmpPath); err != nil {
+				return NewCLIError(
+					ExitPreconditionFailed,
+					"herdr_config_invalid",
+					fmt.Sprintf("herdr config check 校验失败（原配置未被修改）: %v", err),
+					"请检查 "+cfgPath+" 语法配置",
+					cfgPath,
+				)
+			}
+			return nil
+		}
+	}
+	cfgCh, validatedTmp, err := applyHerdrConfigChange(cfgPath, env.NervctlPath, env.Uninstall, env.DryRun, validateCfg)
 	if err != nil {
 		return nil, nil, err
 	}
 	changes = append(changes, cfgCh)
 
-	// 2. 用户家目录轻插件清单（严禁写入仓库目录）
+	// 若本次未重写 config.toml（如 unchanged/noop）且文件存在，真实 $HOME 下仍执行只读校验。
+	if herdrBin != "" && !validatedTmp {
+		if _, statErr := os.Stat(cfgPath); statErr == nil {
+			checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			if err := runHerdrConfigCheck(checkCtx, runner, herdrBin, cfgPath); err != nil {
+				return nil, nil, NewCLIError(
+					ExitPreconditionFailed,
+					"herdr_config_invalid",
+					fmt.Sprintf("herdr config check 校验失败: %v", err),
+					"请检查 "+cfgPath+" 语法配置",
+					cfgPath,
+				)
+			}
+		}
+	}
+
+	// 2. 用户家目录轻插件清单（严禁写入仓库目录；置于 config.toml 校验落盘后避免失败残留）
 	manifestContent := renderHerdrPluginManifest(env.NervctlPath)
 	pluginCh, err := applyManagedFileChange("herdr", "herdr_plugin", pluginManifestPath, manifestContent, env.Uninstall, env.DryRun, true)
 	if err != nil {
@@ -157,46 +203,25 @@ func executeInstallHerdr(ctx context.Context, env terminalInstallEnv) ([]install
 	}
 	changes = append(changes, pluginCh)
 
-	// 3. 非 dry-run 且使用真实 $HOME 时：执行 herdr config check 强校验、插件链接与运行态热重载
-	if !env.DryRun && env.UsingRealHome {
-		if herdrBin, lookErr := env.Probe.lookPath("herdr"); lookErr == nil && herdrBin != "" {
-			runner := env.Runner
-			if runner == nil {
-				runner = defaultTermCommandRunner{}
-			}
-			checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-
-			// 仅当目标 config.toml 存在时校验（卸载空文件后跳过）
-			if _, statErr := os.Stat(cfgPath); statErr == nil {
-				if err := runHerdrConfigCheck(checkCtx, runner, herdrBin, cfgPath); err != nil {
-					return nil, nil, NewCLIError(
-						ExitPreconditionFailed,
-						"herdr_config_invalid",
-						fmt.Sprintf("herdr config check 校验失败: %v", err),
-						"请检查 "+cfgPath+" 语法配置",
-						cfgPath,
-					)
-				}
-			}
-
-			// 若检测到 herdr server 正在运行，执行插件链接/解链与热重载配置
-			if _, stErr := runner.Run(checkCtx, herdrBin, "status", "server"); stErr == nil {
-				if env.Uninstall {
-					_, _ = runner.Run(checkCtx, herdrBin, "plugin", "unlink", "nerv")
-				} else {
-					if _, linkErr := runner.Run(checkCtx, herdrBin, "plugin", "link", pluginDir); linkErr != nil {
-						notes = append(notes, fmt.Sprintf("herdr plugin link 提示: %v（可稍后手动执行 herdr plugin link %s）", linkErr, pluginDir))
-					}
-				}
-				if _, reloadErr := runner.Run(checkCtx, herdrBin, "server", "reload-config"); reloadErr != nil {
-					notes = append(notes, fmt.Sprintf("herdr server reload-config 提示: %v", reloadErr))
-				} else {
-					notes = append(notes, "已通过 herdr config check 并完成 herdr server 热重载。")
-				}
+	// 3. 非 dry-run 且使用真实 $HOME 时：若检测到 herdr server 正在运行，执行插件链接/解链与热重载配置
+	if herdrBin != "" {
+		reloadCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if _, stErr := runner.Run(reloadCtx, herdrBin, "status", "server"); stErr == nil {
+			if env.Uninstall {
+				_, _ = runner.Run(reloadCtx, herdrBin, "plugin", "unlink", "nerv")
 			} else {
-				notes = append(notes, "已通过 herdr config check 校验（未检测到运行中的 herdr server，下次启动 herdr 自动生效）。")
+				if _, linkErr := runner.Run(reloadCtx, herdrBin, "plugin", "link", pluginDir); linkErr != nil {
+					notes = append(notes, fmt.Sprintf("herdr plugin link 提示: %v（可稍后手动执行 herdr plugin link %s）", linkErr, pluginDir))
+				}
 			}
+			if _, reloadErr := runner.Run(reloadCtx, herdrBin, "server", "reload-config"); reloadErr != nil {
+				notes = append(notes, fmt.Sprintf("herdr server reload-config 提示: %v", reloadErr))
+			} else {
+				notes = append(notes, "已通过 herdr config check 并完成 herdr server 热重载。")
+			}
+		} else {
+			notes = append(notes, "已通过 herdr config check 校验（未检测到运行中的 herdr server，下次启动 herdr 自动生效）。")
 		}
 	}
 
@@ -207,10 +232,10 @@ func executeInstallHerdr(ctx context.Context, env terminalInstallEnv) ([]install
 }
 
 func runHerdrConfigCheck(ctx context.Context, runner TermCommandRunner, herdrBin, cfgPath string) error {
-	// 当使用默认外部执行器时通过子进程环境传入 HERDR_CONFIG_PATH，不污染当前进程环境
+	// 当使用默认外部执行器时通过子进程环境覆写 HERDR_CONFIG_PATH 指向待校验文件，不污染当前进程环境
 	if _, isDefault := runner.(defaultTermCommandRunner); isDefault {
 		cmd := exec.CommandContext(ctx, herdrBin, "config", "check")
-		cmd.Env = append(os.Environ(), "HERDR_CONFIG_PATH="+cfgPath)
+		cmd.Env = withEnvOverride(os.Environ(), "HERDR_CONFIG_PATH", cfgPath)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("%w（输出: %s）", err, strings.TrimSpace(string(out)))
@@ -219,6 +244,65 @@ func runHerdrConfigCheck(ctx context.Context, runner TermCommandRunner, herdrBin
 	}
 	_, err := runner.Run(ctx, herdrBin, "config", "check")
 	return err
+}
+
+func withEnvOverride(environ []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		if strings.HasPrefix(kv, prefix) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, prefix+val)
+}
+
+// atomicWriteInstallFileWithValidate 将拟写入内容写入目标同目录临时文件，先执行可选校验通过后再 os.Rename 原子替换正式文件。
+// 任意步骤失败均自动清理临时文件，绝不污染原配置。
+func atomicWriteInstallFileWithValidate(targetPath string, data []byte, perm os.FileMode, validate func(tmpPath string) error) error {
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	pattern := ".nerv-install-*" + filepath.Ext(targetPath)
+	tmp, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if validate != nil {
+		if err := validate(tmpPath); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func renderHerdrPluginManifest(nervctlPath string) []byte {
@@ -243,48 +327,50 @@ func renderHerdrPluginManifest(nervctlPath string) []byte {
 // Herdr config.toml 手术式无损 TOML 补丁（保留全部注释与用户条目，BurntSushi/toml 校验）
 // ============================================================================
 
-func applyHerdrConfigChange(cfgPath, nervctlPath string, uninstall, dryRun bool) (installChange, error) {
+func applyHerdrConfigChange(cfgPath, nervctlPath string, uninstall, dryRun bool, validate func(tmpPath string) error) (installChange, bool, error) {
 	orig, exists, perm, err := readInstallFile(cfgPath)
 	if err != nil {
-		return installChange{}, err
+		return installChange{}, false, err
 	}
 
 	if uninstall {
 		if !exists {
-			return installChange{Target: "herdr", Kind: "terminal_config", Action: "noop", Path: cfgPath}, nil
+			return installChange{Target: "herdr", Kind: "terminal_config", Action: "noop", Path: cfgPath}, false, nil
 		}
 		next, changed, err := removeHerdrTOMLManaged(orig)
 		if err != nil {
-			return installChange{}, err
+			return installChange{}, false, err
 		}
 		if !changed {
-			return installChange{Target: "herdr", Kind: "terminal_config", Action: "noop", Path: cfgPath}, nil
+			return installChange{Target: "herdr", Kind: "terminal_config", Action: "noop", Path: cfgPath}, false, nil
 		}
 		if !dryRun {
-			if err := atomicWriteInstallFile(cfgPath, next, perm); err != nil {
-				return installChange{}, err
+			if err := atomicWriteInstallFileWithValidate(cfgPath, next, perm, validate); err != nil {
+				return installChange{}, false, err
 			}
+			return installChange{Target: "herdr", Kind: "terminal_config", Action: "update", Path: cfgPath}, validate != nil, nil
 		}
-		return installChange{Target: "herdr", Kind: "terminal_config", Action: "update", Path: cfgPath}, nil
+		return installChange{Target: "herdr", Kind: "terminal_config", Action: "update", Path: cfgPath}, false, nil
 	}
 
 	next, changed, err := upsertHerdrTOMLManaged(orig, exists, nervctlPath)
 	if err != nil {
-		return installChange{}, err
+		return installChange{}, false, err
 	}
 	if exists && !changed {
-		return installChange{Target: "herdr", Kind: "terminal_config", Action: "unchanged", Path: cfgPath}, nil
+		return installChange{Target: "herdr", Kind: "terminal_config", Action: "unchanged", Path: cfgPath}, false, nil
 	}
 	action := "create"
 	if exists {
 		action = "update"
 	}
 	if !dryRun {
-		if err := atomicWriteInstallFile(cfgPath, next, perm); err != nil {
-			return installChange{}, err
+		if err := atomicWriteInstallFileWithValidate(cfgPath, next, perm, validate); err != nil {
+			return installChange{}, false, err
 		}
+		return installChange{Target: "herdr", Kind: "terminal_config", Action: action, Path: cfgPath}, validate != nil, nil
 	}
-	return installChange{Target: "herdr", Kind: "terminal_config", Action: action, Path: cfgPath}, nil
+	return installChange{Target: "herdr", Kind: "terminal_config", Action: action, Path: cfgPath}, false, nil
 }
 
 func renderHerdrTabBarRightElement(nervctlPath string) string {
@@ -791,9 +877,25 @@ func executeInstallTmux(ctx context.Context, env terminalInstallEnv) ([]installC
 	return changes, notes, nil
 }
 
+// escapeTmuxDoubleQuoted 对放入 tmux 配置双引号 `"..."` 内的字面量执行转义，
+// 防止路径或 POSIX 单引号转义中的 `\`、`"`、`$` 被 tmux 解析器解转义、提前闭合双引号或展开环境变量。
+func escapeTmuxDoubleQuoted(s string) string {
+	return strings.NewReplacer(
+		`\`, `\\`,
+		`"`, `\"`,
+		`$`, `\$`,
+	).Replace(s)
+}
+
+// escapeTmuxFormat 对处于 tmux 格式字符串（如 status-right `#(...)`）内的命令文本执行 `#` -> `##` 转义，
+// 避免路径中的 `#` 被 tmux format_expand 误解析为格式变量。
+func escapeTmuxFormat(s string) string {
+	return strings.ReplaceAll(s, "#", "##")
+}
+
 func renderTmuxManagedBlock(nervctlPath string) string {
-	quotedBoard := shellQuote(nervctlPath) + " board"
-	quotedStatus := shellQuote(nervctlPath) + " status --oneline"
+	quotedBoard := escapeTmuxDoubleQuoted(shellQuote(nervctlPath) + " board")
+	quotedStatus := escapeTmuxDoubleQuoted(escapeTmuxFormat(shellQuote(nervctlPath) + " status --oneline"))
 	return fmt.Sprintf(`%s
 bind-key N display-popup -E -w 85%% -h 85%% -d "#{pane_current_path}" -T " NERV Board " "%s"
 bind-key -n M-n display-popup -E -w 85%% -h 85%% -d "#{pane_current_path}" -T " NERV Board " "%s"

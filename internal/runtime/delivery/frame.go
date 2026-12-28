@@ -7,6 +7,7 @@ import (
 
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	"github.com/nerv-project/nerv/pkg/spi"
+	"github.com/nerv-project/nerv/pkg/spi/skills"
 )
 
 const (
@@ -17,11 +18,11 @@ const (
 	// HandoffSchemaVersion 厂商无关交接快照规范版本。
 	HandoffSchemaVersion = "nerv.handoff/v1"
 
-	// MaxRoleCardLines / MaxRoleCardBytes / MaxRoleCardPayloadBytes 定义放宽后的 Turn-0 角色卡容量上限，
-	// 为 ~15–30 行的 L3 分层角色卡与首行 [self ...] 自描述环境头留出空间。
-	MaxRoleCardLines        = 60
-	MaxRoleCardBytes        = 4096
-	MaxRoleCardPayloadBytes = 6144
+	// MaxRoleCardLines 等角色卡与 Turn-0 载荷容量上限直接引用 pkg/spi/skills 单一真源，杜绝常量漂移。
+	MaxRoleCardLines        = skills.MaxRoleCardLines
+	MaxRoleCardBytes        = skills.MaxRoleCardBytes
+	MaxTurn0HeaderBytes     = skills.MaxTurn0HeaderBytes
+	MaxRoleCardPayloadBytes = skills.MaxTurn0HeaderBytes
 
 	// MetaKeyProjectID / MetaKeyForumScope 为 Agent.DisplayMeta.Tokens 中透传项目与论坛作用域的标准键名。
 	MetaKeyProjectID  = "project_id"

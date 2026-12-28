@@ -21,8 +21,11 @@ import (
 	"connectrpc.com/connect"
 	"github.com/nerv-project/nerv/internal/drivers/shared"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	"github.com/nerv-project/nerv/pkg/spi"
+	"github.com/nerv-project/nerv/pkg/spi/skills"
 	"github.com/nerv-project/nerv/sdk/go/nerv/v1/nervv1connect"
 	fakedriver "github.com/nerv-project/nerv/testkit/fakes/driver"
+	"google.golang.org/protobuf/proto"
 )
 
 type stdioTestHarness struct {
@@ -344,10 +347,30 @@ func TestMCPStdio_LocalStandaloneFullLifecycle(t *testing.T) {
 		t.Fatalf("forum_browse({}) 未读到默认项目论坛帖子: %s", rawFB)
 	}
 
-	// 7. 验证 nerv_swarm(title) 更新标题与 nerv_swarm(stop) 优雅急停
+	// 7. 验证外部 Coordinator BaselineRev 对齐 skills.BaselineRev，以及 nerv_swarm(title) 持久化更新与 nerv_swarm(stop) 优雅急停
+	snapBeforeTitle, err := nodeInst.backend.GetSwarmSnapshot(ctx, &nervv1.GetSwarmSnapshotRequest{SwarmId: swarmID})
+	if err != nil {
+		t.Fatalf("GetSwarmSnapshot 失败: %v", err)
+	}
+	foundCoord := false
+	for _, ag := range snapBeforeTitle.GetAgents() {
+		if ag.GetAgentId() == agentID {
+			foundCoord = true
+			if ag.GetBaselineRev() != skills.BaselineRev {
+				t.Fatalf("外部 Coordinator BaselineRev=%d 未对齐 skills.BaselineRev=%d", ag.GetBaselineRev(), skills.BaselineRev)
+			}
+		}
+	}
+	if !foundCoord {
+		t.Fatalf("GetSwarmSnapshot 未找到外部 Coordinator %s", agentID)
+	}
 	titleRes, rpcErr := h.callTool(15, "nerv_swarm", map[string]any{"action": "title", "title": "新标题"})
-	if rpcErr != nil || titleRes["title"] != "新标题" {
+	if rpcErr != nil || titleRes["title"] != "新标题" || titleRes["persisted"] != true {
 		t.Fatalf("nerv_swarm(title) 失败: res=%+v err=%+v", titleRes, rpcErr)
+	}
+	snapAfterTitle, err := nodeInst.backend.GetSwarmSnapshot(ctx, &nervv1.GetSwarmSnapshotRequest{SwarmId: swarmID})
+	if err != nil || snapAfterTitle.GetSwarm().GetBrief().GetTitle() != "新标题" {
+		t.Fatalf("nerv_swarm(title) 未真实持久化至 Swarm.Brief: snap=%+v err=%v", snapAfterTitle.GetSwarm().GetBrief(), err)
 	}
 	stopRes, rpcErr := h.callTool(16, "nerv_swarm", map[string]any{"action": "stop", "brief": "测试结束"})
 	if rpcErr != nil || stopRes["status"] != "stopped" {
@@ -1345,5 +1368,423 @@ func TestMCPStdio_OpenBoardTUIHostAwarePriority(t *testing.T) {
 	}
 	if attachRes["swarm_id"] != swarmID || attachRes["open_board"] != openBoard || attachRes["open_board_tui"] != wantHerdr {
 		t.Fatalf("attach 返回不符: got=%+v wantSwarm=%q wantBoard=%q wantTUI=%q", attachRes, swarmID, openBoard, wantHerdr)
+	}
+}
+
+// TestMCPStdio_SwarmParkMultiWatchesAndErrorPropagation 验证 P1-3 修复：
+// 1. 多 watches 去重并并发等待，第 2 个作用域收到消息时实时唤醒并立即取消其余协程；
+// 2. 多 watches 预检命中第 2 个作用域未读消息时立即唤醒且不丢失第 1 个作用域状态；
+// 3. 非法 scope_ref、ReadMessages 失败、TailScope 鉴权/服务端错误、服务端提前断流均直接返回错误，严禁吞错返回 quiet；
+// 4. 仅在 ParkTimeout 自然到期时返回 quiet。
+func TestMCPStdio_SwarmParkMultiWatchesAndErrorPropagation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	bootToken := "nbt_stdio_park_multi_test_token_123456"
+	hubInst, err := StartHub(ctx, CommonFlags{
+		DataDir:        t.TempDir(),
+		ListenAddr:     "127.0.0.1:0",
+		NATSAddr:       "127.0.0.1:0",
+		LeafListenAddr: "127.0.0.1:0",
+		AuthorityID:    "hub-park-test",
+		NodeID:         "hub-park-test",
+		OwnerID:        "owner_alice",
+		BootstrapToken: bootToken,
+		LocalTrustOnly: false,
+		NoWeb:          true,
+	})
+	if err != nil {
+		t.Fatalf("StartHub 失败: %v", err)
+	}
+	defer hubInst.Close(context.Background())
+
+	// 用可控反代包装远端 Hub，精准注入 ReadMessages / TailScope 错误与提前断流故障。
+	var failReadMessages atomic.Bool
+	var failTailScope atomic.Bool
+	var earlyCloseTailScope atomic.Bool
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case nervv1connect.CollabServiceReadMessagesProcedure:
+			if failReadMessages.Load() {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"code":"unavailable","message":"模拟 ReadMessages 断连故障"}`))
+				return
+			}
+		case nervv1connect.StreamServiceTailScopeProcedure:
+			if failTailScope.Load() {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"code":"permission_denied","message":"模拟 TailScope 鉴权失败"}`))
+				return
+			}
+			if earlyCloseTailScope.Load() {
+				// 返回合法 Connect 流式空 EndStreamResponse（0 字节流提前结束，无错误帧）
+				w.Header().Set("Content-Type", "application/connect+proto")
+				w.WriteHeader(http.StatusOK)
+				// 结束帧：flags=0x02，长度=2，载荷="{}"
+				_, _ = w.Write([]byte{0x02, 0x00, 0x00, 0x00, 0x02, '{', '}'})
+				return
+			}
+		}
+		targetURL := hubInst.ListenURL + r.URL.RequestURI()
+		proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		proxyReq.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(proxyReq)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		if fl, ok := w.(http.Flusher); ok {
+			buf := make([]byte, 4096)
+			for {
+				n, rErr := resp.Body.Read(buf)
+				if n > 0 {
+					_, _ = w.Write(buf[:n])
+					fl.Flush()
+				}
+				if rErr != nil {
+					break
+				}
+			}
+			return
+		}
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxySrv.Close()
+
+	repoDir := initTestGitRepoForStdio(t, "park-multi-repo")
+	srv := NewMCPStdioServer(MCPStdioOptions{
+		Endpoint:    proxySrv.URL,
+		Token:       bootToken,
+		HomeDir:     t.TempDir(),
+		WorkDir:     repoDir,
+		NoAutostart: true,
+		ParkTimeout: 2 * time.Second,
+		ErrOut:      io.Discard,
+	})
+	h := startStdioHarness(t, ctx, srv)
+	if r := h.call(1, "initialize", map[string]any{}); r.Error != nil {
+		t.Fatalf("initialize 失败: %+v", r.Error)
+	}
+	startRes, rpcErr := h.callTool(2, "nerv_swarm", map[string]any{"action": "start"})
+	if rpcErr != nil {
+		t.Fatalf("nerv_swarm(start) 失败: %+v", rpcErr)
+	}
+	swarmID, _ := startRes["swarm_id"].(string)
+	boardScope := "board://hub-park-test/" + swarmID + "/1"
+
+	// 创建第 2 个监控作用域（会议室）
+	rmRes, rpcErr := h.callTool(3, "room_ctl", map[string]any{
+		"action":       "create",
+		"room_id":      "rm-park-2",
+		"rhythm":       "free_floor",
+		"topic":        "多作用域唤醒测试",
+		"participants": []string{"worker_remote_2"},
+	})
+	if rpcErr != nil {
+		t.Fatalf("room_ctl(create) 失败: %+v", rpcErr)
+	}
+	roomScope, _ := rmRes["room_scope_ref"].(string)
+	if roomScope == "" {
+		roomScope = "room://hub-park-test/rm-park-2/1"
+	}
+
+	postAsWorker := func(scopeRef, opID, body string) {
+		targetScope, sErr := spi.StableScopeFromURI(scopeRef)
+		if sErr != nil {
+			t.Errorf("构造稳定 target_scope 失败(%s): %v", scopeRef, sErr)
+			return
+		}
+		collabCli := nervv1connect.NewCollabServiceClient(
+			http.DefaultClient,
+			hubInst.ListenURL,
+			connect.WithInterceptors(stdioHeaderInterceptor{
+				issuer:  "hub-park-test",
+				subject: "worker_remote_2",
+				owner:   "owner_alice",
+				token:   bootToken,
+			}),
+		)
+		if _, err := collabCli.PostMessage(ctx, connect.NewRequest(&nervv1.PostMessageRequest{
+			OpKey: &nervv1.OpKey{
+				Issuer:      "hub-park-test",
+				SubjectId:   "worker_remote_2",
+				TargetScope: targetScope,
+				OpId:        opID,
+			},
+			ScopeRef:         scopeRef,
+			Channel:          "main",
+			Intent:           nervv1.IntentKind_INTENT_KIND_MESSAGE,
+			Body:             body,
+			ExplicitMentions: []string{"coordinator"},
+		})); err != nil {
+			t.Errorf("发帖至 %s 失败: %v", scopeRef, err)
+		}
+	}
+
+	// 1. 实时并发 TailScope 扇入：watches 传重复主板 + 第 2 个会议室作用域，仅向第 2 个作用域发帖必须实时唤醒！
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		postAsWorker(roomScope, "op-room-live-1", "@coordinator 第2作用域实时消息")
+	}()
+	parkLive, rpcErr := h.callTool(4, "swarm_park", map[string]any{
+		"mentions_only": true,
+		"watches": []map[string]any{
+			{"scope_ref": boardScope},
+			{"scope_ref": boardScope}, // 重复项应自动去重
+			{"scope_ref": roomScope, "mentions_only": false},
+		},
+	})
+	if rpcErr != nil {
+		t.Fatalf("多 watches 实时唤醒失败: %+v", rpcErr)
+	}
+	rawLive, _ := json.Marshal(parkLive)
+	if parkLive["status"] != "woken" || parkLive["scope_ref"] != roomScope || !strings.Contains(string(rawLive), "第2作用域实时消息") {
+		t.Fatalf("多 watches 未命中第 2 个作用域实时消息: %s", rawLive)
+	}
+
+	// 2. 预检未读队列命中第 2 个作用域
+	postAsWorker(roomScope, "op-room-pre-2", "@coordinator 第2作用域预检未读")
+	parkPre, rpcErr := h.callTool(5, "swarm_park", map[string]any{
+		"watches": []map[string]any{
+			{"scope_ref": boardScope},
+			{"scope_ref": roomScope, "mentions_only": false},
+		},
+	})
+	if rpcErr != nil {
+		t.Fatalf("多 watches 预检唤醒失败: %+v", rpcErr)
+	}
+	rawPre, _ := json.Marshal(parkPre)
+	if parkPre["status"] != "woken" || parkPre["scope_ref"] != roomScope || !strings.Contains(string(rawPre), "第2作用域预检未读") {
+		t.Fatalf("多 watches 预检未命中第 2 个作用域: %s", rawPre)
+	}
+
+	// 3. 非法 scope_ref 必须直接报错，严禁吞错返回 quiet
+	if res, rpcErr := h.callTool(6, "swarm_park", map[string]any{
+		"watches": []map[string]any{
+			{"scope_ref": boardScope},
+			{"scope_ref": "not-a-valid-scope"},
+		},
+	}); rpcErr == nil {
+		t.Fatalf("非法 scope_ref 必须报错，实际返回: %+v", res)
+	}
+
+	// 4. ReadMessages 真实断连错误必须直接上抛，严禁吞错返回 quiet
+	failReadMessages.Store(true)
+	if res, rpcErr := h.callTool(7, "swarm_park", map[string]any{
+		"watches": []map[string]any{{"scope_ref": boardScope}, {"scope_ref": roomScope}},
+	}); rpcErr == nil {
+		t.Fatalf("ReadMessages 返回 unavailable 时必须报错而非返回 quiet，实际: %+v", res)
+	}
+	failReadMessages.Store(false)
+
+	// 5. TailScope 返回鉴权/服务端错误必须直接上抛，严禁吞错返回 quiet
+	failTailScope.Store(true)
+	startFailTail := time.Now()
+	if res, rpcErr := h.callTool(8, "swarm_park", map[string]any{
+		"watches": []map[string]any{{"scope_ref": boardScope}, {"scope_ref": roomScope}},
+	}); rpcErr == nil {
+		t.Fatalf("TailScope 返回 permission_denied 时必须报错而非返回 quiet，实际: %+v", res)
+	}
+	if time.Since(startFailTail) > 1500*time.Millisecond {
+		t.Fatalf("TailScope 鉴权失败应立即返回错误而非等到超时: %v", time.Since(startFailTail))
+	}
+	failTailScope.Store(false)
+
+	// 6. TailScope 在窗口到期前意外提前关流（无错误帧）必须报错，严禁伪装成 quiet
+	earlyCloseTailScope.Store(true)
+	if res, rpcErr := h.callTool(9, "swarm_park", map[string]any{
+		"watches": []map[string]any{{"scope_ref": boardScope}},
+	}); rpcErr == nil {
+		t.Fatalf("TailScope 提前意外关闭时必须报错而非返回 quiet，实际: %+v", res)
+	}
+	earlyCloseTailScope.Store(false)
+
+	// 7. 缩短 ParkTimeout 验证仅自然到期返回 quiet（且多 watches 返回 heads）
+	srv.opts.ParkTimeout = 150 * time.Millisecond
+	parkQuiet, rpcErr := h.callTool(10, "swarm_park", map[string]any{
+		"watches": []map[string]any{
+			{"scope_ref": boardScope},
+			{"scope_ref": roomScope},
+		},
+	})
+	if rpcErr != nil {
+		t.Fatalf("自然到期 swarm_park 不应报错: %+v", rpcErr)
+	}
+	if parkQuiet["status"] != "quiet" {
+		t.Fatalf("自然到期应返回 quiet，实际: %+v", parkQuiet)
+	}
+	if _, ok := parkQuiet["heads"].(map[string]any); !ok {
+		t.Fatalf("多 watches quiet 回包应包含 heads 游标映射，实际: %+v", parkQuiet)
+	}
+}
+
+// TestMCPStdio_RemoteTitlePersistenceAndErrorHonesty 验证 P2-1 修复：
+// 1. 远端 Hub（非同进程 directBackend）下 nerv_swarm(title) 经 FederationService.Propose+SignProposal 真实持久化 Swarm.Brief.Title；
+// 2. 跨 Owner 多签未达法定人数时诚实返回 pending_signoff（persisted=false），绝不伪报 updated 或污染本地标题；
+// 3. 远端持久化失败时直接返回错误，严禁仅改内存谎报 updated。
+func TestMCPStdio_RemoteTitlePersistenceAndErrorHonesty(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	bootToken := "nbt_stdio_remote_title_test_123456"
+	hubInst, err := StartHub(ctx, CommonFlags{
+		DataDir:        t.TempDir(),
+		ListenAddr:     "127.0.0.1:0",
+		NATSAddr:       "127.0.0.1:0",
+		LeafListenAddr: "127.0.0.1:0",
+		AuthorityID:    "hub-title-test",
+		NodeID:         "hub-title-test",
+		OwnerID:        "owner_alice",
+		BootstrapToken: bootToken,
+		LocalTrustOnly: false,
+		NoWeb:          true,
+	})
+	if err != nil {
+		t.Fatalf("StartHub 失败: %v", err)
+	}
+	defer hubInst.Close(context.Background())
+
+	var failPropose atomic.Bool
+	var forcePendingMultiSig atomic.Bool
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == nervv1connect.FederationServiceProposeProcedure && failPropose.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"code":"internal","message":"模拟远端提案服务故障"}`))
+			return
+		}
+		if r.URL.Path == nervv1connect.FederationServiceProposeProcedure && forcePendingMultiSig.Load() {
+			// 模拟跨 Owner 多签场景：Propose 返回待双方签字提案且 my_card_id 为空（需其余主权人签字）
+			rawResp, _ := proto.Marshal(&nervv1.ProposeResponse{
+				Proposal: &nervv1.ProposalChange{
+					ChangeId:        "chg_multisig_1",
+					State:           nervv1.ProposalState_PROPOSAL_STATE_PROPOSED,
+					RequiredSigners: []string{"human:alice", "owner_bob"},
+					SignedBy:        []string{"human:alice"},
+				},
+			})
+			w.Header().Set("Content-Type", "application/proto")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(rawResp)
+			return
+		}
+		targetURL := hubInst.ListenURL + r.URL.RequestURI()
+		proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		proxyReq.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(proxyReq)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxySrv.Close()
+
+	repoDir := initTestGitRepoForStdio(t, "remote-title-repo")
+	srv := NewMCPStdioServer(MCPStdioOptions{
+		Endpoint:    proxySrv.URL,
+		Token:       bootToken,
+		HomeDir:     t.TempDir(),
+		WorkDir:     repoDir,
+		NoAutostart: true,
+		ErrOut:      io.Discard,
+	})
+	h := startStdioHarness(t, ctx, srv)
+	if r := h.call(1, "initialize", map[string]any{}); r.Error != nil {
+		t.Fatalf("initialize 失败: %+v", r.Error)
+	}
+
+	// 1. 远端 Hub 建群并传初始 title，验证真实持久化到 Hub KV
+	startRes, rpcErr := h.callTool(2, "nerv_swarm", map[string]any{
+		"action": "start",
+		"title":  "远端初始标题",
+	})
+	if rpcErr != nil {
+		t.Fatalf("远端 nerv_swarm(start, title) 失败: %+v", rpcErr)
+	}
+	swarmID, _ := startRes["swarm_id"].(string)
+	snap1, err := hubInst.backend.GetSwarmSnapshot(ctx, &nervv1.GetSwarmSnapshotRequest{SwarmId: swarmID})
+	if err != nil || snap1.GetSwarm().GetBrief().GetTitle() != "远端初始标题" {
+		t.Fatalf("远端建群初始标题未真实持久化: brief=%+v err=%v", snap1.GetSwarm().GetBrief(), err)
+	}
+
+	// 2. 已绑状态下调用 nerv_swarm(title)：必须真实写入远端 Hub Swarm.Brief 且返回 persisted=true
+	titleRes, rpcErr := h.callTool(3, "nerv_swarm", map[string]any{
+		"action": "title",
+		"title":  "远端持久新标题",
+	})
+	if rpcErr != nil {
+		t.Fatalf("远端 nerv_swarm(title) 失败: %+v", rpcErr)
+	}
+	if titleRes["status"] != "updated" || titleRes["persisted"] != true || titleRes["title"] != "远端持久新标题" || titleRes["change_id"] == "" {
+		t.Fatalf("远端 nerv_swarm(title) 返回值异常: %+v", titleRes)
+	}
+	snap2, err := hubInst.backend.GetSwarmSnapshot(ctx, &nervv1.GetSwarmSnapshotRequest{SwarmId: swarmID})
+	if err != nil || snap2.GetSwarm().GetBrief().GetTitle() != "远端持久新标题" {
+		t.Fatalf("远端 Hub KV 未持久化更新后的标题: brief=%+v err=%v", snap2.GetSwarm().GetBrief(), err)
+	}
+
+	// 3. 远端 Propose 故障时必须报错，严禁仅改本地内存并谎报 updated
+	failPropose.Store(true)
+	if res, rpcErr := h.callTool(4, "nerv_swarm", map[string]any{
+		"action": "title",
+		"title":  "故障不应写入的标题",
+	}); rpcErr == nil {
+		t.Fatalf("远端持久化失败必须返回错误而非 updated，实际: %+v", res)
+	}
+	failPropose.Store(false)
+	srv.mu.Lock()
+	cachedTitle := srv.swarmTitle
+	srv.mu.Unlock()
+	if cachedTitle != "远端持久新标题" {
+		t.Fatalf("远端更新失败后不应污染本地 swarmTitle，实际: %q", cachedTitle)
+	}
+
+	// 4. 跨 Owner 多签未达法定人数场景：必须诚实返回 pending_signoff(persisted=false)，绝不伪报 updated 或篡改本地标题
+	forcePendingMultiSig.Store(true)
+	pendingRes, rpcErr := h.callTool(5, "nerv_swarm", map[string]any{
+		"action": "title",
+		"title":  "跨主权待签标题",
+	})
+	forcePendingMultiSig.Store(false)
+	if rpcErr != nil {
+		t.Fatalf("跨 Owner 标题提案失败: %+v", rpcErr)
+	}
+	if pendingRes["status"] != "pending_signoff" || pendingRes["persisted"] != false || pendingRes["proposed_title"] != "跨主权待签标题" {
+		t.Fatalf("跨 Owner 未达法定人数必须诚实返回 pending_signoff(persisted=false)，实际: %+v", pendingRes)
+	}
+	srv.mu.Lock()
+	cachedAfterPending := srv.swarmTitle
+	srv.mu.Unlock()
+	if cachedAfterPending != "远端持久新标题" {
+		t.Fatalf("提案未 COMMITTED 前不应篡改本地 swarmTitle，实际: %q", cachedAfterPending)
+	}
+	snap3, err := hubInst.backend.GetSwarmSnapshot(ctx, &nervv1.GetSwarmSnapshotRequest{SwarmId: swarmID})
+	if err != nil || snap3.GetSwarm().GetBrief().GetTitle() != "远端持久新标题" {
+		t.Fatalf("跨 Owner 提案未全签前 Hub 标题不应变更: brief=%+v err=%v", snap3.GetSwarm().GetBrief(), err)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
+	"github.com/nerv-project/nerv/pkg/spi/skills"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -356,7 +357,7 @@ func (b *appBackend) AttachExternalCoordinator(ctx context.Context, req External
 		TrustTier:        nervv1.TrustTier_TRUST_TIER_SAME_OWNER_OPEN,
 		McpRole:          nervv1.McpEndpointRole_MCP_ENDPOINT_ROLE_GATEKEEPER,
 		PromptMode:       nervv1.PromptMode_PROMPT_MODE_NONE,
-		BaselineRev:      1,
+		BaselineRev:      skills.BaselineRev,
 		WorkspaceBinding: wb,
 		RuntimeState:     nervv1.RuntimeState_RUNTIME_STATE_WAITING,
 	}

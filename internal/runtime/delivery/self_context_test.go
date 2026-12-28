@@ -10,6 +10,7 @@ import (
 	"github.com/nerv-project/nerv/internal/platform/localstore"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	"github.com/nerv-project/nerv/pkg/spi"
+	"github.com/nerv-project/nerv/pkg/spi/skills"
 )
 
 func TestFormatSelfContextLine(t *testing.T) {
@@ -67,8 +68,14 @@ func TestFormatSelfContextLine(t *testing.T) {
 }
 
 func TestRoleCardRelaxedLimitsAndBuildRoleCardFrame(t *testing.T) {
-	if MaxRoleCardLines != 60 || MaxRoleCardBytes != 4096 || MaxRoleCardPayloadBytes != 6144 {
-		t.Fatalf("角色卡容量上限不符契约: lines=%d bytes=%d payload=%d", MaxRoleCardLines, MaxRoleCardBytes, MaxRoleCardPayloadBytes)
+	if MaxRoleCardLines != skills.MaxRoleCardLines ||
+		MaxRoleCardBytes != skills.MaxRoleCardBytes ||
+		MaxTurn0HeaderBytes != skills.MaxTurn0HeaderBytes ||
+		MaxRoleCardPayloadBytes != skills.MaxTurn0HeaderBytes {
+		t.Fatalf("角色卡容量上限未对齐 pkg/spi/skills 单一真源: lines=%d(want %d) bytes=%d(want %d) header=%d payload=%d(want %d)",
+			MaxRoleCardLines, skills.MaxRoleCardLines,
+			MaxRoleCardBytes, skills.MaxRoleCardBytes,
+			MaxTurn0HeaderBytes, MaxRoleCardPayloadBytes, skills.MaxTurn0HeaderBytes)
 	}
 
 	// 25 行 / ~2KB 的 L3 角色卡必须通过校验（打破旧 5 行 / 480B 限制）。
@@ -85,14 +92,14 @@ func TestRoleCardRelaxedLimitsAndBuildRoleCardFrame(t *testing.T) {
 		t.Fatalf("25 行 L3 角色卡应通过 ValidateRoleCard，实际 err=%v", err)
 	}
 
-	// 边界值校验：60 行通过，61 行拒绝；4096B 通过，4097B 拒绝；总载荷超 6144B 拒绝。
-	card60 := strings.TrimSuffix(strings.Repeat("x\n", MaxRoleCardLines), "\n")
-	if err := ValidateRoleCard(card60); err != nil {
+	// 边界值校验：MaxRoleCardLines(35) 行通过，36 行拒绝；4096B 通过，4097B 拒绝；总载荷超 6144B 拒绝。
+	cardMax := strings.TrimSuffix(strings.Repeat("x\n", MaxRoleCardLines), "\n")
+	if err := ValidateRoleCard(cardMax); err != nil {
 		t.Fatalf("恰好 %d 行应通过校验，实际 %v", MaxRoleCardLines, err)
 	}
-	card61 := card60 + "\nx"
-	if err := ValidateRoleCard(card61); spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_PROFILE_POLICY_VIOLATION {
-		t.Fatalf("61 行应返回 PROFILE_POLICY_VIOLATION，实际 %v", err)
+	cardOver := cardMax + "\nx"
+	if err := ValidateRoleCard(cardOver); spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_PROFILE_POLICY_VIOLATION {
+		t.Fatalf("%d 行应返回 PROFILE_POLICY_VIOLATION，实际 %v", MaxRoleCardLines+1, err)
 	}
 
 	card4096 := strings.Repeat("a", MaxRoleCardBytes)
@@ -343,7 +350,7 @@ func TestStartAgentAndRespawnInjectSelfContextInTurn0(t *testing.T) {
 		t.Fatalf("PROMPT_MODE_NONE 不应注入 [self ...] 或角色卡，实际 %q", gotNone)
 	}
 
-	// 5. 角色卡超过新上限（61 行）时必须在 Spawn 之前快速拒绝，零子进程泄露。
+	// 5. 角色卡超过上限（MaxRoleCardLines+1 行）时必须在 Spawn 之前快速拒绝，零子进程泄露。
 	spawnBefore := drv.spawnCalls
 	tooManyLines := strings.TrimSuffix(strings.Repeat("line\n", MaxRoleCardLines+1), "\n")
 	if _, res, err := runner.StartAgent(ctx, &nervv1.OpKey{

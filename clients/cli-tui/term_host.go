@@ -240,7 +240,7 @@ func DetectTermHost(override TermHostKind, probe TermHostProbe) (TermHostInfo, e
 		}
 	}
 
-	// 2. hc Gen 2 (herdr-core)
+	// 2. hc Gen 2（herdr-core 宿主）
 	hcID := strings.TrimSpace(probe.getenv("HC_TERMINAL_ID"))
 	hcSock := strings.TrimSpace(probe.getenv("HC_TERMINAL_SOCKET"))
 	if hcID != "" {
@@ -276,7 +276,7 @@ const (
 type BoardLaunchOptions struct {
 	Host            TermHostInfo
 	Mode            BoardLaunchMode
-	SplitDir        string // auto | right | down
+	SplitDir        string // 分屏方向：auto | right | down
 	Cwd             string
 	CwdExplicit     bool
 	NervctlBin      string

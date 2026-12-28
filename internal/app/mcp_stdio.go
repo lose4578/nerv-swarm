@@ -31,7 +31,6 @@ import (
 	"github.com/nerv-project/nerv/pkg/spi"
 	"github.com/nerv-project/nerv/sdk/go/nerv/v1/nervv1connect"
 	"github.com/nerv-project/nerv/sdk/go/nerv/v1alpha1/nervv1alpha1connect"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -165,6 +164,7 @@ type stdioClients struct {
 	stream         nervv1connect.StreamServiceClient
 	mesh           nervv1connect.MeshServiceClient
 	inbox          nervv1connect.InboxServiceClient
+	federation     nervv1connect.FederationServiceClient
 	diagnostic     nervv1connect.DiagnosticServiceClient
 	agentLifecycle nervv1alpha1connect.AgentLifecycleServiceClient
 }
@@ -1018,6 +1018,7 @@ func (s *MCPStdioServer) buildClients(endpoint, token, issuer, subject, owner st
 		stream:         nervv1connect.NewStreamServiceClient(httpClient, baseURL, opts...),
 		mesh:           nervv1connect.NewMeshServiceClient(httpClient, baseURL, opts...),
 		inbox:          nervv1connect.NewInboxServiceClient(httpClient, baseURL, opts...),
+		federation:     nervv1connect.NewFederationServiceClient(httpClient, baseURL, opts...),
 		diagnostic:     nervv1connect.NewDiagnosticServiceClient(httpClient, baseURL, opts...),
 		agentLifecycle: nervv1alpha1connect.NewAgentLifecycleServiceClient(httpClient, baseURL, opts...),
 	}, nil
@@ -1180,48 +1181,15 @@ func (s *MCPStdioServer) execNervSwarm(ctx context.Context, rawArgs json.RawMess
 		s.mu.Lock()
 		bound := s.unlocked
 		swarmID := s.swarmID
-		backend := s.directBackend
 		s.mu.Unlock()
 		if !bound {
 			return s.bootstrapSwarm(ctx, args.SwarmID, title, args.Brief, args.WorkDir)
 		}
-		if backend != nil && backend.kvStore() != nil {
-			kv := backend.kvStore()
-			for attempt := 0; attempt < 8; attempt++ {
-				entry, err := kv.Get(ctx, kvBucketSwarms, swarmID)
-				if err != nil {
-					break
-				}
-				var sw nervv1.Swarm
-				if err := proto.Unmarshal(entry.Value, &sw); err != nil {
-					break
-				}
-				if sw.Brief == nil {
-					sw.Brief = &nervv1.SwarmBrief{SwarmId: swarmID}
-				}
-				sw.Brief.Title = title
-				sw.Brief.Rev++
-				sw.Brief.UpdatedAt = timestamppb.Now()
-				raw, err := proto.Marshal(&sw)
-				if err != nil {
-					break
-				}
-				if _, uErr := kv.Update(ctx, kvBucketSwarms, swarmID, raw, entry.Revision); uErr == nil {
-					break
-				}
-			}
+		cli, err := s.ensureConnected(ctx)
+		if err != nil {
+			return nil, err
 		}
-		s.mu.Lock()
-		s.swarmTitle = title
-		openBoard := s.consoleURL
-		s.mu.Unlock()
-		return map[string]any{
-			"status":         "updated",
-			"swarm_id":       swarmID,
-			"title":          title,
-			"open_board":     openBoard,
-			"open_board_tui": detectTerminalHostHints().OpenBoardTUI,
-		}, nil
+		return s.updateSwarmTitleViaRPC(ctx, cli, swarmID, title)
 
 	case "kill", "retire":
 		s.mu.Lock()
@@ -1433,7 +1401,16 @@ func (s *MCPStdioServer) bootstrapSwarm(ctx context.Context, reqSwarmID, reqTitl
 			if sw.GetProjectId() != "" {
 				projectID = sw.GetProjectId()
 			}
-			swarmTitle = strings.TrimSpace(reqTitle)
+			swarmTitle = strings.TrimSpace(sw.GetBrief().GetTitle())
+			if wantTitle := strings.TrimSpace(reqTitle); wantTitle != "" && swarmTitle != wantTitle {
+				prop, pErr := s.persistSwarmTitleViaRPC(ctx, cli, swarmID, sw.GetBrief().GetRev(), wantTitle)
+				if pErr != nil {
+					return nil, pErr
+				}
+				if prop != nil && prop.GetState() == nervv1.ProposalState_PROPOSAL_STATE_COMMITTED {
+					swarmTitle = wantTitle
+				}
+			}
 			if swarmTitle == "" {
 				swarmTitle = projectName
 			}
@@ -1822,6 +1799,224 @@ func (s *MCPStdioServer) cursorSeq(scopeRef string) uint64 {
 
 // ---------------- swarm_park（外部 Coordinator 通用 45s 有界流式休眠等待） ----------------
 
+type parkWatchTarget struct {
+	scopeRef     string
+	selector     string
+	mentionsOnly bool
+	parsed       spi.ParsedURI
+}
+
+type parkPreResult struct {
+	lastSeq uint64
+	headSeq uint64
+	matched []*nervv1.BoardMessage
+}
+
+type parkWatchOutcome struct {
+	idx      int
+	scopeRef string
+	headSeq  uint64
+	msg      *nervv1.BoardMessage
+	err      error
+}
+
+// persistSwarmTitleViaRPC 经由 FederationService.Propose + SignProposal 持久化更新 Swarm.Brief.Title。
+// 仅同 Owner 单签法定人数当场提交后返回 PROPOSAL_STATE_COMMITTED；跨 Owner 多签待签时保持 PROPOSED 绝不伪报。
+func (s *MCPStdioServer) persistSwarmTitleViaRPC(
+	ctx context.Context,
+	cli *stdioClients,
+	swarmID string,
+	baseRev uint64,
+	title string,
+) (*nervv1.ProposalChange, error) {
+	if cli == nil || cli.federation == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "当前控制面未配置 FederationService，无法持久化更新 Swarm 标题")
+	}
+	typedDelta, err := json.Marshal(map[string]string{"title": title})
+	if err != nil {
+		return nil, err
+	}
+	propResp, err := cli.federation.Propose(ctx, connect.NewRequest(&nervv1.ProposeRequest{
+		OpKey:        s.makeOpKey("swarm:"+swarmID, "swarm-title-propose"),
+		ResourceKind: nervv1.GovernedResourceKind_GOVERNED_RESOURCE_KIND_SWARM_BRIEF,
+		ResourceKey:  swarmID,
+		BaseRev:      baseRev,
+		TypedDelta:   typedDelta,
+	}))
+	if err != nil {
+		return nil, fmt.Errorf("提交 Swarm(%s) 标题更新提案失败: %w", swarmID, err)
+	}
+	prop := propResp.Msg.GetProposal()
+	if prop == nil {
+		return nil, errors.New("FederationService.Propose 未返回提案对象")
+	}
+	if prop.GetState() == nervv1.ProposalState_PROPOSAL_STATE_COMMITTED {
+		return prop, nil
+	}
+	myCardID := strings.TrimSpace(propResp.Msg.GetMyCardId())
+	if myCardID == "" {
+		return prop, nil
+	}
+	signResp, err := cli.federation.SignProposal(ctx, connect.NewRequest(&nervv1.SignProposalRequest{
+		OpKey:           s.makeOpKey("swarm:"+swarmID, "swarm-title-sign"),
+		ChangeId:        prop.GetChangeId(),
+		CardId:          myCardID,
+		ExpectedCardRev: 1,
+		ChangeDigest:    prop.GetChangeDigest(),
+	}))
+	if err != nil {
+		return nil, fmt.Errorf("签署 Swarm(%s) 标题更新提案 %s 失败: %w", swarmID, prop.GetChangeId(), err)
+	}
+	if signResp.Msg.GetProposal() != nil {
+		prop = signResp.Msg.GetProposal()
+	}
+	return prop, nil
+}
+
+// updateSwarmTitleViaRPC 通过 ConnectRPC 持久化更新 Swarm 标题；仅在远端提案 COMMITTED 后更新本地状态并返回 updated。
+func (s *MCPStdioServer) updateSwarmTitleViaRPC(ctx context.Context, cli *stdioClients, swarmID, title string) (any, error) {
+	snapResp, err := cli.swarm.GetSwarmSnapshot(ctx, connect.NewRequest(&nervv1.GetSwarmSnapshotRequest{
+		SwarmId: swarmID,
+	}))
+	if err != nil {
+		return nil, fmt.Errorf("查询 Swarm(%s) 当前快照失败: %w", swarmID, err)
+	}
+	brief := snapResp.Msg.GetSwarm().GetBrief()
+	if strings.TrimSpace(brief.GetTitle()) == title {
+		s.mu.Lock()
+		s.swarmTitle = title
+		openBoard := s.consoleURL
+		s.mu.Unlock()
+		return map[string]any{
+			"status":         "updated",
+			"persisted":      true,
+			"swarm_id":       swarmID,
+			"title":          title,
+			"open_board":     openBoard,
+			"open_board_tui": detectTerminalHostHints().OpenBoardTUI,
+		}, nil
+	}
+
+	prop, err := s.persistSwarmTitleViaRPC(ctx, cli, swarmID, brief.GetRev(), title)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	openBoard := s.consoleURL
+	if prop.GetState() == nervv1.ProposalState_PROPOSAL_STATE_COMMITTED {
+		s.swarmTitle = title
+	}
+	s.mu.Unlock()
+
+	if prop.GetState() == nervv1.ProposalState_PROPOSAL_STATE_COMMITTED {
+		return map[string]any{
+			"status":         "updated",
+			"persisted":      true,
+			"swarm_id":       swarmID,
+			"title":          title,
+			"change_id":      prop.GetChangeId(),
+			"open_board":     openBoard,
+			"open_board_tui": detectTerminalHostHints().OpenBoardTUI,
+		}, nil
+	}
+
+	return map[string]any{
+		"status":           "pending_signoff",
+		"persisted":        false,
+		"swarm_id":         swarmID,
+		"proposed_title":   title,
+		"change_id":        prop.GetChangeId(),
+		"required_signers": prop.GetRequiredSigners(),
+		"signed_by":        prop.GetSignedBy(),
+		"open_board":       openBoard,
+		"open_board_tui":   detectTerminalHostHints().OpenBoardTUI,
+	}, nil
+}
+
+// isParkWindowTimeout 仅在父上下文未被取消且有界 parkCtx 自然触达 DeadlineExceeded 时返回 true。
+// 任何提前发生的断连、鉴权失败、作用域错误或服务端提前关流均返回 false，严禁吞错转为 quiet。
+func isParkWindowTimeout(parentCtx, parkCtx context.Context, err error) bool {
+	if parentCtx.Err() != nil {
+		return false
+	}
+	if !errors.Is(parkCtx.Err(), context.DeadlineExceeded) {
+		return false
+	}
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	code := connect.CodeOf(err)
+	return code == connect.CodeDeadlineExceeded || code == connect.CodeCanceled
+}
+
+func (s *MCPStdioServer) parseParkWatchTargets(rawMap map[string]json.RawMessage, defaultMentionsOnly bool) ([]parkWatchTarget, error) {
+	type watchItem struct {
+		ScopeRef     string `json:"scope_ref"`
+		Selector     string `json:"selector"`
+		MentionsOnly *bool  `json:"mentions_only"`
+	}
+	var watches []watchItem
+	if rawW, hasW := rawMap["watches"]; hasW && string(rawW) != "null" {
+		if err := json.Unmarshal(rawW, &watches); err != nil {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 watches 格式: %v", err)
+		}
+		if len(watches) == 0 {
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "watches 不允许为空列表，省略该参数即监听全部已授权订阅")
+		}
+	}
+
+	defaultScope := s.defaultBoardScopeRef("")
+	if len(watches) == 0 {
+		parsed, err := spi.ParseScopeRef(defaultScope)
+		if err != nil {
+			return nil, err
+		}
+		return []parkWatchTarget{{
+			scopeRef:     defaultScope,
+			selector:     "",
+			mentionsOnly: defaultMentionsOnly,
+			parsed:       parsed,
+		}}, nil
+	}
+
+	type dedupKey struct {
+		scopeRef string
+		selector string
+	}
+	seen := make(map[dedupKey]int, len(watches))
+	targets := make([]parkWatchTarget, 0, len(watches))
+	for _, w := range watches {
+		scope := strings.TrimSpace(w.ScopeRef)
+		if scope == "" {
+			scope = defaultScope
+		}
+		parsed, err := spi.ParseScopeRef(scope)
+		if err != nil {
+			return nil, err
+		}
+		selector := strings.TrimSpace(w.Selector)
+		mo := defaultMentionsOnly
+		if w.MentionsOnly != nil {
+			mo = *w.MentionsOnly
+		}
+		key := dedupKey{scopeRef: scope, selector: selector}
+		if idx, exists := seen[key]; exists {
+			// 同作用域+选择器重复声明时取更宽的唤醒条件（任一 mentions_only=false 则全量唤醒）。
+			targets[idx].mentionsOnly = targets[idx].mentionsOnly && mo
+			continue
+		}
+		seen[key] = len(targets)
+		targets = append(targets, parkWatchTarget{
+			scopeRef:     scope,
+			selector:     selector,
+			mentionsOnly: mo,
+			parsed:       parsed,
+		})
+	}
+	return targets, nil
+}
+
 func (s *MCPStdioServer) execSwarmPark(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 	cli, err := s.ensureConnected(ctx)
 	if err != nil {
@@ -1838,114 +2033,222 @@ func (s *MCPStdioServer) execSwarmPark(ctx context.Context, rawArgs json.RawMess
 		}
 	}
 
-	type watchItem struct {
-		ScopeRef     string `json:"scope_ref"`
-		Selector     string `json:"selector"`
-		MentionsOnly *bool  `json:"mentions_only"`
+	targets, err := s.parseParkWatchTargets(rawMap, mentionsOnly)
+	if err != nil {
+		return nil, err
 	}
-	var watches []watchItem
-	if rawW, hasW := rawMap["watches"]; hasW && string(rawW) != "null" {
-		if err := json.Unmarshal(rawW, &watches); err != nil {
-			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 watches 格式: %v", err)
+
+	// 1. 并发预检全部去重作用域的未读队列：真实错误直接上抛（绝不吞错），任一命中立即唤醒返回。
+	preCtx, preCancel := context.WithCancel(ctx)
+	defer preCancel()
+
+	preResults := make([]parkPreResult, len(targets))
+	var (
+		preWG       sync.WaitGroup
+		preErrOnce  sync.Once
+		preFirstErr error
+	)
+	for i, t := range targets {
+		preWG.Add(1)
+		go func(idx int, target parkWatchTarget) {
+			defer preWG.Done()
+			lastSeq := s.cursorSeq(target.scopeRef)
+			var afterRef *nervv1.EventRef
+			if lastSeq > 0 && target.parsed.StreamKey != nil {
+				afterRef = &nervv1.EventRef{StreamKey: target.parsed.StreamKey, Seq: lastSeq}
+			}
+			preResp, rErr := cli.collab.ReadMessages(preCtx, connect.NewRequest(&nervv1.ReadMessagesRequest{
+				ScopeRef: target.scopeRef,
+				Channel:  target.selector,
+				AfterRef: afterRef,
+				Limit:    20,
+			}))
+			if rErr != nil {
+				preErrOnce.Do(func() {
+					preFirstErr = rErr
+					preCancel()
+				})
+				return
+			}
+			headSeq := lastSeq
+			var matched []*nervv1.BoardMessage
+			if preResp != nil {
+				for _, ref := range preResp.Msg.GetAppliedThrough() {
+					if ref.GetSeq() > headSeq {
+						headSeq = ref.GetSeq()
+					}
+				}
+				for _, m := range preResp.Msg.GetMessages() {
+					if m.GetRef().GetSeq() > headSeq {
+						headSeq = m.GetRef().GetSeq()
+					}
+					if s.matchesParkMessage(m, target.mentionsOnly) {
+						matched = append(matched, m)
+					}
+				}
+			}
+			preResults[idx] = parkPreResult{
+				lastSeq: lastSeq,
+				headSeq: headSeq,
+				matched: matched,
+			}
+		}(i, t)
+	}
+	preWG.Wait()
+	if preFirstErr != nil {
+		return nil, preFirstErr
+	}
+
+	hitIdx := -1
+	for i := range preResults {
+		if len(preResults[i].matched) > 0 {
+			hitIdx = i
+			break
 		}
-		if len(watches) == 0 {
-			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "watches 不允许为空列表，省略该参数即监听全部已授权订阅")
+	}
+	if hitIdx >= 0 {
+		// 仅推进命中作用域与无未读命中作用域的游标，避免丢弃其余作用域尚未交付的命中未读消息。
+		s.advanceCursor(targets[hitIdx].scopeRef, preResults[hitIdx].headSeq)
+		for i := range preResults {
+			if i != hitIdx && len(preResults[i].matched) == 0 && preResults[i].headSeq > preResults[i].lastSeq {
+				s.advanceCursor(targets[i].scopeRef, preResults[i].headSeq)
+			}
+		}
+		return map[string]any{
+			"status":    "woken",
+			"scope_ref": targets[hitIdx].scopeRef,
+			"head":      preResults[hitIdx].headSeq,
+			"messages":  preResults[hitIdx].matched,
+		}, nil
+	}
+	for i := range preResults {
+		if preResults[i].headSeq > preResults[i].lastSeq {
+			s.advanceCursor(targets[i].scopeRef, preResults[i].headSeq)
 		}
 	}
 
-	primaryScope := s.defaultBoardScopeRef("")
-	primarySelector := ""
-	effectiveMO := mentionsOnly
-	if len(watches) > 0 {
-		if strings.TrimSpace(watches[0].ScopeRef) != "" {
-			primaryScope = strings.TrimSpace(watches[0].ScopeRef)
-		}
-		primarySelector = strings.TrimSpace(watches[0].Selector)
-		if watches[0].MentionsOnly != nil {
-			effectiveMO = *watches[0].MentionsOnly
-		}
+	// 2. 对全部监控作用域并发开启有界 45s TailScope 流式等待并扇入汇聚，
+	// 任一作用域收到命中消息或真实错误立即取消其余协程并返回。
+	parkCtx, parkCancel := context.WithTimeout(ctx, s.opts.ParkTimeout)
+	defer parkCancel()
+
+	latestHeads := make([]uint64, len(targets))
+	for i := range preResults {
+		latestHeads[i] = preResults[i].headSeq
+	}
+	var headMu sync.Mutex
+	var tailWG sync.WaitGroup
+	resultCh := make(chan parkWatchOutcome, len(targets))
+
+	for i, t := range targets {
+		tailWG.Add(1)
+		go func(idx int, target parkWatchTarget, initHead uint64) {
+			defer tailWG.Done()
+			var afterRef *nervv1.EventRef
+			if target.parsed.StreamKey != nil {
+				afterRef = &nervv1.EventRef{StreamKey: target.parsed.StreamKey, Seq: initHead}
+			}
+			stream, sErr := cli.stream.TailScope(parkCtx, connect.NewRequest(&nervv1.TailScopeRequest{
+				ScopeRef:       target.scopeRef,
+				Channel:        target.selector,
+				AfterRef:       afterRef,
+				MaxBufferItems: 64,
+			}))
+			if sErr != nil {
+				resultCh <- parkWatchOutcome{idx: idx, scopeRef: target.scopeRef, headSeq: initHead, err: sErr}
+				return
+			}
+			defer stream.Close()
+
+			head := initHead
+			for stream.Receive() {
+				msg := stream.Msg()
+				if fm, ok := msg.GetFrame().(*nervv1.TailScopeResponse_Message); ok && fm.Message != nil {
+					bm := fm.Message
+					seq := bm.GetRef().GetSeq()
+					if seq <= head {
+						continue
+					}
+					head = seq
+					headMu.Lock()
+					latestHeads[idx] = head
+					headMu.Unlock()
+					if s.matchesParkMessage(bm, target.mentionsOnly) {
+						resultCh <- parkWatchOutcome{
+							idx:      idx,
+							scopeRef: target.scopeRef,
+							headSeq:  seq,
+							msg:      bm,
+						}
+						return
+					}
+					s.advanceCursor(target.scopeRef, seq)
+				}
+			}
+			if sErr := stream.Err(); sErr != nil {
+				resultCh <- parkWatchOutcome{idx: idx, scopeRef: target.scopeRef, headSeq: head, err: sErr}
+				return
+			}
+			if parkCtx.Err() == nil {
+				resultCh <- parkWatchOutcome{
+					idx:      idx,
+					scopeRef: target.scopeRef,
+					headSeq:  head,
+					err:      fmt.Errorf("TailScope(%s) 在休眠窗口到期前意外关闭", target.scopeRef),
+				}
+				return
+			}
+			resultCh <- parkWatchOutcome{idx: idx, scopeRef: target.scopeRef, headSeq: head, err: parkCtx.Err()}
+		}(i, t, preResults[i].headSeq)
 	}
 
-	// 1. 预检未读队列：若已有未读且命中唤醒条件的新消息，立即返回避免空等。
-	lastSeq := s.cursorSeq(primaryScope)
-	var afterRef *nervv1.EventRef
-	if lastSeq > 0 {
-		if parsed, pErr := spi.ParseScopeRef(primaryScope); pErr == nil {
-			afterRef = &nervv1.EventRef{StreamKey: parsed.StreamKey, Seq: lastSeq}
-		}
-	}
-	preResp, err := cli.collab.ReadMessages(ctx, connect.NewRequest(&nervv1.ReadMessagesRequest{
-		ScopeRef: primaryScope,
-		Channel:  primarySelector,
-		AfterRef: afterRef,
-		Limit:    20,
-	}))
-	var headSeq uint64 = lastSeq
-	if err == nil && preResp != nil {
-		for _, ref := range preResp.Msg.GetAppliedThrough() {
-			if ref.GetSeq() > headSeq {
-				headSeq = ref.GetSeq()
-			}
-		}
-		var matched []*nervv1.BoardMessage
-		for _, m := range preResp.Msg.GetMessages() {
-			if m.GetRef().GetSeq() > headSeq {
-				headSeq = m.GetRef().GetSeq()
-			}
-			if s.matchesParkMessage(m, effectiveMO) {
-				matched = append(matched, m)
-			}
-		}
-		if len(matched) > 0 {
-			s.advanceCursor(primaryScope, headSeq)
+	for remaining := len(targets); remaining > 0; remaining-- {
+		res := <-resultCh
+		if res.msg != nil {
+			parkCancel()
+			tailWG.Wait()
+			s.advanceCursor(res.scopeRef, res.headSeq)
 			return map[string]any{
-				"status":   "woken",
-				"head":     headSeq,
-				"messages": matched,
+				"status":    "woken",
+				"scope_ref": res.scopeRef,
+				"head":      res.headSeq,
+				"messages":  []*nervv1.BoardMessage{res.msg},
 			}, nil
 		}
-		if headSeq > lastSeq {
-			s.advanceCursor(primaryScope, headSeq)
+		if res.err != nil && !isParkWindowTimeout(ctx, parkCtx, res.err) {
+			parkCancel()
+			tailWG.Wait()
+			return nil, res.err
 		}
 	}
+	tailWG.Wait()
 
-	// 2. 开启有界 45s TailScope 流式等待（兼容全 Harness 60s MCP 超时）。
-	parkCtx, cancel := context.WithTimeout(ctx, s.opts.ParkTimeout)
-	defer cancel()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 
-	stream, err := cli.stream.TailScope(parkCtx, connect.NewRequest(&nervv1.TailScopeRequest{
-		ScopeRef:       primaryScope,
-		Channel:        primarySelector,
-		MaxBufferItems: 64,
-	}))
-	if err == nil {
-		defer stream.Close()
-		for stream.Receive() {
-			msg := stream.Msg()
-			if fm, ok := msg.GetFrame().(*nervv1.TailScopeResponse_Message); ok && fm.Message != nil {
-				bm := fm.Message
-				seq := bm.GetRef().GetSeq()
-				if seq <= headSeq {
-					continue
-				}
-				headSeq = seq
-				if s.matchesParkMessage(bm, effectiveMO) {
-					s.advanceCursor(primaryScope, seq)
-					return map[string]any{
-						"status":   "woken",
-						"head":     seq,
-						"messages": []*nervv1.BoardMessage{bm},
-					}, nil
-				}
+	headMu.Lock()
+	primaryHead := latestHeads[0]
+	var heads map[string]uint64
+	if len(targets) > 1 {
+		heads = make(map[string]uint64, len(targets))
+		for i, t := range targets {
+			if latestHeads[i] > heads[t.scopeRef] {
+				heads[t.scopeRef] = latestHeads[i]
 			}
 		}
 	}
+	headMu.Unlock()
 
-	return map[string]any{
+	out := map[string]any{
 		"status": "quiet",
-		"head":   headSeq,
+		"head":   primaryHead,
 		"hint":   "45 秒有界心跳窗口到期无新消息，属正常心跳状态；若仍在等待请直接续调 swarm_park",
-	}, nil
+	}
+	if len(heads) > 0 {
+		out["heads"] = heads
+	}
+	return out, nil
 }
 
 func (s *MCPStdioServer) matchesParkMessage(m *nervv1.BoardMessage, mentionsOnly bool) bool {

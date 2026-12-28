@@ -380,3 +380,221 @@ func TestInstallTerminalAutoDetectOrderAndLiveReloadHooks(t *testing.T) {
 		t.Fatalf("损坏 herdr config.toml 应返回 ExitPreconditionFailed，实际 %d", code)
 	}
 }
+
+// TestInstallHerdrAtomicValidateBeforeReplace 验证 P2-3 原子先检后写：
+// 1. 先将拟写入内容写至同目录临时文件，以 HERDR_CONFIG_PATH=<tmp> 调用 herdr config check；
+// 2. 校验失败时删临时文件，绝不污染原 config.toml 也不写插件清单；
+// 3. 校验通过时确认检查瞬间原 config.toml 尚未被覆盖，校验后才原子替换且不遗留临时文件。
+func TestInstallHerdrAtomicValidateBeforeReplace(t *testing.T) {
+	nervctlPath := createFakeNervctl(t, t.TempDir())
+	origTOML := "# 原用户 herdr 配置\n[ui]\nsidebar_width = 30\n"
+
+	// 子用例 1：herdr config check 失败 -> 原配置毫发无损、无临时文件残留、不写插件清单
+	t.Run("check_fail_preserves_original_and_cleans_tmp", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		t.Setenv("HOME", fakeHome)
+		cfgDir := filepath.Join(fakeHome, ".config", "herdr")
+		cfgPath := filepath.Join(cfgDir, "config.toml")
+		if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, []byte(origTOML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		logPath := filepath.Join(t.TempDir(), "checked-path.txt")
+		fakeHerdr := filepath.Join(t.TempDir(), "herdr")
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"config\" ] && [ \"$2\" = \"check\" ]; then\n" +
+			"  printf '%s' \"$HERDR_CONFIG_PATH\" > '" + logPath + "'\n" +
+			"  echo 'simulated herdr schema error' >&2\n" +
+			"  exit 1\n" +
+			"fi\n" +
+			"exit 1\n"
+		if err := os.WriteFile(fakeHerdr, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		app := newTestApp(nil, false)
+		probe := fakeProbe(nil, map[string]string{"herdr": fakeHerdr}, fakeHome)
+		app.TermProbe = &probe
+
+		code, _, _ := runCLI(app, "install", "herdr", "--nervctl", nervctlPath)
+		if code != clitui.ExitPreconditionFailed {
+			t.Fatalf("herdr config check 失败应返回 ExitPreconditionFailed，实际 %d", code)
+		}
+
+		// 1) 原 config.toml 必须逐字节保持未修改
+		gotCfg, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatalf("读取原 config.toml 失败: %v", err)
+		}
+		if string(gotCfg) != origTOML {
+			t.Fatalf("校验失败污染了原 config.toml:\nwant=%q\ngot =%q", origTOML, string(gotCfg))
+		}
+
+		// 2) 校验时传入的 HERDR_CONFIG_PATH 必须是同目录临时文件而非正式 config.toml
+		checkedRaw, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("fake herdr 未被调用: %v", err)
+		}
+		checkedPath := string(checkedRaw)
+		if checkedPath == "" || checkedPath == cfgPath || filepath.Dir(checkedPath) != cfgDir {
+			t.Fatalf("HERDR_CONFIG_PATH 应指向同目录临时文件而非正式文件: checked=%q cfg=%q", checkedPath, cfgPath)
+		}
+
+		// 3) 失败后临时文件必须已删除，目录仅剩 config.toml
+		entries, err := os.ReadDir(cfgDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "config.toml" {
+			t.Fatalf("校验失败后残留了临时文件: %+v", entries)
+		}
+
+		// 4) 校验失败不应半写入轻插件清单
+		pluginPath := filepath.Join(fakeHome, ".config", "nerv", "herdr-plugin", "herdr-plugin.toml")
+		if _, err := os.Stat(pluginPath); !os.IsNotExist(err) {
+			t.Fatalf("config check 失败后不应生成轻插件清单: %s", pluginPath)
+		}
+	})
+
+	// 子用例 2：herdr config check 通过 -> 检查瞬间原文件尚未覆盖，通过后原子替换且无临时文件残留
+	t.Run("check_pass_validates_tmp_before_atomic_rename", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		t.Setenv("HOME", fakeHome)
+		cfgDir := filepath.Join(fakeHome, ".config", "herdr")
+		cfgPath := filepath.Join(cfgDir, "config.toml")
+		if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, []byte(origTOML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		snapshotDuringCheck := filepath.Join(t.TempDir(), "formal-during-check.toml")
+		checkedPathLog := filepath.Join(t.TempDir(), "checked-path.txt")
+		fakeHerdr := filepath.Join(t.TempDir(), "herdr")
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"config\" ] && [ \"$2\" = \"check\" ]; then\n" +
+			"  printf '%s' \"$HERDR_CONFIG_PATH\" > '" + checkedPathLog + "'\n" +
+			"  cp '" + cfgPath + "' '" + snapshotDuringCheck + "'\n" +
+			"  grep -q '# nerv:managed' \"$HERDR_CONFIG_PATH\" || exit 2\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"exit 1\n"
+		if err := os.WriteFile(fakeHerdr, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		app := newTestApp(nil, false)
+		probe := fakeProbe(nil, map[string]string{"herdr": fakeHerdr}, fakeHome)
+		app.TermProbe = &probe
+
+		code, _, errOut := runCLI(app, "install", "herdr", "--nervctl", nervctlPath)
+		if code != clitui.ExitOK {
+			t.Fatalf("install herdr 失败 code=%d err=%s", code, errOut)
+		}
+
+		// 检查瞬间正式 config.toml 必须仍是旧内容（证明先检后替换）
+		duringRaw, err := os.ReadFile(snapshotDuringCheck)
+		if err != nil {
+			t.Fatalf("未捕获校验瞬间的正式文件快照: %v", err)
+		}
+		if string(duringRaw) != origTOML {
+			t.Fatalf("herdr config check 执行时正式 config.toml 已被提前改写:\nwant=%q\ngot =%q", origTOML, string(duringRaw))
+		}
+		checkedRaw, _ := os.ReadFile(checkedPathLog)
+		if string(checkedRaw) == cfgPath || filepath.Dir(string(checkedRaw)) != cfgDir {
+			t.Fatalf("HERDR_CONFIG_PATH 应指向同目录临时文件: got=%q", string(checkedRaw))
+		}
+
+		// 原子替换后正式文件包含新条目，权限保持 0600，且无残留临时文件
+		finalRaw, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(finalRaw), "# nerv:managed") || !strings.Contains(string(finalRaw), "sidebar_width = 30") {
+			t.Fatalf("替换后 config.toml 内容不完整:\n%s", string(finalRaw))
+		}
+		if info, err := os.Stat(cfgPath); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("原子替换未保留原文件权限 0600: %v", info.Mode().Perm())
+		}
+		entries, err := os.ReadDir(cfgDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "config.toml" {
+			t.Fatalf("替换后残留了临时文件: %+v", entries)
+		}
+	})
+}
+
+// TestInstallTmuxEscapingSpecialPathCharacters 验证 P2-3 tmux 路径转义边界：
+// 路径含空格、$HOME、双引号、单引号、反斜杠与 # 时，display-popup 与 status-right 均稳妥转义且可被真实 tmux 正确解析。
+func TestInstallTmuxEscapingSpecialPathCharacters(t *testing.T) {
+	home := t.TempDir()
+	trickyDir := filepath.Join(t.TempDir(), `dir space $HOME "q" 's' \bs #hash`)
+	if err := os.MkdirAll(trickyDir, 0o755); err != nil {
+		t.Fatalf("创建含特殊字符的测试目录失败: %v", err)
+	}
+	nervctlPath := createFakeNervctl(t, trickyDir)
+	app := newTestApp(nil, false)
+
+	code, _, errOut := runCLI(app, "install", "tmux", "--home", home, "--nervctl", nervctlPath)
+	if code != clitui.ExitOK {
+		t.Fatalf("含特殊字符路径 install tmux 失败 code=%d err=%s", code, errOut)
+	}
+
+	tmuxConf := filepath.Join(home, ".tmux.conf")
+	raw, err := os.ReadFile(tmuxConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(raw)
+
+	// 验证双引号内已转义 $HOME -> \$HOME、\"q\" 与 \\bs，且 status-right 内 #hash -> ##hash
+	if !strings.Contains(content, `\$HOME`) || !strings.Contains(content, `\"q\"`) || !strings.Contains(content, `\\bs`) {
+		t.Fatalf("tmux 双引号转义不完整:\n%s", content)
+	}
+	if !strings.Contains(content, `##hash`) {
+		t.Fatalf("tmux status-right 格式字符串未对 # 执行 ## 转义:\n%s", content)
+	}
+
+	// 二次安装严格幂等，卸载干净还原
+	code, out, errOut := runCLI(app, "install", "tmux", "--home", home, "--nervctl", nervctlPath)
+	if code != clitui.ExitOK || !strings.Contains(out, `"unchanged"`) {
+		t.Fatalf("特殊路径二次 install tmux 应为 unchanged: code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// 若宿主机安装了 tmux，在完全隔离的独立 socket 上实测加载该 .tmux.conf，验证零语法错误且 $HOME 未被提前展开
+	if tmuxBin, err := exec.LookPath("tmux"); err == nil {
+		sock := "nerv-test-esc-" + filepath.Base(home)
+		t.Cleanup(func() {
+			_ = exec.Command(tmuxBin, "-L", sock, "kill-server").Run()
+		})
+		startCmd := exec.Command(tmuxBin, "-L", sock, "-f", tmuxConf, "new-session", "-d", "-s", "t")
+		if out, err := startCmd.CombinedOutput(); err != nil {
+			t.Fatalf("真实 tmux 加载转义后 .tmux.conf 失败: %v\n输出: %s\n配置:\n%s", err, string(out), content)
+		}
+		lkOut, err := exec.Command(tmuxBin, "-L", sock, "list-keys", "-T", "prefix", "N").CombinedOutput()
+		if err != nil {
+			t.Fatalf("tmux list-keys 查询失败: %v (%s)", err, string(lkOut))
+		}
+		if realHome := os.Getenv("HOME"); realHome != "" && strings.Contains(string(lkOut), realHome) {
+			t.Fatalf("tmux 错误展开了路径中的 $HOME 为 %q: %s", realHome, string(lkOut))
+		}
+		if !strings.Contains(string(lkOut), "$HOME") {
+			t.Fatalf("tmux 绑定命令中丢失了字面量 $HOME: %s", string(lkOut))
+		}
+	}
+
+	code, _, errOut = runCLI(app, "install", "tmux", "--uninstall", "--home", home)
+	if code != clitui.ExitOK {
+		t.Fatalf("特殊路径 uninstall tmux 失败 code=%d err=%s", code, errOut)
+	}
+	afterUninstall, _ := os.ReadFile(tmuxConf)
+	if strings.Contains(string(afterUninstall), "nerv managed") {
+		t.Fatalf("卸载后仍残留 tmux 托管块:\n%s", string(afterUninstall))
+	}
+}
