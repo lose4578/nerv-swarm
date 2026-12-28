@@ -63,7 +63,7 @@ export function generateEd25519RawKeyPair() {
 }
 
 /** 对 ConnectRPC JSON 端点发起真实 HTTP POST 请求。 */
-async function connectJsonPost(baseUrl, procedurePath, body, extraHeaders = {}) {
+async function connectJsonPost(baseUrl, procedurePath, body, extraHeaders = {}, signal = undefined) {
   const res = await fetch(`${baseUrl}${procedurePath}`, {
     method: "POST",
     headers: {
@@ -71,6 +71,7 @@ async function connectJsonPost(baseUrl, procedurePath, body, extraHeaders = {}) 
       ...extraHeaders,
     },
     body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
   });
   const text = await res.text();
   let json = null;
@@ -162,8 +163,62 @@ export async function startRealCluster(opts = {}) {
   let proxy = null;
   let hubProc = null;
   let nodeProc = null;
+  let adminCookieHeader = "";
+
+  // 停机前主动优雅回收所有存活 Agent（触发 CloseTerminateOwned），防止独立 holder 与 SDK Worker 进程残留。
+  const teardownLiveAgents = async () => {
+    if (!adminCookieHeader || !hubProc || hubProc.exitCode !== null || !nodeProc || nodeProc.exitCode !== null) {
+      return;
+    }
+    try {
+      const liveAgentIds = [];
+      let pageToken = "";
+      for (let page = 0; page < 10; page++) {
+        const listRes = await connectJsonPost(
+          baseUrl,
+          "/nerv.v1.SwarmService/ListAgents",
+          { pageSize: 200, ...(pageToken ? { pageToken } : {}) },
+          { cookie: adminCookieHeader },
+          AbortSignal.timeout(5_000),
+        );
+        const agents = Array.isArray(listRes.body?.agents) ? listRes.body.agents : [];
+        for (const ag of agents) {
+          if (ag?.agentId && ag.runtimeState !== "RUNTIME_STATE_DEAD") {
+            liveAgentIds.push(ag.agentId);
+          }
+        }
+        pageToken = listRes.body?.nextPageToken || "";
+        if (!pageToken) break;
+      }
+      if (liveAgentIds.length === 0) return;
+      await Promise.allSettled(
+        liveAgentIds.map((agentId) =>
+          connectJsonPost(
+            baseUrl,
+            "/nerv.v1.SwarmService/ControlAgent",
+            {
+              opKey: {
+                issuer: authorityId,
+                subjectId: ownerId,
+                targetScope: `${authorityId}/agent/${agentId}`,
+                opId: `e2e-cleanup-kill-${crypto.randomBytes(6).toString("hex")}`,
+              },
+              agentId,
+              action: "AGENT_CONTROL_ACTION_KILL",
+              reason: "E2E 集群清理主动终止存活 Agent",
+            },
+            { cookie: adminCookieHeader },
+            AbortSignal.timeout(5_000),
+          ),
+        ),
+      );
+    } catch {
+      // 集群异常中断时忽略 RPC 清理错误，确保后续进程停止与临时目录回收继续执行。
+    }
+  };
 
   const cleanup = async () => {
+    await teardownLiveAgents();
     await stopChild(nodeProc);
     await stopChild(hubProc);
     if (proxy) {
@@ -244,7 +299,7 @@ export async function startRealCluster(opts = {}) {
     if (!cookieMatch) {
       throw new Error(`登录响应缺少 nerv_session Cookie: ${setCookie}`);
     }
-    const adminCookieHeader = `nerv_session=${cookieMatch[1]}`;
+    adminCookieHeader = `nerv_session=${cookieMatch[1]}`;
 
     const mkOpKey = (targetScope, prefix) => ({
       issuer: authorityId,
@@ -305,6 +360,8 @@ export async function startRealCluster(opts = {}) {
         PATH: nodePathEnv,
         NERV_SDK_WORKER_BINARY: E2E_SDK_WORKER,
         NERV_HOLDER_BINARY: NERVD_BIN,
+        // 禁止 E2E 派生独立 systemd user scope，防止测试异常退出后向宿主机泄漏持久进程。
+        NERV_HOLDER_DISABLE_SYSTEMD: "1",
       },
       stdio: ["ignore", "pipe", "pipe"],
     });

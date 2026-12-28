@@ -247,7 +247,7 @@ func (d *Driver) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 
 	root := d.stateRoot()
 	stateDir := filepath.Join(root, fmt.Sprintf("%s-%d-%d", spec.InstanceID, spec.RunEpoch, time.Now().UnixNano()))
-	udsPath := filepath.Join(stateDir, "holder.sock")
+	udsPath := holder.HolderUDSPath(stateDir)
 
 	hSpec := spec.HolderSpec
 	if hSpec == nil {
@@ -976,7 +976,7 @@ func (d *Driver) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 		}
 		return retErr
 	}
-	udsPath := holder.NormalizeUDSPath(handle.HolderUDS)
+	udsPath := cli.UDSPath()
 	h := spi.Handle{
 		DriverName: "sdk",
 		InstanceID: handle.InstanceID,

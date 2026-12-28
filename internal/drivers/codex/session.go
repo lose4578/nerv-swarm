@@ -54,6 +54,7 @@ type codexSession struct {
 	udsPath    string
 	threadID   string
 	handoffID  string
+	model      string
 	effort     string
 
 	server *holder.Server
@@ -66,16 +67,18 @@ type codexSession struct {
 	rpcMu      sync.Mutex
 	rpcWaiters map[string]chan rpcEnvelope
 
-	stateMu         sync.Mutex
-	activeTurnID    spi.TurnID
-	openedTurns     map[spi.TurnID]bool
-	turnEmittedText bool
-	reasoningItems  map[string]bool
-	userMsgItems    map[string]bool
-	pending         map[string]*pendingApproval
-	resolvedWaiters map[string]chan struct{}
-	facts           *shared.FactBroadcaster
-	closed          bool
+	stateMu           sync.Mutex
+	activeTurnID      spi.TurnID
+	openedTurns       map[spi.TurnID]bool
+	turnEmittedText   bool
+	agentMsgPhases    map[string]string
+	commentaryEmitted map[string]bool
+	reasoningItems    map[string]bool
+	userMsgItems      map[string]bool
+	pending           map[string]*pendingApproval
+	resolvedWaiters   map[string]chan struct{}
+	facts             *shared.FactBroadcaster
+	closed            bool
 
 	doneCh chan struct{}
 }
@@ -243,6 +246,8 @@ func (s *codexSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFram
 			s.activeTurnID = ""
 		}
 		s.turnEmittedText = false
+		s.agentMsgPhases = nil
+		s.commentaryEmitted = nil
 		s.stateMu.Unlock()
 
 		reason := mapCodexTurnStatus(params.Turn.Status)
@@ -264,10 +269,23 @@ func (s *codexSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFram
 
 	case "item/agentMessage/delta":
 		if delta := extractCodexDeltaPayload(env.Params); len(delta) > 0 {
-			s.stateMu.Lock()
-			s.turnEmittedText = true
-			s.stateMu.Unlock()
-			s.emitSurfaceChunk(frame.GetOffset(), "token_delta", delta)
+			itemID, phase := s.resolveAgentMessageDeltaPhase(env.Params)
+			if phase == "commentary" {
+				if itemID != "" {
+					s.stateMu.Lock()
+					if s.commentaryEmitted == nil {
+						s.commentaryEmitted = make(map[string]bool)
+					}
+					s.commentaryEmitted[itemID] = true
+					s.stateMu.Unlock()
+				}
+				s.emitSurfaceChunk(frame.GetOffset(), "reasoning_delta", delta)
+			} else {
+				s.stateMu.Lock()
+				s.turnEmittedText = true
+				s.stateMu.Unlock()
+				s.emitSurfaceChunk(frame.GetOffset(), "token_delta", delta)
+			}
 		}
 
 	case "item/started":
@@ -446,6 +464,8 @@ func (s *codexSession) emitTurnOpenedOnce(frameOffset uint64, turnID spi.TurnID)
 	s.openedTurns[turnID] = true
 	s.activeTurnID = turnID
 	s.turnEmittedText = false
+	s.agentMsgPhases = nil
+	s.commentaryEmitted = nil
 	s.stateMu.Unlock()
 
 	s.emitFact(spi.DriverFact{
@@ -662,6 +682,27 @@ func canonicalJSONID(raw json.RawMessage) string {
 		return s
 	}
 	return strings.TrimSpace(string(raw))
+}
+
+// resolveAgentMessageDeltaPhase 提取 item/agentMessage/delta 关联的 itemId 与阶段（commentary / final_answer）。
+func (s *codexSession) resolveAgentMessageDeltaPhase(raw json.RawMessage) (string, string) {
+	var p struct {
+		ItemID      string `json:"itemId"`
+		ItemIDSnake string `json:"item_id"`
+		Phase       string `json:"phase"`
+	}
+	_ = json.Unmarshal(raw, &p)
+	itemID := strings.TrimSpace(p.ItemID)
+	if itemID == "" {
+		itemID = strings.TrimSpace(p.ItemIDSnake)
+	}
+	phase := strings.ToLower(strings.TrimSpace(p.Phase))
+	if phase == "" && itemID != "" {
+		s.stateMu.Lock()
+		phase = s.agentMsgPhases[itemID]
+		s.stateMu.Unlock()
+	}
+	return itemID, phase
 }
 
 // extractCodexDeltaPayload 从 codex 增量通知参数提取纯文本载荷，无法解析时回退原字节。

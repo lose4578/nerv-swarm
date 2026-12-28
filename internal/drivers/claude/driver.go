@@ -276,7 +276,7 @@ func (d *Driver) startSession(ctx context.Context, key *nervv1.OpKey, digest []b
 	}
 
 	holderSpec := buildHolderSpawnSpec(spec, runEpoch, mcpConfigPath, resumeID, forkSession)
-	udsPath := filepath.Join(stateDir, "holder.sock")
+	udsPath := holder.HolderUDSPath(stateDir)
 
 	srv, actualUDS, err := holder.StartOrLaunch(ctx, holder.ServerConfig{
 		UDSPath:  udsPath,
@@ -800,7 +800,7 @@ func (d *Driver) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 		}
 		return retErr
 	}
-	udsPath := holder.NormalizeUDSPath(handle.HolderUDS)
+	udsPath := cli.UDSPath()
 	sess := newClaudeSessionFrom(d.ownerID, d.nodeID, handle.InstanceID, runEpoch, meta.MCPConfigPath, udsPath, nil, cli, lastOffset)
 	sess.handoffID = meta.HandoffID
 	sess.resolveInit(initOutcome{sessionID: strings.TrimSpace(meta.SessionID)})

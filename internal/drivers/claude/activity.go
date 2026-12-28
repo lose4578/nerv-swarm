@@ -89,12 +89,17 @@ func (s *claudeSession) emitClaudeToolUse(frameOffset uint64, b claudeContentBlo
 		"input":  truncateClaudeUTF8(args, 1024),
 		"status": "running",
 	})
+	var sourceRef string
+	if id := strings.TrimSpace(b.ID); id != "" {
+		sourceRef = "call:" + id
+	}
 	s.emitChunkWithActivity(frameOffset, chunkKind, payload, &spi.ActivityEvent{
-		Kind:    kind,
-		Title:   name,
-		Summary: summary,
-		Detail:  args,
-		Status:  "running",
+		Kind:      kind,
+		Title:     name,
+		Summary:   summary,
+		Detail:    args,
+		Status:    "running",
+		SourceRef: sourceRef,
 	})
 }
 
@@ -121,12 +126,17 @@ func (s *claudeSession) emitClaudeToolResult(frameOffset uint64, b claudeContent
 		"status":      status,
 		"summary":     summary,
 	})
+	var sourceRef string
+	if id := strings.TrimSpace(b.ToolUseID); id != "" {
+		sourceRef = "call:" + id
+	}
 	s.emitChunkWithActivity(frameOffset, "tool_result", payload, &spi.ActivityEvent{
-		Kind:    nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT,
-		Title:   title,
-		Summary: summary,
-		Detail:  truncateClaudeUTF8(outText, 8192),
-		Status:  status,
+		Kind:      nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT,
+		Title:     title,
+		Summary:   summary,
+		Detail:    truncateClaudeUTF8(outText, 8192),
+		Status:    status,
+		SourceRef: sourceRef,
 	})
 }
 

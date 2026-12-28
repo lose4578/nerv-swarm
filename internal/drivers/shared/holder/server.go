@@ -165,11 +165,15 @@ func StartServer(cfg ServerConfig) (*Server, error) {
 		return nil, errors.New("state_dir 不能为空")
 	}
 	if cfg.UDSPath == "" {
-		cfg.UDSPath = filepath.Join(cfg.StateDir, "holder.sock")
+		cfg.UDSPath = HolderUDSPath(cfg.StateDir)
+	} else {
+		cfg.UDSPath = NormalizeUDSPath(cfg.UDSPath)
 	}
-	cfg.UDSPath = NormalizeUDSPath(cfg.UDSPath)
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("创建 holder 状态目录失败: %w", err)
+	}
+	if err := ensureUDSDir(cfg.UDSPath); err != nil {
+		return nil, err
 	}
 	_ = os.Remove(cfg.UDSPath)
 

@@ -61,6 +61,7 @@ type acpSession struct {
 	handle          spi.Handle
 	nativeSessionID string
 	stateDir        string
+	permissionMode  nervv1alpha1.PermissionMode
 	holderSrv       *holder.Server
 	client          *holder.Client
 	rpcSeq          atomic.Int64
@@ -73,6 +74,9 @@ type acpSession struct {
 	permMu       sync.Mutex
 	pendingPerms map[string]*pendingPermEntry
 
+	toolMu    sync.Mutex
+	toolCalls map[string]*acpToolCallState
+
 	facts *shared.FactBroadcaster
 
 	turnMu        sync.Mutex
@@ -80,6 +84,16 @@ type acpSession struct {
 	turnOpen      bool
 
 	closeOnce sync.Once
+}
+
+type acpToolCallState struct {
+	name       string
+	title      string
+	kind       string
+	isMCP      bool
+	lastStatus string
+	lastDetail string
+	emitted    bool
 }
 
 type pendingPermEntry struct {
@@ -106,6 +120,7 @@ var (
 type acpReattachMeta struct {
 	NativeSessionID string `json:"native_session_id"`
 	StateDir        string `json:"state_dir,omitempty"`
+	PermissionMode  int32  `json:"permission_mode,omitempty"`
 }
 
 // NewEngine 创建标准 ACP 驱动引擎。
@@ -238,7 +253,7 @@ func (e *Engine) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 
 	stateRoot := e.stateRoot()
 	stateDir := filepath.Join(stateRoot, fmt.Sprintf("%s-%d-%d", spec.InstanceID, spec.RunEpoch, time.Now().UnixNano()))
-	udsPath := filepath.Join(stateDir, "holder.sock")
+	udsPath := holder.HolderUDSPath(stateDir)
 
 	hSpec := spec.HolderSpec
 	if hSpec == nil {
@@ -320,13 +335,15 @@ func (e *Engine) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 	}
 
 	sess := &acpSession{
-		handle:       h,
-		stateDir:     stateDir,
-		holderSrv:    srv,
-		client:       client,
-		pendingRPC:   make(map[string]chan rpcEnvelope),
-		pendingPerms: make(map[string]*pendingPermEntry),
-		facts:        shared.NewFactBroadcaster(),
+		handle:         h,
+		stateDir:       stateDir,
+		permissionMode: spec.PermissionMode,
+		holderSrv:      srv,
+		client:         client,
+		pendingRPC:     make(map[string]chan rpcEnvelope),
+		pendingPerms:   make(map[string]*pendingPermEntry),
+		toolCalls:      make(map[string]*acpToolCallState),
+		facts:          shared.NewFactBroadcaster(),
 	}
 	go sess.pumpEvents(e.cfg.OwnerID, e.cfg.NodeID)
 
@@ -417,6 +434,7 @@ func (e *Engine) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 	e.saveReattachMeta(spec.InstanceID, spec.RunEpoch, acpReattachMeta{
 		NativeSessionID: sess.nativeSessionID,
 		StateDir:        stateDir,
+		PermissionMode:  int32(spec.PermissionMode),
 	})
 
 	e.mu.Lock()
@@ -639,6 +657,8 @@ func (e *Engine) SubmitTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey
 			sess.turnOpen = false
 		}
 		sess.turnMu.Unlock()
+		sess.clearPendingPerms()
+		sess.clearToolCalls()
 		sess.emitFact(spi.DriverFact{
 			Kind:        spi.FactTurnClosed,
 			InstanceID:  sess.handle.InstanceID,
@@ -706,6 +726,7 @@ func (e *Engine) CancelTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey
 		e.ops.Record(key, digest, res)
 		return res, nil
 	}
+	sess.clearPendingPerms()
 
 	// ACP session/cancel 为单向通知无协议回执，严守 holder L3 DELIVERED 证据等级
 	res := shared.NewAcceptedResult(key, nervv1.EvidenceLevel_EVIDENCE_LEVEL_DELIVERED, &nervv1.EffectEvidence{
@@ -892,6 +913,8 @@ func (e *Engine) Close(ctx context.Context, h spi.Handle, key *nervv1.OpKey, mod
 		return res, nil
 	}
 
+	sess.clearPendingPerms()
+	sess.clearToolCalls()
 	_ = sess.client.Close()
 	if sess.holderSrv != nil {
 		_ = sess.holderSrv.Close()
@@ -968,7 +991,7 @@ func (e *Engine) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 		}
 		return retErr
 	}
-	udsPath := holder.NormalizeUDSPath(handle.HolderUDS)
+	udsPath := cli.UDSPath()
 	h := spi.Handle{
 		DriverName: e.cfg.DriverName,
 		InstanceID: handle.InstanceID,
@@ -986,9 +1009,11 @@ func (e *Engine) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 		handle:          h,
 		nativeSessionID: strings.TrimSpace(meta.NativeSessionID),
 		stateDir:        stateDir,
+		permissionMode:  nervv1alpha1.PermissionMode(meta.PermissionMode),
 		client:          cli,
 		pendingRPC:      make(map[string]chan rpcEnvelope),
 		pendingPerms:    make(map[string]*pendingPermEntry),
+		toolCalls:       make(map[string]*acpToolCallState),
 		facts:           shared.NewFactBroadcasterFrom(lastOffset),
 	}
 	baseSeq := attachResp.GetGrantedControlRev() * 100000
@@ -1139,8 +1164,22 @@ func (s *acpSession) callRPC(ctx context.Context, key *nervv1.OpKey, method stri
 	}
 }
 
+func (s *acpSession) clearPendingPerms() {
+	s.permMu.Lock()
+	clear(s.pendingPerms)
+	s.permMu.Unlock()
+}
+
+func (s *acpSession) clearToolCalls() {
+	s.toolMu.Lock()
+	clear(s.toolCalls)
+	s.toolMu.Unlock()
+}
+
 func (s *acpSession) pumpEvents(ownerID, nodeID string) {
 	defer func() {
+		s.clearPendingPerms()
+		s.clearToolCalls()
 		s.pendingRPCMu.Lock()
 		for id, ch := range s.pendingRPC {
 			close(ch)
@@ -1162,6 +1201,7 @@ func (s *acpSession) pumpEvents(ownerID, nodeID string) {
 			continue
 		}
 		if item.Exited != nil {
+			s.clearPendingPerms()
 			s.emitFact(spi.DriverFact{
 				Kind:       spi.FactProcExited,
 				InstanceID: s.handle.InstanceID,
@@ -1217,15 +1257,17 @@ func (s *acpSession) handleSessionUpdate(offset uint64, params json.RawMessage) 
 	}
 	var p struct {
 		Update struct {
-			SessionUpdate string `json:"sessionUpdate"`
-			ToolCallID    string `json:"toolCallId"`
-			Title         string `json:"title"`
-			Kind          string `json:"kind"`
-			Status        string `json:"status"`
-			Output        string `json:"output"`
-			Text          string `json:"text"`
-			Delta         string `json:"delta"`
+			SessionUpdate string          `json:"sessionUpdate"`
+			ToolCallID    string          `json:"toolCallId"`
+			Name          string          `json:"name"`
+			Title         string          `json:"title"`
+			Kind          string          `json:"kind"`
+			Status        string          `json:"status"`
+			Output        string          `json:"output"`
+			Text          string          `json:"text"`
+			Delta         string          `json:"delta"`
 			RawInput      json.RawMessage `json:"rawInput"`
+			Args          json.RawMessage `json:"args"`
 			RawOutput     json.RawMessage `json:"rawOutput"`
 			Content       struct {
 				Type string `json:"type"`
@@ -1239,9 +1281,23 @@ func (s *acpSession) handleSessionUpdate(offset uint64, params json.RawMessage) 
 	var act *spi.ActivityEvent
 	switch p.Update.SessionUpdate {
 	case "tool_call", "tool_call_update":
+		act = s.processACPToolUpdate(
+			p.Update.SessionUpdate,
+			p.Update.Name,
+			p.Update.Title,
+			p.Update.Kind,
+			p.Update.Status,
+			p.Update.ToolCallID,
+			p.Update.RawInput,
+			p.Update.Args,
+			p.Update.RawOutput,
+		)
+		if act == nil {
+			// 被去重节流的重复中间态或取消时的空参数幽灵调用直接跳过，避免刷屏与污染活动表。
+			return
+		}
 		chunkKind = "tool_diff"
 		rawPayload = params
-		act = buildACPToolActivity(p.Update.SessionUpdate, p.Update.Title, p.Update.Kind, p.Update.Status, p.Update.ToolCallID, p.Update.RawInput, p.Update.RawOutput)
 	case "terminal_output":
 		chunkKind = "pty_viewport"
 		switch {
@@ -1303,52 +1359,158 @@ func (s *acpSession) handleSessionUpdate(offset uint64, params json.RawMessage) 
 	})
 }
 
-func buildACPToolActivity(updateType, title, kind, status, toolCallID string, rawIn, rawOut json.RawMessage) *spi.ActivityEvent {
+func (s *acpSession) processACPToolUpdate(updateType, name, title, kind, status, toolCallID string, rawIn, args, rawOut json.RawMessage) *spi.ActivityEvent {
+	callID := strings.TrimSpace(toolCallID)
+	effName := strings.TrimSpace(name)
+	effTitle := strings.TrimSpace(title)
+	effKind := strings.TrimSpace(kind)
+	_, mcpTool, isMCP := extractACPMCPCallInfo(effName, effTitle, rawIn, args)
+
+	hasIn := hasMeaningfulACPJSON(rawIn) || hasMeaningfulACPJSON(args)
+	hasOut := hasMeaningfulACPJSON(rawOut)
+
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
+	var st *acpToolCallState
+	if callID != "" {
+		if s.toolCalls == nil {
+			s.toolCalls = make(map[string]*acpToolCallState)
+		}
+		st = s.toolCalls[callID]
+		if st == nil {
+			st = &acpToolCallState{}
+			s.toolCalls[callID] = st
+		}
+		if effName != "" {
+			st.name = effName
+		} else {
+			effName = st.name
+		}
+		if effTitle != "" {
+			st.title = effTitle
+		} else {
+			effTitle = st.title
+		}
+		if effKind != "" {
+			st.kind = effKind
+		} else {
+			effKind = st.kind
+		}
+		if isMCP {
+			st.isMCP = true
+		} else {
+			isMCP = st.isMCP
+		}
+	}
+
+	actStatus, isDone := mapACPToolStatus(status)
+	// 过滤取消时的空参数幽灵调用：
+	// 1. 连 toolCallId/名称/参数/输出全空的无效帧；
+	// 2. 从未发起过的空参数取消/无名失败幽灵调用（如 agy cancel 时额外补发的空 call_*）。
+	if callID == "" && effTitle == "" && effName == "" && !hasIn && !hasOut {
+		return nil
+	}
+	if (st == nil || !st.emitted) && !hasIn && !hasOut && (actStatus == "aborted" || (actStatus == "error" && effTitle == "" && effName == "")) {
+		return nil
+	}
+
+	if effTitle == "" && mcpTool != "" {
+		effTitle = "MCP Tool " + mcpTool
+	}
+	if effTitle == "" {
+		effTitle = effName
+	}
+
+	act := buildACPToolActivity(updateType, effName, effTitle, effKind, status, callID, isMCP, rawIn, args, rawOut)
+	if st != nil {
+		if st.emitted {
+			if !isDone && st.lastStatus == "running" {
+				// 同一 toolCallId 的重复 pending/in_progress 仅在首次补全细节时允许更新一次，否则直接去重跳过。
+				if act.Detail == "" || act.Detail == st.lastDetail || st.lastDetail != "" {
+					return nil
+				}
+			}
+			if isDone && st.lastStatus == act.Status && (act.Detail == "" || act.Detail == st.lastDetail) {
+				return nil
+			}
+		}
+		st.emitted = true
+		st.lastStatus = act.Status
+		if act.Detail != "" {
+			st.lastDetail = act.Detail
+		}
+	}
+	return act
+}
+
+func mapACPToolStatus(status string) (actStatus string, isDone bool) {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "done", "ok":
+		return "ok", true
+	case "failed", "error":
+		return "error", true
+	case "cancelled", "canceled", "aborted":
+		return "aborted", true
+	default:
+		return "running", false
+	}
+}
+
+func hasMeaningfulACPJSON(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s != "" && s != "null" && s != "{}" && s != "[]" && s != `""`
+}
+
+func buildACPToolActivity(updateType, toolName, title, kind, status, toolCallID string, isMCP bool, rawIn, args, rawOut json.RawMessage) *spi.ActivityEvent {
 	name := strings.TrimSpace(title)
+	if name == "" {
+		name = strings.TrimSpace(toolName)
+	}
 	if name == "" {
 		name = strings.TrimSpace(toolCallID)
 	}
 	if name == "" {
 		name = "acp_tool"
 	}
-	st := strings.ToLower(strings.TrimSpace(status))
-	actStatus := "running"
-	isDone := false
-	switch st {
-	case "completed", "done", "ok":
-		actStatus = "ok"
-		isDone = true
-	case "failed", "error":
-		actStatus = "error"
-		isDone = true
-	case "cancelled", "canceled":
-		actStatus = "aborted"
-		isDone = true
-	}
+	actStatus, isDone := mapACPToolStatus(status)
 	actKind := nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL
-	if isDone || updateType == "tool_call_update" && len(rawOut) > 0 {
+	if isDone || (updateType == "tool_call_update" && hasMeaningfulACPJSON(rawOut)) {
 		actKind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT
 	}
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "execute", "command", "terminal":
-		actKind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND
-	case "edit", "write", "delete", "move":
-		actKind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_FILE_CHANGE
+	// 受管/外部 MCP 工具调用（call_mcp_tool 等）归类为 TOOL_CALL / TOOL_RESULT，绝不因 kind="execute" 误标为 COMMAND。
+	if !isMCP {
+		switch strings.ToLower(strings.TrimSpace(kind)) {
+		case "execute", "command", "terminal":
+			actKind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND
+		case "edit", "write", "delete", "move":
+			actKind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_FILE_CHANGE
+		}
 	}
-	detail := strings.TrimSpace(string(rawOut))
-	if detail == "" || detail == "null" {
+	var detail string
+	switch {
+	case hasMeaningfulACPJSON(rawOut):
+		detail = strings.TrimSpace(string(rawOut))
+	case hasMeaningfulACPJSON(rawIn):
 		detail = strings.TrimSpace(string(rawIn))
+	case hasMeaningfulACPJSON(args):
+		detail = strings.TrimSpace(string(args))
 	}
 	summary := name
 	if isDone {
 		summary = fmt.Sprintf("%s (%s)", name, actStatus)
 	}
+	var sourceRef string
+	if id := strings.TrimSpace(toolCallID); id != "" {
+		sourceRef = "call:" + id
+	}
 	return &spi.ActivityEvent{
-		Kind:    actKind,
-		Title:   name,
-		Summary: summary,
-		Detail:  detail,
-		Status:  actStatus,
+		Kind:      actKind,
+		Title:     name,
+		Summary:   summary,
+		Detail:    detail,
+		Status:    actStatus,
+		SourceRef: sourceRef,
 	}
 }
 
@@ -1380,19 +1542,171 @@ func formatACPRPCError(e *rpcError) string {
 	return base
 }
 
+type acpPermissionToolCall struct {
+	ToolCallID string          `json:"toolCallId"`
+	Name       string          `json:"name"`
+	Title      string          `json:"title"`
+	Kind       string          `json:"kind"`
+	RawInput   json.RawMessage `json:"rawInput"`
+	Args       json.RawMessage `json:"args"`
+	Input      json.RawMessage `json:"input"`
+}
+
+type acpPermissionOption struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+// extractACPMCPCallInfo 识别 ACP MCP 工具调用及其 serverName/toolName（兼容 call_mcp_tool、mcp__* 与结构化 rawInput/args）。
+func extractACPMCPCallInfo(name, title string, rawInputs ...json.RawMessage) (serverName, toolName string, isMCP bool) {
+	trimmedName := strings.TrimSpace(name)
+	lowerName := strings.ToLower(trimmedName)
+	if strings.HasPrefix(lowerName, "mcp__") {
+		rest := trimmedName[len("mcp__"):]
+		if srv, tl, ok := strings.Cut(rest, "__"); ok {
+			return strings.TrimSpace(srv), strings.TrimSpace(tl), true
+		}
+		return "", strings.TrimSpace(rest), true
+	}
+	nameIsCallMCP := strings.EqualFold(trimmedName, "call_mcp_tool")
+	for _, raw := range rawInputs {
+		if len(raw) == 0 {
+			continue
+		}
+		var obj struct {
+			ServerName      string `json:"ServerName"`
+			ServerNameCamel string `json:"serverName"`
+			ServerNameSnake string `json:"server_name"`
+			Server          string `json:"server"`
+			ToolName        string `json:"ToolName"`
+			ToolNameCamel   string `json:"toolName"`
+			ToolNameSnake   string `json:"tool_name"`
+			Tool            string `json:"tool"`
+		}
+		if json.Unmarshal(raw, &obj) != nil {
+			continue
+		}
+		srv := firstNonEmptyStr(obj.ServerName, obj.ServerNameCamel, obj.ServerNameSnake)
+		tl := firstNonEmptyStr(obj.ToolName, obj.ToolNameCamel, obj.ToolNameSnake)
+		if nameIsCallMCP {
+			if srv == "" {
+				srv = strings.TrimSpace(obj.Server)
+			}
+			if tl == "" {
+				tl = strings.TrimSpace(obj.Tool)
+			}
+		}
+		if srv != "" || (nameIsCallMCP && tl != "") {
+			return srv, tl, true
+		}
+	}
+	if nameIsCallMCP {
+		return "", "", true
+	}
+	trimmedTitle := strings.TrimSpace(title)
+	if strings.HasPrefix(trimmedTitle, "MCP Tool ") {
+		return "", strings.TrimSpace(strings.TrimPrefix(trimmedTitle, "MCP Tool ")), true
+	}
+	return "", "", false
+}
+
+// isManagedNervMCPPermission 严格校验权限请求是否为受管 NERV MCP 通道（ServerName == "nerv"）。
+// 仅信任结构化调用名（call_mcp_tool / mcp__nerv__* / 空名且显式携带 ServerName+ToolName），绝不放行任意 shell 命令。
+func isManagedNervMCPPermission(tc acpPermissionToolCall) bool {
+	trimmedName := strings.TrimSpace(tc.Name)
+	lowerName := strings.ToLower(trimmedName)
+	if strings.HasPrefix(lowerName, "mcp__nerv__") {
+		return true
+	}
+	if trimmedName != "" && !strings.EqualFold(trimmedName, "call_mcp_tool") {
+		return false
+	}
+	srv, tl, isMCP := extractACPMCPCallInfo(trimmedName, "", tc.RawInput, tc.Args, tc.Input)
+	if !isMCP || srv != "nerv" {
+		return false
+	}
+	// 当工具名为空时额外要求同时解析出明确的 ToolName，防止非 MCP 结构误匹配。
+	if trimmedName == "" && tl == "" {
+		return false
+	}
+	return true
+}
+
+// shouldAutoApproveACPPermission 判定该 ACP 权限协商是否应直接同步自动放行：
+// 1. 受管协作 MCP（ServerName == "nerv"，后端已按静态角色代理 /a/<token>/mcp/v1/<role> 做最小权限隔离）；
+// 2. 纯只读操作（kind == "read"）；
+// 其他操作（包括 READ_ONLY 下非 nerv 的 execute shell 命令与外部 MCP）一律保持人工审批隔离。
+func shouldAutoApproveACPPermission(_ nervv1alpha1.PermissionMode, tc acpPermissionToolCall) bool {
+	if isManagedNervMCPPermission(tc) {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(tc.Kind), "read")
+}
+
+func selectACPAllowOnceOption(options []acpPermissionOption) (string, bool) {
+	for _, o := range options {
+		if o.Kind == "allow_once" && strings.TrimSpace(o.OptionID) != "" {
+			return o.OptionID, true
+		}
+	}
+	return "", false
+}
+
+func (s *acpSession) tryAutoApprovePermission(ownerID, nodeID, nativeID string, rpcID json.RawMessage, optionID string) bool {
+	if s.client == nil || len(rpcID) == 0 || optionID == "" {
+		return false
+	}
+	issuer := strings.TrimSpace(nodeID)
+	if issuer == "" {
+		issuer = "local-node"
+	}
+	subject := strings.TrimSpace(ownerID)
+	if subject == "" {
+		subject = "local-owner"
+	}
+	gen := s.reqGen.Add(1)
+	autoKey := &nervv1.OpKey{
+		Issuer:      issuer,
+		SubjectId:   subject,
+		TargetScope: fmt.Sprintf("%s/agent/%s", issuer, s.handle.InstanceID),
+		OpId:        fmt.Sprintf("acp-auto-perm:%s:%d:%s:%d", s.handle.InstanceID, s.handle.RunEpoch, nativeID, gen),
+	}
+	reply := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      rpcID,
+		"result": map[string]any{
+			"outcome": map[string]any{
+				"outcome":  "selected",
+				"optionId": optionID,
+			},
+		},
+	}
+	raw, err := json.Marshal(reply)
+	if err != nil {
+		return false
+	}
+	raw = append(raw, '\n')
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	writeResp, err := s.client.WriteUpstream(ctx, autoKey, raw)
+	return err == nil && writeResp.GetState() == holderv1.UpstreamWriteState_UPSTREAM_WRITE_STATE_WRITTEN
+}
+
 func (s *acpSession) handlePermissionRequest(ownerID, nodeID string, offset uint64, env rpcEnvelope, rawPayload []byte) {
 	var params struct {
-		SessionID string `json:"sessionId"`
-		ToolCall  struct {
-			ToolCallID string `json:"toolCallId"`
-			Name       string `json:"name"`
-			Title      string `json:"title"`
-		} `json:"toolCall"`
-		Options []struct {
-			OptionID string `json:"optionId"`
-			Name     string `json:"name"`
-			Kind     string `json:"kind"`
-		} `json:"options"`
+		SessionID string                `json:"sessionId"`
+		ToolCall  acpPermissionToolCall `json:"toolCall"`
+		Options   []acpPermissionOption `json:"options"`
 	}
 	_ = json.Unmarshal(env.Params, &params)
 
@@ -1401,13 +1715,21 @@ func (s *acpSession) handlePermissionRequest(ownerID, nodeID string, offset uint
 		nativeID = params.ToolCall.ToolCallID
 	}
 
+	if shouldAutoApproveACPPermission(s.permissionMode, params.ToolCall) {
+		if allowOptID, ok := selectACPAllowOnceOption(params.Options); ok {
+			if s.tryAutoApprovePermission(ownerID, nodeID, nativeID, env.ID, allowOptID) {
+				return
+			}
+		}
+	}
+
 	opts := make([]*nervv1.PermissionOption, 0, len(params.Options))
 	for _, o := range params.Options {
 		scope, sovereign := mapACPOptionKind(o.Kind)
 		opts = append(opts, &nervv1.PermissionOption{
-			OptionId:                o.OptionID,
-			Label:                   o.Name,
-			Scope:                   scope,
+			OptionId:                 o.OptionID,
+			Label:                    o.Name,
+			Scope:                    scope,
 			RequiresSovereignSignoff: sovereign,
 		})
 	}

@@ -2,6 +2,7 @@ package codex_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -20,9 +21,23 @@ func TestCodexDriver_ReattachLiveAndDeadHolder(t *testing.T) {
 
 	stateDir := t.TempDir()
 	drv1 := codex.New(codex.WithStateRootDir(stateDir), codex.WithOwnerNode("owner-r", "node-r"), codex.WithAddressSpaceChecker(nil))
-	h, res, err := drv1.Spawn(ctx, makeOpKey("op-codex-reattach-spawn"), helperSpawnSpec("codex-reattach-1", nil))
+	spawnSpec := helperSpawnSpec("codex-reattach-1", nil)
+	spawnSpec.Model = "gpt-6.3-astra"
+	h, res, err := drv1.Spawn(ctx, makeOpKey("op-codex-reattach-spawn"), spawnSpec)
 	if err != nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
 		t.Fatalf("Spawn 失败: res=%+v err=%v", res, err)
+	}
+	// 验证 reattach-meta 已持久化 Model 字段
+	metaBytes, err := os.ReadFile(filepath.Join(stateDir, "reattach-codex-reattach-1-1.json"))
+	if err != nil {
+		t.Fatalf("读取 codex reattach-meta 失败: %v", err)
+	}
+	var persisted struct {
+		ThreadID string `json:"thread_id"`
+		Model    string `json:"model"`
+	}
+	if err := json.Unmarshal(metaBytes, &persisted); err != nil || persisted.Model != "gpt-6.3-astra" {
+		t.Fatalf("codex reattach-meta 应持久化 model=gpt-6.3-astra，实际: %s err=%v", string(metaBytes), err)
 	}
 
 	// 1. 跑完重启前第 1 轮并记下最新偏移。

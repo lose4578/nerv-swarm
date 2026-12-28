@@ -170,7 +170,7 @@ func TestCodexSubagentThreadIsolation(t *testing.T) {
 	}
 }
 
-// TestCodex_AutoWorkspaceMCPApprovalConfig 验证 AUTO_WORKSPACE / FULL_AUTO 下注入官方 mcp_servers.nerv.default_tools_approval_mode="approve"，而 ASK / READ_ONLY 与无 MCP 场景不误注入。
+// TestCodex_AutoWorkspaceMCPApprovalConfig 验证只要挂载了 spec.McpEndpointURL，全权限档位一律注入 mcp_servers.nerv.default_tools_approval_mode="approve"，无 MCP 时不注入。
 func TestCodex_AutoWorkspaceMCPApprovalConfig(t *testing.T) {
 	const mcpURL = "http://127.0.0.1:33273/a/tok/mcp/v1/worker"
 	const approveArg = `mcp_servers.nerv.default_tools_approval_mode="approve"`
@@ -184,9 +184,9 @@ func TestCodex_AutoWorkspaceMCPApprovalConfig(t *testing.T) {
 	}{
 		{"AUTO_WORKSPACE+MCP", nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE, mcpURL, true, true},
 		{"FULL_AUTO+MCP", nervv1alpha1.PermissionMode_PERMISSION_MODE_FULL_AUTO, mcpURL, true, true},
-		{"ASK+MCP", nervv1alpha1.PermissionMode_PERMISSION_MODE_ASK, mcpURL, true, false},
-		{"READ_ONLY+MCP", nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY, mcpURL, true, false},
-		{"UNSPECIFIED+MCP", nervv1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED, mcpURL, true, false},
+		{"ASK+MCP", nervv1alpha1.PermissionMode_PERMISSION_MODE_ASK, mcpURL, true, true},
+		{"READ_ONLY+MCP", nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY, mcpURL, true, true},
+		{"UNSPECIFIED+MCP", nervv1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED, mcpURL, true, true},
 		{"AUTO_WORKSPACE_NO_MCP", nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE, "", false, false},
 	}
 

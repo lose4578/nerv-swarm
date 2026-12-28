@@ -48,7 +48,7 @@ type Client struct {
 
 // DialAndAttach 连接 holder UDS 并执行单附着控制权协商（Attach）。
 func DialAndAttach(ctx context.Context, udsPath string, req *holderv1.AttachRequest) (*Client, *holderv1.AttachResponse, error) {
-	udsPath = NormalizeUDSPath(udsPath)
+	udsPath = resolveDialUDSPath(udsPath)
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", udsPath)
 	if err != nil {
@@ -187,7 +187,7 @@ func dialAndAttachForCleanup(ctx context.Context, udsPath string) (*Client, erro
 
 // LookupUpstreamOnce 通过独立无附着短连接直接核对 holder 上行写日志（不抢占 control_rev，支撑无 Handle Lookup）。
 func LookupUpstreamOnce(ctx context.Context, udsPath string, key *nervv1.OpKey) (*holderv1.LookupUpstreamResponse, error) {
-	udsPath = NormalizeUDSPath(udsPath)
+	udsPath = resolveDialUDSPath(udsPath)
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", udsPath)
 	if err != nil {
@@ -219,6 +219,9 @@ func LookupUpstreamOnce(ctx context.Context, udsPath string, key *nervv1.OpKey) 
 	}
 	return resp, nil
 }
+
+// UDSPath 返回当前客户端实际连接的 holder UDS 路径。
+func (c *Client) UDSPath() string { return c.udsPath }
 
 // ControlRev 返回本次 Attach 获得的权威控制代次。
 func (c *Client) ControlRev() uint64 { return c.controlRev }

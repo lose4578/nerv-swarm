@@ -37,11 +37,12 @@ type recordedRPC struct {
 
 type mockSessionRecord struct {
 	PWD            string        `json:"pwd"`
-	PermissionEnv  string        `json:"permission_env"`
-	FinalModel     string        `json:"final_model"`
-	FinalThought   string        `json:"final_thought"`
-	FinalMode      string        `json:"final_mode"`
-	Calls          []recordedRPC `json:"calls"`
+	PermissionEnv   string        `json:"permission_env"`
+	FinalModel      string        `json:"final_model"`
+	FinalThought    string        `json:"final_thought"`
+	FinalMode       string        `json:"final_mode"`
+	PermReplies     map[string]string `json:"perm_replies,omitempty"`
+	Calls           []recordedRPC `json:"calls"`
 }
 
 func runMockACPClientServer() {
@@ -71,6 +72,9 @@ func runMockACPClientServer() {
 	}
 
 	modesProfile := os.Getenv("MOCK_ACPCLIENT_MODES") // "full" | "accept-edits-only" | "none"
+	pendingPrompts := make(map[string]json.RawMessage)
+	var activePromptID json.RawMessage
+	rec.PermReplies = make(map[string]string)
 
 	for {
 		line, err := fr.NextFrame()
@@ -84,8 +88,24 @@ func runMockACPClientServer() {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
 			Params map[string]any  `json:"params"`
+			Result map[string]any  `json:"result"`
 		}
 		if json.Unmarshal(line, &msg) != nil {
+			continue
+		}
+		if msg.Method == "" && len(msg.ID) > 0 {
+			permID := normalizeJSONRPCID(msg.ID)
+			if outcome, ok := msg.Result["outcome"].(map[string]any); ok {
+				if optID, ok := outcome["optionId"].(string); ok {
+					rec.PermReplies[permID] = optID
+					flushRec()
+				}
+			}
+			if promptID, ok := pendingPrompts[permID]; ok {
+				delete(pendingPrompts, permID)
+				activePromptID = nil
+				send(map[string]any{"jsonrpc": "2.0", "id": promptID, "result": map[string]any{"stopReason": "end_turn"}})
+			}
 			continue
 		}
 		rec.Calls = append(rec.Calls, recordedRPC{Method: msg.Method, Params: msg.Params})
@@ -175,18 +195,133 @@ func runMockACPClientServer() {
 			send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
 		case "session/prompt":
 			sid, _ := msg.Params["sessionId"].(string)
-			send(map[string]any{
-				"jsonrpc": "2.0",
-				"method":  "session/update",
-				"params": map[string]any{
-					"sessionId": sid,
-					"update": map[string]any{
-						"sessionUpdate": "agent_message_chunk",
-						"content":       map[string]any{"type": "text", "text": "acp-reattach-ok:" + sid},
+			promptText := ""
+			if items, ok := msg.Params["prompt"].([]any); ok && len(items) > 0 {
+				if first, ok := items[0].(map[string]any); ok {
+					promptText, _ = first["text"].(string)
+				}
+			}
+			switch promptText {
+			case "PERM_NERV_MCP":
+				permID := "jetski-acp-front:nerv"
+				pendingPrompts[permID] = append(json.RawMessage(nil), msg.ID...)
+				activePromptID = append(json.RawMessage(nil), msg.ID...)
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      permID,
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": sid,
+						"toolCall": map[string]any{
+							"toolCallId": "call_nerv_1",
+							"name":       "call_mcp_tool",
+							"title":      "MCP Tool board_read",
+							"kind":       "execute",
+							"args": map[string]any{
+								"ServerName": "nerv",
+								"ToolName":   "board_read",
+								"Arguments":  map[string]any{"seqs": []int{1, 2}},
+							},
+						},
+						"options": []map[string]any{
+							{"optionId": "allow_once_id", "name": "Allow once", "kind": "allow_once"},
+							{"optionId": "reject_once_id", "name": "Reject once", "kind": "reject_once"},
+						},
 					},
-				},
-			})
-			send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				})
+			case "PERM_READ_ONLY":
+				permID := "jetski-acp-front:read"
+				pendingPrompts[permID] = append(json.RawMessage(nil), msg.ID...)
+				activePromptID = append(json.RawMessage(nil), msg.ID...)
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      permID,
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": sid,
+						"toolCall": map[string]any{
+							"toolCallId": "call_read_1",
+							"name":       "read_file",
+							"title":      "Read README.md",
+							"kind":       "read",
+							"rawInput":   map[string]any{"path": "README.md"},
+						},
+						"options": []map[string]any{
+							{"optionId": "allow_read_once", "name": "Allow once", "kind": "allow_once"},
+							{"optionId": "reject_read_once", "name": "Reject once", "kind": "reject_once"},
+						},
+					},
+				})
+			case "PERM_EXEC_SHELL":
+				permID := "jetski-acp-front:exec"
+				pendingPrompts[permID] = append(json.RawMessage(nil), msg.ID...)
+				activePromptID = append(json.RawMessage(nil), msg.ID...)
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      permID,
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": sid,
+						"toolCall": map[string]any{
+							"toolCallId": "call_exec_1",
+							"name":       "run_command",
+							"title":      "ls -la /tmp",
+							"kind":       "execute",
+							"rawInput":   map[string]any{"command": "ls -la /tmp"},
+						},
+						"options": []map[string]any{
+							{"optionId": "allow_exec", "name": "Allow once", "kind": "allow_once"},
+							{"optionId": "reject_exec", "name": "Reject once", "kind": "reject_once"},
+						},
+					},
+				})
+			case "PERM_EXTERNAL_MCP":
+				permID := "jetski-acp-front:extmcp"
+				pendingPrompts[permID] = append(json.RawMessage(nil), msg.ID...)
+				activePromptID = append(json.RawMessage(nil), msg.ID...)
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      permID,
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": sid,
+						"toolCall": map[string]any{
+							"toolCallId": "call_ext_1",
+							"name":       "call_mcp_tool",
+							"title":      "MCP Tool drop_db",
+							"kind":       "execute",
+							"args": map[string]any{
+								"ServerName": "external",
+								"ToolName":   "drop_db",
+							},
+						},
+						"options": []map[string]any{
+							{"optionId": "allow_ext", "name": "Allow once", "kind": "allow_once"},
+							{"optionId": "reject_ext", "name": "Reject once", "kind": "reject_once"},
+						},
+					},
+				})
+			default:
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sid,
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "acp-reattach-ok:" + sid},
+						},
+					},
+				})
+				send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"stopReason": "end_turn"}})
+			}
+		case "session/cancel":
+			if len(activePromptID) > 0 {
+				pid := activePromptID
+				activePromptID = nil
+				clear(pendingPrompts)
+				send(map[string]any{"jsonrpc": "2.0", "id": pid, "result": map[string]any{"stopReason": "cancelled"}})
+			}
 		}
 	}
 }
@@ -541,4 +676,274 @@ func TestACPClient_ReattachMetaMissingTerminatesOwnedHolder(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 	}
 	t.Fatalf("ACP 缺 reattach-meta 放弃接管后旧子进程 pid=%d 仍存活（发生孤儿泄漏）", childPID)
+}
+
+func TestACPClient_PermissionAutoApproveAndPendingCleanup(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	recFile := filepath.Join(t.TempDir(), "perm-rec.json")
+	eng := NewEngine(Config{
+		DriverName:    "antigravity",
+		DefaultBinary: exe,
+		StateRootDir:  t.TempDir(),
+		OwnerID:       "owner-perm",
+		NodeID:        "node-perm",
+	})
+
+	h, res, err := eng.Spawn(ctx, testOpKey("acp-perm-spawn"), spi.SpawnSpec{
+		InstanceID:     "acp-perm-ro-1",
+		RunEpoch:       1,
+		Binary:         exe,
+		WorkDir:        t.TempDir(),
+		PermissionMode: nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY,
+		ExtraEnv: map[string]string{
+			"NERV_MOCK_ACPCLIENT_HELPER": "1",
+			"MOCK_ACPCLIENT_RECORD_FILE": recFile,
+		},
+	})
+	if err != nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("Spawn 失败: res=%+v err=%v", res, err)
+	}
+	t.Cleanup(func() {
+		_, _ = eng.Close(context.Background(), h, testOpKey("acp-perm-close"), spi.CloseTerminateOwned)
+	})
+
+	stream, err := eng.StreamEvents(ctx, h, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+
+	// 1. 受管 nerv MCP 工具调用（即使 kind="execute"、READ_ONLY 模式）必须自动按 allow_once 放行，不发 FactNativeRequestPending
+	if sub, err := eng.SubmitTurn(ctx, h, testOpKey("turn-nerv-mcp"), &nervv1.DeliveryFrame{
+		DeliveryId: "d-nerv-mcp",
+		Payload:    []byte("PERM_NERV_MCP"),
+	}); err != nil || sub.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("SubmitTurn(PERM_NERV_MCP) 失败: res=%+v err=%v", sub, err)
+	}
+	waitTurnCloseNoPending(t, stream, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED)
+
+	// 2. 纯只读请求（kind="read"）必须自动按 allow_once 放行，不发 FactNativeRequestPending
+	if sub, err := eng.SubmitTurn(ctx, h, testOpKey("turn-read-only"), &nervv1.DeliveryFrame{
+		DeliveryId: "d-read-only",
+		Payload:    []byte("PERM_READ_ONLY"),
+	}); err != nil || sub.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("SubmitTurn(PERM_READ_ONLY) 失败: res=%+v err=%v", sub, err)
+	}
+	waitTurnCloseNoPending(t, stream, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED)
+
+	// 核验两次自动审批均精确选择了 allow_once 对应 optionId
+	raw, err := os.ReadFile(recFile)
+	if err != nil {
+		t.Fatalf("读取记录文件失败: %v", err)
+	}
+	var rec mockSessionRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatalf("解析记录文件失败: %v", err)
+	}
+	if rec.PermReplies["jetski-acp-front:nerv"] != "allow_once_id" {
+		t.Fatalf("nerv MCP 应同步回复 allow_once_id，实际: %+v", rec.PermReplies)
+	}
+	if rec.PermReplies["jetski-acp-front:read"] != "allow_read_once" {
+		t.Fatalf("kind=read 应同步回复 allow_read_once，实际: %+v", rec.PermReplies)
+	}
+
+	// 3. 安全边界：READ_ONLY 下非 nerv 的 shell 命令（execute）绝不能自动放行，必须发 FactNativeRequestPending；
+	//    取消回合后 pendingPerms 必须同步清空，无残留。
+	if sub, err := eng.SubmitTurn(ctx, h, testOpKey("turn-exec-shell"), &nervv1.DeliveryFrame{
+		DeliveryId: "d-exec-shell",
+		Payload:    []byte("PERM_EXEC_SHELL"),
+	}); err != nil || sub.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("SubmitTurn(PERM_EXEC_SHELL) 失败: res=%+v err=%v", sub, err)
+	}
+	waitPendingFact(t, stream, "jetski-acp-front:exec")
+	if pending, err := eng.ListPending(ctx, h); err != nil || len(pending) != 1 {
+		t.Fatalf("非 nerv shell 命令应进入 pendingPerms: pending=%+v err=%v", pending, err)
+	}
+	if cRes, err := eng.CancelTurn(ctx, h, testOpKey("cancel-exec-shell"), "acp-turn-3"); err != nil || cRes.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("CancelTurn 失败: res=%+v err=%v", cRes, err)
+	}
+	waitTurnCloseAllowPending(t, stream, nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED)
+	if pending, err := eng.ListPending(ctx, h); err != nil || len(pending) != 0 {
+		t.Fatalf("CancelTurn/TurnClosed 后 pendingPerms 必须清空，实际: %+v err=%v", pending, err)
+	}
+
+	// 4. 安全边界：非 nerv 的外部 MCP（ServerName="external"）绝不能自动放行，必须发 FactNativeRequestPending
+	if sub, err := eng.SubmitTurn(ctx, h, testOpKey("turn-ext-mcp"), &nervv1.DeliveryFrame{
+		DeliveryId: "d-ext-mcp",
+		Payload:    []byte("PERM_EXTERNAL_MCP"),
+	}); err != nil || sub.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("SubmitTurn(PERM_EXTERNAL_MCP) 失败: res=%+v err=%v", sub, err)
+	}
+	waitPendingFact(t, stream, "jetski-acp-front:extmcp")
+	if pending, err := eng.ListPending(ctx, h); err != nil || len(pending) != 1 {
+		t.Fatalf("外部 MCP 不应自动放行，应挂起审批: pending=%+v err=%v", pending, err)
+	}
+}
+
+func waitTurnCloseNoPending(t *testing.T, stream spi.DriverFactsStream, want nervv1.TurnCloseReason) {
+	t.Helper()
+	dl := time.After(5 * time.Second)
+	for {
+		select {
+		case f := <-stream.Events():
+			if f.Kind == spi.FactNativeRequestPending {
+				t.Fatalf("预期自动放行，不应发射 FactNativeRequestPending: %+v", f.PendingRequest)
+			}
+			if f.Kind == spi.FactTurnClosed {
+				if f.CloseReason != want {
+					t.Fatalf("TurnClosed 原因不符: got=%v want=%v", f.CloseReason, want)
+				}
+				return
+			}
+		case <-dl:
+			t.Fatalf("等待 TurnClosed(%v) 超时", want)
+		}
+	}
+}
+
+func waitTurnCloseAllowPending(t *testing.T, stream spi.DriverFactsStream, want nervv1.TurnCloseReason) {
+	t.Helper()
+	dl := time.After(5 * time.Second)
+	for {
+		select {
+		case f := <-stream.Events():
+			if f.Kind == spi.FactTurnClosed {
+				if f.CloseReason != want {
+					t.Fatalf("TurnClosed 原因不符: got=%v want=%v", f.CloseReason, want)
+				}
+				return
+			}
+		case <-dl:
+			t.Fatalf("等待 TurnClosed(%v) 超时", want)
+		}
+	}
+}
+
+func waitPendingFact(t *testing.T, stream spi.DriverFactsStream, wantNativeID string) {
+	t.Helper()
+	dl := time.After(5 * time.Second)
+	for {
+		select {
+		case f := <-stream.Events():
+			if f.Kind == spi.FactNativeRequestPending {
+				if f.PendingRequest.RequestKey.GetNativeRequestId() != wantNativeID {
+					t.Fatalf("期望挂起权限 ID=%q，实际 %q", wantNativeID, f.PendingRequest.RequestKey.GetNativeRequestId())
+				}
+				return
+			}
+		case <-dl:
+			t.Fatalf("等待 FactNativeRequestPending(%s) 超时", wantNativeID)
+		}
+	}
+}
+
+func TestACPClient_ToolActivityDedupMCPAndGhostFilter(t *testing.T) {
+	sess := &acpSession{
+		handle:    spi.Handle{DriverName: "antigravity", InstanceID: "acp-act-1", RunEpoch: 1, ConnEpoch: 1},
+		toolCalls: make(map[string]*acpToolCallState),
+		facts:     shared.NewFactBroadcaster(),
+	}
+	stream := sess.subscribe(0)
+	defer stream.Close()
+
+	push := func(offset uint64, update map[string]any) {
+		raw, err := json.Marshal(map[string]any{"update": update})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess.handleSessionUpdate(offset, raw)
+	}
+
+	// 1. 同一 toolCallId 的 call_mcp_tool（kind="execute"）连续收到 pending / in_progress / in_progress / completed：
+	//    必须归类为 TOOL_CALL -> TOOL_RESULT（绝不误标 COMMAND），填充 SourceRef="call:<toolCallId>"，且去重为仅 2 条！
+	push(1, map[string]any{
+		"sessionUpdate": "tool_call",
+		"toolCallId":    "call_mcp_101",
+		"name":          "call_mcp_tool",
+		"title":         "MCP Tool board_read",
+		"kind":          "execute",
+		"status":        "pending",
+		"args":          map[string]any{"ServerName": "nerv", "ToolName": "board_read"},
+	})
+	push(2, map[string]any{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    "call_mcp_101",
+		"kind":          "execute",
+		"status":        "in_progress",
+	})
+	push(3, map[string]any{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    "call_mcp_101",
+		"status":        "pending",
+	})
+	push(4, map[string]any{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    "call_mcp_101",
+		"status":        "in_progress",
+	})
+	push(5, map[string]any{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    "call_mcp_101",
+		"status":        "completed",
+		"rawOutput":     map[string]any{"messages": []string{"#1"}},
+	})
+
+	// 2. 取消时的空参数幽灵调用（无名无参 / 未开始即 cancelled）必须被彻底过滤
+	push(6, map[string]any{
+		"sessionUpdate": "tool_call",
+		"toolCallId":    "call_ghost_999",
+		"status":        "cancelled",
+		"rawInput":      map[string]any{},
+	})
+	push(7, map[string]any{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    "call_ghost_empty",
+		"status":        "failed",
+	})
+
+	// 3. 普通 shell 命令仍正确归类为 COMMAND 并填充 SourceRef
+	push(8, map[string]any{
+		"sessionUpdate": "tool_call",
+		"toolCallId":    "call_cmd_202",
+		"name":          "run_command",
+		"title":         "go test ./...",
+		"kind":          "execute",
+		"status":        "in_progress",
+		"rawInput":      map[string]any{"command": "go test ./..."},
+	})
+
+	var acts []*spi.ActivityEvent
+	for {
+		select {
+		case f := <-stream.Events():
+			if f.Activity != nil {
+				acts = append(acts, f.Activity)
+			}
+		case <-time.After(100 * time.Millisecond):
+			goto verify
+		}
+	}
+
+verify:
+	if len(acts) != 3 {
+		t.Fatalf("期望去重并过滤幽灵调用后仅发射 3 条活动，实际 %d 条: %+v", len(acts), acts)
+	}
+	if acts[0].Kind != nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL ||
+		acts[0].Status != "running" || acts[0].SourceRef != "call:call_mcp_101" {
+		t.Fatalf("第 1 条 MCP 活动不符（绝不能误标 COMMAND）: %+v", acts[0])
+	}
+	if acts[1].Kind != nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT ||
+		acts[1].Status != "ok" || acts[1].SourceRef != "call:call_mcp_101" {
+		t.Fatalf("第 2 条 MCP 结果活动不符: %+v", acts[1])
+	}
+	if acts[2].Kind != nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND ||
+		acts[2].Status != "running" || acts[2].SourceRef != "call:call_cmd_202" {
+		t.Fatalf("第 3 条普通命令活动不符: %+v", acts[2])
+	}
 }

@@ -4,8 +4,12 @@ package holder
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
@@ -53,8 +57,61 @@ func ApplySelfKeepalive(_ string, _ bool) (*holderv1.StartupSelfCheckReport, err
 // cleanupSelfKeepalive 非 Linux/Darwin 平台空实现。
 func cleanupSelfKeepalive() {}
 
-// NormalizeUDSPath 原样返回路径。
-func NormalizeUDSPath(udsPath string) string { return udsPath }
+// RuntimeUDSDir 返回非 Linux/Darwin 平台的运行期 UDS 目录。
+func RuntimeUDSDir() string {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" && filepath.IsAbs(xdg) {
+		return filepath.Join(xdg, "nerv")
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("nerv-%d", os.Getuid()))
+}
+
+// HolderUDSPath 按 stateDir 确定性生成位于本地运行期目录的 holder UDS 路径。
+func HolderUDSPath(stateDir string) string {
+	clean := filepath.Clean(strings.TrimSpace(stateDir))
+	sum := sha256.Sum256([]byte(clean))
+	return filepath.Join(RuntimeUDSDir(), "nh-"+hex.EncodeToString(sum[:8])+".sock")
+}
+
+// NormalizeUDSPath 将 holder UDS 路径规范化至本地运行期目录。
+func NormalizeUDSPath(udsPath string) string {
+	raw := strings.TrimSpace(udsPath)
+	if raw == "" {
+		return ""
+	}
+	clean := filepath.Clean(raw)
+	runDir := filepath.Clean(RuntimeUDSDir())
+	if filepath.Dir(clean) == runDir {
+		return clean
+	}
+	hashKey := clean
+	if filepath.Base(clean) == "holder.sock" {
+		hashKey = filepath.Dir(clean)
+	}
+	sum := sha256.Sum256([]byte(hashKey))
+	return filepath.Join(runDir, "nh-"+hex.EncodeToString(sum[:8])+".sock")
+}
+
+func resolveDialUDSPath(udsPath string) string {
+	raw := strings.TrimSpace(udsPath)
+	if raw == "" {
+		return ""
+	}
+	norm := NormalizeUDSPath(raw)
+	if norm == raw {
+		return norm
+	}
+	if _, err := os.Stat(norm); err == nil {
+		return norm
+	}
+	if _, err := os.Stat(raw); err == nil {
+		return raw
+	}
+	return norm
+}
+
+func ensureUDSDir(udsPath string) error {
+	return os.MkdirAll(filepath.Dir(udsPath), 0o700)
+}
 
 // TerminateDetachedClient 在非 Linux/Darwin 平台尽最大努力发送 SIGKILL 并关闭客户端。
 func TerminateDetachedClient(cli *Client) {
@@ -72,13 +129,14 @@ func TerminateDetachedUDS(udsPath string) {
 	if udsPath == "" {
 		return
 	}
+	target := resolveDialUDSPath(udsPath)
 	dialCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	cli, err := dialAndAttachForCleanup(dialCtx, udsPath)
+	cli, err := dialAndAttachForCleanup(dialCtx, target)
 	cancel()
 	if err == nil && cli != nil {
 		TerminateDetachedClient(cli)
 	}
-	_ = os.Remove(udsPath)
+	_ = os.Remove(target)
 }
 
 // ClearTrackedProcessTree 非 Linux/Darwin 平台空实现。

@@ -22,18 +22,29 @@ type codexItemNotifParams struct {
 type codexItemBody struct {
 	ID               string            `json:"id"`
 	Type             string            `json:"type"`
+	Phase            string            `json:"phase"`
 	Status           string            `json:"status"`
 	Text             string            `json:"text"`
 	Server           string            `json:"server"`
 	Tool             string            `json:"tool"`
+	Name             string            `json:"name"`
+	CallID           string            `json:"call_id"`
+	CallIDCamel      string            `json:"callId"`
+	Action           string            `json:"action"`
+	Query            string            `json:"query"`
+	Prompt           string            `json:"prompt"`
+	Message          string            `json:"message"`
+	Input            json.RawMessage   `json:"input"`
 	Arguments        json.RawMessage   `json:"arguments"`
 	Result           json.RawMessage   `json:"result"`
+	ContentItems     json.RawMessage   `json:"contentItems"`
+	Success          *bool             `json:"success"`
 	Error            json.RawMessage   `json:"error"`
 	Command          json.RawMessage   `json:"command"`
 	Cwd              string            `json:"cwd"`
 	ExitCode         *int              `json:"exitCode"`
 	AggregatedOutput string            `json:"aggregatedOutput"`
-	Output           string            `json:"output"`
+	Output           json.RawMessage   `json:"output"`
 	Stdout           string            `json:"stdout"`
 	Stderr           string            `json:"stderr"`
 	DurationMs       int64             `json:"durationMs"`
@@ -59,8 +70,46 @@ func (s *codexSession) handleCodexItemEvent(frameOffset uint64, completed bool, 
 
 	switch item.Type {
 	case "agentMessage":
-		// 仅在 item/completed 兜底非流式正文（保留既有逻辑，绝不重复发 token_delta）。
-		if completed && item.Text != "" {
+		phase := strings.ToLower(strings.TrimSpace(item.Phase))
+		if !completed {
+			if item.ID != "" && phase != "" {
+				s.stateMu.Lock()
+				if s.agentMsgPhases == nil {
+					s.agentMsgPhases = make(map[string]string)
+				}
+				s.agentMsgPhases[item.ID] = phase
+				s.stateMu.Unlock()
+			}
+			return
+		}
+		if phase == "" && item.ID != "" {
+			s.stateMu.Lock()
+			phase = s.agentMsgPhases[item.ID]
+			s.stateMu.Unlock()
+		}
+		// commentary 过程旁白绝不写入 token_delta，避免污染 auto_reply；仅在非流式兜底时走 reasoning_delta。
+		if phase == "commentary" {
+			if item.Text != "" {
+				var already bool
+				if item.ID != "" {
+					s.stateMu.Lock()
+					already = s.commentaryEmitted[item.ID]
+					if !already {
+						if s.commentaryEmitted == nil {
+							s.commentaryEmitted = make(map[string]bool)
+						}
+						s.commentaryEmitted[item.ID] = true
+					}
+					s.stateMu.Unlock()
+				}
+				if !already {
+					s.emitSurfaceActivity(frameOffset, turnID, "reasoning_delta", []byte(item.Text), nil)
+				}
+			}
+			return
+		}
+		// 仅在 item/completed 兜底非流式最终答复（保留既有逻辑，绝不重复发 token_delta）。
+		if item.Text != "" {
 			s.stateMu.Lock()
 			already := s.turnEmittedText
 			if !already {
@@ -74,6 +123,7 @@ func (s *codexSession) handleCodexItemEvent(frameOffset uint64, completed bool, 
 
 	case "mcpToolCall":
 		toolName := formatCodexToolName(item.Server, item.Tool)
+		callRef := formatCodexCallRef(item.CallID, item.CallIDCamel, item.ID)
 		argsText := compactJSONText(item.Arguments, 2048)
 		if !completed {
 			summary := fmt.Sprintf("调用工具 %s", toolName)
@@ -87,11 +137,12 @@ func (s *codexSession) handleCodexItemEvent(frameOffset uint64, completed bool, 
 				"status":    "running",
 			})
 			s.emitSurfaceActivity(frameOffset, turnID, "tool_call", payload, &spi.ActivityEvent{
-				Kind:    nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL,
-				Title:   toolName,
-				Summary: summary,
-				Detail:  argsText,
-				Status:  "running",
+				Kind:      nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL,
+				Title:     toolName,
+				Summary:   summary,
+				Detail:    argsText,
+				Status:    "running",
+				SourceRef: callRef,
 			})
 			return
 		}
@@ -107,6 +158,8 @@ func (s *codexSession) handleCodexItemEvent(frameOffset uint64, completed bool, 
 			} else {
 				summary = fmt.Sprintf("工具 %s 失败", toolName)
 			}
+		} else if status == "aborted" {
+			summary = fmt.Sprintf("工具 %s 中止", toolName)
 		} else if resText != "" {
 			summary = fmt.Sprintf("%s -> %s", toolName, truncateUTF8(singleLine(resText), 180))
 		}
@@ -118,15 +171,26 @@ func (s *codexSession) handleCodexItemEvent(frameOffset uint64, completed bool, 
 			"error":   errText,
 		})
 		s.emitSurfaceActivity(frameOffset, turnID, "tool_result", payload, &spi.ActivityEvent{
-			Kind:    nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT,
-			Title:   toolName,
-			Summary: summary,
-			Detail:  detail,
-			Status:  status,
+			Kind:      nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT,
+			Title:     toolName,
+			Summary:   summary,
+			Detail:    detail,
+			Status:    status,
+			SourceRef: callRef,
 		})
+
+	case "custom_tool_call", "customToolCall", "dynamicToolCall", "dynamic_tool_call", "function_call", "functionCall":
+		s.handleCodexGenericToolItem(frameOffset, turnID, completed, item, "")
+
+	case "subAgentActivity", "sub_agent_activity", "collabAgentToolCall", "collabToolCall":
+		s.handleCodexGenericToolItem(frameOffset, turnID, completed, item, "subagent")
+
+	case "sleep":
+		s.handleCodexSleepItem(frameOffset, turnID, completed, item)
 
 	case "commandExecution":
 		cmdLine := extractCodexCommand(item.Command)
+		callRef := formatCodexCallRef(item.CallID, item.CallIDCamel, item.ID)
 		title := truncateUTF8(cmdLine, 120)
 		if title == "" {
 			title = "执行命令"
@@ -143,18 +207,22 @@ func (s *codexSession) handleCodexItemEvent(frameOffset uint64, completed bool, 
 				"status":  "running",
 			})
 			s.emitSurfaceActivity(frameOffset, turnID, "tool_call", payload, &spi.ActivityEvent{
-				Kind:    nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND,
-				Title:   title,
-				Summary: "执行命令: " + truncateUTF8(cmdLine, 180),
-				Detail:  detail,
-				Status:  "running",
+				Kind:      nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND,
+				Title:     title,
+				Summary:   "执行命令: " + truncateUTF8(cmdLine, 180),
+				Detail:    detail,
+				Status:    "running",
+				SourceRef: callRef,
 			})
 			return
 		}
 		failed := hasCodexError(item.Error) || (item.ExitCode != nil && *item.ExitCode != 0)
 		status := mapCodexActivityStatus(item.Status, failed)
 		outText := extractCodexCommandOutput(item)
-		exitLabel := "ok"
+		exitLabel := status
+		if exitLabel == "" {
+			exitLabel = "ok"
+		}
 		if item.ExitCode != nil {
 			exitLabel = fmt.Sprintf("exit=%d", *item.ExitCode)
 		}
@@ -177,11 +245,12 @@ func (s *codexSession) handleCodexItemEvent(frameOffset uint64, completed bool, 
 		}
 		payload, _ := json.Marshal(payloadObj)
 		s.emitSurfaceActivity(frameOffset, turnID, "tool_result", payload, &spi.ActivityEvent{
-			Kind:    nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND,
-			Title:   title,
-			Summary: summary,
-			Detail:  strings.Join(detailParts, "\n"),
-			Status:  status,
+			Kind:      nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND,
+			Title:     title,
+			Summary:   summary,
+			Detail:    strings.Join(detailParts, "\n"),
+			Status:    status,
+			SourceRef: callRef,
 		})
 
 	case "fileChange":
@@ -189,6 +258,7 @@ func (s *codexSession) handleCodexItemEvent(frameOffset uint64, completed bool, 
 		if paths == "" && !completed {
 			return
 		}
+		callRef := formatCodexCallRef(item.CallID, item.CallIDCamel, item.ID)
 		title := "文件变更"
 		if paths != "" {
 			title = truncateUTF8(paths, 120)
@@ -202,11 +272,12 @@ func (s *codexSession) handleCodexItemEvent(frameOffset uint64, completed bool, 
 			surfaceRaw = []byte(summary)
 		}
 		s.emitSurfaceActivity(frameOffset, turnID, "tool_diff", surfaceRaw, &spi.ActivityEvent{
-			Kind:    nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_FILE_CHANGE,
-			Title:   title,
-			Summary: summary,
-			Detail:  detail,
-			Status:  status,
+			Kind:      nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_FILE_CHANGE,
+			Title:     title,
+			Summary:   summary,
+			Detail:    detail,
+			Status:    status,
+			SourceRef: callRef,
 		})
 
 	case "reasoning":
@@ -407,7 +478,7 @@ func extractCodexCommand(raw json.RawMessage) string {
 }
 
 func extractCodexCommandOutput(item codexItemBody) string {
-	for _, s := range []string{item.AggregatedOutput, item.Output} {
+	for _, s := range []string{item.AggregatedOutput, extractCodexRawText(item.Output, 8192)} {
 		if t := strings.TrimSpace(s); t != "" {
 			return t
 		}
@@ -422,6 +493,173 @@ func extractCodexCommandOutput(item codexItemBody) string {
 	return strings.Join(parts, "\n")
 }
 
+// handleCodexGenericToolItem 统一处理 custom_tool_call / dynamicToolCall / subAgentActivity 等工具型 item，消除活动流盲区。
+func (s *codexSession) handleCodexGenericToolItem(frameOffset uint64, turnID spi.TurnID, completed bool, item codexItemBody, fallbackTitle string) {
+	toolName := strings.TrimSpace(item.Name)
+	if toolName == "" {
+		if strings.TrimSpace(item.Server) != "" || strings.TrimSpace(item.Tool) != "" {
+			toolName = formatCodexToolName(item.Server, item.Tool)
+		}
+	}
+	if toolName == "" {
+		toolName = strings.TrimSpace(item.Action)
+	}
+	if toolName == "" {
+		toolName = fallbackTitle
+	}
+	if toolName == "" {
+		toolName = strings.TrimSpace(item.Type)
+	}
+	callRef := formatCodexCallRef(item.CallID, item.CallIDCamel, item.ID)
+
+	if !completed {
+		argsText := extractCodexToolInput(item)
+		summary := fmt.Sprintf("调用工具 %s", toolName)
+		if argsText != "" && argsText != "{}" {
+			summary = fmt.Sprintf("调用 %s(%s)", toolName, truncateUTF8(singleLine(argsText), 180))
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"kind":      item.Type,
+			"tool":      toolName,
+			"arguments": truncateUTF8(argsText, 1024),
+			"status":    "running",
+		})
+		s.emitSurfaceActivity(frameOffset, turnID, "tool_call", payload, &spi.ActivityEvent{
+			Kind:      nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL,
+			Title:     toolName,
+			Summary:   summary,
+			Detail:    argsText,
+			Status:    "running",
+			SourceRef: callRef,
+		})
+		return
+	}
+
+	failed := hasCodexError(item.Error) || (item.Success != nil && !*item.Success)
+	status := mapCodexActivityStatus(item.Status, failed)
+	errText := extractCodexTurnError(item.Error)
+	resText := extractCodexGenericToolResult(item)
+	detail := resText
+	summary := fmt.Sprintf("工具 %s 完成", toolName)
+	if status == "error" {
+		if errText != "" {
+			detail = errText
+		}
+		if detail != "" {
+			summary = fmt.Sprintf("工具 %s 失败: %s", toolName, truncateUTF8(singleLine(detail), 180))
+		} else {
+			summary = fmt.Sprintf("工具 %s 失败", toolName)
+		}
+	} else if status == "aborted" {
+		summary = fmt.Sprintf("工具 %s 中止", toolName)
+	} else if resText != "" {
+		summary = fmt.Sprintf("%s -> %s", toolName, truncateUTF8(singleLine(resText), 180))
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"kind":    item.Type,
+		"tool":    toolName,
+		"status":  status,
+		"summary": truncateUTF8(summary, 240),
+		"error":   errText,
+	})
+	s.emitSurfaceActivity(frameOffset, turnID, "tool_result", payload, &spi.ActivityEvent{
+		Kind:      nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT,
+		Title:     toolName,
+		Summary:   summary,
+		Detail:    detail,
+		Status:    status,
+		SourceRef: callRef,
+	})
+}
+
+func (s *codexSession) handleCodexSleepItem(frameOffset uint64, turnID spi.TurnID, completed bool, item codexItemBody) {
+	callRef := formatCodexCallRef(item.CallID, item.CallIDCamel, item.ID)
+	detail := extractCodexToolInput(item)
+	if item.DurationMs > 0 {
+		durText := fmt.Sprintf("%dms", item.DurationMs)
+		if detail == "" {
+			detail = durText
+		}
+	}
+	if !completed {
+		summary := "等待休眠"
+		if detail != "" {
+			summary = "等待休眠: " + truncateUTF8(singleLine(detail), 160)
+		}
+		payload, _ := json.Marshal(map[string]any{"kind": "sleep", "status": "running", "duration_ms": item.DurationMs})
+		s.emitSurfaceActivity(frameOffset, turnID, "tool_call", payload, &spi.ActivityEvent{
+			Kind:      nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL,
+			Title:     "sleep",
+			Summary:   summary,
+			Detail:    detail,
+			Status:    "running",
+			SourceRef: callRef,
+		})
+		return
+	}
+	status := mapCodexActivityStatus(item.Status, hasCodexError(item.Error))
+	summary := fmt.Sprintf("等待休眠结束 (%s)", status)
+	if item.DurationMs > 0 {
+		summary = fmt.Sprintf("等待休眠结束 (%s, %dms)", status, item.DurationMs)
+	}
+	payload, _ := json.Marshal(map[string]any{"kind": "sleep", "status": status, "duration_ms": item.DurationMs})
+	s.emitSurfaceActivity(frameOffset, turnID, "tool_result", payload, &spi.ActivityEvent{
+		Kind:      nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT,
+		Title:     "sleep",
+		Summary:   summary,
+		Detail:    detail,
+		Status:    status,
+		SourceRef: callRef,
+	})
+}
+
+func formatCodexCallRef(ids ...string) string {
+	for _, id := range ids {
+		if t := strings.TrimSpace(id); t != "" {
+			return "call:" + t
+		}
+	}
+	return ""
+}
+
+func extractCodexToolInput(item codexItemBody) string {
+	for _, raw := range []json.RawMessage{item.Arguments, item.Input} {
+		if t := extractCodexRawText(raw, 2048); t != "" {
+			return t
+		}
+	}
+	for _, s := range []string{item.Prompt, item.Message, item.Query, item.Text} {
+		if t := strings.TrimSpace(s); t != "" {
+			return truncateUTF8(t, 2048)
+		}
+	}
+	return ""
+}
+
+func extractCodexGenericToolResult(item codexItemBody) string {
+	for _, raw := range []json.RawMessage{item.Result, item.ContentItems, item.Output, item.Content} {
+		if t := extractCodexMCPResult(raw); t != "" {
+			return t
+		}
+	}
+	if t := strings.TrimSpace(item.Text); t != "" {
+		return truncateUTF8(t, 4096)
+	}
+	return ""
+}
+
+func extractCodexRawText(raw json.RawMessage, limit int) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return ""
+	}
+	var asStr string
+	if json.Unmarshal(trimmed, &asStr) == nil {
+		return truncateUTF8(strings.TrimSpace(asStr), limit)
+	}
+	return compactJSONText(trimmed, limit)
+}
+
 func extractCodexMCPResult(raw json.RawMessage) string {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
@@ -430,6 +668,9 @@ func extractCodexMCPResult(raw json.RawMessage) string {
 	var asStr string
 	if json.Unmarshal(trimmed, &asStr) == nil {
 		return strings.TrimSpace(asStr)
+	}
+	if listText := extractCodexTextList(trimmed, ""); listText != "" {
+		return truncateUTF8(listText, 4096)
 	}
 	var obj struct {
 		Content []struct {

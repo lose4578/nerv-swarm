@@ -34,6 +34,7 @@ var (
 
 type codexReattachMeta struct {
 	ThreadID  string `json:"thread_id"`
+	Model     string `json:"model,omitempty"`
 	Effort    string `json:"effort,omitempty"`
 	HandoffID string `json:"handoff_id,omitempty"`
 }
@@ -253,7 +254,7 @@ func (d *Driver) startSession(ctx context.Context, key *nervv1.OpKey, digest []b
 
 	holderSpec := buildHolderSpawnSpec(spec, runEpoch)
 	stateDir := filepath.Join(d.stateRootDir, fmt.Sprintf("%s-%d", sanitizePathSeg(spec.InstanceID), runEpoch))
-	udsPath := filepath.Join(stateDir, "holder.sock")
+	udsPath := holder.HolderUDSPath(stateDir)
 
 	srv, actualUDS, err := holder.StartOrLaunch(ctx, holder.ServerConfig{
 		UDSPath:  udsPath,
@@ -351,8 +352,10 @@ func (d *Driver) startSession(ctx context.Context, key *nervv1.OpKey, digest []b
 	}
 
 	var threadRes struct {
+		Model  string `json:"model"`
 		Thread struct {
-			ID string `json:"id"`
+			ID    string `json:"id"`
+			Model string `json:"model"`
 		} `json:"thread"`
 	}
 	if err := json.Unmarshal(threadEnv.Result, &threadRes); err != nil || threadRes.Thread.ID == "" {
@@ -363,6 +366,14 @@ func (d *Driver) startSession(ctx context.Context, key *nervv1.OpKey, digest []b
 		return spi.Handle{}, res, fmt.Errorf("%s", reason)
 	}
 	sess.setThreadID(threadRes.Thread.ID)
+	model := strings.TrimSpace(spec.Model)
+	if model == "" {
+		model = strings.TrimSpace(threadRes.Model)
+	}
+	if model == "" {
+		model = strings.TrimSpace(threadRes.Thread.Model)
+	}
+	sess.model = model
 
 	ev := &nervv1.EffectEvidence{
 		EvidenceLevel: nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED,
@@ -381,6 +392,7 @@ func (d *Driver) startSession(ctx context.Context, key *nervv1.OpKey, digest []b
 
 	d.saveReattachMeta(spec.InstanceID, runEpoch, codexReattachMeta{
 		ThreadID:  threadRes.Thread.ID,
+		Model:     sess.model,
 		Effort:    sess.effort,
 		HandoffID: sess.handoffID,
 	})
@@ -948,8 +960,9 @@ func (d *Driver) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 		}
 		return retErr
 	}
-	udsPath := holder.NormalizeUDSPath(handle.HolderUDS)
+	udsPath := cli.UDSPath()
 	sess := newCodexSessionFrom(d.ownerID, d.nodeID, handle.InstanceID, runEpoch, udsPath, nil, cli, lastOffset, meta.ThreadID)
+	sess.model = meta.Model
 	sess.effort = meta.Effort
 	sess.handoffID = meta.HandoffID
 
@@ -1128,14 +1141,10 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64) *holderv1.HolderS
 }
 
 // shouldAutoApproveNervMCP 判断当前权限档位是否需要为 mcp_servers.nerv 配置 default_tools_approval_mode="approve"。
-func shouldAutoApproveNervMCP(mode nervv1alpha1.PermissionMode) bool {
-	switch mode {
-	case nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE,
-		nervv1alpha1.PermissionMode_PERMISSION_MODE_FULL_AUTO:
-		return true
-	default:
-		return false
-	}
+// NERV MCP 端点已按角色代理（/a/<token>/mcp/v1/<role>）与 Profile 包络统一把关最小权限隔离，
+// 因此只要挂载了 spec.McpEndpointURL，全权限档位均放行 nerv MCP 工具，避免在非自动档触发冗余审批或阻塞协作。
+func shouldAutoApproveNervMCP(_ nervv1alpha1.PermissionMode) bool {
+	return true
 }
 
 // mapCodexPermissionMode 将 PermissionMode 映射为 codex app-server ThreadStartParams/ThreadResumeParams 官方字段。

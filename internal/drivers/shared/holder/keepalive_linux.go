@@ -4,8 +4,6 @@ package holder
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -84,9 +82,13 @@ func LaunchDetachedHolder(ctx context.Context, opts LaunchOptions) (*LaunchResul
 		return nil, fmt.Errorf("创建 holder state_dir 失败: %w", err)
 	}
 	if opts.UDSPath == "" {
-		opts.UDSPath = filepath.Join(opts.StateDir, "holder.sock")
+		opts.UDSPath = HolderUDSPath(opts.StateDir)
+	} else {
+		opts.UDSPath = NormalizeUDSPath(opts.UDSPath)
 	}
-	opts.UDSPath = NormalizeUDSPath(opts.UDSPath)
+	if err := ensureUDSDir(opts.UDSPath); err != nil {
+		return nil, err
+	}
 	_ = os.Remove(opts.UDSPath)
 	if opts.ReadyTimeout <= 0 {
 		opts.ReadyTimeout = 10 * time.Second
@@ -109,7 +111,8 @@ func LaunchDetachedHolder(ctx context.Context, opts LaunchOptions) (*LaunchResul
 		"--redirect-stdio",
 	}
 
-	useSystemd := !opts.DisableSystemd && DetectSystemdUser(ctx)
+	disableSystemd := opts.DisableSystemd || holderSystemdDisabledByEnv()
+	useSystemd := !disableSystemd && DetectSystemdUser(ctx)
 	// 探测 systemd --user 期间上下文可能已被 STOP 取消，必须在创建子进程前严格复检
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("探测保活环境后上下文已取消，拒绝启动独立 nerv-holder: %w", err)
@@ -292,16 +295,6 @@ func sanitizeUnitName(raw string) string {
 	return res
 }
 
-// NormalizeUDSPath 规避 Linux sockaddr_un.sun_path 108 字节上限：
-// 路径长度 >= 100 字节时确定性映射至 os.TempDir() 下的短路径，保证服务端与客户端一致定位。
-func NormalizeUDSPath(udsPath string) string {
-	if len(udsPath) < 100 {
-		return udsPath
-	}
-	sum := sha256.Sum256([]byte(udsPath))
-	return filepath.Join(os.TempDir(), "nh-"+hex.EncodeToString(sum[:8])+".sock")
-}
-
 func waitUDSReady(ctx context.Context, udsPath string, timeout time.Duration, exitedCh <-chan struct{}) error {
 	deadline := time.Now().Add(timeout)
 	for {
@@ -385,12 +378,12 @@ func TerminateDetachedUDS(udsPath string) {
 	if udsPath == "" {
 		return
 	}
-	norm := NormalizeUDSPath(udsPath)
+	target := resolveDialUDSPath(udsPath)
 	dialCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	cli, err := dialAndAttachForCleanup(dialCtx, norm)
+	cli, err := dialAndAttachForCleanup(dialCtx, target)
 	cancel()
 	if err == nil && cli != nil {
 		TerminateDetachedClient(cli)
 	}
-	_ = os.Remove(norm)
+	_ = os.Remove(target)
 }

@@ -299,7 +299,7 @@ func (d *Driver) spawnRPC(ctx context.Context, key *nervv1.OpKey, digest []byte,
 		stateRoot = filepath.Join(os.TempDir(), "nerv-pi-holders")
 	}
 	stateDir := filepath.Join(stateRoot, fmt.Sprintf("%s-%d-%d", spec.InstanceID, spec.RunEpoch, time.Now().UnixNano()))
-	udsPath := filepath.Join(stateDir, "holder.sock")
+	udsPath := holder.HolderUDSPath(stateDir)
 
 	hSpec := spec.HolderSpec
 	if hSpec == nil {
