@@ -3,6 +3,7 @@ package acpclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nerv-project/nerv/internal/drivers/shared"
+	"github.com/nerv-project/nerv/internal/drivers/shared/holder"
 	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
@@ -467,7 +469,76 @@ term:
 	eng3 := NewEngine(Config{DriverName: "acp", StateRootDir: stateRoot, OwnerID: "owner-r", NodeID: "node-r"})
 	deadHandle := h
 	deadHandle.HolderUDS = filepath.Join(t.TempDir(), "missing-holder.sock")
-	if err := eng3.Reattach(ctx, deadHandle, 0); err == nil {
-		t.Fatal("不可达 holder.sock 的 ACP Reattach 必须报错")
+	if err := eng3.Reattach(ctx, deadHandle, 0); !errors.Is(err, spi.ErrHolderGoneAfterRestart) {
+		t.Fatalf("不可达 holder.sock 的 ACP Reattach 必须返回 ErrHolderGoneAfterRestart，实际: %v", err)
 	}
+}
+
+func TestACPClient_ReattachMetaMissingTerminatesOwnedHolder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	eng1 := NewEngine(Config{
+		DriverName:   "acp",
+		StateRootDir: stateRoot,
+		OwnerID:      "owner-r",
+		NodeID:       "node-r",
+	})
+	h, res, err := eng1.Spawn(ctx, testOpKey("acp-mm-spawn"), spi.SpawnSpec{
+		InstanceID: "acp-meta-miss-1",
+		RunEpoch:   1,
+		Binary:     exe,
+		WorkDir:    workDir,
+		ExtraEnv:   map[string]string{"NERV_MOCK_ACPCLIENT_HELPER": "1"},
+	})
+	if err != nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("Spawn 失败: res=%+v err=%v", res, err)
+	}
+	if _, err := eng1.Close(ctx, h, testOpKey("acp-mm-det"), spi.CloseDetach); err != nil {
+		t.Fatalf("CloseDetach 失败: %v", err)
+	}
+
+	probeCli, _, err := holder.ReattachLive(ctx, h.HolderUDS, h.InstanceID, h.ControlRev, 0, "test-probe")
+	if err != nil {
+		t.Fatalf("探测活 ACP holder PID 失败: %v", err)
+	}
+	childPID := int(probeCli.SelfCheck().GetChildPid())
+	_ = probeCli.Close()
+	if childPID <= 0 {
+		t.Fatalf("期望拿到有效子进程 PID，实际 %d", childPID)
+	}
+
+	// 删除 reattach-meta：Reattach 必须主动终止受管进程组并返回 ErrReattachMetaMissing。
+	metaPath := filepath.Join(stateRoot, "reattach-acp-meta-miss-1-1.json")
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatalf("删除 ACP reattach-meta 失败: %v", err)
+	}
+
+	eng2 := NewEngine(Config{
+		DriverName:   "acp",
+		StateRootDir: stateRoot,
+		OwnerID:      "owner-r",
+		NodeID:       "node-r",
+	})
+	err = eng2.Reattach(ctx, h, 0)
+	if !errors.Is(err, spi.ErrReattachMetaMissing) {
+		t.Fatalf("缺少 reattach-meta 时应返回 ErrReattachMetaMissing，实际: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		live, obs, _ := holder.InspectProcessTree(childPID, childPID)
+		if obs && len(live) == 0 {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("ACP 缺 reattach-meta 放弃接管后旧子进程 pid=%d 仍存活（发生孤儿泄漏）", childPID)
 }

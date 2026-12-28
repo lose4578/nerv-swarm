@@ -3,6 +3,8 @@ package delivery
 import (
 	"context"
 	"crypto/sha256"
+	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -2223,4 +2225,156 @@ func TestDraftWaitAutoTimerRelease_OverlappingScopes(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("#242-1 违背：真实时钟下双重叠作用域持续交错续租时，硬上限计时器到期必须强制触发 SubmitTurn")
+}
+
+type reattachCleanerMockDriver struct {
+	*mockDriver
+	reattachErr  error
+	cleanedUDS   []string
+}
+
+func (d *reattachCleanerMockDriver) Reattach(_ context.Context, _ spi.Handle, _ spi.EventOffset) error {
+	return d.reattachErr
+}
+
+func (d *reattachCleanerMockDriver) CleanupHolderUDS(_ context.Context, h spi.Handle) error {
+	d.mu.Lock()
+	d.cleanedUDS = append(d.cleanedUDS, h.HolderUDS)
+	d.mu.Unlock()
+	if h.HolderUDS != "" {
+		_ = os.Remove(h.HolderUDS)
+	}
+	return nil
+}
+
+func TestReattachAgentBlockedReasonAndRespawnReceiptGuard(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := localstore.OpenLocalState(ctx, localstore.LocalStateConfig{
+		Path:       filepath.Join(dir, "local-state.db"),
+		Anchor:     localstore.NewFileAnchor(filepath.Join(dir, "anchor.json")),
+		Migrations: Migrations(),
+	})
+	if err != nil {
+		t.Fatalf("打开 local-state.db 失败: %v", err)
+	}
+	defer db.Close()
+
+	drv := &reattachCleanerMockDriver{mockDriver: newMockDriver("codex")}
+	runner, err := NewRunner(Config{
+		NodeID:      "node-1",
+		AuthorityID: "hub-alice",
+		Store:       db,
+		Drivers:     &mockRegistry{drivers: map[string]spi.HarnessDriver{"codex": drv}},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner 失败: %v", err)
+	}
+	defer runner.Close()
+
+	// 1. 启动两个受管 Agent 并写入残余 HolderUDS 路径，分别验证 reattach_meta_missing 与 holder_gone_after_restart 精确区分。
+	udsMeta := filepath.Join(dir, "meta-miss.sock")
+	udsGone := filepath.Join(dir, "gone.sock")
+	_ = os.WriteFile(udsMeta, []byte("stale"), 0o600)
+	_ = os.WriteFile(udsGone, []byte("stale"), 0o600)
+
+	for _, tc := range []struct {
+		id, uds string
+	}{
+		{"ag-meta", udsMeta},
+		{"ag-gone", udsGone},
+		{"ag-live", filepath.Join(dir, "live.sock")},
+	} {
+		if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+			Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:sw-1", OpId: "st-" + tc.id,
+		}, spi.AgentStartSpec{
+			Agent: &nervv1.Agent{AgentId: tc.id, SwarmId: "sw-1", OwnerId: "alice", Harness: "codex", PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE},
+		}); err != nil {
+			t.Fatalf("StartAgent(%s) 失败: %v", tc.id, err)
+		}
+		if err := runner.scoped.ControlTx(ctx, func(tx *localstore.ScopedTx) error {
+			rec, err := loadAgentTx(ctx, tx, tc.id)
+			if err != nil {
+				return err
+			}
+			rec.HolderUDS = tc.uds
+			rec.Handle.HolderUDS = tc.uds
+			return saveAgentTx(ctx, tx, rec, time.Now())
+		}); err != nil {
+			t.Fatalf("回写 HolderUDS 失败: %v", err)
+		}
+	}
+
+	// 1a. ErrReattachMetaMissing -> blocked_reason == "reattach_meta_missing"
+	drv.reattachErr = fmt.Errorf("%w: missing thread_id", spi.ErrReattachMetaMissing)
+	recMeta, _ := runner.GetAgent(ctx, "ag-meta")
+	outMeta, err := runner.ReattachAgent(ctx, recMeta)
+	if err != nil || outMeta != ReattachMarkedDead {
+		t.Fatalf("ag-meta ReattachAgent 应落 DEAD: out=%v err=%v", outMeta, err)
+	}
+	recMeta, _ = runner.GetAgent(ctx, "ag-meta")
+	if recMeta.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_DEAD ||
+		recMeta.Agent.GetBlockedReason() != "reattach_meta_missing" {
+		t.Fatalf("ag-meta 应标记 DEAD(reattach_meta_missing)，实际 state=%v reason=%q",
+			recMeta.Agent.GetRuntimeState(), recMeta.Agent.GetBlockedReason())
+	}
+
+	// 1b. ErrHolderGoneAfterRestart -> blocked_reason == "holder_gone_after_restart"
+	drv.reattachErr = fmt.Errorf("%w: socket gone", spi.ErrHolderGoneAfterRestart)
+	recGone, _ := runner.GetAgent(ctx, "ag-gone")
+	outGone, err := runner.ReattachAgent(ctx, recGone)
+	if err != nil || outGone != ReattachMarkedDead {
+		t.Fatalf("ag-gone ReattachAgent 应落 DEAD: out=%v err=%v", outGone, err)
+	}
+	recGone, _ = runner.GetAgent(ctx, "ag-gone")
+	if recGone.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_DEAD ||
+		recGone.Agent.GetBlockedReason() != "holder_gone_after_restart" {
+		t.Fatalf("ag-gone 应标记 DEAD(holder_gone_after_restart)，实际 state=%v reason=%q",
+			recGone.Agent.GetRuntimeState(), recGone.Agent.GetBlockedReason())
+	}
+
+	// 2. 非 DEAD 实例 RespawnFromHandoff 遇 KillAgentForInstance 返回 REJECTED / UNKNOWN 必须硬拒收且不启动新代！
+	drv.mu.Lock()
+	drv.closeStatus = nervv1.OutcomeStatus_OUTCOME_STATUS_REJECTED
+	drv.mu.Unlock()
+	if _, res, err := runner.RespawnFromHandoff(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "coord", TargetScope: "agent:ag-live", OpId: "respawn-rej",
+	}, "ag-live", spi.AgentStartSpec{}); err == nil || res == nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_REJECTED {
+		t.Fatalf("非 DEAD 实例 Close=REJECTED 时 RespawnFromHandoff 必须硬拒收，实际 res=%+v err=%v", res, err)
+	}
+	drv.mu.Lock()
+	drv.closeStatus = nervv1.OutcomeStatus_OUTCOME_STATUS_UNKNOWN
+	drv.mu.Unlock()
+	if _, res, err := runner.RespawnFromHandoff(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "coord", TargetScope: "agent:ag-live", OpId: "respawn-unk",
+	}, "ag-live", spi.AgentStartSpec{}); err == nil || res == nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_UNKNOWN {
+		t.Fatalf("非 DEAD 实例 Close=UNKNOWN 时 RespawnFromHandoff 必须硬拒收，实际 res=%+v err=%v", res, err)
+	}
+	liveAfterFail, _ := runner.GetAgent(ctx, "ag-live")
+	if liveAfterFail.Agent.GetRunEpoch() != 1 || liveAfterFail.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_WAITING {
+		t.Fatalf("拒收后 ag-live 不应换代或改态: %+v", liveAfterFail.Agent)
+	}
+
+	// 3. 已 DEAD 且 LiveChildPIDs 为空的实例（ag-meta）：跳过 KillAgentForInstance、清理残余 HolderUDS 并顺利换代！
+	drv.mu.Lock()
+	drv.closeStatus = nervv1.OutcomeStatus_OUTCOME_STATUS_REJECTED // 若误调 Kill 会直接失败，反证已跳过 Kill！
+	drv.mu.Unlock()
+	respawned, res, err := runner.RespawnFromHandoff(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "coord", TargetScope: "agent:ag-meta", OpId: "respawn-dead-ok",
+	}, "ag-meta", spi.AgentStartSpec{})
+	if err != nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("DEAD 实例 RespawnFromHandoff 应顺利换代，实际 res=%+v err=%v", res, err)
+	}
+	if respawned.GetRunEpoch() != 2 || respawned.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_WAITING || respawned.GetBlockedReason() != "" {
+		t.Fatalf("换代后应为 run_epoch=2 WAITING 且清空旧 blocked_reason，实际: %+v", respawned)
+	}
+	drv.mu.Lock()
+	cleaned := append([]string(nil), drv.cleanedUDS...)
+	drv.mu.Unlock()
+	if len(cleaned) != 1 || cleaned[0] != udsMeta {
+		t.Fatalf("期望对 DEAD 实例调用 CleanupHolderUDS(%q)，实际: %v", udsMeta, cleaned)
+	}
+	if _, statErr := os.Stat(udsMeta); !os.IsNotExist(statErr) {
+		t.Fatalf("残余 HolderUDS 文件应已被清理，实际 statErr=%v", statErr)
+	}
 }

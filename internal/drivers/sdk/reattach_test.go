@@ -2,12 +2,14 @@ package sdk_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/nerv-project/nerv/internal/drivers/sdk"
+	"github.com/nerv-project/nerv/internal/drivers/shared/holder"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	"github.com/nerv-project/nerv/pkg/spi"
 )
@@ -102,11 +104,68 @@ terminate:
 		t.Fatalf("Reattach 后 TerminateOwned 失败: res=%+v err=%v", clRes, clErr)
 	}
 
-	// 负例：不可达 socket 必须真实报错。
+	// 负例：不可达 socket 必须返回 ErrHolderGoneAfterRestart。
 	drv3 := sdk.New(sdk.WithStateRootDir(stateDir), sdk.WithHolderBinary(exe), sdk.WithOwnerNode("owner-r", "node-r"))
 	deadHandle := h
 	deadHandle.HolderUDS = filepath.Join(t.TempDir(), "missing-holder.sock")
-	if err := drv3.Reattach(ctx, deadHandle, lastOff); err == nil {
-		t.Fatal("不可达 holder.sock 的 Reattach 必须报错")
+	if err := drv3.Reattach(ctx, deadHandle, lastOff); !errors.Is(err, spi.ErrHolderGoneAfterRestart) {
+		t.Fatalf("不可达 holder.sock 的 Reattach 必须返回 ErrHolderGoneAfterRestart，实际: %v", err)
 	}
+}
+
+func TestSDKDriver_ReattachMetaMissingTerminatesOwnedHolder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+
+	drv1 := sdk.New(sdk.WithStateRootDir(stateDir), sdk.WithHolderBinary(exe), sdk.WithOwnerNode("owner-r", "node-r"))
+	h, res, err := drv1.Spawn(ctx, &nervv1.OpKey{Issuer: "hub", SubjectId: "sup", TargetScope: "sw/ag", OpId: "op-sdk-mm-spawn"}, spi.SpawnSpec{
+		InstanceID: "sdk-meta-miss-1",
+		RunEpoch:   1,
+	})
+	if err != nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("Spawn 失败: res=%+v err=%v", res, err)
+	}
+	if _, err := drv1.Close(ctx, h, &nervv1.OpKey{Issuer: "hub", SubjectId: "sup", TargetScope: "sw/ag", OpId: "op-sdk-mm-det"}, spi.CloseDetach); err != nil {
+		t.Fatal(err)
+	}
+
+	probeCli, _, err := holder.ReattachLive(ctx, h.HolderUDS, h.InstanceID, h.ControlRev, 0, "test-probe")
+	if err != nil {
+		t.Fatalf("探测活 SDK holder PID 失败: %v", err)
+	}
+	childPID := int(probeCli.SelfCheck().GetChildPid())
+	holderPID := int(probeCli.SelfCheck().GetHolderPid())
+	_ = probeCli.Close()
+	if childPID <= 0 || holderPID <= 0 {
+		t.Fatalf("期望拿到有效子进程与 holder PID，实际 child=%d holder=%d", childPID, holderPID)
+	}
+
+	// 删除 reattach-meta：Reattach 必须主动终止受管进程树，且独立 holder 进程随之退出零孤儿。
+	metaPath := filepath.Join(stateDir, "reattach-sdk-meta-miss-1-1.json")
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatalf("删除 sdk reattach-meta 失败: %v", err)
+	}
+
+	drv2 := sdk.New(sdk.WithStateRootDir(stateDir), sdk.WithHolderBinary(exe), sdk.WithOwnerNode("owner-r", "node-r"))
+	err = drv2.Reattach(ctx, h, 0)
+	if !errors.Is(err, spi.ErrReattachMetaMissing) {
+		t.Fatalf("缺少 reattach-meta 时应返回 ErrReattachMetaMissing，实际: %v", err)
+	}
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		liveChild, obsC, _ := holder.InspectProcessTree(childPID, childPID)
+		liveHolder, obsH, _ := holder.InspectProcessTree(holderPID, holderPID)
+		if obsC && obsH && len(liveChild) == 0 && len(liveHolder) == 0 {
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatalf("SDK 缺 reattach-meta 放弃接管后仍有孤儿进程存活: child=%d holder=%d", childPID, holderPID)
 }

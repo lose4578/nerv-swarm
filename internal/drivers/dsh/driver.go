@@ -26,6 +26,7 @@ const (
 var (
 	_ spi.HarnessDriver    = (*Driver)(nil)
 	_ spi.HolderReattacher = (*Driver)(nil)
+	_ spi.HolderCleaner    = (*Driver)(nil)
 )
 
 // Option 配置 dsh 驱动参数。
@@ -475,6 +476,14 @@ func (d *Driver) Reattach(ctx context.Context, h spi.Handle, lastOffset spi.Even
 		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "dsh Cordis Bridged 客座会话不支持 holder Reattach")
 	}
 	return d.engine.Reattach(ctx, h, lastOffset)
+}
+
+// CleanupHolderUDS 实现 spi.HolderCleaner：仅对非 Bridged 的 SPAWNED 会话最佳努力清理残余 holder.sock。
+func (d *Driver) CleanupHolderUDS(ctx context.Context, h spi.Handle) error {
+	if d.isBridged(h) {
+		return nil
+	}
+	return d.engine.CleanupHolderUDS(ctx, h)
 }
 
 func (d *Driver) isBridged(h spi.Handle) bool {

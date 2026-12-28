@@ -28,6 +28,7 @@ const (
 var (
 	_ spi.HarnessDriver    = (*Driver)(nil)
 	_ spi.HolderReattacher = (*Driver)(nil)
+	_ spi.HolderCleaner    = (*Driver)(nil)
 )
 
 type codexReattachMeta struct {
@@ -927,8 +928,13 @@ func (d *Driver) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 	}
 	meta, err := d.loadReattachMeta(handle.InstanceID, runEpoch)
 	if err != nil || strings.TrimSpace(meta.ThreadID) == "" {
-		_ = cli.Close()
-		return fmt.Errorf("缺少持久化 codex thread_id，无法重附着实例 %s: %w", handle.InstanceID, err)
+		// 已连上存活 SPAWNED holder 但缺少有效 thread_id：必须先主动终止旧进程组再断开，绝不遗留孤儿。
+		retErr := holder.AbandonLiveReattachMetaMissing(ctx, cli, handle.Ownership,
+			fmt.Sprintf("缺少持久化 codex thread_id，无法重附着实例 %s", handle.InstanceID), err)
+		if handle.Ownership == nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED {
+			_ = os.Remove(d.reattachMetaPath(handle.InstanceID, runEpoch))
+		}
+		return retErr
 	}
 	udsPath := holder.NormalizeUDSPath(handle.HolderUDS)
 	sess := newCodexSessionFrom(d.ownerID, d.nodeID, handle.InstanceID, runEpoch, udsPath, nil, cli, lastOffset)
@@ -943,6 +949,20 @@ func (d *Driver) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 	d.mu.Unlock()
 	if old != nil && old.client != nil {
 		_ = old.client.Close()
+	}
+	return nil
+}
+
+// CleanupHolderUDS 实现 spi.HolderCleaner：对已 DEAD 的 SPAWNED 实例最佳努力回收残余 holder.sock 与孤儿进程树。
+func (d *Driver) CleanupHolderUDS(_ context.Context, handle spi.Handle) error {
+	if handle.Ownership != nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED {
+		return nil
+	}
+	if strings.TrimSpace(handle.HolderUDS) != "" {
+		holder.TerminateDetachedUDS(handle.HolderUDS)
+	}
+	if handle.InstanceID != "" {
+		_ = os.Remove(d.reattachMetaPath(handle.InstanceID, handle.RunEpoch))
 	}
 	return nil
 }

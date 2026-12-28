@@ -97,7 +97,10 @@ type Engine struct {
 	holderPaths map[string]string
 }
 
-var _ spi.HolderReattacher = (*Engine)(nil)
+var (
+	_ spi.HolderReattacher = (*Engine)(nil)
+	_ spi.HolderCleaner    = (*Engine)(nil)
+)
 
 type acpReattachMeta struct {
 	NativeSessionID string `json:"native_session_id"`
@@ -942,7 +945,7 @@ func (e *Engine) Lookup(ctx context.Context, key *nervv1.OpKey) (*nervv1.OpResul
 // Reattach 实现 spi.HolderReattacher：重连存活的 ACP holder.sock、恢复 nativeSessionID 与内存会话并从 lastOffset 续读事件环。
 func (e *Engine) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi.EventOffset) error {
 	if strings.TrimSpace(handle.HolderUDS) == "" {
-		return errors.New("ACP 会话缺少有效 HolderUDS，无法重附着")
+		return fmt.Errorf("%w: ACP 会话缺少有效 HolderUDS，无法重附着", spi.ErrHolderGoneAfterRestart)
 	}
 	runEpoch := handle.RunEpoch
 	if runEpoch == 0 {
@@ -954,8 +957,13 @@ func (e *Engine) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 	}
 	meta, err := e.loadReattachMeta(handle.InstanceID, runEpoch)
 	if err != nil || strings.TrimSpace(meta.NativeSessionID) == "" {
-		_ = cli.Close()
-		return fmt.Errorf("缺少持久化 ACP native_session_id，无法重附着实例 %s: %w", handle.InstanceID, err)
+		// 已连上存活 SPAWNED holder 但缺少有效 native_session_id：必须先主动终止旧进程组再断开，绝不遗留孤儿。
+		retErr := holder.AbandonLiveReattachMetaMissing(ctx, cli, handle.Ownership,
+			fmt.Sprintf("缺少持久化 ACP native_session_id，无法重附着实例 %s", handle.InstanceID), err)
+		if handle.Ownership == nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED {
+			_ = os.Remove(e.reattachMetaPath(handle.InstanceID, runEpoch))
+		}
+		return retErr
 	}
 	udsPath := holder.NormalizeUDSPath(handle.HolderUDS)
 	h := spi.Handle{
@@ -969,7 +977,7 @@ func (e *Engine) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 	}
 	sess := &acpSession{
 		handle:          h,
-		nativeSessionID: meta.NativeSessionID,
+		nativeSessionID: strings.TrimSpace(meta.NativeSessionID),
 		client:          cli,
 		pendingRPC:      make(map[string]chan rpcEnvelope),
 		pendingPerms:    make(map[string]*pendingPermEntry),
@@ -990,6 +998,20 @@ func (e *Engine) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 	}
 
 	go sess.pumpEvents(e.cfg.OwnerID, e.cfg.NodeID)
+	return nil
+}
+
+// CleanupHolderUDS 实现 spi.HolderCleaner：对已 DEAD 的 SPAWNED 实例最佳努力回收残余 holder.sock 与孤儿进程树。
+func (e *Engine) CleanupHolderUDS(_ context.Context, handle spi.Handle) error {
+	if handle.Ownership != nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED {
+		return nil
+	}
+	if strings.TrimSpace(handle.HolderUDS) != "" {
+		holder.TerminateDetachedUDS(handle.HolderUDS)
+	}
+	if handle.InstanceID != "" {
+		_ = os.Remove(e.reattachMetaPath(handle.InstanceID, handle.RunEpoch))
+	}
 	return nil
 }
 

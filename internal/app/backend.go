@@ -3214,6 +3214,7 @@ func (b *appBackend) CreateProject(ctx context.Context, req *nervv1.CreateProjec
 	if err := b.putProtoKV(ctx, kvBucketProjects, id, p); err != nil {
 		return nil, err
 	}
+	b.appendKVIndex(ctx, kvBucketProjects, id)
 	b.mu.Lock()
 	b.projectKeys[id] = struct{}{}
 	b.mu.Unlock()
@@ -3221,12 +3222,20 @@ func (b *appBackend) CreateProject(ctx context.Context, req *nervv1.CreateProjec
 }
 
 func (b *appBackend) ListProjects(ctx context.Context, _ *nervv1.ListProjectsRequest) (*nervv1.ListProjectsResponse, error) {
+	seen := make(map[string]struct{})
 	b.mu.RLock()
-	keys := make([]string, 0, len(b.projectKeys))
 	for k := range b.projectKeys {
-		keys = append(keys, k)
+		seen[k] = struct{}{}
 	}
 	b.mu.RUnlock()
+	for _, k := range b.listBucketKeys(ctx, kvBucketProjects) {
+		seen[k] = struct{}{}
+	}
+	keys := make([]string, 0, len(seen))
+	for k := range seen {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
 
 	var out []*nervv1.Project
 	for _, k := range keys {
@@ -3236,6 +3245,60 @@ func (b *appBackend) ListProjects(ctx context.Context, _ *nervv1.ListProjectsReq
 		}
 	}
 	return &nervv1.ListProjectsResponse{Projects: out}, nil
+}
+
+// loadProjectNames 汇总全部已持久化 Project 的 project_id -> name 映射，供 Swarm 标题补全复用。
+func (b *appBackend) loadProjectNames(ctx context.Context) map[string]string {
+	resp, err := b.ListProjects(ctx, &nervv1.ListProjectsRequest{})
+	if err != nil || resp == nil {
+		return nil
+	}
+	names := make(map[string]string, len(resp.GetProjects()))
+	for _, p := range resp.GetProjects() {
+		if id := strings.TrimSpace(p.GetProjectId()); id != "" {
+			if name := strings.TrimSpace(p.GetName()); name != "" {
+				names[id] = name
+			}
+		}
+	}
+	return names
+}
+
+// resolveProjectName 按 project_id 读取单个 Project 的人类可读名称。
+func (b *appBackend) resolveProjectName(ctx context.Context, projectID string) string {
+	pid := strings.TrimSpace(projectID)
+	if pid == "" {
+		return ""
+	}
+	var p nervv1.Project
+	if err := b.getProtoKV(ctx, kvBucketProjects, pid, &p); err == nil {
+		return strings.TrimSpace(p.GetName())
+	}
+	return ""
+}
+
+// hydrateSwarmBriefTitle 确保 Swarm 在 brief.Title 为空且关联项目已有名称时优先回填 project.Name，
+// 避免前端因标题留空回落裸显 swarm_xxxx。
+func hydrateSwarmBriefTitle(sw *nervv1.Swarm, projectNames map[string]string) {
+	if sw == nil {
+		return
+	}
+	if sw.GetBrief() != nil && strings.TrimSpace(sw.GetBrief().GetTitle()) != "" {
+		return
+	}
+	projName := strings.TrimSpace(projectNames[strings.TrimSpace(sw.GetProjectId())])
+	if projName == "" {
+		return
+	}
+	if sw.Brief == nil {
+		sw.Brief = &nervv1.SwarmBrief{
+			SwarmId:       sw.GetSwarmId(),
+			Rev:           1,
+			GovernanceRev: sw.GetGovernanceRev(),
+			SignerSetRev:  sw.GetSignerSetRev(),
+		}
+	}
+	sw.Brief.Title = projName
 }
 
 func (b *appBackend) StartSwarm(ctx context.Context, req *nervv1.StartSwarmRequest) (*nervv1.StartSwarmResponse, error) {
@@ -3264,6 +3327,10 @@ func (b *appBackend) StartSwarm(ctx context.Context, req *nervv1.StartSwarmReque
 	if err := b.ensureAuthorityStream(ctx, sk); err != nil {
 		return nil, err
 	}
+	briefTitle := strings.TrimSpace(req.GetInitialBriefTitle())
+	if briefTitle == "" {
+		briefTitle = b.resolveProjectName(ctx, req.GetProjectId())
+	}
 	sw := &nervv1.Swarm{
 		SwarmId:       id,
 		ProjectId:     req.GetProjectId(),
@@ -3276,7 +3343,7 @@ func (b *appBackend) StartSwarm(ctx context.Context, req *nervv1.StartSwarmReque
 		Brief: &nervv1.SwarmBrief{
 			SwarmId:       id,
 			Rev:           1,
-			Title:         req.GetInitialBriefTitle(),
+			Title:         briefTitle,
 			Body:          req.GetInitialBriefBody(),
 			GovernanceRev: 1,
 			SignerSetRev:  1,
@@ -4278,6 +4345,63 @@ func (b *appBackend) GetMeshOverview(ctx context.Context, _ *nervv1.GetMeshOverv
 	}
 	slices.Sort(swKeys)
 
+	type swarmAgentCounts struct {
+		working uint32
+		waiting uint32
+		blocked uint32
+		dead    uint32
+		total   uint32
+	}
+	countsBySwarm := make(map[string]*swarmAgentCounts)
+	swarmByInstance := make(map[string]string)
+	if agentsResp, aErr := b.ListAgents(ctx, nil, &nervv1.ListAgentsRequest{}); aErr == nil && agentsResp != nil {
+		for _, ag := range agentsResp.GetAgents() {
+			sid := ag.GetSwarmId()
+			if sid == "" {
+				continue
+			}
+			if inst := ag.GetInstanceId(); inst != "" {
+				swarmByInstance[inst] = sid
+			}
+			st := countsBySwarm[sid]
+			if st == nil {
+				st = &swarmAgentCounts{}
+				countsBySwarm[sid] = st
+			}
+			st.total++
+			switch ag.GetRuntimeState() {
+			case nervv1.RuntimeState_RUNTIME_STATE_WORKING,
+				nervv1.RuntimeState_RUNTIME_STATE_SUBMITTING,
+				nervv1.RuntimeState_RUNTIME_STATE_RECONCILING:
+				st.working++
+			case nervv1.RuntimeState_RUNTIME_STATE_WAITING,
+				nervv1.RuntimeState_RUNTIME_STATE_ARMED:
+				st.waiting++
+			case nervv1.RuntimeState_RUNTIME_STATE_BLOCKED:
+				st.blocked++
+			case nervv1.RuntimeState_RUNTIME_STATE_DEAD,
+				nervv1.RuntimeState_RUNTIME_STATE_SUSPENDED:
+				st.dead++
+			}
+		}
+	}
+
+	var pending uint32
+	sovereignBySwarm := make(map[string]uint32)
+	for k := range cSet {
+		if rec, _, err := b.loadCardRecord(ctx, k); err == nil && rec.Card != nil && rec.Card.GetState() == nervv1.CardState_CARD_STATE_OPEN {
+			pending++
+			if rec.Card.GetKind() == nervv1.BlockedKind_BLOCKED_KIND_SOVEREIGN_SIGNOFF ||
+				rec.Card.GetSovereignClass() != nervv1.SovereignActionClass_SOVEREIGN_ACTION_CLASS_UNSPECIFIED {
+				if inst := rec.Card.GetRequestKey().GetInstanceId(); inst != "" {
+					if sid := swarmByInstance[inst]; sid != "" {
+						sovereignBySwarm[sid]++
+					}
+				}
+			}
+		}
+	}
+
 	var summaries []*nervv1.SwarmSummary
 	barriersByScope := make(map[string]*nervv1.EventRef)
 	mergeBarrier := func(ref *nervv1.EventRef) {
@@ -4295,10 +4419,32 @@ func (b *appBackend) GetMeshOverview(ctx context.Context, _ *nervv1.GetMeshOverv
 	for _, k := range swKeys {
 		var sw nervv1.Swarm
 		if err := b.getProtoKV(ctx, kvBucketSwarms, k, &sw); err == nil {
+			counts := countsBySwarm[sw.GetSwarmId()]
+			var working, waiting, blocked, dead, total uint32
+			if counts != nil {
+				working, waiting, blocked, dead, total = counts.working, counts.waiting, counts.blocked, counts.dead, counts.total
+			}
+			badge := "idle"
+			switch {
+			case b.isStopScopeActive(ctx, "swarm:"+sw.GetSwarmId()):
+				badge = "stopped"
+			case blocked > 0:
+				badge = "blocked"
+			case working > 0:
+				badge = "working"
+			case waiting > 0:
+				badge = "waiting"
+			case total > 0 && dead == total:
+				badge = "dead"
+			}
 			summaries = append(summaries, &nervv1.SwarmSummary{
-				SwarmId:     sw.GetSwarmId(),
-				ProjectId:   sw.GetProjectId(),
-				StatusBadge: "green",
+				SwarmId:               sw.GetSwarmId(),
+				ProjectId:             sw.GetProjectId(),
+				StatusBadge:           badge,
+				WorkingAgents:         working,
+				WaitingAgents:         waiting,
+				BlockedAgents:         blocked,
+				PendingSovereignCards: sovereignBySwarm[sw.GetSwarmId()],
 			})
 			// S2-P1-10：按作用域采集真实 M3 AppliedThrough 进度证明，供前端判断是否追平断线屏障！
 			if sw.GetHomeStream() != nil && b.collabEngine != nil {
@@ -4345,12 +4491,6 @@ func (b *appBackend) GetMeshOverview(ctx context.Context, _ *nervv1.GetMeshOverv
 	for _, sr := range barrierKeys {
 		appliedThrough = append(appliedThrough, barriersByScope[sr])
 	}
-	var pending uint32
-	for k := range cSet {
-		if rec, _, err := b.loadCardRecord(ctx, k); err == nil && rec.Card != nil && rec.Card.GetState() == nervv1.CardState_CARD_STATE_OPEN {
-			pending++
-		}
-	}
 	return &nervv1.GetMeshOverviewResponse{
 		Swarms:            summaries,
 		PendingCardsTotal: pending,
@@ -4359,17 +4499,51 @@ func (b *appBackend) GetMeshOverview(ctx context.Context, _ *nervv1.GetMeshOverv
 	}, nil
 }
 
+// isStopScopeActive 判断指定作用域当前是否存在未恢复的生效 STOP 锁。
+func (b *appBackend) isStopScopeActive(ctx context.Context, scopeKey string) bool {
+	b.mu.RLock()
+	ldb := b.localDB
+	b.mu.RUnlock()
+	if ldb != nil {
+		if st, ok, err := ldb.GetStopState(ctx, scopeKey); err == nil && ok && st.DesiredState == "stopped" {
+			return true
+		}
+	}
+	curEpoch := b.currentStopEpochForScope(ctx, scopeKey)
+	if curEpoch == 0 {
+		return false
+	}
+	resumed, err := readStopResumedEpoch(ctx, b.kvStore(), scopeKey)
+	if err != nil {
+		return false
+	}
+	return curEpoch > resumed
+}
+
 func (b *appBackend) GetSwarmSnapshot(ctx context.Context, req *nervv1.GetSwarmSnapshotRequest) (*nervv1.GetSwarmSnapshotResponse, error) {
 	var sw nervv1.Swarm
 	if err := b.getProtoKV(ctx, kvBucketSwarms, req.GetSwarmId(), &sw); err != nil {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "Swarm %s 不存在", req.GetSwarmId())
 	}
+	if sw.GetBrief() == nil || strings.TrimSpace(sw.GetBrief().GetTitle()) == "" {
+		if projName := b.resolveProjectName(ctx, sw.GetProjectId()); projName != "" {
+			hydrateSwarmBriefTitle(&sw, map[string]string{strings.TrimSpace(sw.GetProjectId()): projName})
+		}
+	}
+	seen := make(map[string]struct{})
 	b.mu.RLock()
-	aKeys := make([]string, 0, len(b.agentKeys))
 	for k := range b.agentKeys {
-		aKeys = append(aKeys, k)
+		seen[k] = struct{}{}
 	}
 	b.mu.RUnlock()
+	for _, k := range b.listBucketKeys(ctx, kvBucketAgents) {
+		seen[k] = struct{}{}
+	}
+	aKeys := make([]string, 0, len(seen))
+	for k := range seen {
+		aKeys = append(aKeys, k)
+	}
+	slices.Sort(aKeys)
 
 	var ags []*nervv1.Agent
 	for _, k := range aKeys {

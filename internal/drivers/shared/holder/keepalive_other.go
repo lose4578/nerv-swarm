@@ -73,10 +73,7 @@ func TerminateDetachedUDS(udsPath string) {
 		return
 	}
 	dialCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	cli, _, err := DialAndAttach(dialCtx, udsPath, &holderv1.AttachRequest{
-		ExpectedControlRev: 0,
-		CallerId:           "nerv-abort-cleanup",
-	})
+	cli, err := dialAndAttachForCleanup(dialCtx, udsPath)
 	cancel()
 	if err == nil && cli != nil {
 		TerminateDetachedClient(cli)

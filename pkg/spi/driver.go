@@ -2,11 +2,19 @@ package spi
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
+)
+
+var (
+	// ErrHolderGoneAfterRestart 表示节点重启后目标 holder.sock 不可达或受管根子进程已退出。
+	ErrHolderGoneAfterRestart = errors.New("holder_gone_after_restart")
+	// ErrReattachMetaMissing 表示存活 holder 缺少或损坏持久化 reattach 元数据，已放弃接管并回收受管进程树。
+	ErrReattachMetaMissing = errors.New("reattach_meta_missing")
 )
 
 // EventOffset 表示 nerv-holder 下行帧对齐环形日志中的单调事件偏移。
@@ -273,6 +281,12 @@ type ModelCatalogProber interface {
 // 供节点重启后重连存活的 holder.sock 并从 lastOffset 续读事件环（独立于 HarnessDriver 16 项规范方法）。
 type HolderReattacher interface {
 	Reattach(ctx context.Context, handle Handle, lastOffset EventOffset) error
+}
+
+// HolderCleaner 为持有独立 nerv-holder 的驱动提供的可选残余清理接口，
+// 供已 DEAD 实例在换代重启前最佳努力回收残余 holder.sock 与孤儿进程树（独立于 HarnessDriver 16 项规范方法）。
+type HolderCleaner interface {
+	CleanupHolderUDS(ctx context.Context, handle Handle) error
 }
 
 // DriverRegistry 管理 M5 各零互赖子驱动的注册与查找。
