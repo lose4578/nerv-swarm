@@ -225,6 +225,11 @@ func (s *scenarioFactStream) Close() error {
 
 // EmitSurfaceChunk 与 EmitTurnClosed 共用同一 FIFO 通道，保证 L2 文本块严格先于 FactTurnClosed 抵达 Runner。
 func (d *scenarioDriver) EmitSurfaceChunk(instanceID string, turnID spi.TurnID, kind string, payload []byte) error {
+	return d.EmitSurfaceActivity(instanceID, turnID, kind, payload, nil)
+}
+
+// EmitSurfaceActivity 向场景测试实例推送带可选结构化 Activity 元数据的 L2 事实块。
+func (d *scenarioDriver) EmitSurfaceActivity(instanceID string, turnID spi.TurnID, kind string, payload []byte, act *spi.ActivityEvent) error {
 	cp := append([]byte(nil), payload...)
 	if len(cp) > 64*1024 {
 		cp = cp[:64*1024]
@@ -237,6 +242,7 @@ func (d *scenarioDriver) EmitSurfaceChunk(instanceID string, turnID spi.TurnID, 
 		TurnID:           turnID,
 		SurfaceChunkKind: kind,
 		SurfacePayload:   cp,
+		Activity:         act,
 		ObservedAt:       time.Now(),
 	}
 	d.factMu.Lock()
@@ -290,6 +296,8 @@ type scenarioCluster struct {
 	streamCli nervv1connect.StreamServiceClient
 	lifeCli   nervv1alpha1connect.AgentLifecycleServiceClient
 	surfCli   nervv1alpha1connect.SurfaceDetailServiceClient
+	actCli    nervv1alpha1connect.AgentActivityServiceClient
+	taskCli   nervv1alpha1connect.TaskBoardServiceClient
 
 	opSeq atomic.Uint64
 }
@@ -403,6 +411,8 @@ func startScenarioCluster(t *testing.T, ctx context.Context, opts scenarioCluste
 	c.streamCli = nervv1connect.NewStreamServiceClient(c.httpCli, c.hub.ListenURL)
 	c.lifeCli = nervv1alpha1connect.NewAgentLifecycleServiceClient(c.httpCli, c.hub.ListenURL)
 	c.surfCli = nervv1alpha1connect.NewSurfaceDetailServiceClient(c.httpCli, c.hub.ListenURL)
+	c.actCli = nervv1alpha1connect.NewAgentActivityServiceClient(c.httpCli, c.hub.ListenURL)
+	c.taskCli = nervv1alpha1connect.NewTaskBoardServiceClient(c.httpCli, c.hub.ListenURL)
 
 	t.Cleanup(func() {
 		if c.nodeB != nil {
@@ -2272,6 +2282,435 @@ func TestPersistentMCPListenFallbackAndTokenStore(t *testing.T) {
 	p3 := newMCPCapabilityProxy("http://"+addr3, nil, tokenFile)
 	if p3.HasAgent("ag-1") || p3.HasAgent("ag-2") {
 		t.Fatal("PruneExcept 后重新加载不应残留已清理令牌")
+	}
+}
+
+// ---------------- 场景 11：跨节点 Agent 活动持久化、L2 环回放、同 Owner 鉴权与离线回落 ----------------
+
+func TestScenario11_AgentActivityPersistenceReplayAndCrossNode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+
+	var lastHandle atomic.Pointer[spi.Handle]
+	var lastTurnID atomic.Value
+	drvA := newScenarioDriver("codex", func(_ context.Context, d *scenarioDriver, h spi.Handle, turnID spi.TurnID, frame *nervv1.DeliveryFrame, _ spi.SpawnSpec) {
+		hCopy := h
+		lastHandle.Store(&hCopy)
+		lastTurnID.Store(string(turnID))
+
+		_ = d.EmitSurfaceChunk(h.InstanceID, turnID, "reasoning_delta", []byte("分析任务"))
+		_ = d.EmitSurfaceChunk(h.InstanceID, turnID, "reasoning_delta", []byte("依赖项"))
+		_ = d.EmitSurfaceActivity(h.InstanceID, turnID, "tool_call", []byte(`{"tool":"nerv.board_read","status":"running"}`), &spi.ActivityEvent{
+			Kind:    nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL,
+			Title:   "nerv.board_read",
+			Summary: "读取最新看板消息",
+			Detail:  `{"limit":10}`,
+			Status:  "running",
+		})
+		_ = d.EmitSurfaceActivity(h.InstanceID, turnID, "tool_result", []byte(`{"tool":"nerv.board_read","status":"ok"}`), &spi.ActivityEvent{
+			Kind:    nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT,
+			Title:   "nerv.board_read",
+			Summary: "返回 1 条未读消息",
+			Detail:  "ok",
+			Status:  "ok",
+		})
+		_ = d.EmitSurfaceChunk(h.InstanceID, turnID, "pty_viewport", []byte("go test PASS\n"))
+		_ = d.EmitSurfaceChunk(h.InstanceID, turnID, "token_delta", []byte("巡检完成，"))
+		_ = d.EmitSurfaceChunk(h.InstanceID, turnID, "token_delta", []byte("所有指标正常。"))
+		d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED, "")
+	})
+	drvB := newScenarioDriver("codex", nil)
+	regA := shared.NewRegistry()
+	_ = regA.Register("codex", drvA)
+	regB := shared.NewRegistry()
+	_ = regB.Register("codex", drvB)
+
+	c := startScenarioCluster(t, ctx, scenarioClusterOpts{
+		authID:       "hub-scen11",
+		nodeADrivers: regA,
+		nodeBDrivers: regB,
+	})
+
+	// 校验 TCB 监听器严禁暴露 AgentActivityService 与 TaskBoardService（绝不挂 tcbMux）。
+	tcbSrv := httptest.NewServer(c.hub.Gateway.TCBHandler())
+	defer tcbSrv.Close()
+	tcbActCli := nervv1alpha1connect.NewAgentActivityServiceClient(tcbSrv.Client(), tcbSrv.URL)
+	if _, err := tcbActCli.ListAgentActivity(ctx, withIdentity(connect.NewRequest(&nervv1alpha1.ListAgentActivityRequest{AgentId: "any"}), c.authorityID, c.subjectID, c.ownerID)); err == nil {
+		t.Fatal("tcbMux 严禁暴露 AgentActivityService")
+	}
+	tcbTaskCli := nervv1alpha1connect.NewTaskBoardServiceClient(tcbSrv.Client(), tcbSrv.URL)
+	if _, err := tcbTaskCli.ListTasks(ctx, withIdentity(connect.NewRequest(&nervv1alpha1.ListTasksRequest{SwarmId: "any"}), c.authorityID, c.subjectID, c.ownerID)); err == nil {
+		t.Fatal("tcbMux 严禁暴露 TaskBoardService")
+	}
+
+	swarmID, scopeRef := c.createSwarm(ctx, "活动回放与跨节点查询场景")
+	ag := c.startAgent(ctx, swarmID, c.nodeAID, "codex", "worker", "activity-worker")
+	agentID := ag.GetAgentId()
+
+	// 1. 发一条 @mention 消息触发完整回合，等待自动回板落盘且 Agent 回到 WAITING。
+	c.postMessage(ctx, scopeRef, "请执行一次完整状态巡检", agentID)
+	c.waitUntil("Agent 完成回合自动回板并回到 WAITING", 10*time.Second, func() bool {
+		rec, err := c.nodeA.Runtime.Runner.GetAgent(ctx, agentID)
+		if err != nil || rec.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_WAITING || rec.LastClosedTurnID == "" {
+			return false
+		}
+		for _, m := range c.readMessages(ctx, scopeRef) {
+			if m.GetFrom() == agentID && strings.Contains(m.GetBody(), "巡检完成，所有指标正常。") {
+				return true
+			}
+		}
+		return false
+	})
+
+	// 2. Agent 已处于 WAITING 后发起跨节点 ListAgentActivity：必须返回完整历史活动（含入站/思考/工具/输出/上板/回合结束）。
+	actResp, err := c.actCli.ListAgentActivity(ctx, withIdentity(connect.NewRequest(&nervv1alpha1.ListAgentActivityRequest{
+		AgentId: agentID,
+		Limit:   100,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil {
+		t.Fatalf("跨节点 ListAgentActivity 失败: %v", err)
+	}
+	if actResp.Msg.GetSource() != "node_store" || actResp.Msg.GetLatestSeq() == 0 {
+		t.Fatalf("ListAgentActivity 元信息异常: source=%q latest=%d", actResp.Msg.GetSource(), actResp.Msg.GetLatestSeq())
+	}
+	var sawTask, sawStart, sawReason, sawToolCall, sawToolRes, sawOutput, sawEnd, sawBoard bool
+	for _, it := range actResp.Msg.GetItems() {
+		switch it.GetKind() {
+		case nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TASK_RECEIVED:
+			if strings.Contains(it.GetDetail(), "请执行一次完整状态巡检") {
+				sawTask = true
+			}
+		case nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TURN_START:
+			sawStart = true
+		case nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_REASONING:
+			if it.GetDetail() == "分析任务依赖项" {
+				sawReason = true
+			}
+		case nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL:
+			if it.GetTitle() == "nerv.board_read" {
+				sawToolCall = true
+			}
+		case nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT:
+			if it.GetTitle() == "nerv.board_read" && it.GetStatus() == "ok" {
+				sawToolRes = true
+			}
+		case nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_OUTPUT:
+			if it.GetDetail() == "巡检完成，所有指标正常。" {
+				sawOutput = true
+			}
+		case nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TURN_END:
+			sawEnd = true
+		case nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_BOARD_POST:
+			if strings.Contains(it.GetDetail(), "巡检完成，所有指标正常。") && it.GetSourceRef() != "" {
+				sawBoard = true
+			}
+		}
+	}
+	if !sawTask || !sawStart || !sawReason || !sawToolCall || !sawToolRes || !sawOutput || !sawEnd || !sawBoard {
+		t.Fatalf("跨节点 ListAgentActivity 缺少预期结构化活动: task=%v start=%v reason=%v toolCall=%v toolRes=%v out=%v end=%v board=%v items=%+v",
+			sawTask, sawStart, sawReason, sawToolCall, sawToolRes, sawOutput, sawEnd, sawBoard, actResp.Msg.GetItems())
+	}
+
+	// 3. 跨 Owner 访问 ListAgentActivity 必须返回 PermissionDenied (AUTH_DENIED)。
+	if _, bobErr := c.actCli.ListAgentActivity(ctx, withIdentity(connect.NewRequest(&nervv1alpha1.ListAgentActivityRequest{
+		AgentId: agentID,
+	}), c.authorityID, "human:bob", "owner_bob")); connect.CodeOf(bobErr) != connect.CodePermissionDenied {
+		t.Fatalf("跨 Owner ListAgentActivity 应返 PermissionDenied，实际: %v", bobErr)
+	}
+
+	// 4. 在 Agent 已 WAITING 后调用 WatchSurfaceDetail(replay_recent=true)：必须立即回放 Hub 环缓冲块并无缝接实时增量！
+	// 先确保跨节点 L2 异步微批全部抵达 Hub 环缓冲。
+	c.waitUntil("Hub surfaceDetailHub 收到全部 L2 块", 5*time.Second, func() bool {
+		c.hub.backend.surfaceHub.mu.RLock()
+		defer c.hub.backend.surfaceHub.mu.RUnlock()
+		ring := c.hub.backend.surfaceHub.rings[agentID]
+		return ring != nil && len(ring.chunks) >= 7
+	})
+
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	defer watchCancel()
+	stream, err := c.surfCli.WatchSurfaceDetail(watchCtx, withIdentity(connect.NewRequest(&nervv1alpha1.WatchSurfaceDetailRequest{
+		SubscriptionId: "sub-scen11-replay",
+		InterestRev:    1,
+		AgentIds:       []string{agentID},
+		ReplayRecent:   true,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil {
+		t.Fatalf("WatchSurfaceDetail(replay_recent=true) 失败: %v", err)
+	}
+	if !stream.Receive() || stream.Msg().GetInitialBarriers() == nil {
+		t.Fatalf("首帧应为 initialBarriers: err=%v msg=%+v", stream.Err(), stream.Msg())
+	}
+	var replayed []*nervv1alpha1.SurfaceDetailChunk
+	for range 7 {
+		if !stream.Receive() {
+			t.Fatalf("回放 L2 块提前中断: err=%v got=%d", stream.Err(), len(replayed))
+		}
+		if chunk := stream.Msg().GetChunk(); chunk != nil {
+			replayed = append(replayed, chunk)
+		}
+	}
+	if len(replayed) != 7 || replayed[0].GetChunkSeq() == 0 || replayed[0].GetKind() == nervv1alpha1.SurfaceChunkKind_SURFACE_CHUNK_KIND_UNSPECIFIED || replayed[0].GetTurnId() == "" {
+		t.Fatalf("WatchSurfaceDetail 回放块元信息缺失: len=%d first=%+v", len(replayed), replayed[0])
+	}
+	for i := 1; i < len(replayed); i++ {
+		if replayed[i].GetChunkSeq() <= replayed[i-1].GetChunkSeq() {
+			t.Fatalf("回放 chunk_seq 必须严格递增: prev=%d cur=%d", replayed[i-1].GetChunkSeq(), replayed[i].GetChunkSeq())
+		}
+	}
+	lastReplaySeq := replayed[len(replayed)-1].GetChunkSeq()
+
+	// 再推送 1 条实时块，验证无缝衔接 live 推送（chunk_seq = lastReplaySeq + 1）
+	h := lastHandle.Load()
+	tid, _ := lastTurnID.Load().(string)
+	_ = drvA.EmitSurfaceChunk(h.InstanceID, spi.TurnID(tid), "token_delta", []byte("LIVE_TAIL"))
+	if !stream.Receive() {
+		t.Fatalf("等待实时衔接块失败: %v", stream.Err())
+	}
+	liveChunk := stream.Msg().GetChunk()
+	if liveChunk == nil || liveChunk.GetChunkSeq() != lastReplaySeq+1 || string(liveChunk.GetPayload()) != "LIVE_TAIL" {
+		t.Fatalf("实时衔接块不符: got=%+v wantSeq=%d", liveChunk, lastReplaySeq+1)
+	}
+	watchCancel()
+	_ = stream.Close()
+
+	// 5. 验证跨节点 ExplainAgent 返回非空 CapabilityEvidence（Beacon 同步写入 Runner 缓存）。
+	expResp, err := c.diagCli.ExplainAgent(ctx, withIdentity(connect.NewRequest(&nervv1.ExplainAgentRequest{
+		AgentId: agentID,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil {
+		t.Fatalf("跨节点 ExplainAgent 失败: %v", err)
+	}
+	if expResp.Msg.GetExplanation().GetCapabilityEvidence() == nil || len(expResp.Msg.GetExplanation().GetCapabilityEvidence().GetEntries()) == 0 {
+		t.Fatalf("跨节点 ExplainAgent 缺少实测 CapabilityEvidence: %+v", expResp.Msg.GetExplanation())
+	}
+
+	// 6. 关闭目标 Worker Node A 模拟节点离线 -> ListAgentActivity 必须优雅回落至 Hub projection.db (hub_fallback) 而不报错。
+	_ = c.nodeA.Close(ctx)
+	c.nodeA = nil
+	fbResp, err := c.actCli.ListAgentActivity(ctx, withIdentity(connect.NewRequest(&nervv1alpha1.ListAgentActivityRequest{
+		AgentId: agentID,
+		Limit:   50,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil {
+		t.Fatalf("目标节点离线时 ListAgentActivity 应回落 hub_fallback 而非报错: %v", err)
+	}
+	if fbResp.Msg.GetSource() != "hub_fallback" || len(fbResp.Msg.GetItems()) == 0 {
+		t.Fatalf("离线回落响应不符: source=%q len=%d", fbResp.Msg.GetSource(), len(fbResp.Msg.GetItems()))
+	}
+	if fbResp.Msg.GetItems()[0].GetKind() != nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_BOARD_POST {
+		t.Fatalf("离线回落条目应为 BOARD_POST: %+v", fbResp.Msg.GetItems()[0])
+	}
+}
+
+// ---------------- 场景 12：结构化任务看板 PublishTask 自动唤醒、UpdateTask 与 RebuildProjection 确定性重建 ----------------
+
+func TestScenario12_TaskBoardPublishUpdateAndRebuildProjection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+
+	var workerWoken, coordWoken atomic.Bool
+	var mcpErr atomic.Value
+	var workerAgentIDRef, coordAgentIDRef atomic.Value
+	var scopeRefVal atomic.Value
+
+	drvA := newScenarioDriver("codex", func(tctx context.Context, d *scenarioDriver, h spi.Handle, turnID spi.TurnID, frame *nervv1.DeliveryFrame, sp spi.SpawnSpec) {
+		body := string(frame.GetPayload())
+		workerID, _ := workerAgentIDRef.Load().(string)
+		coordID, _ := coordAgentIDRef.Load().(string)
+		scopeRef, _ := scopeRefVal.Load().(string)
+
+		if strings.Contains(body, "[任务发布]") && strings.Contains(body, "实现后端任务看板") && strings.Contains(h.InstanceID, workerID) {
+			workerWoken.Store(true)
+			// 提取 [task:<id>] 并以 INTENT_KIND_DONE 经真实 MCP board_post 回板交付，验证投影自动推进任务至 DONE！
+			marker := ""
+			if idx := strings.Index(body, "[task:"); idx >= 0 {
+				if end := strings.Index(body[idx:], "]"); end > 0 {
+					marker = body[idx : idx+end+1]
+				}
+			}
+			if code, _, raw, err := callMCPTool(tctx, nil, sp.McpEndpointURL, "board_post", map[string]any{
+				"scope_ref": scopeRef,
+				"intent":    "done",
+				"body":      "后端任务看板已完成交付 " + marker,
+			}); err != nil || code != http.StatusOK {
+				mcpErr.Store(fmt.Sprintf("board_post 失败: code=%d err=%v raw=%s", code, err, raw))
+			}
+			d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED, "")
+			return
+		}
+		if strings.Contains(body, "[任务发布]") && strings.Contains(body, "待认领巡检任务") && strings.Contains(h.InstanceID, coordID) {
+			coordWoken.Store(true)
+			_ = d.EmitSurfaceChunk(h.InstanceID, turnID, "token_delta", []byte("协调者已收到待分配任务"))
+			d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED, "")
+			return
+		}
+		d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED, "")
+	})
+	drvB := newScenarioDriver("codex", nil)
+	regA := shared.NewRegistry()
+	_ = regA.Register("codex", drvA)
+	regB := shared.NewRegistry()
+	_ = regB.Register("codex", drvB)
+
+	c := startScenarioCluster(t, ctx, scenarioClusterOpts{
+		authID:       "hub-scen12",
+		nodeADrivers: regA,
+		nodeBDrivers: regB,
+	})
+
+	swarmID, scopeRef := c.createSwarm(ctx, "结构化任务看板场景")
+	scopeRefVal.Store(scopeRef)
+
+	coord := c.startAgent(ctx, swarmID, c.nodeAID, "codex", "coordinator", "task-coord")
+	worker := c.startAgent(ctx, swarmID, c.nodeAID, "codex", "worker", "task-worker")
+	coordAgentIDRef.Store(coord.GetAgentId())
+	workerAgentIDRef.Store(worker.GetAgentId())
+
+	targetScope := c.authorityID + "/swarm/" + swarmID
+
+	// 1. PublishTask 指定负责人并 wake_assignee=true：验证建卡 + 幂等重放 + 自动 @ 唤醒 Worker 执行并回板 DONE 自动推进！
+	pubOpKey := c.nextOpKey(targetScope, "pub-task-1")
+	pubReq := &nervv1alpha1.PublishTaskRequest{
+		OpKey:           pubOpKey,
+		SwarmId:         swarmID,
+		Title:           "实现后端任务看板",
+		Body:            "落盘 AuthorityLog 并重建 projection.db",
+		Priority:        nervv1alpha1.SwarmTaskPriority_SWARM_TASK_PRIORITY_HIGH,
+		Workstream:      "backend",
+		AssigneeAgentId: worker.GetAgentId(),
+		WakeAssignee:    true,
+	}
+	pubResp, err := c.taskCli.PublishTask(ctx, withIdentity(connect.NewRequest(pubReq), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil {
+		t.Fatalf("PublishTask(1) 失败: %v", err)
+	}
+	t1 := pubResp.Msg.GetTask()
+	if pubResp.Msg.GetResult().GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED ||
+		pubResp.Msg.GetBoardSeq() == 0 ||
+		t1 == nil || t1.GetTaskId() == "" ||
+		t1.GetStatus() != nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_IN_PROGRESS ||
+		t1.GetChannel() != "main" ||
+		t1.GetSourceEventUri() == "" {
+		t.Fatalf("PublishTask(1) 返回不符合预期: resp=%+v", pubResp.Msg)
+	}
+
+	// 相同 OpKey 幂等重试：必须返回同一 task_id 与 board_seq，且不产生重复发帖
+	pubReplay, err := c.taskCli.PublishTask(ctx, withIdentity(connect.NewRequest(pubReq), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil {
+		t.Fatalf("PublishTask 幂等重放失败: %v", err)
+	}
+	if pubReplay.Msg.GetTask().GetTaskId() != t1.GetTaskId() || pubReplay.Msg.GetBoardSeq() != pubResp.Msg.GetBoardSeq() {
+		t.Fatalf("PublishTask 幂等重放不一致: replay=%+v orig=%+v", pubReplay.Msg, pubResp.Msg)
+	}
+
+	// 等待 Worker 被自动唤醒并通过 INTENT_KIND_DONE 将任务 1 自动推进至 DONE 并关联 result_event_uri！
+	c.waitUntil("Worker 被 PublishTask 唤醒并自动推进任务 1 至 DONE", 10*time.Second, func() bool {
+		if !workerWoken.Load() {
+			return false
+		}
+		lr, lErr := c.taskCli.ListTasks(ctx, withIdentity(connect.NewRequest(&nervv1alpha1.ListTasksRequest{
+			SwarmId:      swarmID,
+			StatusFilter: nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE,
+		}), c.authorityID, c.subjectID, c.ownerID))
+		if lErr != nil {
+			return false
+		}
+		for _, item := range lr.Msg.GetTasks() {
+			if item.GetTaskId() == t1.GetTaskId() && item.GetResultEventUri() != "" {
+				return true
+			}
+		}
+		return false
+	})
+	if v := mcpErr.Load(); v != nil {
+		t.Fatalf("Worker MCP board_post 异常: %v", v)
+	}
+
+	// 2. PublishTask 未指定负责人且 wake_assignee=true：状态为 OPEN，并自动 @coordinator 唤醒协调者！
+	pub2Resp, err := c.taskCli.PublishTask(ctx, withIdentity(connect.NewRequest(&nervv1alpha1.PublishTaskRequest{
+		OpKey:        c.nextOpKey(targetScope, "pub-task-2"),
+		SwarmId:      swarmID,
+		Title:        "待认领巡检任务",
+		Body:         "请 Coordinator 统筹分派",
+		WakeAssignee: true,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil {
+		t.Fatalf("PublishTask(2) 失败: %v", err)
+	}
+	t2 := pub2Resp.Msg.GetTask()
+	if t2.GetStatus() != nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_OPEN || t2.GetPriority() != nervv1alpha1.SwarmTaskPriority_SWARM_TASK_PRIORITY_NORMAL {
+		t.Fatalf("未指派任务默认状态与优先级不符: %+v", t2)
+	}
+	c.waitUntil("Coordinator 被未指派 PublishTask 自动唤醒", 10*time.Second, func() bool {
+		return coordWoken.Load()
+	})
+
+	// 3. UpdateTask 修改状态/优先级/主线/负责人/阻塞原因，再切回 IN_PROGRESS 并清空负责人
+	upd1, err := c.taskCli.UpdateTask(ctx, withIdentity(connect.NewRequest(&nervv1alpha1.UpdateTaskRequest{
+		OpKey:           c.nextOpKey(targetScope, "upd-task-2a"),
+		SwarmId:         swarmID,
+		TaskId:          t2.GetTaskId(),
+		Status:          nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_BLOCKED,
+		Priority:        nervv1alpha1.SwarmTaskPriority_SWARM_TASK_PRIORITY_URGENT,
+		Workstream:      "ops",
+		AssigneeAgentId: worker.GetAgentId(),
+		Title:           "待认领巡检任务（已更新）",
+		Body:            "补充阻塞上下文",
+		BlockedReason:   "等待测试环境就绪",
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil || upd1.Msg.GetResult().GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("UpdateTask(BLOCKED) 失败: resp=%+v err=%v", upd1, err)
+	}
+	if u := upd1.Msg.GetTask(); u.GetStatus() != nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_BLOCKED ||
+		u.GetPriority() != nervv1alpha1.SwarmTaskPriority_SWARM_TASK_PRIORITY_URGENT ||
+		u.GetAssigneeAgentId() != worker.GetAgentId() ||
+		u.GetBlockedReason() != "等待测试环境就绪" ||
+		u.GetWorkstream() != "ops" {
+		t.Fatalf("UpdateTask(BLOCKED) 字段未生效: %+v", u)
+	}
+
+	upd2, err := c.taskCli.UpdateTask(ctx, withIdentity(connect.NewRequest(&nervv1alpha1.UpdateTaskRequest{
+		OpKey:         c.nextOpKey(targetScope, "upd-task-2b"),
+		SwarmId:       swarmID,
+		TaskId:        t2.GetTaskId(),
+		Status:        nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_IN_PROGRESS,
+		ClearAssignee: true,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil || upd2.Msg.GetTask().GetAssigneeAgentId() != "" || upd2.Msg.GetTask().GetBlockedReason() != "" {
+		t.Fatalf("UpdateTask(clear_assignee) 未正确清空负责人与阻塞原因: resp=%+v err=%v", upd2, err)
+	}
+
+	// 4. RebuildProjection 一键删库重建 projection.db -> 所有任务必须 100% 位级一致！
+	beforeResp, err := c.taskCli.ListTasks(ctx, withIdentity(connect.NewRequest(&nervv1alpha1.ListTasksRequest{
+		SwarmId:          swarmID,
+		IncludeCancelled: true,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil || len(beforeResp.Msg.GetTasks()) != 2 {
+		t.Fatalf("重建前 ListTasks 异常: len=%d err=%v", len(beforeResp.Msg.GetTasks()), err)
+	}
+
+	swarmSK := &nervv1.StreamKey{
+		AuthorityId: c.authorityID,
+		ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_SWARM,
+		ScopeId:     swarmID,
+		HomeEpoch:   1,
+	}
+	if err := c.hub.Collab.RebuildProjection(ctx, []*nervv1.StreamKey{swarmSK}); err != nil {
+		t.Fatalf("Hub RebuildProjection 失败: %v", err)
+	}
+
+	afterResp, err := c.taskCli.ListTasks(ctx, withIdentity(connect.NewRequest(&nervv1alpha1.ListTasksRequest{
+		SwarmId:          swarmID,
+		IncludeCancelled: true,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil || len(afterResp.Msg.GetTasks()) != len(beforeResp.Msg.GetTasks()) {
+		t.Fatalf("重建后 ListTasks 条数不符: got=%d want=%d err=%v", len(afterResp.Msg.GetTasks()), len(beforeResp.Msg.GetTasks()), err)
+	}
+	for i := range beforeResp.Msg.GetTasks() {
+		if !proto.Equal(beforeResp.Msg.GetTasks()[i], afterResp.Msg.GetTasks()[i]) {
+			t.Fatalf("RebuildProjection 后第 %d 张任务不一致:\n重建前: %+v\n重建后: %+v", i, beforeResp.Msg.GetTasks()[i], afterResp.Msg.GetTasks()[i])
+		}
 	}
 }
 

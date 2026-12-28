@@ -289,3 +289,8 @@ func (d *Driver) Reattach(ctx context.Context, h spi.Handle, lastOffset spi.Even
 func (d *Driver) CleanupHolderUDS(ctx context.Context, h spi.Handle) error {
 	return d.engine.CleanupHolderUDS(ctx, h)
 }
+
+// InspectHolder 实现 spi.HolderInspector，委托底层 ACP Engine 返回受管 holder 诊断元信息。
+func (d *Driver) InspectHolder(ctx context.Context, h spi.Handle) (spi.HolderRuntimeInfo, error) {
+	return d.engine.InspectHolder(ctx, h)
+}

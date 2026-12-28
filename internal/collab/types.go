@@ -75,7 +75,8 @@ type Engine struct {
 	streamTails   map[string]*streamTail
 	opLedger      map[string]*opLedgerEntry
 	rooms         map[string]*roomRuntime
-	graduations   map[string]string // dedupKey -> graduated event URI
+	tasks         map[string]map[string]bool // streamKeyID -> taskID -> exists
+	graduations   map[string]string          // dedupKey -> graduated event URI
 	fanoutBudgets map[string]uint32
 
 	wsMu      sync.Mutex
@@ -214,6 +215,34 @@ ALTER TABLE collab_messages ADD COLUMN event_digest BLOB NOT NULL DEFAULT X'';
 ALTER TABLE collab_blind_pending ADD COLUMN event_digest BLOB NOT NULL DEFAULT X'';
 `,
 		},
+		{
+			Scope:   "collab",
+			Version: 3,
+			SQL: `
+CREATE TABLE IF NOT EXISTS collab_tasks (
+	stream_key TEXT NOT NULL,
+	task_id TEXT NOT NULL,
+	swarm_id TEXT NOT NULL,
+	title TEXT NOT NULL,
+	body TEXT NOT NULL,
+	status INTEGER NOT NULL,
+	priority INTEGER NOT NULL,
+	workstream TEXT NOT NULL DEFAULT '',
+	assignee_agent_id TEXT NOT NULL DEFAULT '',
+	channel TEXT NOT NULL DEFAULT 'main',
+	source_event_uri TEXT NOT NULL DEFAULT '',
+	result_event_uri TEXT NOT NULL DEFAULT '',
+	blocked_reason TEXT NOT NULL DEFAULT '',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at_unix_ns INTEGER NOT NULL,
+	updated_at_unix_ns INTEGER NOT NULL,
+	PRIMARY KEY (stream_key, task_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_collab_tasks_swarm ON collab_tasks (swarm_id, status, updated_at_unix_ns DESC);
+CREATE INDEX IF NOT EXISTS idx_collab_tasks_source_uri ON collab_tasks (stream_key, source_event_uri);
+`,
+		},
 	}
 }
 
@@ -283,6 +312,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 		streamTails:       make(map[string]*streamTail),
 		opLedger:          make(map[string]*opLedgerEntry),
 		rooms:             make(map[string]*roomRuntime),
+		tasks:             make(map[string]map[string]bool),
 		graduations:       make(map[string]string),
 		fanoutBudgets:     make(map[string]uint32),
 		repoPaths:         repos,

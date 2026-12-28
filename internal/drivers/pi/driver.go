@@ -111,6 +111,7 @@ type rpcEnvelope struct {
 
 type piSession struct {
 	handle         spi.Handle
+	stateDir       string
 	bridged        bool
 	hostSessionID  string
 	bridgeProtocol string
@@ -380,6 +381,7 @@ func (d *Driver) spawnRPC(ctx context.Context, key *nervv1.OpKey, digest []byte,
 
 	sess := &piSession{
 		handle:    h,
+		stateDir:  stateDir,
 		holderSrv: srv,
 		client:    client,
 		pending:   make(map[string]chan rpcEnvelope),
@@ -1053,4 +1055,13 @@ func (s *piSession) emitFact(fact spi.DriverFact) {
 
 func (s *piSession) subscribe(after spi.EventOffset) spi.DriverFactsStream {
 	return s.facts.Subscribe(after)
+}
+
+// InspectHolder 实现 spi.HolderInspector：返回 Pi 受管 holder 版本、进程组、活跃子进程与状态目录。
+func (d *Driver) InspectHolder(ctx context.Context, h spi.Handle) (spi.HolderRuntimeInfo, error) {
+	sess, err := d.getSession(h)
+	if err != nil || sess.bridged || sess.client == nil {
+		return spi.HolderRuntimeInfo{}, nil
+	}
+	return holder.InspectClient(ctx, sess.client, sess.stateDir), nil
 }

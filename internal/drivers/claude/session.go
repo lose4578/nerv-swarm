@@ -227,6 +227,9 @@ func (s *claudeSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFra
 	case "assistant":
 		s.handleAssistantChunk(frame.GetOffset(), raw)
 
+	case "user":
+		s.handleUserToolResults(frame.GetOffset(), raw)
+
 	case "result":
 		errDetail := extractClaudeResultError(sf)
 		// 若尚未收到 system/init 且直接收到错误 result（如 --resume 传非法 session_id），立即解除 init 等待
@@ -626,28 +629,30 @@ func (s *claudeSession) handleAssistantChunk(frameOffset uint64, raw []byte) {
 		}
 		return
 	}
-	var blocks []struct {
-		Type     string `json:"type"`
-		Text     string `json:"text"`
-		Thinking string `json:"thinking"`
-	}
+	var blocks []claudeContentBlock
 	if json.Unmarshal(frame.Message.Content, &blocks) != nil {
 		return
 	}
 	var texts []string
-	hasTool := false
+	var thinkings []string
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
 			if b.Text != "" {
 				texts = append(texts, b.Text)
 			}
-		case "tool_use", "tool_result":
-			hasTool = true
+		case "thinking":
+			if b.Thinking != "" {
+				thinkings = append(thinkings, b.Thinking)
+			}
+		case "tool_use":
+			s.emitClaudeToolUse(frameOffset, b)
+		case "tool_result":
+			s.emitClaudeToolResult(frameOffset, b)
 		}
 	}
-	if hasTool {
-		s.emitChunk(frameOffset, "tool_diff", raw)
+	if len(thinkings) > 0 {
+		s.emitChunk(frameOffset, "reasoning_delta", []byte(strings.Join(thinkings, "\n")))
 	}
 	if len(texts) > 0 {
 		s.stateMu.Lock()

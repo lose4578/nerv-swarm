@@ -58,11 +58,12 @@ type NodeInstance struct {
 	deliverySub spi.ControlSubscription
 	unsubCancel func() error
 	unsubResume func() error
-	unsubAgent   func() error
-	unsubBrowse  func() error
-	unsubModels  func() error
-	unsubExplain func() error
-	agentSyncer  *nodeAgentStateSyncer
+	unsubAgent    func() error
+	unsubBrowse   func() error
+	unsubModels   func() error
+	unsubExplain  func() error
+	unsubActivity func() error
+	agentSyncer   *nodeAgentStateSyncer
 	bgCancel     context.CancelFunc
 	backend      *appBackend
 }
@@ -616,6 +617,23 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		_ = tr.Close(ctx)
 		return nil, fmt.Errorf("注册节点 ExplainAgent 入口失败: %w", err)
 	}
+	unsubActivity, err := registerNodeAgentActivityIngress(tr.ConcreteControlBus(), cfg.AuthorityID, cfg.NodeID, rt)
+	if err != nil {
+		_ = unsubExplain()
+		_ = unsubModels()
+		_ = unsubBrowse()
+		_ = unsubAgent()
+		_ = mcpSrv.Close()
+		bgCancel()
+		_ = unsubResume()
+		_ = unsubCancel()
+		_ = bcastSub.Close()
+		_ = rt.Close()
+		_ = projDB.Close()
+		_ = localDB.Close()
+		_ = tr.Close(ctx)
+		return nil, fmt.Errorf("注册节点 AgentActivity 入口失败: %w", err)
+	}
 
 	// NEW-P1-02：生产级权威流 -> Runner.EnqueueEventWithMeta 自动投递泵（Standalone 与双进程 Hub+Node 通用，零测试轮询器）。
 	deliverySub, err := tr.ControlBus().SubscribeControl(
@@ -624,6 +642,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		subjectBroadcastScopeDelivery,
 	)
 	if err != nil {
+		_ = unsubActivity()
 		_ = unsubExplain()
 		_ = unsubModels()
 		_ = unsubBrowse()
@@ -681,6 +700,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 			localDB.CloseAdmission()
 			bgCancel()
 			_ = deliverySub.Close()
+			_ = unsubActivity()
 			_ = unsubExplain()
 			_ = unsubModels()
 			_ = unsubBrowse()
@@ -739,6 +759,8 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		AgentLifecycle:   backend,
 		DeviceAuth:       devRegistry,
 		AuthStore:        authStore,
+		AgentActivity:    backend,
+		TaskBoard:        backend,
 		ScopeReplayer:    backend,
 		DefaultPrincipal: defPrincipal,
 	})
@@ -749,6 +771,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		if err := backend.StartHubControlLoop(ctx); err != nil {
 			bgCancel()
 			_ = deliverySub.Close()
+			_ = unsubActivity()
 			_ = unsubExplain()
 			_ = unsubModels()
 			_ = unsubBrowse()
@@ -774,6 +797,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		_ = mcpSrv.Close()
 		bgCancel()
 		_ = deliverySub.Close()
+		_ = unsubActivity()
 		_ = unsubExplain()
 		_ = unsubModels()
 		_ = unsubBrowse()
@@ -798,6 +822,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 			_ = mcpSrv.Close()
 			bgCancel()
 			_ = deliverySub.Close()
+			_ = unsubActivity()
 			_ = unsubExplain()
 			_ = unsubModels()
 			_ = unsubBrowse()
@@ -843,9 +868,10 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		unsubResume:  unsubResume,
 		unsubAgent:   unsubAgent,
 		unsubBrowse:  unsubBrowse,
-		unsubModels:  unsubModels,
-		unsubExplain: unsubExplain,
-		agentSyncer:  agentSyncer,
+		unsubModels:   unsubModels,
+		unsubExplain:  unsubExplain,
+		unsubActivity: unsubActivity,
+		agentSyncer:   agentSyncer,
 		bgCancel:     bgCancel,
 		backend:      backend,
 	}, nil
@@ -894,6 +920,9 @@ func (n *NodeInstance) Close(ctx context.Context) error {
 	}
 	if n.unsubExplain != nil {
 		_ = n.unsubExplain()
+	}
+	if n.unsubActivity != nil {
+		_ = n.unsubActivity()
 	}
 	if n.deliverySub != nil {
 		_ = n.deliverySub.Close()

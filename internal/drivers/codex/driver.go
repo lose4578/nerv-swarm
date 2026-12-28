@@ -29,6 +29,7 @@ var (
 	_ spi.HarnessDriver    = (*Driver)(nil)
 	_ spi.HolderReattacher = (*Driver)(nil)
 	_ spi.HolderCleaner    = (*Driver)(nil)
+	_ spi.HolderInspector  = (*Driver)(nil)
 )
 
 type codexReattachMeta struct {
@@ -1227,6 +1228,26 @@ func subOpKey(key *nervv1.OpKey, suffix string) *nervv1.OpKey {
 func sanitizePathSeg(s string) string {
 	r := strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_")
 	return r.Replace(s)
+}
+
+// InspectHolder 实现 spi.HolderInspector：返回 codex 受管 holder 版本、进程组、活跃子进程与状态目录。
+func (d *Driver) InspectHolder(ctx context.Context, handle spi.Handle) (spi.HolderRuntimeInfo, error) {
+	sess := d.getSession(handle.InstanceID)
+	runEpoch := handle.RunEpoch
+	if runEpoch == 0 && sess != nil {
+		runEpoch = sess.runEpoch
+	}
+	if runEpoch == 0 {
+		runEpoch = 1
+	}
+	stateDir := ""
+	if d.stateRootDir != "" && handle.InstanceID != "" {
+		stateDir = filepath.Join(d.stateRootDir, fmt.Sprintf("%s-%d", sanitizePathSeg(handle.InstanceID), runEpoch))
+	}
+	if sess == nil || sess.client == nil {
+		return spi.HolderRuntimeInfo{StateDir: stateDir}, nil
+	}
+	return holder.InspectClient(ctx, sess.client, stateDir), nil
 }
 
 func cleanupFailedServer(srv *holder.Server) {

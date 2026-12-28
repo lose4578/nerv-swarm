@@ -100,10 +100,12 @@ type Engine struct {
 var (
 	_ spi.HolderReattacher = (*Engine)(nil)
 	_ spi.HolderCleaner    = (*Engine)(nil)
+	_ spi.HolderInspector  = (*Engine)(nil)
 )
 
 type acpReattachMeta struct {
 	NativeSessionID string `json:"native_session_id"`
+	StateDir        string `json:"state_dir,omitempty"`
 }
 
 // NewEngine 创建标准 ACP 驱动引擎。
@@ -414,6 +416,7 @@ func (e *Engine) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 
 	e.saveReattachMeta(spec.InstanceID, spec.RunEpoch, acpReattachMeta{
 		NativeSessionID: sess.nativeSessionID,
+		StateDir:        stateDir,
 	})
 
 	e.mu.Lock()
@@ -975,9 +978,14 @@ func (e *Engine) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 		Ownership:  nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED,
 		HolderUDS:  udsPath,
 	}
+	stateDir := strings.TrimSpace(meta.StateDir)
+	if stateDir == "" {
+		stateDir = holder.FindLatestStateDir(e.stateRoot(), fmt.Sprintf("%s-%d-", handle.InstanceID, runEpoch))
+	}
 	sess := &acpSession{
 		handle:          h,
 		nativeSessionID: strings.TrimSpace(meta.NativeSessionID),
+		stateDir:        stateDir,
 		client:          cli,
 		pendingRPC:      make(map[string]chan rpcEnvelope),
 		pendingPerms:    make(map[string]*pendingPermEntry),
@@ -1013,6 +1021,21 @@ func (e *Engine) CleanupHolderUDS(_ context.Context, handle spi.Handle) error {
 		_ = os.Remove(e.reattachMetaPath(handle.InstanceID, handle.RunEpoch))
 	}
 	return nil
+}
+
+// InspectHolder 实现 spi.HolderInspector：返回 ACP 受管 holder 版本、进程组、活跃子进程与状态目录。
+func (e *Engine) InspectHolder(ctx context.Context, handle spi.Handle) (spi.HolderRuntimeInfo, error) {
+	sess, err := e.getSession(handle)
+	if err != nil {
+		runEpoch := handle.RunEpoch
+		if runEpoch == 0 {
+			runEpoch = 1
+		}
+		return spi.HolderRuntimeInfo{
+			StateDir: holder.FindLatestStateDir(e.stateRoot(), fmt.Sprintf("%s-%d-", handle.InstanceID, runEpoch)),
+		}, nil
+	}
+	return holder.InspectClient(ctx, sess.client, sess.stateDir), nil
 }
 
 func (e *Engine) stateRoot() string {
@@ -1195,6 +1218,15 @@ func (s *acpSession) handleSessionUpdate(offset uint64, params json.RawMessage) 
 	var p struct {
 		Update struct {
 			SessionUpdate string `json:"sessionUpdate"`
+			ToolCallID    string `json:"toolCallId"`
+			Title         string `json:"title"`
+			Kind          string `json:"kind"`
+			Status        string `json:"status"`
+			Output        string `json:"output"`
+			Text          string `json:"text"`
+			Delta         string `json:"delta"`
+			RawInput      json.RawMessage `json:"rawInput"`
+			RawOutput     json.RawMessage `json:"rawOutput"`
 			Content       struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
@@ -1204,13 +1236,26 @@ func (s *acpSession) handleSessionUpdate(offset uint64, params json.RawMessage) 
 	_ = json.Unmarshal(params, &p)
 	var chunkKind string
 	var rawPayload []byte
+	var act *spi.ActivityEvent
 	switch p.Update.SessionUpdate {
 	case "tool_call", "tool_call_update":
 		chunkKind = "tool_diff"
 		rawPayload = params
+		act = buildACPToolActivity(p.Update.SessionUpdate, p.Update.Title, p.Update.Kind, p.Update.Status, p.Update.ToolCallID, p.Update.RawInput, p.Update.RawOutput)
 	case "terminal_output":
 		chunkKind = "pty_viewport"
-		rawPayload = params
+		switch {
+		case p.Update.Output != "":
+			rawPayload = []byte(p.Update.Output)
+		case p.Update.Delta != "":
+			rawPayload = []byte(p.Update.Delta)
+		case p.Update.Text != "":
+			rawPayload = []byte(p.Update.Text)
+		case p.Update.Content.Text != "":
+			rawPayload = []byte(p.Update.Content.Text)
+		default:
+			rawPayload = params
+		}
 	case "agent_thought_chunk":
 		chunkKind = "reasoning_delta"
 		if p.Update.Content.Text != "" {
@@ -1238,7 +1283,7 @@ func (s *acpSession) handleSessionUpdate(offset uint64, params json.RawMessage) 
 		return
 	}
 	payload := shared.BoundSurfacePayload(rawPayload)
-	if len(payload) == 0 {
+	if len(payload) == 0 && act == nil {
 		return
 	}
 	s.turnMu.Lock()
@@ -1253,8 +1298,58 @@ func (s *acpSession) handleSessionUpdate(offset uint64, params json.RawMessage) 
 		TurnID:           turnID,
 		SurfaceChunkKind: chunkKind,
 		SurfacePayload:   payload,
+		Activity:         act,
 		ObservedAt:       time.Now(),
 	})
+}
+
+func buildACPToolActivity(updateType, title, kind, status, toolCallID string, rawIn, rawOut json.RawMessage) *spi.ActivityEvent {
+	name := strings.TrimSpace(title)
+	if name == "" {
+		name = strings.TrimSpace(toolCallID)
+	}
+	if name == "" {
+		name = "acp_tool"
+	}
+	st := strings.ToLower(strings.TrimSpace(status))
+	actStatus := "running"
+	isDone := false
+	switch st {
+	case "completed", "done", "ok":
+		actStatus = "ok"
+		isDone = true
+	case "failed", "error":
+		actStatus = "error"
+		isDone = true
+	case "cancelled", "canceled":
+		actStatus = "aborted"
+		isDone = true
+	}
+	actKind := nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL
+	if isDone || updateType == "tool_call_update" && len(rawOut) > 0 {
+		actKind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT
+	}
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "execute", "command", "terminal":
+		actKind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND
+	case "edit", "write", "delete", "move":
+		actKind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_FILE_CHANGE
+	}
+	detail := strings.TrimSpace(string(rawOut))
+	if detail == "" || detail == "null" {
+		detail = strings.TrimSpace(string(rawIn))
+	}
+	summary := name
+	if isDone {
+		summary = fmt.Sprintf("%s (%s)", name, actStatus)
+	}
+	return &spi.ActivityEvent{
+		Kind:    actKind,
+		Title:   name,
+		Summary: summary,
+		Detail:  detail,
+		Status:  actStatus,
+	}
 }
 
 func formatACPRPCError(e *rpcError) string {

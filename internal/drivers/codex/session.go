@@ -70,6 +70,8 @@ type codexSession struct {
 	activeTurnID    spi.TurnID
 	openedTurns     map[spi.TurnID]bool
 	turnEmittedText bool
+	reasoningItems  map[string]bool
+	userMsgItems    map[string]bool
 	pending         map[string]*pendingApproval
 	resolvedWaiters map[string]chan struct{}
 	facts           *shared.FactBroadcaster
@@ -268,34 +270,38 @@ func (s *codexSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFram
 			s.emitSurfaceChunk(frame.GetOffset(), "token_delta", delta)
 		}
 
+	case "item/started":
+		s.handleCodexItemEvent(frame.GetOffset(), false, env.Params)
+
 	case "item/completed":
-		// 兜底非流式场景：若本轮未收到 delta 但 item/completed 含 agentMessage 正文，则补发一次正文块。
-		var params struct {
-			Item struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"item"`
-		}
-		if json.Unmarshal(env.Params, &params) == nil && params.Item.Type == "agentMessage" && params.Item.Text != "" {
-			s.stateMu.Lock()
-			already := s.turnEmittedText
-			if !already {
-				s.turnEmittedText = true
-			}
-			s.stateMu.Unlock()
-			if !already {
-				s.emitSurfaceChunk(frame.GetOffset(), "token_delta", []byte(params.Item.Text))
-			}
-		}
+		s.handleCodexItemEvent(frame.GetOffset(), true, env.Params)
 
 	case "item/reasoning/textDelta", "item/reasoning/summaryTextDelta":
+		var p struct {
+			ItemID string `json:"itemId"`
+		}
+		if json.Unmarshal(env.Params, &p) == nil && p.ItemID != "" {
+			s.stateMu.Lock()
+			if s.reasoningItems == nil {
+				s.reasoningItems = make(map[string]bool)
+			}
+			s.reasoningItems[p.ItemID] = true
+			s.stateMu.Unlock()
+		}
 		s.emitSurfaceChunk(frame.GetOffset(), "reasoning_delta", extractCodexDeltaPayload(env.Params))
 
 	case "item/fileChange/outputDelta", "turn/diff/updated", "item/plan/delta":
-		s.emitSurfaceChunk(frame.GetOffset(), "tool_diff", env.Params)
+		if diff := extractCodexDiffText(env.Params); len(diff) > 0 {
+			s.emitSurfaceChunk(frame.GetOffset(), "tool_diff", diff)
+		}
 
 	case "item/commandExecution/outputDelta", "item/commandExecution/terminalInteraction":
-		s.emitSurfaceChunk(frame.GetOffset(), "pty_viewport", env.Params)
+		if txt := extractCodexTerminalText(env.Params); len(txt) > 0 {
+			s.emitSurfaceChunk(frame.GetOffset(), "pty_viewport", txt)
+		}
+
+	case "error":
+		s.handleCodexErrorNotif(frame.GetOffset(), env.Params)
 	}
 }
 

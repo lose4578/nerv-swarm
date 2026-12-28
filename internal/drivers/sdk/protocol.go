@@ -55,6 +55,9 @@ type UpMsg struct {
 	Reason          string                 `json:"reason,omitempty"`
 	ChunkKind       string                 `json:"chunk_kind,omitempty"`
 	ChunkPayload    string                 `json:"chunk_payload,omitempty"`
+	ActivityTitle   string                 `json:"activity_title,omitempty"`
+	ActivitySummary string                 `json:"activity_summary,omitempty"`
+	ActivityStatus  string                 `json:"activity_status,omitempty"`
 }
 
 func mapWireScope(s string) (nervv1.PermissionOptionScope, bool) {

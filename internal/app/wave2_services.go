@@ -2,10 +2,12 @@ package app
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/nerv-project/nerv/internal/collab"
+	"github.com/nerv-project/nerv/internal/runtime/delivery"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
@@ -106,7 +108,11 @@ func (b *appBackend) PostGlobalForum(ctx context.Context, req *nervv1alpha1.Post
 
 // ---------------- Wave 2 SurfaceDetailBackend (L2 按需详细流) ----------------
 
-const surfaceDetailBufferSize = 64
+const (
+	surfaceDetailBufferSize    = 256
+	surfaceDetailRingMaxChunks = 128
+	surfaceDetailRingMaxBytes  = 256 * 1024
+)
 
 type surfaceDetailSub struct {
 	subscriptionID string
@@ -118,14 +124,62 @@ type surfaceDetailSub struct {
 	closed         bool
 }
 
+type surfaceAgentRing struct {
+	ownerID    string
+	nextSeq    uint64
+	totalBytes int
+	chunks     []*nervv1alpha1.SurfaceDetailChunk
+}
+
 type surfaceDetailHub struct {
-	mu   sync.RWMutex
-	subs map[string]*surfaceDetailSub
+	mu    sync.RWMutex
+	subs  map[string]*surfaceDetailSub
+	rings map[string]*surfaceAgentRing
 }
 
 func newSurfaceDetailHub() *surfaceDetailHub {
 	return &surfaceDetailHub{
-		subs: make(map[string]*surfaceDetailSub),
+		subs:  make(map[string]*surfaceDetailSub),
+		rings: make(map[string]*surfaceAgentRing),
+	}
+}
+
+func normalizeSurfaceChunkKinds(chunk *nervv1alpha1.SurfaceDetailChunk) {
+	if chunk == nil {
+		return
+	}
+	if chunk.GetKind() == nervv1alpha1.SurfaceChunkKind_SURFACE_CHUNK_KIND_UNSPECIFIED && chunk.GetChunkKind() != "" {
+		chunk.Kind = delivery.SurfaceChunkKindFromString(chunk.GetChunkKind())
+	} else if chunk.GetChunkKind() == "" && chunk.GetKind() != nervv1alpha1.SurfaceChunkKind_SURFACE_CHUNK_KIND_UNSPECIFIED {
+		chunk.ChunkKind = surfaceChunkKindToString(chunk.GetKind())
+	}
+	if chunk.GetChunkKind() == "transient_gap" || chunk.GetKind() == nervv1alpha1.SurfaceChunkKind_SURFACE_CHUNK_KIND_TRANSIENT_GAP {
+		chunk.TransientGap = true
+	}
+}
+
+func surfaceChunkKindToString(k nervv1alpha1.SurfaceChunkKind) string {
+	switch k {
+	case nervv1alpha1.SurfaceChunkKind_SURFACE_CHUNK_KIND_TOKEN_DELTA:
+		return "token_delta"
+	case nervv1alpha1.SurfaceChunkKind_SURFACE_CHUNK_KIND_REASONING_DELTA:
+		return "reasoning_delta"
+	case nervv1alpha1.SurfaceChunkKind_SURFACE_CHUNK_KIND_TOOL_DIFF:
+		return "tool_diff"
+	case nervv1alpha1.SurfaceChunkKind_SURFACE_CHUNK_KIND_PTY_VIEWPORT:
+		return "pty_viewport"
+	case nervv1alpha1.SurfaceChunkKind_SURFACE_CHUNK_KIND_TRANSIENT_GAP:
+		return "transient_gap"
+	case nervv1alpha1.SurfaceChunkKind_SURFACE_CHUNK_KIND_TOOL_CALL:
+		return "tool_call"
+	case nervv1alpha1.SurfaceChunkKind_SURFACE_CHUNK_KIND_TOOL_RESULT:
+		return "tool_result"
+	case nervv1alpha1.SurfaceChunkKind_SURFACE_CHUNK_KIND_TURN_EVENT:
+		return "turn_event"
+	case nervv1alpha1.SurfaceChunkKind_SURFACE_CHUNK_KIND_ERROR:
+		return "error"
+	default:
+		return ""
 	}
 }
 
@@ -277,8 +331,49 @@ func (b *appBackend) WatchSurfaceDetail(
 		interestRev:    rev,
 		scopeRefs:      toStringSet(req.GetScopeRefs()),
 		agentIDs:       toStringSet(req.GetAgentIds()),
-		ch:             make(chan *nervv1alpha1.WatchSurfaceDetailResponse, surfaceDetailBufferSize),
 	}
+
+	var replayChunks []*nervv1alpha1.SurfaceDetailChunk
+	if req.GetReplayRecent() || req.GetAfterSeq() > 0 {
+		afterSeq := req.GetAfterSeq()
+		for _, ring := range b.surfaceHub.rings {
+			if ring.ownerID != ownerID {
+				continue
+			}
+			for _, c := range ring.chunks {
+				if c.GetChunkSeq() <= afterSeq {
+					continue
+				}
+				if sub.matches(c) {
+					replayChunks = append(replayChunks, proto.Clone(c).(*nervv1alpha1.SurfaceDetailChunk))
+				}
+			}
+		}
+		if len(replayChunks) > 1 {
+			slices.SortFunc(replayChunks, func(a, b *nervv1alpha1.SurfaceDetailChunk) int {
+				ta, tb := a.GetEmittedAt().AsTime().UnixNano(), b.GetEmittedAt().AsTime().UnixNano()
+				if ta != tb {
+					if ta < tb {
+						return -1
+					}
+					return 1
+				}
+				if a.GetChunkSeq() < b.GetChunkSeq() {
+					return -1
+				}
+				if a.GetChunkSeq() > b.GetChunkSeq() {
+					return 1
+				}
+				return 0
+			})
+		}
+	}
+
+	bufCap := surfaceDetailBufferSize
+	if need := len(replayChunks) + 64; need > bufCap {
+		bufCap = need
+	}
+	sub.ch = make(chan *nervv1alpha1.WatchSurfaceDetailResponse, bufCap)
 	b.surfaceHub.subs[subID] = sub
 	sub.ch <- &nervv1alpha1.WatchSurfaceDetailResponse{
 		SubscriptionId: subID,
@@ -288,6 +383,15 @@ func (b *appBackend) WatchSurfaceDetail(
 				Reason: "initial_surface_barriers",
 			},
 		},
+	}
+	for _, rc := range replayChunks {
+		sub.ch <- &nervv1alpha1.WatchSurfaceDetailResponse{
+			SubscriptionId: subID,
+			InterestRev:    rev,
+			Frame: &nervv1alpha1.WatchSurfaceDetailResponse_Chunk{
+				Chunk: rc,
+			},
+		}
 	}
 	b.surfaceHub.mu.Unlock()
 
@@ -339,7 +443,7 @@ func (b *appBackend) UpdateSurfaceInterest(
 	}, nil
 }
 
-// EmitSurfaceDetailChunk 向同 Owner 且命中兴趣过滤的活跃 L2 订阅推送详细块（双层隔离：发散层同样严守 ownerID 边界）。
+// EmitSurfaceDetailChunk 向同 Owner 且命中兴趣过滤的活跃 L2 订阅推送详细块，并写入每 Agent 有界内存环（128 块 / 256 KiB）。
 func (b *appBackend) EmitSurfaceDetailChunk(ownerID string, chunk *nervv1alpha1.SurfaceDetailChunk) {
 	if b == nil || b.surfaceHub == nil || strings.TrimSpace(ownerID) == "" || chunk == nil {
 		return
@@ -348,9 +452,29 @@ func (b *appBackend) EmitSurfaceDetailChunk(ownerID string, chunk *nervv1alpha1.
 	if cloned.GetEmittedAt() == nil {
 		cloned.EmittedAt = timestamppb.Now()
 	}
+	normalizeSurfaceChunkKinds(cloned)
 
-	b.surfaceHub.mu.RLock()
-	defer b.surfaceHub.mu.RUnlock()
+	b.surfaceHub.mu.Lock()
+	defer b.surfaceHub.mu.Unlock()
+
+	// 写入该 Agent 的轻量内存环形缓冲并分配单调 chunk_seq（同 Owner 隔离）。
+	if agID := strings.TrimSpace(cloned.GetAgentId()); agID != "" {
+		ring := b.surfaceHub.rings[agID]
+		if ring == nil || ring.ownerID != ownerID {
+			ring = &surfaceAgentRing{ownerID: ownerID}
+			b.surfaceHub.rings[agID] = ring
+		}
+		ring.nextSeq++
+		cloned.ChunkSeq = ring.nextSeq
+		stored := proto.Clone(cloned).(*nervv1alpha1.SurfaceDetailChunk)
+		ring.chunks = append(ring.chunks, stored)
+		ring.totalBytes += len(stored.GetPayload())
+		for len(ring.chunks) > 1 && (len(ring.chunks) > surfaceDetailRingMaxChunks || ring.totalBytes > surfaceDetailRingMaxBytes) {
+			ring.totalBytes -= len(ring.chunks[0].GetPayload())
+			ring.chunks = ring.chunks[1:]
+		}
+	}
+
 	for _, sub := range b.surfaceHub.subs {
 		if sub.closed || sub.ownerID != ownerID {
 			continue

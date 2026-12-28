@@ -236,6 +236,18 @@ type NodeJoinBackend interface {
 	ExchangeJoinToken(ctx context.Context, req *nervv1alpha1.ExchangeJoinTokenRequest) (*nervv1alpha1.ExchangeJoinTokenResponse, error)
 }
 
+// AgentActivityBackend 定义跨节点同 Owner Agent 结构化活动历史回放端口（严禁挂载至 TCB 监听器）。
+type AgentActivityBackend interface {
+	ListAgentActivity(ctx context.Context, viewer *nervv1.Principal, req *nervv1alpha1.ListAgentActivityRequest) (*nervv1alpha1.ListAgentActivityResponse, error)
+}
+
+// TaskBoardBackend 定义 Swarm 结构化任务发布与状态看板端口（严禁挂载至 TCB 监听器）。
+type TaskBoardBackend interface {
+	ListTasks(ctx context.Context, viewer *nervv1.Principal, req *nervv1alpha1.ListTasksRequest) (*nervv1alpha1.ListTasksResponse, error)
+	PublishTask(ctx context.Context, viewer *nervv1.Principal, req *nervv1alpha1.PublishTaskRequest) (*nervv1alpha1.PublishTaskResponse, error)
+	UpdateTask(ctx context.Context, viewer *nervv1.Principal, req *nervv1alpha1.UpdateTaskRequest) (*nervv1alpha1.UpdateTaskResponse, error)
+}
+
 // ToConnectError 将规范 spi.SPIError 或普通错误映射为标准 ConnectRPC 错误码，
 // 并在错误消息前缀保留规范 ErrorCode 名称供客户端做确定性退出码映射。
 func ToConnectError(err error) error {

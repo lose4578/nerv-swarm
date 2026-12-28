@@ -115,6 +115,10 @@ type Runner struct {
 	turnMu          sync.RWMutex
 	onTurnAutoReply func(ctx context.Context, reply TurnAutoReply)
 	turnStates      map[string]*agentTurnState
+
+	// 节点侧结构化活动流式段聚合器（避免单字符 token_delta/reasoning_delta 刷爆 500 条 SQLite 上限）。
+	actMu  sync.Mutex
+	actAgg map[string]*agentActivityAgg
 }
 
 type agentSurfaceMeta struct {
@@ -243,6 +247,7 @@ func NewRunner(cfg Config) (*Runner, error) {
 		agentSurfaceMeta:       make(map[string]agentSurfaceMeta),
 		onTurnAutoReply:        cfg.OnTurnAutoReply,
 		turnStates:             make(map[string]*agentTurnState),
+		actAgg:                 make(map[string]*agentActivityAgg),
 	}
 	// P0-04：向 LocalStateDB 注册同步关闸回调，确保直接调用 CloseAdmissionErr 与 Runner.CloseAdmission
 	// 共用完全一致的同步撤销与收敛等待路径，彻底消除轮询间隙。
@@ -270,7 +275,7 @@ func (r *Runner) cacheAgentSurfaceMeta(agentID, ownerID, swarmID string) {
 	r.surfaceMu.Unlock()
 }
 
-func (r *Runner) emitSurfaceChunk(ctx context.Context, agentID, chunkKind string, payload []byte, transientGap bool, observedAt time.Time) {
+func (r *Runner) emitSurfaceChunk(ctx context.Context, agentID, turnID, chunkKind string, payload []byte, transientGap bool, observedAt time.Time) {
 	r.surfaceMu.RLock()
 	cb := r.onSurfaceDetailChunk
 	meta, ok := r.agentSurfaceMeta[agentID]
@@ -318,6 +323,8 @@ func (r *Runner) emitSurfaceChunk(ctx context.Context, agentID, chunkKind string
 		Payload:      append([]byte(nil), payload...),
 		TransientGap: transientGap,
 		EmittedAt:    timestamppb.New(ts),
+		Kind:         SurfaceChunkKindFromString(kind),
+		TurnId:       strings.TrimSpace(turnID),
 	})
 }
 
@@ -703,11 +710,24 @@ func (r *Runner) StartAgent(ctx context.Context, key *nervv1.OpKey, spec spi.Age
 		toolsSHA = sha
 	}
 
+	var holderInfo spi.HolderRuntimeInfo
+	if inspector, ok := driver.(spi.HolderInspector); ok {
+		iCtx, iCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		if info, iErr := inspector.InspectHolder(iCtx, handle); iErr == nil {
+			holderInfo = info
+		}
+		iCancel()
+	}
+
 	rec := &AgentRecord{
 		Agent:           agent,
 		Handle:          handle,
 		DriverName:      handle.DriverName,
+		HolderVersion:   holderInfo.HolderVersion,
+		HolderDraining:  holderInfo.HolderDraining,
 		HolderUDS:       handle.HolderUDS,
+		PGID:            holderInfo.ProcessGroupID,
+		LiveChildPIDs:   append([]int32(nil), holderInfo.LiveChildPIDs...),
 		WorkDir:         spawnSpec.WorkDir,
 		PermissionMode:  spawnSpec.PermissionMode,
 		Effort:          spawnSpec.Effort,
@@ -776,6 +796,14 @@ func (r *Runner) StartAgent(ctx context.Context, key *nervv1.OpKey, spec spi.Age
 	// 6. AutoStreamFacts=true 时在落库完成后立即建立生产级驱动事实流泵（保证不漏首条开轮/权限事实），并缓存 L2 元数据。
 	r.cacheAgentSurfaceMeta(agent.GetAgentId(), agent.GetOwnerId(), agent.GetSwarmId())
 	r.EnsureFactPump(agent.GetAgentId(), handle.DriverName, handle, 0)
+	_ = r.RecordActivity(ctx, agent.GetAgentId(), &nervv1alpha1.AgentActivityItem{
+		AgentId:         agent.GetAgentId(),
+		Kind:            nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_STATE_CHANGE,
+		Title:           "Agent 已就绪",
+		Summary:         fmt.Sprintf("已通过 %s 启动进入 WAITING（instance=%s）", handle.DriverName, handle.InstanceID),
+		Status:          "ok",
+		CreatedAtUnixNs: now.UnixNano(),
+	})
 	r.emitState(agent.GetAgentId(), agent.GetRuntimeState())
 
 	return proto.Clone(agent).(*nervv1.Agent), opRes, nil
@@ -979,11 +1007,12 @@ func (r *Runner) bridgedBoundedPark(ctx context.Context, agentID string, req spi
 
 // HandleDriverFact 消费 M5 发射的纯客观事实事件，在同一 local-state.db 事务内推进 offset 与双谓词状态机。
 func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.DriverFact) error {
-	// B-06：FactSurfaceChunk（token_delta / tool_diff / pty_viewport / transient_gap）仅作同 Owner L2 实时遥测与本轮正文聚合，
-	// 严禁写入 SQLite 状态机或推进 LastDriverOffset，走无锁零事务快路径推送。
+	// B-06：FactSurfaceChunk（token_delta / tool_diff / pty_viewport / transient_gap 等）仅作同 Owner L2 实时遥测、
+	// 本轮正文聚合与有界活动落盘，严禁驱动状态机或推进 LastDriverOffset。
 	if fact.Kind == spi.FactSurfaceChunk {
 		r.appendTurnSurfaceChunk(agentID, string(fact.TurnID), fact.SurfaceChunkKind, fact.SurfacePayload)
-		r.emitSurfaceChunk(ctx, agentID, fact.SurfaceChunkKind, fact.SurfacePayload, fact.SurfaceChunkKind == "transient_gap", fact.ObservedAt)
+		r.recordSurfaceChunkActivity(ctx, agentID, fact)
+		r.emitSurfaceChunk(ctx, agentID, string(fact.TurnID), fact.SurfaceChunkKind, fact.SurfacePayload, fact.SurfaceChunkKind == "transient_gap", fact.ObservedAt)
 		return nil
 	}
 
@@ -1186,25 +1215,128 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 	r.cacheAgentSurfaceMeta(agentID, ownerID, swarmID)
 	if openedTurnID != "" {
 		r.onTurnOpenedTrack(agentID, openedTurnID)
+		r.actMu.Lock()
+		agg := r.ensureActivityAggLocked(agentID)
+		agg.turnID = openedTurnID
+		r.actMu.Unlock()
+		_ = r.RecordActivity(ctx, agentID, &nervv1alpha1.AgentActivityItem{
+			AgentId:         agentID,
+			TurnId:          openedTurnID,
+			Kind:            nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TURN_START,
+			Title:           "开始回合",
+			Summary:         fmt.Sprintf("回合 %s 已启动", openedTurnID),
+			Status:          "running",
+			CreatedAtUnixNs: now.UnixNano(),
+		})
 	}
 	if procExited {
 		r.clearAgentTurnTracks(agentID)
+		exitStatus := "ok"
+		if fact.ExitCode != 0 || fact.SignalName != "" {
+			exitStatus = "error"
+		}
+		r.flushAndRecordActivities(ctx, agentID, &nervv1alpha1.AgentActivityItem{
+			AgentId:         agentID,
+			Kind:            nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_STATE_CHANGE,
+			Title:           "进程退出",
+			Summary:         fmt.Sprintf("受管进程已退出 (exit=%d, signal=%s)", fact.ExitCode, fact.SignalName),
+			Status:          exitStatus,
+			CreatedAtUnixNs: now.UnixNano(),
+		})
 	}
 	r.emitState(agentID, nextState)
 	if fact.Kind == spi.FactGap {
-		r.emitSurfaceChunk(ctx, agentID, "transient_gap", nil, true, fact.ObservedAt)
+		r.emitSurfaceChunk(ctx, agentID, "", "transient_gap", nil, true, fact.ObservedAt)
+		reason := "holder 事件流缺口"
+		if fact.Gap != nil && strings.TrimSpace(fact.Gap.GetReason()) != "" {
+			reason = fact.Gap.GetReason()
+		}
+		r.flushAndRecordActivities(ctx, agentID, &nervv1alpha1.AgentActivityItem{
+			AgentId:         agentID,
+			Kind:            nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_ERROR,
+			Title:           "事件流缺口",
+			Summary:         truncateActivityUTF8(reason, 240),
+			Detail:          reason,
+			Status:          "error",
+			CreatedAtUnixNs: now.UnixNano(),
+		})
+	}
+	if fact.Kind == spi.FactForeignInputDetected {
+		r.flushAndRecordActivities(ctx, agentID, &nervv1alpha1.AgentActivityItem{
+			AgentId:         agentID,
+			Kind:            nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_STATE_CHANGE,
+			Title:           "检测到外部输入",
+			Summary:         "外部终端直接输入，会话已挂起（SUSPENDED）",
+			Status:          "aborted",
+			CreatedAtUnixNs: now.UnixNano(),
+		})
+	}
+	if pendingToReport != nil {
+		title := "等待权限审批"
+		if pendingToReport.Kind == nervv1.BlockedKind_BLOCKED_KIND_QUESTION {
+			title = "等待人工提问"
+		}
+		r.flushAndRecordActivities(ctx, agentID, &nervv1alpha1.AgentActivityItem{
+			AgentId:         agentID,
+			TurnId:          string(fact.TurnID),
+			Kind:            nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_STATE_CHANGE,
+			Title:           title,
+			Summary:         truncateActivityUTF8(pendingToReport.Summary, 240),
+			Detail:          pendingToReport.Summary,
+			Status:          "running",
+			CreatedAtUnixNs: now.UnixNano(),
+		})
 	}
 	if turnClosedFresh {
+		var extras []*nervv1alpha1.AgentActivityItem
+		isCompleted := closedReason == nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED
+		isFailure := !isCompleted &&
+			closedReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_AWAITING_HUMAN &&
+			closedReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_UNSPECIFIED
+		endStatus := "ok"
+		if closedReason == nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED {
+			endStatus = "aborted"
+		} else if isFailure {
+			endStatus = "error"
+		}
+		if isFailure || closedErrDetail != "" {
+			errSummary := closedErrDetail
+			if errSummary == "" {
+				errSummary = closeReasonBlockedLabel(closedReason)
+			}
+			extras = append(extras, &nervv1alpha1.AgentActivityItem{
+				AgentId:         agentID,
+				TurnId:          closedTurnID,
+				Kind:            nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_ERROR,
+				Title:           "回合异常 (" + closeReasonBlockedLabel(closedReason) + ")",
+				Summary:         truncateActivityUTF8(errSummary, 240),
+				Detail:          errSummary,
+				Status:          "error",
+				CreatedAtUnixNs: now.UnixNano(),
+			})
+		}
+		extras = append(extras, &nervv1alpha1.AgentActivityItem{
+			AgentId:         agentID,
+			TurnId:          closedTurnID,
+			Kind:            nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TURN_END,
+			Title:           "回合结束",
+			Summary:         fmt.Sprintf("回合 %s 已结束 (%s)", closedTurnID, closedReason.String()),
+			Status:          endStatus,
+			CreatedAtUnixNs: now.UnixNano(),
+		})
+		r.flushAndRecordActivities(ctx, agentID, extras...)
+		r.actMu.Lock()
+		if agg := r.actAgg[agentID]; agg != nil {
+			agg.recordedDispatchTask = false
+		}
+		r.actMu.Unlock()
+
 		target, assistantText, posted := r.finishTurnTrack(agentID, closedTurnID)
 		scopeRef := target.scopeRef
 		if scopeRef == "" && !target.controlOnly && swarmID != "" && r.authorityID != "" {
 			scopeRef = fmt.Sprintf("board://%s/%s/1", r.authorityID, swarmID)
 		}
 		if scopeRef != "" && !posted {
-			isCompleted := closedReason == nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED
-			isFailure := !isCompleted &&
-				closedReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_AWAITING_HUMAN &&
-				closedReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_UNSPECIFIED
 			if (isCompleted && strings.TrimSpace(assistantText) != "") || isFailure {
 				delID := target.deliveryID
 				if delID == "" {
@@ -1424,8 +1556,9 @@ func (r *Runner) TryDispatchPending(ctx context.Context, agentID string) error {
 	}
 	defer r.EndOutboundLaunch(launch)
 
-	// 在调用驱动 SubmitTurn 之前登记本轮投递目标，避免子进程抢先回板或发块丢失目标作用域。
+	// 在调用驱动 SubmitTurn 之前登记本轮投递目标并记录入站任务活动，避免子进程抢先回板或发块丢失上下文。
 	r.recordDispatchTarget(agentID, batchTarget)
+	r.recordDispatchTaskActivity(ctx, agentID, batchTarget, batchFrame)
 
 	// Step 3: 在事务外经可被 STOP 取消的 opCtx 调用 M5 SubmitTurn（严禁在 SQLite 事务内阻塞等待管道/网络 I/O）。
 	res, callErr := driver.SubmitTurn(opCtx, handle, opKey, batchFrame)
@@ -1789,6 +1922,45 @@ func (r *Runner) Explain(ctx context.Context, agentID string) (*nervv1.AgentExpl
 	capEvidence := r.probeCache[rec.DriverName]
 	r.probeMu.RUnlock()
 
+	holderVersion := rec.HolderVersion
+	holderDraining := rec.HolderDraining
+	pgid := rec.PGID
+	liveChildPIDs := append([]int32(nil), rec.LiveChildPIDs...)
+
+	// 针对运行中实例实时补齐 holder 版本/PGID/存活子进程与驱动能力探测缓存，消除 ExplainAgent 空字段。
+	if rec.DriverName != "" {
+		if drv, dErr := r.resolveDriver(rec.DriverName); dErr == nil {
+			if rec.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+				if inspector, ok := drv.(spi.HolderInspector); ok {
+					iCtx, iCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+					if info, iErr := inspector.InspectHolder(iCtx, rec.Handle); iErr == nil {
+						if info.HolderVersion != "" {
+							holderVersion = info.HolderVersion
+						}
+						if info.HolderDraining {
+							holderDraining = true
+						}
+						if info.ProcessGroupID > 0 {
+							pgid = info.ProcessGroupID
+						}
+						if len(info.LiveChildPIDs) > 0 {
+							liveChildPIDs = append([]int32(nil), info.LiveChildPIDs...)
+						}
+					}
+					iCancel()
+				}
+			}
+			if capEvidence == nil {
+				pCtx, pCancel := context.WithTimeout(ctx, 2*time.Second)
+				if probed, pErr := drv.Probe(pCtx, spi.ProbeSpec{}); pErr == nil && probed != nil {
+					capEvidence = probed
+					r.CacheProbeEvidence(rec.DriverName, probed)
+				}
+				pCancel()
+			}
+		}
+	}
+
 	return &nervv1.AgentExplanation{
 		AgentId:                rec.Agent.GetAgentId(),
 		SwarmId:                rec.Agent.GetSwarmId(),
@@ -1796,12 +1968,12 @@ func (r *Runner) Explain(ctx context.Context, agentID string) (*nervv1.AgentExpl
 		InstanceId:             rec.Agent.GetInstanceId(),
 		RunEpoch:               rec.Agent.GetRunEpoch(),
 		Ownership:              rec.Agent.GetOwnership(),
-		HolderVersion:          rec.HolderVersion,
-		HolderDraining:         rec.HolderDraining,
+		HolderVersion:          holderVersion,
+		HolderDraining:         holderDraining,
 		ControlRev:             rec.Handle.ControlRev,
 		ConnEpoch:              rec.Handle.ConnEpoch,
-		ProcessGroupId:         rec.PGID,
-		LiveChildPids:          append([]int32(nil), rec.LiveChildPIDs...),
+		ProcessGroupId:         pgid,
+		LiveChildPids:          liveChildPIDs,
 		CapabilityEvidence:     capEvidence,
 		RuntimeState:           rec.Agent.GetRuntimeState(),
 		TurnOpen:               rec.Agent.GetTurnOpen(),
@@ -2441,6 +2613,47 @@ func (r *Runner) ReattachAgent(ctx context.Context, rec *AgentRecord) (ReattachO
 		}
 		return ReattachMarkedDead, nil
 	}
+
+	// 重附着成功后回写 holder SelfCheck/PGID/LiveChildPIDs 元信息并冷启动回捞 ring/*.seg 历史活动。
+	var stateDirHint string
+	if inspector, ok := driver.(spi.HolderInspector); ok {
+		iCtx, iCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		if info, iErr := inspector.InspectHolder(iCtx, handle); iErr == nil {
+			stateDirHint = info.StateDir
+			now := r.now()
+			_ = r.scoped.ControlTx(ctx, func(tx *localstore.ScopedTx) error {
+				cur, lErr := loadAgentTx(ctx, tx, rec.Agent.GetAgentId())
+				if lErr != nil {
+					return lErr
+				}
+				if info.HolderVersion != "" {
+					cur.HolderVersion = info.HolderVersion
+					rec.HolderVersion = info.HolderVersion
+				}
+				cur.HolderDraining = info.HolderDraining
+				rec.HolderDraining = info.HolderDraining
+				if info.ProcessGroupID > 0 {
+					cur.PGID = info.ProcessGroupID
+					rec.PGID = info.ProcessGroupID
+				}
+				if len(info.LiveChildPIDs) > 0 {
+					cur.LiveChildPIDs = append([]int32(nil), info.LiveChildPIDs...)
+					rec.LiveChildPIDs = append([]int32(nil), info.LiveChildPIDs...)
+				}
+				if info.ConnEpoch > 0 {
+					cur.Handle.ConnEpoch = info.ConnEpoch
+					rec.Handle.ConnEpoch = info.ConnEpoch
+				}
+				if info.ControlRev > 0 {
+					cur.Handle.ControlRev = info.ControlRev
+					rec.Handle.ControlRev = info.ControlRev
+				}
+				return saveAgentTx(ctx, tx, cur, now)
+			})
+		}
+		iCancel()
+	}
+	_, _ = r.BackfillActivitiesFromHolderRing(ctx, rec, stateDirHint)
 
 	r.cacheAgentSurfaceMeta(rec.Agent.GetAgentId(), rec.Agent.GetOwnerId(), rec.Agent.GetSwarmId())
 	return ReattachSucceeded, nil

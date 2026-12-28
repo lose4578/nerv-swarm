@@ -171,6 +171,16 @@ const (
 	FactSurfaceChunk DriverFactKind = "SurfaceChunk"
 )
 
+// ActivityEvent 承载驱动提取的结构化活动语义（供 M4 有界持久化与活动时间线展示，绝不驱动状态机）。
+type ActivityEvent struct {
+	Kind      nervv1alpha1.AgentActivityKind
+	Title     string
+	Summary   string
+	Detail    string
+	Status    string
+	SourceRef string
+}
+
 // DriverFact 表示 M5 通过 StreamEvents 向上发射的单条客观事实。
 type DriverFact struct {
 	Offset         EventOffset
@@ -190,6 +200,7 @@ type DriverFact struct {
 	Gap              *holderv1.GapNotice
 	SurfaceChunkKind string
 	SurfacePayload   []byte
+	Activity         *ActivityEvent
 	ObservedAt       time.Time
 }
 
@@ -287,6 +298,22 @@ type HolderReattacher interface {
 // 供已 DEAD 实例在换代重启前最佳努力回收残余 holder.sock 与孤儿进程树（独立于 HarnessDriver 16 项规范方法）。
 type HolderCleaner interface {
 	CleanupHolderUDS(ctx context.Context, handle Handle) error
+}
+
+// HolderRuntimeInfo 描述受管 nerv-holder 进程与状态目录的实时诊断元信息（供 ExplainAgent 与冷启动 ring 回捞使用）。
+type HolderRuntimeInfo struct {
+	HolderVersion  string
+	HolderDraining bool
+	ProcessGroupID int32
+	LiveChildPIDs  []int32
+	ConnEpoch      uint64
+	ControlRev     uint64
+	StateDir       string
+}
+
+// HolderInspector 为持有独立 nerv-holder 或受管进程组的驱动提供的可选诊断元信息接口（独立于 HarnessDriver 16 项规范方法）。
+type HolderInspector interface {
+	InspectHolder(ctx context.Context, handle Handle) (HolderRuntimeInfo, error)
 }
 
 // DriverRegistry 管理 M5 各零互赖子驱动的注册与查找。

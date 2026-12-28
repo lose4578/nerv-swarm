@@ -223,7 +223,7 @@ func New(cfg Config) (*Runtime, error) {
 			if cfg.Collab == nil {
 				return
 			}
-			_ = submitTurnAutoReply(callCtx, cfg.AuthorityID, cfg.NodeID, cfg.Collab, nowFn, reply)
+			_ = submitTurnAutoReplyWithRunner(callCtx, cfg.AuthorityID, cfg.NodeID, cfg.Collab, runnerRef, nowFn, reply)
 		},
 		Now:                    cfg.Now,
 		RoleHeaderFunc:         mcp.RenderTurn0Header,
