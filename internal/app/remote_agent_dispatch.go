@@ -35,6 +35,8 @@ type remoteStartAgentPayload struct {
 	AgentPB          []byte   `json:"agent_pb"`
 	SecurityProfile  int32    `json:"security_profile,omitempty"`
 	WorkDir          string   `json:"work_dir,omitempty"`
+	WorkspaceMode    string   `json:"workspace_mode,omitempty"`
+	ProjectID        string   `json:"project_id,omitempty"`
 	PermissionMode   int32    `json:"permission_mode,omitempty"`
 	Effort           string   `json:"effort,omitempty"`
 	RequiredFeatures []string `json:"required_features,omitempty"`
@@ -126,8 +128,11 @@ func execLocalControlAgent(
 			return nil, nil, err
 		}
 		ag := runnerAgentSnapshot(ctx, rt, agentID)
-		if mcpProxy != nil && ag != nil && ag.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD {
-			mcpProxy.RevokeInstance(agentID, ag.GetInstanceId(), ag.GetRunEpoch())
+		if ag != nil && ag.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+			if mcpProxy != nil {
+				mcpProxy.RevokeInstance(agentID, ag.GetInstanceId(), ag.GetRunEpoch())
+			}
+			_, _, _ = CleanupManagedAgentWorktree(ctx, ag)
 		}
 		return res, ag, nil
 
@@ -259,14 +264,22 @@ func registerNodeAgentIngressHandlers(
 		if ag.GetInstanceId() == "" {
 			ag.InstanceId = fmt.Sprintf("inst-%s-%d", ag.GetAgentId(), ag.GetRunEpoch())
 		}
-		// 在目标执行节点展开 ~ 并校验工作目录真实存在；留空时安全回落隔离工作目录，严禁继承 nervd data_dir。
-		workDir, err := resolveLocalWorkDir(payload.WorkDir, cfg.DataDir, ag.GetSwarmId())
+		// 命中同 OpKey 已完成幂等重放时跳过 worktree 派生，避免跨节点重试泄漏多余工作树。
+		_, _, _, _, alreadyStarted, _ := rt.Runner.LookupEntry(hCtx, opKey)
+		var workDir, createdWT string
+		var err error
+		if alreadyStarted {
+			workDir, err = resolveLocalWorkDir(payload.WorkDir, cfg.DataDir, ag.GetSwarmId())
+		} else {
+			workDir, createdWT, err = resolveAgentExecutionWorkDir(hCtx, cfg.DataDir, &ag, payload.WorkDir, payload.WorkspaceMode)
+		}
 		if err != nil {
 			return nil, err
 		}
 		permMode := nervv1alpha1.PermissionMode(payload.PermissionMode)
 		effort := strings.TrimSpace(payload.Effort)
 		applyAgentLaunchDisplayMeta(&ag, workDir, permMode, effort)
+		applyAgentProjectMeta(&ag, payload.ProjectID)
 
 		mcpBaseURL := mcpProxy.EnsureBaseURL(ag.GetAgentId(), ag.GetInstanceId(), ag.GetRunEpoch())
 		started, opRes, err := rt.Runner.StartAgent(hCtx, opKey, spi.AgentStartSpec{
@@ -282,6 +295,9 @@ func registerNodeAgentIngressHandlers(
 			},
 		})
 		if err != nil {
+			if createdWT != "" {
+				_ = RemoveAgentWorktree(hCtx, createdWT)
+			}
 			return nil, err
 		}
 		if opRes == nil {
@@ -356,6 +372,19 @@ func (b *appBackend) dispatchRemoteStartAgent(
 	caller *nervv1.Principal,
 	req *nervv1alpha1.StartAgentRequest,
 ) (*nervv1alpha1.StartAgentResponse, error) {
+	rawDigest := startAgentRequestDigest(req)
+	effReq, wsMode, projID := b.resolveStartAgentDefaults(ctx, caller, req)
+	return b.dispatchRemoteStartAgentWithMeta(ctx, caller, effReq, rawDigest, wsMode, projID)
+}
+
+func (b *appBackend) dispatchRemoteStartAgentWithMeta(
+	ctx context.Context,
+	caller *nervv1.Principal,
+	req *nervv1alpha1.StartAgentRequest,
+	reqDigest string,
+	workspaceMode string,
+	projectID string,
+) (*nervv1alpha1.StartAgentResponse, error) {
 	if err := spi.ValidateOpKey(req.GetOpKey()); err != nil {
 		return nil, err
 	}
@@ -424,7 +453,9 @@ func (b *appBackend) dispatchRemoteStartAgent(
 		}, launchSpec)
 	}
 
-	reqDigest := startAgentRequestDigest(req)
+	if reqDigest == "" {
+		reqDigest = startAgentRequestDigest(req)
+	}
 	opKVKey, claimRev, cachedOp, cErr := b.claimControlOp(ctx, "start_agent", req.GetOpKey(), reqDigest)
 	if cErr != nil {
 		return nil, cErr
@@ -466,6 +497,7 @@ func (b *appBackend) dispatchRemoteStartAgent(
 	}
 
 	ag, secProfile := buildAgentFromLaunchPlan(caller, req, nodeID, role, harness, promptMode, frozenPlan)
+	applyAgentProjectMeta(ag, projectID)
 	opKeyPB, err := proto.Marshal(req.GetOpKey())
 	if err != nil {
 		return nil, err
@@ -479,6 +511,8 @@ func (b *appBackend) dispatchRemoteStartAgent(
 		AgentPB:          agPB,
 		SecurityProfile:  int32(secProfile),
 		WorkDir:          strings.TrimSpace(req.GetWorkDir()),
+		WorkspaceMode:    workspaceMode,
+		ProjectID:        projectID,
 		PermissionMode:   int32(req.GetPermissionMode()),
 		Effort:           strings.TrimSpace(req.GetEffort()),
 		RequiredFeatures: slices.Clone(req.GetRequiredFeatures()),

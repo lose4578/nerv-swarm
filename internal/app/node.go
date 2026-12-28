@@ -881,6 +881,7 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		bgCancel:      bgCancel,
 		backend:       backend,
 	}
+	backend.setListenURL(inst.ListenURL)
 
 	udsSrv, actualUDS, uErr := startGatewayUDS(gwBaseCtx, gw, role, &inst.Config, &inst.gwWG)
 	if uErr != nil {

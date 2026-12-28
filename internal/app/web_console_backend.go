@@ -182,50 +182,44 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 			"expected_profile_digest 不匹配 (got=%s, actual=%s)", exp, profDigest)
 	}
 
-	role := strings.TrimSpace(req.GetRole())
-	if role == "" {
-		role = "worker"
-	}
-	harness := strings.TrimSpace(req.GetHarness())
-	if harness == "" {
-		harness = "sdk"
-	}
-	nodeID := strings.TrimSpace(req.GetNodeId())
-	if nodeID == "" {
-		nodeID = b.cfg.NodeID
-	}
+	rawReqDigest := startAgentRequestDigest(req)
+	effReq, workspaceMode, projectID := b.resolveStartAgentDefaults(ctx, caller, req)
+
+	role := effReq.GetRole()
+	harness := effReq.GetHarness()
+	nodeID := effReq.GetNodeId()
 
 	// Hub（rt==nil）或目标非本机时经 ControlBus 派发至远端执行节点。
 	if b.rt == nil || b.rt.Runner == nil || nodeID != b.cfg.NodeID {
-		return b.dispatchRemoteStartAgent(ctx, caller, req)
+		return b.dispatchRemoteStartAgentWithMeta(ctx, caller, effReq, rawReqDigest, workspaceMode, projectID)
 	}
 
-	// 本机执行前先展开 ~ 并校验工作目录真实存在；留空时显式回落至安全隔离工作目录，严禁继承 nervd data_dir。
-	workDir, err := resolveLocalWorkDir(req.GetWorkDir(), b.cfg.DataDir, req.GetSwarmId())
+	// 本机执行前先展开 ~ 并校验基础工作目录真实存在；留空时显式回落至安全隔离工作目录，严禁继承 nervd data_dir。
+	workDir, err := resolveLocalWorkDir(effReq.GetWorkDir(), b.cfg.DataDir, effReq.GetSwarmId())
 	if err != nil {
 		return nil, err
 	}
-	effort := strings.TrimSpace(req.GetEffort())
+	effort := strings.TrimSpace(effReq.GetEffort())
 
-	promptMode := req.GetPromptMode()
+	promptMode := effReq.GetPromptMode()
 	if promptMode == nervv1.PromptMode_PROMPT_MODE_UNSPECIFIED {
 		promptMode = nervv1.PromptMode_PROMPT_MODE_DEFAULT
 	}
 	launchSpec := policy.AgentLaunchSpec{
-		SwarmID:          req.GetSwarmId(),
-		Name:             strings.TrimSpace(req.GetName()),
+		SwarmID:          effReq.GetSwarmId(),
+		Name:             strings.TrimSpace(effReq.GetName()),
 		Role:             role,
-		RoleFlags:        slices.Clone(req.GetRoleFlags()),
+		RoleFlags:        slices.Clone(effReq.GetRoleFlags()),
 		Harness:          harness,
-		Model:            req.GetModel(),
+		Model:            effReq.GetModel(),
 		Effort:           effort,
 		WorkDir:          workDir,
-		PermissionMode:   req.GetPermissionMode(),
+		PermissionMode:   effReq.GetPermissionMode(),
 		NodeID:           nodeID,
 		PromptMode:       promptMode,
-		WorkspaceBinding: req.GetWorkspaceBinding(),
-		InitialTaskBody:  req.GetInitialTaskBody(),
-		RefURIs:          slices.Clone(req.GetRefUris()),
+		WorkspaceBinding: effReq.GetWorkspaceBinding(),
+		InitialTaskBody:  effReq.GetInitialTaskBody(),
+		RefURIs:          slices.Clone(effReq.GetRefUris()),
 	}
 	var frozenPlan *spi.EffectiveLaunchPlan
 	var effectivePlanDigest []byte
@@ -243,8 +237,7 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 		}, launchSpec)
 	}
 
-	reqDigest := startAgentRequestDigest(req)
-	opKVKey, claimRev, cachedOp, cErr := b.claimControlOp(ctx, "start_agent", req.GetOpKey(), reqDigest)
+	opKVKey, claimRev, cachedOp, cErr := b.claimControlOp(ctx, "start_agent", effReq.GetOpKey(), rawReqDigest)
 	if cErr != nil {
 		return nil, cErr
 	}
@@ -261,8 +254,8 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 		}
 	}()
 
-	agID := deterministicAgentIDForStart(req.GetOpKey())
-	name := strings.TrimSpace(req.GetName())
+	agID := deterministicAgentIDForStart(effReq.GetOpKey())
+	name := strings.TrimSpace(effReq.GetName())
 	if name == "" {
 		name = role + "-" + agID[len(agID)-4:]
 	}
@@ -274,7 +267,7 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 		mcpRole = nervv1.McpEndpointRole_MCP_ENDPOINT_ROLE_GARDENER
 	}
 	trustTier := nervv1.TrustTier_TRUST_TIER_SAME_OWNER_OPEN
-	roleFlags := slices.Clone(req.GetRoleFlags())
+	roleFlags := slices.Clone(effReq.GetRoleFlags())
 	baselineRev := uint64(1)
 	secProfile := nervv1.TrustMode_TRUST_MODE_UNSPECIFIED
 	if frozenPlan != nil {
@@ -304,12 +297,12 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 
 	ag := &nervv1.Agent{
 		AgentId:          agID,
-		SwarmId:          req.GetSwarmId(),
+		SwarmId:          effReq.GetSwarmId(),
 		Name:             name,
 		Role:             role,
 		RoleFlags:        roleFlags,
 		Harness:          harness,
-		Model:            req.GetModel(),
+		Model:            effReq.GetModel(),
 		OwnerId:          caller.GetOwnerId(),
 		NodeId:           nodeID,
 		InstanceId:       fmt.Sprintf("inst-%s-1", agID),
@@ -319,32 +312,40 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 		McpRole:          mcpRole,
 		PromptMode:       promptMode,
 		BaselineRev:      baselineRev,
-		WorkspaceBinding: req.GetWorkspaceBinding(),
+		WorkspaceBinding: proto.Clone(effReq.GetWorkspaceBinding()).(*nervv1.WorkspaceBinding),
 		RuntimeState:     nervv1.RuntimeState_RUNTIME_STATE_WAITING,
 	}
-	applyAgentLaunchDisplayMeta(ag, workDir, req.GetPermissionMode(), effort)
+	execWorkDir, createdWT, err := resolveAgentExecutionWorkDir(ctx, b.cfg.DataDir, ag, effReq.GetWorkDir(), workspaceMode)
+	if err != nil {
+		return nil, err
+	}
+	applyAgentLaunchDisplayMeta(ag, execWorkDir, effReq.GetPermissionMode(), effort)
+	applyAgentProjectMeta(ag, projectID)
 
 	mcpBaseURL := b.mcpProxy.EnsureBaseURL(ag.GetAgentId(), ag.GetInstanceId(), ag.GetRunEpoch())
-	started, opRes, err := b.rt.Runner.StartAgent(ctx, req.GetOpKey(), spi.AgentStartSpec{
+	started, opRes, err := b.rt.Runner.StartAgent(ctx, effReq.GetOpKey(), spi.AgentStartSpec{
 		Agent:      ag,
 		McpBaseURL: mcpBaseURL,
 		SpawnSpec: spi.SpawnSpec{
 			Model:           ag.GetModel(),
-			WorkDir:         workDir,
+			WorkDir:         execWorkDir,
 			ExtraEnv:        resolveDriverExtraEnv(b.cfg, ag.GetHarness()),
 			SecurityProfile: secProfile,
-			PermissionMode:  req.GetPermissionMode(),
+			PermissionMode:  effReq.GetPermissionMode(),
 			Effort:          effort,
 		},
 	})
 	if err != nil {
+		if createdWT != "" {
+			_ = RemoveAgentWorktree(ctx, createdWT)
+		}
 		return nil, err
 	}
 	if started != nil {
 		ag = started
 	}
 	if opRes == nil {
-		opRes = b.recordAcceptedOp(req.GetOpKey())
+		opRes = b.recordAcceptedOp(effReq.GetOpKey())
 	}
 
 	if err := b.putProtoKV(ctx, kvBucketAgents, ag.GetAgentId(), ag); err != nil {
@@ -378,11 +379,11 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 		})
 	}
 
-	if body := strings.TrimSpace(req.GetInitialTaskBody()); body != "" {
-		if taskErr := b.autoPublishSpawnTask(ctx, caller, req.GetOpKey(), ag, body); taskErr != nil {
+	if body := strings.TrimSpace(effReq.GetInitialTaskBody()); body != "" {
+		if taskErr := b.autoPublishSpawnTask(ctx, caller, effReq.GetOpKey(), ag, body); taskErr != nil {
 			fmt.Fprintf(os.Stderr, "[nerv] 警告: StartAgent(%s) 自动创建初始任务卡失败: %v\n", ag.GetAgentId(), taskErr)
 		}
-		if briefErr := b.postInitialTaskMessage(ctx, caller, req.GetOpKey(), ag.GetSwarmId(), ag.GetAgentId(), body, req.GetRefUris()); briefErr != nil {
+		if briefErr := b.postInitialTaskMessage(ctx, caller, effReq.GetOpKey(), ag.GetSwarmId(), ag.GetAgentId(), body, effReq.GetRefUris()); briefErr != nil {
 			fmt.Fprintf(os.Stderr, "[nerv] 警告: StartAgent(%s) 发送初始任务简报失败: %v\n", ag.GetAgentId(), briefErr)
 			return nil, fmt.Errorf("Agent %s 已启动但初始任务简报发送失败（可使用相同 OpKey 重试补发）: %w", ag.GetAgentId(), briefErr)
 		}
@@ -398,7 +399,7 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 	if err := b.commitControlOp(ctx, opKVKey, claimRev, storedControlOp{
 		Kind:             "start_agent",
 		AgentID:          ag.GetAgentId(),
-		RequestDigest:    reqDigest,
+		RequestDigest:    rawReqDigest,
 		OpResultPB:       opPB,
 		StartAgentRespPB: respPB,
 	}); err != nil {

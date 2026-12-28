@@ -928,7 +928,36 @@ func newAppSwarmController(b *appBackend) mcp.SwarmController {
 	return &appSwarmController{backend: b}
 }
 
+// resolveExternalCaller 当外部宿主 Coordinator 经 MCP 能力路径调 swarm_ctl 且不在本地 Runner 中时，
+// 从 kvBucketAgents 补齐其真实 OwnerId / NodeId / SwarmId，替代 MCPPool 缺省回落的 local-owner / default-swarm。
+func (c *appSwarmController) resolveExternalCaller(ctx context.Context, caller *nervv1.Principal, swarmID string) (*nervv1.Principal, string) {
+	if c == nil || c.backend == nil || c.backend.kvStore() == nil || caller == nil {
+		return caller, swarmID
+	}
+	sub := strings.TrimSpace(caller.GetSubjectId())
+	if sub == "" {
+		return caller, swarmID
+	}
+	var kvAg nervv1.Agent
+	if err := c.backend.getProtoKV(ctx, kvBucketAgents, sub, &kvAg); err != nil || !isExternalHostAgent(&kvAg) {
+		return caller, swarmID
+	}
+	effCaller := proto.Clone(caller).(*nervv1.Principal)
+	if kvAg.GetOwnerId() != "" && (effCaller.GetOwnerId() == "" || effCaller.GetOwnerId() == "local-owner") {
+		effCaller.OwnerId = kvAg.GetOwnerId()
+	}
+	if kvAg.GetNodeId() != "" && effCaller.GetNodeId() == "" {
+		effCaller.NodeId = kvAg.GetNodeId()
+	}
+	effSwarm := strings.TrimSpace(swarmID)
+	if (effSwarm == "" || effSwarm == "default-swarm") && kvAg.GetSwarmId() != "" {
+		effSwarm = kvAg.GetSwarmId()
+	}
+	return effCaller, effSwarm
+}
+
 func (c *appSwarmController) ListNodes(ctx context.Context, caller *nervv1.Principal) ([]mcp.SwarmNodeInfo, error) {
+	caller, _ = c.resolveExternalCaller(ctx, caller, "")
 	ownerID := ""
 	if caller != nil {
 		ownerID = caller.GetOwnerId()
@@ -965,6 +994,7 @@ func (c *appSwarmController) ListNodes(ctx context.Context, caller *nervv1.Princ
 }
 
 func (c *appSwarmController) ListMembers(ctx context.Context, caller *nervv1.Principal, swarmID string) ([]*nervv1.Agent, error) {
+	caller, swarmID = c.resolveExternalCaller(ctx, caller, swarmID)
 	resp, err := c.backend.ListAgents(ctx, caller, &nervv1.ListAgentsRequest{SwarmId: swarmID})
 	if err != nil {
 		return nil, err
@@ -973,7 +1003,8 @@ func (c *appSwarmController) ListMembers(ctx context.Context, caller *nervv1.Pri
 }
 
 // GetSwarmProjectID 查询指定 Swarm 所属的 project_id，供 swarm_ctl(status/list) 补齐项目元信息。
-func (c *appSwarmController) GetSwarmProjectID(ctx context.Context, _ *nervv1.Principal, swarmID string) string {
+func (c *appSwarmController) GetSwarmProjectID(ctx context.Context, caller *nervv1.Principal, swarmID string) string {
+	_, swarmID = c.resolveExternalCaller(ctx, caller, swarmID)
 	swarmID = strings.TrimSpace(swarmID)
 	if swarmID == "" || c.backend == nil || c.backend.kvStore() == nil {
 		return ""
@@ -986,18 +1017,16 @@ func (c *appSwarmController) GetSwarmProjectID(ctx context.Context, _ *nervv1.Pr
 }
 
 func (c *appSwarmController) StartWorker(ctx context.Context, req mcp.SwarmWorkerStartRequest) (*nervv1.Agent, *nervv1.OpResult, error) {
+	caller, swarmID := c.resolveExternalCaller(ctx, req.Caller, req.SwarmID)
 	authCtx := ctx
-	if req.Caller != nil {
-		authCtx = gateway.WithAuthContext(ctx, gateway.AuthContext{Principal: req.Caller})
+	if caller != nil {
+		authCtx = gateway.WithAuthContext(ctx, gateway.AuthContext{Principal: caller})
 	}
-	nodeID := strings.TrimSpace(req.NodeID)
-	if nodeID == "" {
-		nodeID = c.backend.cfg.NodeID
-	}
+	// 保留空 node_id / harness / work_dir / model / effort / permission_mode，交由 StartAgent 统一执行同 Swarm 默认值继承与推导。
 	resp, err := c.backend.StartAgent(authCtx, &nervv1alpha1.StartAgentRequest{
 		OpKey:           req.OpKey,
-		SwarmId:         req.SwarmID,
-		NodeId:          nodeID,
+		SwarmId:         swarmID,
+		NodeId:          strings.TrimSpace(req.NodeID),
 		Name:            req.Name,
 		Role:            req.Role,
 		Harness:         req.Harness,
@@ -1014,12 +1043,13 @@ func (c *appSwarmController) StartWorker(ctx context.Context, req mcp.SwarmWorke
 }
 
 func (c *appSwarmController) ControlWorker(ctx context.Context, req mcp.SwarmWorkerControlRequest) (*nervv1.Agent, *nervv1.OpResult, error) {
+	caller, swarmID := c.resolveExternalCaller(ctx, req.Caller, req.SwarmID)
 	authCtx := ctx
-	if req.Caller != nil {
-		authCtx = gateway.WithAuthContext(ctx, gateway.AuthContext{Principal: req.Caller})
+	if caller != nil {
+		authCtx = gateway.WithAuthContext(ctx, gateway.AuthContext{Principal: caller})
 	}
 	targetID := strings.TrimSpace(req.Target)
-	if agentsResp, err := c.backend.ListAgents(authCtx, req.Caller, &nervv1.ListAgentsRequest{SwarmId: req.SwarmID}); err == nil {
+	if agentsResp, err := c.backend.ListAgents(authCtx, caller, &nervv1.ListAgentsRequest{SwarmId: swarmID}); err == nil {
 		var byNameMatch string
 		exact := false
 		for _, ag := range agentsResp.GetAgents() {

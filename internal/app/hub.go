@@ -395,6 +395,7 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 	inst.UDSPath = actualUDS
 
 	listenURL := inst.ListenURL
+	backend.setListenURL(listenURL)
 	backend.setHubJoinMeta(hubPub, leafHost, seqUser, seqPass, listenURL)
 	// 使用独立的 gwServeCtx 驱动 Serve/ServeTCB，停机时统一由 HubInstance.Close -> Gateway.Shutdown 控制，
 	// 消除 ctx 取消时 gw.Serve 与 inst.Close 竞态双调 Shutdown。

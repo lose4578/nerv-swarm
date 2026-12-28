@@ -112,10 +112,28 @@ type appBackend struct {
 	hubNATSUser       string
 	hubNATSPass       string
 	hubListenURL      string
+	listenURL         string
+	ensureProjMu      sync.Mutex
 	tlsCAProvider     tlsCAPEMProvider
 	localDB           *localstore.LocalStateDB
 	ctlCancel         context.CancelFunc
 	ready             atomic.Bool
+}
+
+func (b *appBackend) setListenURL(u string) {
+	b.mu.Lock()
+	b.listenURL = strings.TrimSpace(u)
+	b.mu.Unlock()
+}
+
+func (b *appBackend) currentListenURL() string {
+	b.mu.RLock()
+	u := b.listenURL
+	if u == "" {
+		u = b.hubListenURL
+	}
+	b.mu.RUnlock()
+	return strings.TrimSpace(u)
 }
 
 func (b *appBackend) setLocalStateDB(db *localstore.LocalStateDB) {
@@ -3402,8 +3420,13 @@ func (b *appBackend) StartSwarm(ctx context.Context, req *nervv1.StartSwarmReque
 func (b *appBackend) PromoteSession(ctx context.Context, req *nervv1.PromoteSessionRequest) (*nervv1.PromoteSessionResponse, error) {
 	// G-13：当浏览器无法本地构造 HandoffSnapshot 时，按 source_agent_id 从服务端已登记 Agent 派生交接快照。
 	handoff := req.GetHandoff()
+	var srcWorkDir, srcEffort string
 	if handoff == nil && strings.TrimSpace(req.GetSourceAgentId()) != "" {
 		if b.rt != nil && b.rt.Runner != nil {
+			if rec, gErr := b.rt.Runner.GetAgent(ctx, req.GetSourceAgentId()); gErr == nil && rec != nil {
+				srcWorkDir = strings.TrimSpace(rec.WorkDir)
+				srcEffort = strings.TrimSpace(rec.Effort)
+			}
 			if exported, hErr := b.rt.Runner.ExportHandoff(ctx, req.GetSourceAgentId(), ""); hErr == nil {
 				handoff = exported
 			}
@@ -3411,6 +3434,13 @@ func (b *appBackend) PromoteSession(ctx context.Context, req *nervv1.PromoteSess
 		if handoff == nil {
 			var src nervv1.Agent
 			if gErr := b.getProtoKV(ctx, kvBucketAgents, req.GetSourceAgentId(), &src); gErr == nil {
+				tokens := src.GetDisplayMeta().GetTokens()
+				if srcWorkDir == "" {
+					srcWorkDir = strings.TrimSpace(tokens["work_dir"])
+				}
+				if srcEffort == "" {
+					srcEffort = strings.TrimSpace(tokens["effort"])
+				}
 				handoff = &nervv1.HandoffSnapshot{
 					SchemaVersion:    "nerv.handoff/v1",
 					HandoffId:        "ho_" + uuid.NewString()[:8],
@@ -3439,55 +3469,68 @@ func (b *appBackend) PromoteSession(ctx context.Context, req *nervv1.PromoteSess
 	if err != nil {
 		return nil, err
 	}
-	agID := "agent_coord_" + uuid.NewString()[:8]
-	ownership := nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED
-	if req.GetAdopt() {
-		ownership = nervv1.OwnershipMode_OWNERSHIP_MODE_ADOPTED
-	}
-	coord := &nervv1.Agent{
-		AgentId:      agID,
-		SwarmId:      swResp.GetSwarm().GetSwarmId(),
-		Name:         "coordinator",
-		Role:         "coordinator",
-		RoleFlags:    []string{"envoy"},
-		OwnerId:      b.principalFor(ctx, req.GetOpKey()).GetOwnerId(),
-		NodeId:       b.cfg.NodeID,
-		Ownership:    ownership,
-		TrustTier:    nervv1.TrustTier_TRUST_TIER_SAME_OWNER_OPEN,
-		McpRole:      nervv1.McpEndpointRole_MCP_ENDPOINT_ROLE_GATEKEEPER,
-		RuntimeState: nervv1.RuntimeState_RUNTIME_STATE_WAITING,
+
+	caller := b.principalFor(ctx, req.GetOpKey())
+	attachReq := ExternalCoordinatorRequest{
+		OwnerID:   caller.GetOwnerId(),
+		ProjectID: req.GetProjectId(),
+		SwarmID:   swResp.GetSwarm().GetSwarmId(),
+		AgentName: "coordinator",
+		NodeID:    b.cfg.NodeID,
+		WorkDir:   srcWorkDir,
+		Effort:    srcEffort,
 	}
 	if handoff != nil {
 		if handoff.GetHarness() != "" {
-			coord.Harness = handoff.GetHarness()
+			attachReq.Harness = handoff.GetHarness()
 		}
 		if handoff.GetModel() != "" {
-			coord.Model = handoff.GetModel()
+			attachReq.Model = handoff.GetModel()
+		}
+		if handoff.GetNodeId() != "" {
+			attachReq.NodeID = handoff.GetNodeId()
 		}
 		if handoff.GetWorkspaceBinding() != nil {
-			coord.WorkspaceBinding = handoff.GetWorkspaceBinding()
+			attachReq.Workspace = handoff.GetWorkspaceBinding()
 		}
 	}
-	_ = b.putProtoKV(ctx, kvBucketAgents, agID, coord)
-	b.appendKVIndex(ctx, kvBucketAgents, agID)
-	b.mu.Lock()
-	b.agentKeys[agID] = struct{}{}
-	b.mu.Unlock()
+
+	sess, err := b.AttachExternalCoordinator(ctx, attachReq)
+	if err != nil {
+		return nil, err
+	}
+	linkNote := "已原地登记为外部宿主 Coordinator（external_host=true，无托管 holder 进程）；请经 MCP 能力通道或 Web Console 交互"
+	if sess.ConsoleURL != "" {
+		linkNote += "：" + sess.ConsoleURL
+	}
 
 	return &nervv1.PromoteSessionResponse{
 		Result:                swResp.GetResult(),
 		Swarm:                 swResp.GetSwarm(),
-		Coordinator:           coord,
+		Coordinator:           sess.Coordinator,
 		OriginalSessionLinked: false,
-		LinkNote:              "原会话无宿主上行桥，已按 ForkFromHandoff 派生 coordinator；请使用 nervctl chat 交互",
+		LinkNote:              linkNote,
 	}, nil
 }
 
 func (b *appBackend) ControlAgent(ctx context.Context, req *nervv1.ControlAgentRequest) (*nervv1.ControlAgentResponse, error) {
 	caller := b.principalFor(ctx, req.GetOpKey())
+	inLocalRunner := false
 	if b.rt != nil && b.rt.Runner != nil {
-		localTarget := true
-		if _, err := b.rt.Runner.GetAgent(ctx, req.GetAgentId()); err != nil {
+		if _, err := b.rt.Runner.GetAgent(ctx, req.GetAgentId()); err == nil {
+			inLocalRunner = true
+		}
+	}
+	if !inLocalRunner && b.kvStore() != nil {
+		var kvAg nervv1.Agent
+		if gErr := b.getProtoKV(ctx, kvBucketAgents, req.GetAgentId(), &kvAg); gErr == nil && isExternalHostAgent(&kvAg) {
+			return b.controlExternalHostAgent(ctx, caller, req, &kvAg)
+		}
+	}
+	if b.rt != nil && b.rt.Runner != nil {
+		localTarget := inLocalRunner
+		if !localTarget {
+			localTarget = true
 			var kvAg nervv1.Agent
 			if gErr := b.getProtoKV(ctx, kvBucketAgents, req.GetAgentId(), &kvAg); gErr == nil &&
 				kvAg.GetNodeId() != "" && kvAg.GetNodeId() != b.cfg.NodeID {
