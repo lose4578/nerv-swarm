@@ -1263,12 +1263,31 @@ func runNodeScopeDeliveryPump(ctx context.Context, sub spi.ControlSubscription, 
 				ownerID = ag.GetOwnerId()
 			}
 
+			channel := strings.TrimSpace(bm.GetChannel())
+			if isDirect && channel == "" && bm.GetFrom() != "" {
+				if dmCh, chErr := spi.FormatDMChannel(bm.GetFrom(), ag.GetAgentId()); chErr == nil {
+					channel = dmCh
+				} else {
+					channel = "dm." + bm.GetFrom()
+				}
+			}
+			var sourceDomains []string
+			if channel != "" {
+				sourceDomains = []string{"channel:" + channel}
+			}
+			contentKind := "board_message"
+			if isDirect {
+				contentKind = "dm"
+			}
+
 			frame := &nervv1.DeliveryFrame{
 				FrameVersion:   "v1",
 				AuthorityClass: authClass,
 				From:           bm.GetFrom(),
 				OwnerId:        ownerID,
 				Trust:          trust,
+				SourceDomains:  sourceDomains,
+				ContentKind:    contentKind,
 				EventRef:       bm.GetRef(),
 				EventUri:       bm.GetEventUri(),
 				Payload:        []byte(bm.GetBody()),

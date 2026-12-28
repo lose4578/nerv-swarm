@@ -738,3 +738,77 @@ func TestRoomCtlInviteSubmitsControlRoomInviteNotArchive(t *testing.T) {
 		t.Fatalf("ControlRoomRequest(INVITE) 载荷不符: %+v", &ctl)
 	}
 }
+
+func TestBoardPostDefaultChannelFollowsActiveTurnOrFallsBackMain(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := localstore.OpenLocalState(ctx, localstore.LocalStateConfig{
+		Path:       filepath.Join(dir, "local-state.db"),
+		Anchor:     localstore.NewFileAnchor(filepath.Join(dir, "anchor.json")),
+		Migrations: delivery.Migrations(),
+	})
+	if err != nil {
+		t.Fatalf("OpenLocalState 失败: %v", err)
+	}
+	defer db.Close()
+
+	runner, err := delivery.NewRunner(delivery.Config{
+		NodeID:      "node-1",
+		AuthorityID: "hub-alice",
+		Store:       db,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner 失败: %v", err)
+	}
+	defer runner.Close()
+
+	collab := &stubCollab{}
+	pool, err := NewPool(PoolConfig{
+		AuthorityID: "hub-alice",
+		NodeID:      "node-1",
+		Store:       db,
+		Runner:      runner,
+		Collab:      collab,
+	})
+	if err != nil {
+		t.Fatalf("NewPool 失败: %v", err)
+	}
+
+	callBoardPost := func(argsJSON string) *nervv1.CanonicalEnvelope {
+		t.Helper()
+		before := len(collab.submitted)
+		req := httptest.NewRequest(http.MethodPost, PathWorker, strings.NewReader(
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_post","arguments":`+argsJSON+`}}`,
+		))
+		req.Header.Set(HeaderAgentID, "w-ch")
+		rec := httptest.NewRecorder()
+		pool.ServeHTTP(rec, req)
+		var out rpcResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Error != nil {
+			t.Fatalf("board_post 调用失败: err=%v resp=%+v", err, out)
+		}
+		if len(collab.submitted) != before+1 {
+			t.Fatalf("期望新增 1 条提交，实际 %d", len(collab.submitted)-before)
+		}
+		var env nervv1.CanonicalEnvelope
+		if err := proto.Unmarshal(collab.submitted[len(collab.submitted)-1].GetRawEnvelopeBytes(), &env); err != nil {
+			t.Fatalf("解码 CanonicalEnvelope 失败: %v", err)
+		}
+		return &env
+	}
+
+	// 1. Swarm 作用域无 selector 且无活跃回合 -> 兜底默认 "main"。
+	if env := callBoardPost(`{"scope_ref":"board://hub-alice/sw-1/1","body":"default-main"}`); env.GetChannel() != "main" {
+		t.Fatalf("Swarm 无 selector 应兜底归属 main，实际 %q", env.GetChannel())
+	}
+
+	// 2. Swarm 作用域显式指定 selector -> 严格尊重显式频道。
+	if env := callBoardPost(`{"scope_ref":"board://hub-alice/sw-1/1","selector":"ops","body":"explicit-ops"}`); env.GetChannel() != "ops" {
+		t.Fatalf("显式 selector=ops 应保留 ops，实际 %q", env.GetChannel())
+	}
+
+	// 3. Room 作用域无 selector -> 保持空频道（不强行写 main）。
+	if env := callBoardPost(`{"scope_ref":"room://hub-alice/rm-1/1","body":"room-msg"}`); env.GetChannel() != "" {
+		t.Fatalf("Room 无 selector 应保持空频道，实际 %q", env.GetChannel())
+	}
+}

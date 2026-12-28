@@ -505,7 +505,7 @@ func (h *Hub) PublishScopeMessage(msg *nervv1.BoardMessage) {
 	h.mu.RLock()
 	subs := make([]*ScopeSub, 0, len(h.scopeSubs))
 	for _, s := range h.scopeSubs {
-		if s.ScopeRef == msg.GetScopeRef() && (s.ChannelName == "" || s.ChannelName == msg.GetChannel()) {
+		if s.ScopeRef == msg.GetScopeRef() && scopeChannelMatches(s.ChannelName, msg) {
 			subs = append(subs, s)
 		}
 	}
@@ -520,6 +520,21 @@ func (h *Hub) PublishScopeMessage(msg *nervv1.BoardMessage) {
 		}
 		h.deliverScope(s, frame)
 	}
+}
+
+func scopeChannelMatches(subChannel string, msg *nervv1.BoardMessage) bool {
+	if subChannel == "" || subChannel == msg.GetChannel() {
+		return true
+	}
+	// 兼容历史未显式落盘频道的 Swarm 公开消息（仅限 board:// 且订阅主频道 "main"）。
+	return subChannel == "main" && msg.GetChannel() == "" && isSwarmBoardMessage(msg)
+}
+
+func isSwarmBoardMessage(msg *nervv1.BoardMessage) bool {
+	if sk := msg.GetRef().GetStreamKey(); sk != nil {
+		return sk.GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_SWARM
+	}
+	return strings.HasPrefix(msg.GetScopeRef(), "board://")
 }
 
 // PublishRoomState 向匹配 scopeRef 的 TailScope 订阅者扇出房间状态头更新（B-08：广播前剥离单人私有视角字段防跨人泄露）。

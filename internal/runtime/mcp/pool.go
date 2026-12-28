@@ -411,7 +411,20 @@ func (p *Pool) toolBoardPost(ctx context.Context, attr CallAttribution, rawArgs 
 		return nil, err
 	}
 
-	res, err := p.submitEnvelope(ctx, principal, opID, parsed.StreamKey, args.Selector, args.Mentions, parentRefs, nil, "nerv.v1.MessagePostedEvent", payloadBytes)
+	channel := strings.TrimSpace(args.Selector)
+	if channel == "" && parsed.StreamKey.GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_SWARM {
+		// Swarm 主对话未传 selector 时优先沿用当前活跃回合的公开触发频道，兜底归属主频道 "main"。
+		if p.runner != nil && attr.AgentID != "" {
+			if activeCh := strings.TrimSpace(p.runner.ActiveTurnChannel(attr.AgentID, attr.TurnID)); activeCh != "" && !strings.HasPrefix(activeCh, "dm.") {
+				channel = activeCh
+			}
+		}
+		if channel == "" {
+			channel = "main"
+		}
+	}
+
+	res, err := p.submitEnvelope(ctx, principal, opID, parsed.StreamKey, channel, args.Mentions, parentRefs, nil, "nerv.v1.MessagePostedEvent", payloadBytes)
 	if err == nil && res != nil && res.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED && p.runner != nil && attr.AgentID != "" {
 		p.runner.MarkTurnPosted(attr.AgentID, attr.TurnID)
 	}

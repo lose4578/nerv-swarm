@@ -1687,3 +1687,86 @@ func TestWebConsoleV3_VoidRoundG22AndReadDirectMessages(t *testing.T) {
 		}
 	}
 }
+
+func TestReadMessagesSwarmMainIncludesLegacyEmptyChannel(t *testing.T) {
+	ctx := context.Background()
+	eng, _ := newTestEngine(t, "h1", nil, nil)
+
+	swarmSK := &nervv1.StreamKey{
+		AuthorityId: "h1",
+		HomeEpoch:   1,
+		ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_SWARM,
+		ScopeId:     "sw-legacy-ch",
+	}
+	swarmRef, _ := spi.FormatScopeRef(swarmSK)
+	alice := &nervv1.Principal{Issuer: "h1", SubjectId: "alice", Kind: nervv1.PrincipalKind_PRINCIPAL_KIND_HUMAN, OwnerId: "owner-a"}
+
+	postWithChannel := func(opID, ch, body string) {
+		t.Helper()
+		payload, _ := proto.Marshal(&nervv1.MessagePostedEvent{
+			Intent: nervv1.IntentKind_INTENT_KIND_MESSAGE,
+			Body:   body,
+		})
+		stableScope, _ := spi.StableStreamTargetScope(swarmSK)
+		opKey := &nervv1.OpKey{Issuer: alice.GetIssuer(), SubjectId: alice.GetSubjectId(), TargetScope: stableScope, OpId: opID}
+		env := &nervv1.CanonicalEnvelope{
+			ProtocolVersion: "1.0.0",
+			TargetStream:    swarmSK,
+			OpId:            opID,
+			OpKey:           opKey,
+			Principal:       alice,
+			AuthorityId:     "h1",
+			SubjectSubpath:  "board.post",
+			From:            alice.GetSubjectId(),
+			Channel:         ch,
+			PayloadType:     PayloadMessagePosted,
+			Payload:         payload,
+		}
+		dig, _ := spi.ComputeIntentDigest(env)
+		env.IntentDigest = dig
+		rawEnv, _ := proto.Marshal(env)
+		res, err := eng.Submit(ctx, &nervv1.SignedIntent{
+			ProtocolVersion:   "1.0.0",
+			OpKey:             opKey,
+			IntentDigest:      dig,
+			RawEnvelopeBytes:  rawEnv,
+			Signer:            alice,
+			TargetAuthorityId: "h1",
+		})
+		if err != nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+			t.Fatalf("提交测试消息(%s)失败: res=%+v err=%v", opID, res, err)
+		}
+	}
+
+	postWithChannel("op-main-1", "main", "main-msg")
+	postWithChannel("op-empty-2", "", "legacy-empty-msg")
+	postWithChannel("op-arch-3", "arch", "arch-msg")
+
+	// 查询 Swarm 主频道 "main" 必须同时匹配 channel="main" 与历史 channel=""，且排除 "arch"。
+	mainResp, err := eng.ReadMessages(ctx, &nervv1.ReadMessagesRequest{
+		ScopeRef: swarmRef,
+		Channel:  "main",
+		Limit:    20,
+	})
+	if err != nil {
+		t.Fatalf("ReadMessages(main) 失败: %v", err)
+	}
+	if len(mainResp.GetMessages()) != 2 ||
+		mainResp.GetMessages()[0].GetBody() != "main-msg" ||
+		mainResp.GetMessages()[1].GetBody() != "legacy-empty-msg" {
+		t.Fatalf("ReadMessages(main) 期望 [main-msg, legacy-empty-msg]，实际 %+v", mainResp.GetMessages())
+	}
+
+	// 查询自定义频道 "arch" 绝不混入 channel="" 或 "main"。
+	archResp, err := eng.ReadMessages(ctx, &nervv1.ReadMessagesRequest{
+		ScopeRef: swarmRef,
+		Channel:  "arch",
+		Limit:    20,
+	})
+	if err != nil {
+		t.Fatalf("ReadMessages(arch) 失败: %v", err)
+	}
+	if len(archResp.GetMessages()) != 1 || archResp.GetMessages()[0].GetBody() != "arch-msg" {
+		t.Fatalf("ReadMessages(arch) 期望仅返回 [arch-msg]，实际 %+v", archResp.GetMessages())
+	}
+}

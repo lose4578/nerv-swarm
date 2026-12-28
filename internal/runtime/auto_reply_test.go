@@ -227,6 +227,9 @@ func TestTurnAutoReplyPlainTextContextHeaderAndIdempotency(t *testing.T) {
 	if envs[0].GetFrom() != "ag-auto" || envs[0].GetPayloadType() != payloadTypeMessagePosted {
 		t.Fatalf("自动回板身份或类型不符: from=%q type=%q", envs[0].GetFrom(), envs[0].GetPayloadType())
 	}
+	if envs[0].GetChannel() != "main" {
+		t.Fatalf("Swarm 非 DM 自动回板在触发频道为空时应兜底归属 main，实际 %q", envs[0].GetChannel())
+	}
 	var posted nervv1.MessagePostedEvent
 	if err := proto.Unmarshal(envs[0].GetPayload(), &posted); err != nil {
 		t.Fatalf("解析 MessagePostedEvent 失败: %v", err)
@@ -421,5 +424,60 @@ func TestTurnAutoReplyBoundedUTF8AndStateChangedCallback(t *testing.T) {
 	mu.Unlock()
 	if gotStates < 3 {
 		t.Fatalf("SetOnAgentStateChanged 应在 SUBMITTING / WORKING / WAITING 时即时触发（期望 >=3 次），实际 %d 次", gotStates)
+	}
+}
+
+func TestBoardPostInheritsActivePublicChannelAndNeverLeaksDMChannel(t *testing.T) {
+	ctx := context.Background()
+	rt, collab, _ := setupAutoReplyRuntime(t)
+
+	postViaMCP := func(body string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, mcp.PathGatekeeper, strings.NewReader(
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_post","arguments":{"body":"`+body+`"}}}`,
+		))
+		req.Header.Set(mcp.HeaderAgentID, "ag-auto")
+		rec := httptest.NewRecorder()
+		rt.MCPPool.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"error"`) {
+			t.Fatalf("MCP board_post(%s) 失败: code=%d body=%s", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 1. 公开频道 "arch" 触发的活跃回合：board_post 不传 selector 必须继承 "arch"。
+	if err := rt.Runner.EnqueueEvent(ctx, "ag-auto", makeSwarmFrame(1, "owner-alice", "arch topic", "arch")); err != nil {
+		t.Fatalf("EnqueueEvent(arch) 失败: %v", err)
+	}
+	_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{Offset: 1, Kind: spi.FactTurnOpened, TurnID: "turn-arch-1"})
+	postViaMCP("arch-reply")
+	_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{
+		Offset: 2, Kind: spi.FactTurnClosed, TurnID: "turn-arch-1",
+		CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED,
+	})
+
+	// 2. DM 频道触发的活跃回合：board_post 不传 selector 严禁写成 dm.*，必须兜底落 "main"。
+	dmChan, err := spi.FormatDMChannel("owner-alice", "ag-auto")
+	if err != nil {
+		t.Fatalf("FormatDMChannel 失败: %v", err)
+	}
+	if err := rt.Runner.EnqueueEvent(ctx, "ag-auto", makeSwarmFrame(2, "owner-alice", "dm prompt", dmChan)); err != nil {
+		t.Fatalf("EnqueueEvent(dm) 失败: %v", err)
+	}
+	_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{Offset: 3, Kind: spi.FactTurnOpened, TurnID: "turn-dm-2"})
+	postViaMCP("public-from-dm-turn")
+	_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{
+		Offset: 4, Kind: spi.FactTurnClosed, TurnID: "turn-dm-2",
+		CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED,
+	})
+
+	_, envs, uniq := collab.snapshot()
+	if uniq != 2 || len(envs) != 2 {
+		t.Fatalf("期望 2 条 board_post，实际 unique=%d", uniq)
+	}
+	if envs[0].GetChannel() != "arch" {
+		t.Fatalf("arch 回合无 selector board_post 应归属 arch，实际 %q", envs[0].GetChannel())
+	}
+	if envs[1].GetChannel() != "main" {
+		t.Fatalf("DM 回合主动 board_post 无 selector 应兜底归属 main 而非 dm.*，实际 %q", envs[1].GetChannel())
 	}
 }

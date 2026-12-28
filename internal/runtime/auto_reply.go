@@ -103,6 +103,9 @@ func submitTurnAutoReply(
 			Body:   body,
 		})
 	} else {
+		if channel == "" && stream.GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_SWARM {
+			channel = "main"
+		}
 		payloadType = payloadTypeMessagePosted
 		payloadBytes, err = proto.Marshal(&nervv1.MessagePostedEvent{
 			Intent: nervv1.IntentKind_INTENT_KIND_MESSAGE,

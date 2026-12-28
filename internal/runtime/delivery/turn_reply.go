@@ -119,6 +119,34 @@ func (r *Runner) MarkAgentPosted(agentID string) {
 	r.MarkTurnPosted(agentID, "")
 }
 
+// ActiveTurnChannel 返回指定 Agent 当前活跃或在途回合的触发频道，无活跃回合或未记录频道时返回空串。
+func (r *Runner) ActiveTurnChannel(agentID, turnID string) string {
+	if agentID == "" {
+		return ""
+	}
+	r.turnMu.RLock()
+	defer r.turnMu.RUnlock()
+
+	st := r.turnStates[agentID]
+	if st == nil {
+		return ""
+	}
+	if turnID != "" {
+		if track := st.turns[turnID]; track != nil && track.hasTarget && track.target.channel != "" {
+			return track.target.channel
+		}
+	}
+	if st.activeTurnID != "" {
+		if track := st.turns[st.activeTurnID]; track != nil && track.hasTarget && track.target.channel != "" {
+			return track.target.channel
+		}
+	}
+	if st.pending != nil && st.pending.hasTarget && st.pending.target.channel != "" {
+		return st.pending.target.channel
+	}
+	return ""
+}
+
 func (r *Runner) ensureAgentTurnStateLocked(agentID string) *agentTurnState {
 	st := r.turnStates[agentID]
 	if st == nil {
@@ -208,6 +236,9 @@ func (r *Runner) appendTurnSurfaceChunk(agentID, turnID, chunkKind string, paylo
 				track = st.pending
 				st.pending = nil
 				track.turnID = tid
+				if st.activeTurnID == "" {
+					st.activeTurnID = tid
+				}
 			} else {
 				track = &turnTrack{turnID: tid}
 			}

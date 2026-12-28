@@ -117,3 +117,69 @@ func TestHubScopedEventRefBarriersAndHonestOverflow(t *testing.T) {
 		t.Fatalf("期望 MissedEvents reason=slow_consumer_overflow，实际 %q", gotMissed.GetReason())
 	}
 }
+
+func TestPublishScopeMessageMainChannelMatchesLegacyEmptySwarmOnly(t *testing.T) {
+	hub := streaming.NewHub(16, nil)
+	ctx := context.Background()
+
+	const swarmScope = "board://hub-a/sw-1/1"
+	const roomScope = "room://hub-a/rm-1/1"
+
+	subMain := hub.SubscribeScope(ctx, swarmScope, "main", 16)
+	defer subMain.Close()
+	subArch := hub.SubscribeScope(ctx, swarmScope, "arch", 16)
+	defer subArch.Close()
+	subRoomMain := hub.SubscribeScope(ctx, roomScope, "main", 16)
+	defer subRoomMain.Close()
+
+	// 跳过首帧 initial_barriers。
+	<-subMain.Channel()
+	<-subArch.Channel()
+	<-subRoomMain.Channel()
+
+	swarmSK := &nervv1.StreamKey{
+		AuthorityId: "hub-a",
+		ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_SWARM,
+		ScopeId:     "sw-1",
+		HomeEpoch:   1,
+	}
+	roomSK := &nervv1.StreamKey{
+		AuthorityId: "hub-a",
+		ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_ROOM,
+		ScopeId:     "rm-1",
+		HomeEpoch:   1,
+	}
+
+	hub.PublishScopeMessage(&nervv1.BoardMessage{Ref: &nervv1.EventRef{StreamKey: swarmSK, Seq: 1}, ScopeRef: swarmScope, Channel: "main", Body: "main-ok"})
+	hub.PublishScopeMessage(&nervv1.BoardMessage{Ref: &nervv1.EventRef{StreamKey: swarmSK, Seq: 2}, ScopeRef: swarmScope, Channel: "", Body: "legacy-empty-ok"})
+	hub.PublishScopeMessage(&nervv1.BoardMessage{Ref: &nervv1.EventRef{StreamKey: swarmSK, Seq: 3}, ScopeRef: swarmScope, Channel: "arch", Body: "arch-only"})
+	hub.PublishScopeMessage(&nervv1.BoardMessage{Ref: &nervv1.EventRef{StreamKey: swarmSK, Seq: 4}, ScopeRef: swarmScope, Channel: "dm.v2.a_b", Body: "dm-secret"})
+	hub.PublishScopeMessage(&nervv1.BoardMessage{Ref: &nervv1.EventRef{StreamKey: roomSK, Seq: 1}, ScopeRef: roomScope, Channel: "", Body: "room-empty"})
+
+	collect := func(ch <-chan *nervv1.TailScopeResponse) []string {
+		var bodies []string
+		for {
+			select {
+			case f := <-ch:
+				if m := f.GetMessage(); m != nil {
+					bodies = append(bodies, m.GetBody())
+				}
+			default:
+				return bodies
+			}
+		}
+	}
+
+	mainBodies := collect(subMain.Channel())
+	if len(mainBodies) != 2 || mainBodies[0] != "main-ok" || mainBodies[1] != "legacy-empty-ok" {
+		t.Fatalf("Swarm main 订阅期望 [main-ok, legacy-empty-ok]，实际 %q", mainBodies)
+	}
+	archBodies := collect(subArch.Channel())
+	if len(archBodies) != 1 || archBodies[0] != "arch-only" {
+		t.Fatalf("Swarm arch 订阅期望 [arch-only]，实际 %q", archBodies)
+	}
+	roomMainBodies := collect(subRoomMain.Channel())
+	if len(roomMainBodies) != 0 {
+		t.Fatalf("非 Swarm Room 作用域的 main 订阅不应匹配空频道消息，实际 %q", roomMainBodies)
+	}
+}

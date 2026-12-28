@@ -1773,10 +1773,20 @@ func (b *appBackend) broadcastCommittedEnvelope(ctx context.Context, sk *nervv1.
 		if from == "" && ev.GetPrincipal() != nil {
 			from = ev.GetPrincipal().GetSubjectId()
 		}
+		ch := strings.TrimSpace(ev.GetChannel())
+		if ch == "" && from != "" && to != "" {
+			if canonCh, err := spi.FormatDMChannel(from, to); err == nil {
+				ch = canonCh
+			}
+		}
+		if ch == "" {
+			ch = strings.TrimSpace(ev.GetSubjectSubpath())
+		}
 		bm := &nervv1.BoardMessage{
 			Ref:              ev.GetRef(),
 			ScopeRef:         scopeRef,
 			EventUri:         uri,
+			Channel:          ch,
 			From:             from,
 			Body:             dm.GetBody(),
 			ExplicitMentions: []string{to},

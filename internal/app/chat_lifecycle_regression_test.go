@@ -522,6 +522,10 @@ func (c *scenarioCluster) startAgent(ctx context.Context, swarmID, nodeID, harne
 }
 
 func (c *scenarioCluster) postMessage(ctx context.Context, scopeRef, body string, mentions ...string) *nervv1.BoardMessage {
+	return c.postMessageInChannel(ctx, scopeRef, "main", body, mentions...)
+}
+
+func (c *scenarioCluster) postMessageInChannel(ctx context.Context, scopeRef, channel, body string, mentions ...string) *nervv1.BoardMessage {
 	c.t.Helper()
 	targetScope, err := spi.StableScopeFromURI(scopeRef)
 	if err != nil {
@@ -530,25 +534,30 @@ func (c *scenarioCluster) postMessage(ctx context.Context, scopeRef, body string
 	resp, err := c.collabCli.PostMessage(ctx, withIdentity(connect.NewRequest(&nervv1.PostMessageRequest{
 		OpKey:            c.nextOpKey(targetScope, "post-msg"),
 		ScopeRef:         scopeRef,
-		Channel:          "main",
+		Channel:          channel,
 		Intent:           nervv1.IntentKind_INTENT_KIND_MESSAGE,
 		Body:             body,
 		ExplicitMentions: mentions,
 	}), c.authorityID, c.subjectID, c.ownerID))
 	if err != nil {
-		c.t.Fatalf("PostMessage 失败: %v", err)
+		c.t.Fatalf("PostMessage(channel=%q) 失败: %v", channel, err)
 	}
 	return resp.Msg.GetMessage()
 }
 
 func (c *scenarioCluster) readMessages(ctx context.Context, scopeRef string) []*nervv1.BoardMessage {
+	return c.readMessagesInChannel(ctx, scopeRef, "")
+}
+
+func (c *scenarioCluster) readMessagesInChannel(ctx context.Context, scopeRef, channel string) []*nervv1.BoardMessage {
 	c.t.Helper()
 	resp, err := c.collabCli.ReadMessages(ctx, withIdentity(connect.NewRequest(&nervv1.ReadMessagesRequest{
 		ScopeRef: scopeRef,
+		Channel:  channel,
 		Limit:    100,
 	}), c.authorityID, c.subjectID, c.ownerID))
 	if err != nil {
-		c.t.Fatalf("ReadMessages 失败: %v", err)
+		c.t.Fatalf("ReadMessages(channel=%q) 失败: %v", channel, err)
 	}
 	return resp.Msg.GetMessages()
 }
@@ -565,14 +574,19 @@ func (c *scenarioCluster) listAgents(ctx context.Context, swarmID string) []*ner
 }
 
 func (c *scenarioCluster) subscribeTailScope(ctx context.Context, scopeRef string) (<-chan *nervv1.BoardMessage, <-chan *nervv1.AgentPresence, context.CancelFunc) {
+	return c.subscribeTailScopeInChannel(ctx, scopeRef, "")
+}
+
+func (c *scenarioCluster) subscribeTailScopeInChannel(ctx context.Context, scopeRef, channel string) (<-chan *nervv1.BoardMessage, <-chan *nervv1.AgentPresence, context.CancelFunc) {
 	c.t.Helper()
 	tailCtx, tailCancel := context.WithCancel(ctx)
 	stream, err := c.streamCli.TailScope(tailCtx, withIdentity(connect.NewRequest(&nervv1.TailScopeRequest{
 		ScopeRef: scopeRef,
+		Channel:  channel,
 	}), c.authorityID, c.subjectID, c.ownerID))
 	if err != nil {
 		tailCancel()
-		c.t.Fatalf("TailScope 失败: %v", err)
+		c.t.Fatalf("TailScope(channel=%q) 失败: %v", channel, err)
 	}
 	msgCh := make(chan *nervv1.BoardMessage, 64)
 	presCh := make(chan *nervv1.AgentPresence, 64)
@@ -1894,6 +1908,204 @@ func TestScenario09_RespawnReceiptGuardAndSwarmProjectTitle(t *testing.T) {
 	}
 	if sum2 == nil || sum2.GetStatusBadge() != "stopped" {
 		t.Fatalf("Swarm 级急停后 GetMeshOverview 应返回 status_badge=stopped，实际: %+v", sum2)
+	}
+}
+
+// ---------------- 场景 10：主对话频道归属回归（board_post 无 selector / 自动回板 / 自定义频道隔离） ----------------
+
+func TestScenario10_MainChatVisibilityForBoardPostAndAutoReply(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+
+	var mcpErr atomic.Value
+	drvA := newScenarioDriver("sdk", func(cbCtx context.Context, d *scenarioDriver, h spi.Handle, turnID spi.TurnID, frame *nervv1.DeliveryFrame, sp spi.SpawnSpec) {
+		payload := string(frame.GetPayload())
+		switch {
+		case strings.Contains(payload, "MAIN_BOARD_POST"):
+			// 刻意不传 selector，验证默认沿用活跃回合触发频道 "main"。
+			code, _, raw, err := callMCPTool(cbCtx, nil, sp.McpEndpointURL, "board_post", map[string]any{
+				"body": "主对话 board_post 无 selector 回复",
+			})
+			if err != nil || code != http.StatusOK {
+				mcpErr.Store(fmt.Sprintf("main board_post 失败: code=%d err=%v raw=%s", code, err, raw))
+			}
+			d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED, "")
+
+		case strings.Contains(payload, "MAIN_AUTO_REPLY"):
+			_ = d.EmitSurfaceChunk(h.InstanceID, turnID, "token_delta", []byte("主对话纯文本自动回板回复"))
+			d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED, "")
+
+		case strings.Contains(payload, "ARCH_BOARD_POST"):
+			// 在自定义频道 arch 触发时同样不传 selector，验证自动归属 arch 而不窜去 main。
+			code, _, raw, err := callMCPTool(cbCtx, nil, sp.McpEndpointURL, "board_post", map[string]any{
+				"body": "架构频道 board_post 无 selector 回复",
+			})
+			if err != nil || code != http.StatusOK {
+				mcpErr.Store(fmt.Sprintf("arch board_post 失败: code=%d err=%v raw=%s", code, err, raw))
+			}
+			d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED, "")
+
+		case strings.Contains(payload, "ARCH_AUTO_REPLY"):
+			_ = d.EmitSurfaceChunk(h.InstanceID, turnID, "token_delta", []byte("架构频道纯文本自动回板回复"))
+			d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED, "")
+		}
+	})
+	regA := shared.NewRegistry()
+	if err := regA.Register("sdk", drvA); err != nil {
+		t.Fatal(err)
+	}
+	regB := shared.NewRegistry()
+	if err := regB.Register("sdk", newScenarioDriver("sdk", nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	c := startScenarioCluster(t, ctx, scenarioClusterOpts{
+		authID:       "hub-scen10",
+		nodeADrivers: regA,
+		nodeBDrivers: regB,
+	})
+	swarmID, scopeRef := c.createSwarm(ctx, "Scenario 10 Main Chat Channel Visibility")
+	ag := c.startAgent(ctx, swarmID, c.nodeAID, "sdk", "worker", "worker-ch10")
+	agentID := ag.GetAgentId()
+
+	mainTailCh, _, stopMainTail := c.subscribeTailScopeInChannel(ctx, scopeRef, "main")
+	defer stopMainTail()
+	archTailCh, _, stopArchTail := c.subscribeTailScopeInChannel(ctx, scopeRef, "arch")
+	defer stopArchTail()
+
+	waitTailReply := func(ch <-chan *nervv1.BoardMessage, wantBody, wantChannel string) *nervv1.BoardMessage {
+		t.Helper()
+		dl := time.After(8 * time.Second)
+		for {
+			select {
+			case m := <-ch:
+				if m.GetFrom() == agentID && m.GetBody() == wantBody {
+					if m.GetChannel() != wantChannel {
+						t.Fatalf("TailScope(%s) 收到消息频道不符: got=%q want=%q body=%q", wantChannel, m.GetChannel(), wantChannel, wantBody)
+					}
+					return m
+				}
+			case <-dl:
+				t.Fatalf("TailScope(%s) 超时未收到预期回复 %q", wantChannel, wantBody)
+			}
+		}
+	}
+
+	waitAgentWaiting := func(prevClosedTurn string) string {
+		t.Helper()
+		var closedTurn string
+		c.waitUntil("Agent 完成当前回合回归 WAITING", 8*time.Second, func() bool {
+			rec, err := c.nodeA.Runtime.Runner.GetAgent(ctx, agentID)
+			if err != nil || rec.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_WAITING || rec.Agent.GetTurnOpen() {
+				return false
+			}
+			if rec.LastClosedTurnID == "" || rec.LastClosedTurnID == prevClosedTurn {
+				return false
+			}
+			closedTurn = rec.LastClosedTurnID
+			return true
+		})
+		return closedTurn
+	}
+
+	// ① 主对话 channel="main"：Agent 调 board_post（不传 selector）必须出现在 TailScope("main") 与 ReadMessages("main")。
+	c.postMessageInChannel(ctx, scopeRef, "main", "MAIN_BOARD_POST 请回复主对话", agentID)
+	waitTailReply(mainTailCh, "主对话 board_post 无 selector 回复", "main")
+	lastTurn := waitAgentWaiting("")
+	c.waitUntil("ReadMessages(main) 可见 board_post 回复", 5*time.Second, func() bool {
+		for _, m := range c.readMessagesInChannel(ctx, scopeRef, "main") {
+			if m.GetFrom() == agentID && m.GetBody() == "主对话 board_post 无 selector 回复" && m.GetChannel() == "main" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// ② 主对话 channel="main"：Agent 纯文本自动回板必须出现在 TailScope("main") 与 ReadMessages("main")。
+	c.postMessageInChannel(ctx, scopeRef, "main", "MAIN_AUTO_REPLY 请纯文本回复", agentID)
+	waitTailReply(mainTailCh, "主对话纯文本自动回板回复", "main")
+	lastTurn = waitAgentWaiting(lastTurn)
+	c.waitUntil("ReadMessages(main) 可见自动回板回复", 5*time.Second, func() bool {
+		for _, m := range c.readMessagesInChannel(ctx, scopeRef, "main") {
+			if m.GetFrom() == agentID && m.GetBody() == "主对话纯文本自动回板回复" && m.GetChannel() == "main" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// ③ 自定义频道 channel="arch"：Agent 不传 selector 的 board_post 与自动回板均自动归属 "arch"，严禁窜去 "main"！
+	c.postMessageInChannel(ctx, scopeRef, "arch", "ARCH_BOARD_POST 讨论架构方案", agentID)
+	waitTailReply(archTailCh, "架构频道 board_post 无 selector 回复", "arch")
+	lastTurn = waitAgentWaiting(lastTurn)
+
+	c.postMessageInChannel(ctx, scopeRef, "arch", "ARCH_AUTO_REPLY 补充架构细节", agentID)
+	waitTailReply(archTailCh, "架构频道纯文本自动回板回复", "arch")
+	_ = waitAgentWaiting(lastTurn)
+
+	if v := mcpErr.Load(); v != nil {
+		t.Fatalf("MCP 调用异常: %v", v)
+	}
+
+	// 验证 ReadMessages("arch") 仅包含 arch 频道消息且两条回复均归属 "arch"。
+	archMsgs := c.readMessagesInChannel(ctx, scopeRef, "arch")
+	var hasArchPost, hasArchAuto bool
+	for _, m := range archMsgs {
+		if m.GetChannel() != "arch" {
+			t.Fatalf("ReadMessages(arch) 混入非 arch 频道消息: ch=%q body=%q", m.GetChannel(), m.GetBody())
+		}
+		if m.GetFrom() == agentID && m.GetBody() == "架构频道 board_post 无 selector 回复" {
+			hasArchPost = true
+		}
+		if m.GetFrom() == agentID && m.GetBody() == "架构频道纯文本自动回板回复" {
+			hasArchAuto = true
+		}
+	}
+	if !hasArchPost || !hasArchAuto {
+		t.Fatalf("ReadMessages(arch) 缺少预期回复: hasArchPost=%v hasArchAuto=%v msgs=%+v", hasArchPost, hasArchAuto, archMsgs)
+	}
+
+	// 验证 ReadMessages("main") 绝不混入任何 arch 频道消息，且完整包含 2 条主对话回复。
+	mainMsgs := c.readMessagesInChannel(ctx, scopeRef, "main")
+	var hasMainPost, hasMainAuto bool
+	for _, m := range mainMsgs {
+		if m.GetChannel() == "arch" || strings.Contains(m.GetBody(), "架构频道") {
+			t.Fatalf("ReadMessages(main) 违规混入 arch 频道消息: ch=%q body=%q", m.GetChannel(), m.GetBody())
+		}
+		if m.GetFrom() == agentID && m.GetBody() == "主对话 board_post 无 selector 回复" {
+			hasMainPost = true
+		}
+		if m.GetFrom() == agentID && m.GetBody() == "主对话纯文本自动回板回复" {
+			hasMainAuto = true
+		}
+	}
+	if !hasMainPost || !hasMainAuto {
+		t.Fatalf("ReadMessages(main) 缺少预期回复: hasMainPost=%v hasMainAuto=%v", hasMainPost, hasMainAuto)
+	}
+
+	// 验证 TailScope("main") 与 TailScope("arch") 彼此零串台。
+	time.Sleep(150 * time.Millisecond)
+drainMain:
+	for {
+		select {
+		case m := <-mainTailCh:
+			if m.GetChannel() == "arch" || strings.Contains(m.GetBody(), "架构频道") {
+				t.Fatalf("TailScope(main) 违规收到 arch 频道消息: ch=%q body=%q", m.GetChannel(), m.GetBody())
+			}
+		default:
+			break drainMain
+		}
+	}
+drainArch:
+	for {
+		select {
+		case m := <-archTailCh:
+			if m.GetChannel() == "main" || strings.Contains(m.GetBody(), "主对话") {
+				t.Fatalf("TailScope(arch) 违规收到 main 频道消息: ch=%q body=%q", m.GetChannel(), m.GetBody())
+			}
+		default:
+			break drainArch
+		}
 	}
 }
 

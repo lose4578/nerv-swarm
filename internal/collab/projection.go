@@ -358,9 +358,14 @@ func (e *Engine) ReadMessages(ctx context.Context, req *nervv1.ReadMessagesReque
 	conds = append(conds, "stream_key = ?")
 	args = append(args, skID)
 
-	if req.GetChannel() != "" {
-		conds = append(conds, "channel = ?")
-		args = append(args, req.GetChannel())
+	if ch := req.GetChannel(); ch != "" {
+		if ch == "main" && parsed.StreamKey.GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_SWARM {
+			// 兼容历史未显式落盘频道的 Swarm 公开消息（channel="" 归属主频道 "main"）。
+			conds = append(conds, "channel IN ('main', '')")
+		} else {
+			conds = append(conds, "channel = ?")
+			args = append(args, ch)
+		}
 	}
 	orderDir := "ASC"
 	if hasAfter {
