@@ -8,10 +8,12 @@ import (
 	"strings"
 
 	"github.com/nerv-project/nerv/internal/collab"
+	"github.com/nerv-project/nerv/internal/gateway"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // ListTasks 实现 gateway.TaskBoardBackend.ListTasks：从 M3 projection.db collab_tasks 读取结构化任务看板。
@@ -34,7 +36,7 @@ func (b *appBackend) PublishTask(
 	viewer *nervv1.Principal,
 	req *nervv1alpha1.PublishTaskRequest,
 ) (*nervv1alpha1.PublishTaskResponse, error) {
-	if b.collabEngine == nil {
+	if b.collabEngine == nil && b.hubCollab == nil {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "CollabEngine 未就绪")
 	}
 	if err := spi.ValidateOpKey(req.GetOpKey()); err != nil {
@@ -125,19 +127,13 @@ func (b *appBackend) PublishTask(
 		CreatedBy:       caller.GetSubjectId(),
 	}
 
-	res, err := b.submitToCollab(
+	res, err := b.submitTaskEvent(
 		ctx,
+		caller,
 		req.GetOpKey(),
 		sk,
 		"task.published",
-		caller.GetSubjectId(),
-		"",
 		channel,
-		nil,
-		nil,
-		nil,
-		nil,
-		nil,
 		collab.PayloadTaskPublished,
 		task,
 	)
@@ -151,8 +147,13 @@ func (b *appBackend) PublishTask(
 		}, nil
 	}
 
-	saved, err := b.collabEngine.GetTask(ctx, swarmID, taskID)
-	if err != nil {
+	var saved *nervv1alpha1.SwarmTask
+	if b.hubCollab == nil && b.collabEngine != nil {
+		if got, gErr := b.collabEngine.GetTask(ctx, swarmID, taskID); gErr == nil {
+			saved = got
+		}
+	}
+	if saved == nil {
 		saved = task
 	}
 	return &nervv1alpha1.PublishTaskResponse{
@@ -290,4 +291,125 @@ func (b *appBackend) findLiveSwarmCoordinator(ctx context.Context, swarmID strin
 		}
 	}
 	return ""
+}
+
+// submitTaskEvent 将任务权威事件提交至本机或远端 Hub 权威流（Worker Node 上联 Hub 时经 hubCollab 直送 Hub）。
+func (b *appBackend) submitTaskEvent(
+	ctx context.Context,
+	caller *nervv1.Principal,
+	key *nervv1.OpKey,
+	sk *nervv1.StreamKey,
+	subpath, channel, payloadType string,
+	payloadMsg proto.Message,
+) (*nervv1.OpResult, error) {
+	if b.hubCollab != nil {
+		if caller == nil {
+			caller = b.principalFor(ctx, key)
+		}
+		rawPayload, err := proto.Marshal(payloadMsg)
+		if err != nil {
+			return nil, err
+		}
+		env := &nervv1.CanonicalEnvelope{
+			ProtocolVersion: gateway.DefaultProtocolVersion,
+			TargetStream:    sk,
+			OpId:            key.GetOpId(),
+			OpKey:           proto.Clone(key).(*nervv1.OpKey),
+			Principal:       caller,
+			AuthorityId:     sk.GetAuthorityId(),
+			SubjectSubpath:  subpath,
+			From:            caller.GetSubjectId(),
+			Channel:         channel,
+			PayloadType:     payloadType,
+			Payload:         rawPayload,
+		}
+		digest, err := spi.ComputeIntentDigest(env)
+		if err != nil {
+			return nil, err
+		}
+		env.IntentDigest = digest
+		rawEnv, err := proto.Marshal(env)
+		if err != nil {
+			return nil, err
+		}
+		return b.hubCollab.Submit(ctx, &nervv1.SignedIntent{
+			ProtocolVersion:   gateway.DefaultProtocolVersion,
+			OpKey:             proto.Clone(key).(*nervv1.OpKey),
+			IntentDigest:      digest,
+			RawEnvelopeBytes:  rawEnv,
+			Signer:            caller,
+			TargetAuthorityId: sk.GetAuthorityId(),
+			SignedAt:          timestamppb.Now(),
+		})
+	}
+	return b.submitToCollab(
+		ctx,
+		key,
+		sk,
+		subpath,
+		caller.GetSubjectId(),
+		"",
+		channel,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		payloadType,
+		payloadMsg,
+	)
+}
+
+// autoPublishSpawnTask 实现规则 1：StartAgent 成功启动且携带非空 initial_task_body 时，
+// 按幂等 op_id="auto_spawn:<agentID>"、wake_assignee=false 自动落盘权威 IN_PROGRESS 任务卡。
+func (b *appBackend) autoPublishSpawnTask(
+	ctx context.Context,
+	caller *nervv1.Principal,
+	startOpKey *nervv1.OpKey,
+	ag *nervv1.Agent,
+	body string,
+) {
+	body = strings.TrimSpace(body)
+	if ag == nil || body == "" || startOpKey == nil {
+		return
+	}
+	swarmID := strings.TrimSpace(ag.GetSwarmId())
+	agentID := strings.TrimSpace(ag.GetAgentId())
+	if swarmID == "" || agentID == "" {
+		return
+	}
+	if b.hubCollab == nil && (b.collabEngine == nil || !b.ready.Load()) {
+		return
+	}
+	title := collab.ExtractTaskTitle(body)
+	if title == "" {
+		return
+	}
+	workstream := strings.TrimSpace(ag.GetRole())
+	if workstream == "" {
+		workstream = strings.TrimSpace(ag.GetName())
+	}
+	autoOpKey := &nervv1.OpKey{
+		Issuer:      startOpKey.GetIssuer(),
+		SubjectId:   startOpKey.GetSubjectId(),
+		TargetScope: fmt.Sprintf("%s/swarm/%s", b.cfg.AuthorityID, swarmID),
+		OpId:        "auto_spawn:" + agentID,
+	}
+	authCtx := ctx
+	if caller != nil {
+		if _, hasAuth := gateway.AuthFromContext(ctx); !hasAuth {
+			authCtx = gateway.WithAuthContext(ctx, gateway.AuthContext{Principal: caller})
+		}
+	}
+	_, _ = b.PublishTask(authCtx, caller, &nervv1alpha1.PublishTaskRequest{
+		OpKey:           autoOpKey,
+		SwarmId:         swarmID,
+		Title:           title,
+		Body:            body,
+		Priority:        nervv1alpha1.SwarmTaskPriority_SWARM_TASK_PRIORITY_NORMAL,
+		Workstream:      workstream,
+		AssigneeAgentId: agentID,
+		Channel:         "main",
+		WakeAssignee:    false,
+	})
 }

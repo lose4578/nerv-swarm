@@ -562,6 +562,7 @@ func (b *appBackend) dispatchRemoteStartAgent(
 	b.publishAgentPresenceEvent(started, "agent_started")
 
 	if body := strings.TrimSpace(req.GetInitialTaskBody()); body != "" {
+		b.autoPublishSpawnTask(ctx, caller, req.GetOpKey(), started, body)
 		b.postInitialTaskMessage(ctx, caller, req.GetOpKey(), started.GetSwarmId(), started.GetAgentId(), body, req.GetRefUris())
 	}
 	return resp, nil

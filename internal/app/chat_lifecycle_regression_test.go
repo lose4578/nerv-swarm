@@ -2962,4 +2962,319 @@ func TestScenario13_RoomGraduationToForumAndOwnerResolveRef(t *testing.T) {
 	}
 }
 
+// ---------------- 场景 14：全自动任务看板同步（一键启动带任务 / swarm_ctl 拉子 Worker / @worker 派单 / DONE 自动推进与独立交付卡） ----------------
+
+func TestScenario14_AutoSyncTasksFromSpawnMentionAndDone(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+
+	var coordIDRef, mentionWorkerIDRef, orphanWorkerIDRef, spawnedWorkerIDRef atomic.Value
+	var scopeRefVal atomic.Value
+	var workerErr atomic.Value
+	coordReady := make(chan struct{})
+	releaseMentionDone := make(chan struct{})
+	var mentionDispatched, coordSpawnedOnce atomic.Bool
+
+	// Node A 驱动：
+	// 1. Coordinator 收到 StartAgent initial_task 后，经 MCP swarm_ctl(add) 在 Node B 拉起带 brief 的子 Worker，
+	//    并再经 MCP board_post @mentionWorker 派发第二项任务；
+	// 2. orphan-worker 收到人类普通聊天（无前置任务卡）后，经 MCP board_post 以 [DONE] 前缀交付。
+	drvA := newScenarioDriver("codex", func(tctx context.Context, d *scenarioDriver, h spi.Handle, turnID spi.TurnID, frame *nervv1.DeliveryFrame, sp spi.SpawnSpec) {
+		body := string(frame.GetPayload())
+		mentionWorkerID, _ := mentionWorkerIDRef.Load().(string)
+		orphanWorkerID, _ := orphanWorkerIDRef.Load().(string)
+		scopeRef, _ := scopeRefVal.Load().(string)
+
+		if strings.Contains(body, "统筹全自动任务看板验证") {
+			select {
+			case <-coordReady:
+			case <-tctx.Done():
+				d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_CRASHED, "timeout")
+				return
+			}
+			if coordSpawnedOnce.CompareAndSwap(false, true) {
+				code, addRes, raw, err := callMCPTool(tctx, nil, sp.McpEndpointURL, "swarm_ctl", map[string]any{
+					"action":  "add",
+					"node_id": "node-b",
+					"name":    "spawn-worker",
+					"role":    "verifier",
+					"harness": "codex",
+					"brief":   "# 审查任务同步链路\n请审查并直接回复 DONE",
+				})
+				if err != nil || code != http.StatusOK {
+					workerErr.Store(fmt.Sprintf("swarm_ctl(add) 失败: code=%d err=%v raw=%s", code, err, raw))
+					d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_CRASHED, "swarm_ctl add failed")
+					return
+				}
+				if agID, _ := addRes["agent_id"].(string); agID != "" {
+					spawnedWorkerIDRef.Store(agID)
+				}
+				if mentionWorkerID != "" {
+					code, _, raw, err := callMCPTool(tctx, nil, sp.McpEndpointURL, "board_post", map[string]any{
+						"scope_ref": scopeRef,
+						"selector":  "main",
+						"mentions":  []string{mentionWorkerID},
+						"body":      "### 补充回归用例\n请为投影重建补充断言",
+					})
+					if err != nil || code != http.StatusOK {
+						workerErr.Store(fmt.Sprintf("Coordinator @mention 派单失败: code=%d err=%v raw=%s", code, err, raw))
+					}
+				}
+			}
+			d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED, "")
+			return
+		}
+
+		if orphanWorkerID != "" && strings.Contains(h.InstanceID, orphanWorkerID) && strings.Contains(body, "直接回报历史遗留审查结论") {
+			coordID, _ := coordIDRef.Load().(string)
+			if code, _, raw, err := callMCPTool(tctx, nil, sp.McpEndpointURL, "board_post", map[string]any{
+				"scope_ref": scopeRef,
+				"selector":  "main",
+				"intent":    "message",
+				"mentions":  []string{coordID},
+				"body":      "[DONE] 历史无前置卡交付审查报告\n完整审查通过",
+			}); err != nil || code != http.StatusOK {
+				workerErr.Store(fmt.Sprintf("orphan-worker 回报 [DONE] 失败: code=%d err=%v raw=%s", code, err, raw))
+			}
+			d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED, "")
+			return
+		}
+
+		d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED, "")
+	})
+
+	// Node B 驱动：
+	// 1. spawn-worker 收到 swarm_ctl(add) 初始简报后立即以 intent=done 交付；
+	// 2. mention-worker 收到 Coordinator @派单后等待主测试核验 IN_PROGRESS 派生卡，再放行回板 intent=done。
+	drvB := newScenarioDriver("codex", func(tctx context.Context, d *scenarioDriver, h spi.Handle, turnID spi.TurnID, frame *nervv1.DeliveryFrame, sp spi.SpawnSpec) {
+		body := string(frame.GetPayload())
+		coordID, _ := coordIDRef.Load().(string)
+		mentionWorkerID, _ := mentionWorkerIDRef.Load().(string)
+		scopeRef, _ := scopeRefVal.Load().(string)
+
+		if strings.Contains(body, "审查任务同步链路") {
+			if code, _, raw, err := callMCPTool(tctx, nil, sp.McpEndpointURL, "board_post", map[string]any{
+				"scope_ref": scopeRef,
+				"selector":  "main",
+				"intent":    "done",
+				"mentions":  []string{coordID},
+				"body":      "任务同步链路审查完成，全部通过",
+			}); err != nil || code != http.StatusOK {
+				workerErr.Store(fmt.Sprintf("spawn-worker DONE 失败: code=%d err=%v raw=%s", code, err, raw))
+			}
+			d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED, "")
+			return
+		}
+
+		if mentionWorkerID != "" && strings.Contains(h.InstanceID, mentionWorkerID) && strings.Contains(body, "补充回归用例") {
+			mentionDispatched.Store(true)
+			select {
+			case <-releaseMentionDone:
+			case <-tctx.Done():
+				d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_CRASHED, "timeout")
+				return
+			}
+			if code, _, raw, err := callMCPTool(tctx, nil, sp.McpEndpointURL, "board_post", map[string]any{
+				"scope_ref": scopeRef,
+				"selector":  "main",
+				"intent":    "done",
+				"mentions":  []string{coordID},
+				"body":      "回归用例已补充并全部通过",
+			}); err != nil || code != http.StatusOK {
+				workerErr.Store(fmt.Sprintf("mention-worker DONE 失败: code=%d err=%v raw=%s", code, err, raw))
+			}
+			d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED, "")
+			return
+		}
+
+		d.EmitTurnClosed(h, turnID, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED, "")
+	})
+
+	regA := shared.NewRegistry()
+	_ = regA.Register("codex", drvA)
+	regB := shared.NewRegistry()
+	_ = regB.Register("codex", drvB)
+
+	c := startScenarioCluster(t, ctx, scenarioClusterOpts{
+		authID:       "hub-scen14",
+		nodeADrivers: regA,
+		nodeBDrivers: regB,
+	})
+
+	swarmID, scopeRef := c.createSwarm(ctx, "全自动任务看板场景")
+	scopeRefVal.Store(scopeRef)
+
+	// 先拉起两个空闲 Worker（不带 initial_task_body），核验不会生成空任务卡。
+	mentionWorker := c.startAgent(ctx, swarmID, c.nodeBID, "codex", "worker", "mention-worker")
+	orphanWorker := c.startAgent(ctx, swarmID, c.nodeAID, "codex", "worker", "orphan-worker")
+	mentionWorkerIDRef.Store(mentionWorker.GetAgentId())
+	orphanWorkerIDRef.Store(orphanWorker.GetAgentId())
+
+	listTasks := func() []*nervv1alpha1.SwarmTask {
+		t.Helper()
+		resp, err := c.taskCli.ListTasks(ctx, withIdentity(connect.NewRequest(&nervv1alpha1.ListTasksRequest{
+			SwarmId:          swarmID,
+			IncludeCancelled: true,
+		}), c.authorityID, c.subjectID, c.ownerID))
+		if err != nil {
+			t.Fatalf("ListTasks 失败: %v", err)
+		}
+		return resp.Msg.GetTasks()
+	}
+	if initTasks := listTasks(); len(initTasks) != 0 {
+		t.Fatalf("未带 initial_task_body 拉起 Worker 不应生成任务卡，实际: %+v", initTasks)
+	}
+
+	// 1. 规则 1：模拟一键开干/手动拉起带 initial_task_body 的 Coordinator -> 自动落盘 IN_PROGRESS 权威任务卡并关联初始消息 URI。
+	coordResp, err := c.lifeCli.StartAgent(ctx, withIdentity(connect.NewRequest(&nervv1alpha1.StartAgentRequest{
+		OpKey:           c.nextOpKey(c.authorityID+"/swarm/"+swarmID, "start-coord-with-task"),
+		SwarmId:         swarmID,
+		NodeId:          c.nodeAID,
+		Harness:         "codex",
+		Role:            "coordinator",
+		Name:            "lead-coord",
+		InitialTaskBody: "## [启动任务] 统筹全自动任务看板验证\n请调度子 Worker 并验收交付",
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil {
+		t.Fatalf("StartAgent(lead-coord) 失败: %v", err)
+	}
+	coord := coordResp.Msg.GetAgent()
+	coordIDRef.Store(coord.GetAgentId())
+	close(coordReady)
+
+	// 2. 等待：
+	//    - Coordinator 的启动卡可见（IN_PROGRESS，workstream=coordinator）；
+	//    - Coordinator 通过 swarm_ctl(add) 拉起的 spawn-worker 自动入板且回 DONE 自动推进至 DONE；
+	//    - Coordinator @mention-worker 派单自动派生 auto_msg_* IN_PROGRESS 卡。
+	var mentionAutoTaskID string
+	c.waitUntil("启动卡 / swarm_ctl 子卡 DONE / @worker 派生 IN_PROGRESS 卡全部就位", 15*time.Second, func() bool {
+		if v := workerErr.Load(); v != nil {
+			return true
+		}
+		spawnWorkerID, _ := spawnedWorkerIDRef.Load().(string)
+		if spawnWorkerID == "" || !mentionDispatched.Load() {
+			return false
+		}
+		tasks := listTasks()
+		var hasCoordTask, hasSpawnDone, hasMentionInProgress bool
+		for _, item := range tasks {
+			switch item.GetAssigneeAgentId() {
+			case coord.GetAgentId():
+				if item.GetTitle() == "统筹全自动任务看板验证" &&
+					item.GetWorkstream() == "coordinator" &&
+					item.GetStatus() == nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_IN_PROGRESS &&
+					item.GetSourceEventUri() != "" {
+					hasCoordTask = true
+				}
+			case spawnWorkerID:
+				if item.GetTitle() == "审查任务同步链路" &&
+					item.GetWorkstream() == "verifier" &&
+					item.GetStatus() == nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE &&
+					item.GetSourceEventUri() != "" &&
+					item.GetResultEventUri() != "" {
+					hasSpawnDone = true
+				}
+			case mentionWorker.GetAgentId():
+				if strings.HasPrefix(item.GetTaskId(), "auto_msg_"+swarmID+"_") &&
+					item.GetTitle() == "补充回归用例" &&
+					item.GetWorkstream() == "auto" &&
+					item.GetStatus() == nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_IN_PROGRESS &&
+					item.GetSourceEventUri() != "" {
+					hasMentionInProgress = true
+					mentionAutoTaskID = item.GetTaskId()
+				}
+			}
+		}
+		return hasCoordTask && hasSpawnDone && hasMentionInProgress
+	})
+	if v := workerErr.Load(); v != nil {
+		t.Fatalf("场景 14 Worker MCP 执行失败: %v", v)
+	}
+
+	// 3. 放行 mention-worker 回复 DONE -> 自动将 auto_msg_* 推进至 DONE 并写入 result_event_uri！
+	close(releaseMentionDone)
+	c.waitUntil("mention-worker DONE 自动推进派生卡至 DONE", 10*time.Second, func() bool {
+		if v := workerErr.Load(); v != nil {
+			return true
+		}
+		for _, item := range listTasks() {
+			if item.GetTaskId() == mentionAutoTaskID &&
+				item.GetStatus() == nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE &&
+				item.GetResultEventUri() != "" {
+				return true
+			}
+		}
+		return false
+	})
+	if v := workerErr.Load(); v != nil {
+		t.Fatalf("mention-worker 执行异常: %v", v)
+	}
+
+	// 4. 人类在主频道唤醒无前置卡的 orphan-worker，其以 [DONE] 前缀交付 -> 自动生成 auto_done_* 已完成交付卡！
+	c.postMessage(ctx, scopeRef, "请直接回报历史遗留审查结论", orphanWorker.GetAgentId())
+	var orphanAutoTaskID string
+	c.waitUntil("无前置卡 orphan-worker [DONE] 自动派生已完成交付卡", 10*time.Second, func() bool {
+		if v := workerErr.Load(); v != nil {
+			return true
+		}
+		for _, item := range listTasks() {
+			if item.GetAssigneeAgentId() == orphanWorker.GetAgentId() &&
+				strings.HasPrefix(item.GetTaskId(), "auto_done_"+swarmID+"_") &&
+				item.GetStatus() == nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE &&
+				item.GetWorkstream() == "deliverable" &&
+				item.GetTitle() == "历史无前置卡交付审查报告" &&
+				item.GetSourceEventUri() != "" &&
+				item.GetResultEventUri() == item.GetSourceEventUri() {
+				orphanAutoTaskID = item.GetTaskId()
+				return true
+			}
+		}
+		return false
+	})
+	if v := workerErr.Load(); v != nil {
+		t.Fatalf("orphan-worker 执行异常: %v", v)
+	}
+
+	// 5. 人类调用 UpdateTask 覆盖自动派生卡，随后整库 RebuildProjection 验证 100% 确定性重建且无重复卡片！
+	targetScope := c.authorityID + "/swarm/" + swarmID
+	updResp, err := c.taskCli.UpdateTask(ctx, withIdentity(connect.NewRequest(&nervv1alpha1.UpdateTaskRequest{
+		OpKey:    c.nextOpKey(targetScope, "upd-derived-s14"),
+		SwarmId:  swarmID,
+		TaskId:   mentionAutoTaskID,
+		Title:    "补充回归用例（已人工验收）",
+		Priority: nervv1alpha1.SwarmTaskPriority_SWARM_TASK_PRIORITY_HIGH,
+	}), c.authorityID, c.subjectID, c.ownerID))
+	if err != nil || updResp.Msg.GetResult().GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("UpdateTask 修改派生卡失败: resp=%+v err=%v", updResp, err)
+	}
+
+	beforeTasks := listTasks()
+	if len(beforeTasks) != 4 {
+		t.Fatalf("全流程应精确产出 4 张任务卡（无重复派生），实际 %d: %+v", len(beforeTasks), beforeTasks)
+	}
+	if orphanAutoTaskID == "" || mentionAutoTaskID == "" {
+		t.Fatalf("缺少派生任务 ID: mention=%q orphan=%q", mentionAutoTaskID, orphanAutoTaskID)
+	}
+
+	swarmSK := &nervv1.StreamKey{
+		AuthorityId: c.authorityID,
+		ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_SWARM,
+		ScopeId:     swarmID,
+		HomeEpoch:   1,
+	}
+	if err := c.hub.Collab.RebuildProjection(ctx, []*nervv1.StreamKey{swarmSK}); err != nil {
+		t.Fatalf("RebuildProjection 失败: %v", err)
+	}
+	afterTasks := listTasks()
+	if len(afterTasks) != len(beforeTasks) {
+		t.Fatalf("重建后任务数不一致: got=%d want=%d", len(afterTasks), len(beforeTasks))
+	}
+	for i := range beforeTasks {
+		if !proto.Equal(beforeTasks[i], afterTasks[i]) {
+			t.Fatalf("RebuildProjection 后第 %d 张任务不一致:\n重建前: %+v\n重建后: %+v", i, beforeTasks[i], afterTasks[i])
+		}
+	}
+}
+
+
 

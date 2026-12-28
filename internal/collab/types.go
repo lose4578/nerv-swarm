@@ -245,6 +245,20 @@ CREATE INDEX IF NOT EXISTS idx_collab_tasks_swarm ON collab_tasks (swarm_id, sta
 CREATE INDEX IF NOT EXISTS idx_collab_tasks_source_uri ON collab_tasks (stream_key, source_event_uri);
 `,
 		},
+		{
+			Scope:   "collab",
+			Version: 4,
+			SQL: `
+ALTER TABLE collab_messages ADD COLUMN principal_kind INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE collab_tasks ADD COLUMN origin TEXT NOT NULL DEFAULT 'authority';
+CREATE INDEX IF NOT EXISTS idx_collab_tasks_result_uri ON collab_tasks (stream_key, result_event_uri);
+CREATE INDEX IF NOT EXISTS idx_collab_tasks_assignee ON collab_tasks (stream_key, assignee_agent_id, status, updated_at_unix_ns DESC);
+CREATE TABLE IF NOT EXISTS collab_task_backfill (
+	stream_key TEXT PRIMARY KEY,
+	backfilled_through INTEGER NOT NULL
+);
+`,
+		},
 	}
 }
 

@@ -396,6 +396,7 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 	}
 
 	if body := strings.TrimSpace(req.GetInitialTaskBody()); body != "" {
+		b.autoPublishSpawnTask(ctx, caller, req.GetOpKey(), ag, body)
 		b.postInitialTaskMessage(ctx, caller, req.GetOpKey(), ag.GetSwarmId(), ag.GetAgentId(), body, req.GetRefUris())
 	}
 

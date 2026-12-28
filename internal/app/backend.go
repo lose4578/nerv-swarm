@@ -1046,6 +1046,11 @@ func (b *appBackend) RecoverAllStreams(ctx context.Context) error {
 			return fmt.Errorf("重启恢复权威流 %s 失败: %w", ref, err)
 		}
 	}
+	if b.collabEngine != nil {
+		if err := b.collabEngine.EnsureDerivedTasks(ctx); err != nil {
+			return fmt.Errorf("回填存量蜂群派生任务失败: %w", err)
+		}
+	}
 	return nil
 }
 

@@ -749,24 +749,23 @@ func (b *appBackend) postInitialTaskMessage(
 	if body == "" || swarmID == "" || agentID == "" {
 		return
 	}
-	scopeRef := fmt.Sprintf("board://%s/%s/1", b.cfg.AuthorityID, swarmID)
 	taskOpKey := &nervv1.OpKey{
 		Issuer:      startOpKey.GetIssuer(),
 		SubjectId:   startOpKey.GetSubjectId(),
 		TargetScope: fmt.Sprintf("%s/swarm/%s", b.cfg.AuthorityID, swarmID),
 		OpId:        startOpKey.GetOpId() + ":initial_task",
 	}
+	sk := &nervv1.StreamKey{
+		AuthorityId: b.cfg.AuthorityID,
+		ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_SWARM,
+		ScopeId:     swarmID,
+		HomeEpoch:   1,
+	}
+	if caller == nil {
+		caller = b.principalFor(ctx, taskOpKey)
+	}
 
 	if b.hubCollab != nil {
-		sk := &nervv1.StreamKey{
-			AuthorityId: b.cfg.AuthorityID,
-			ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_SWARM,
-			ScopeId:     swarmID,
-			HomeEpoch:   1,
-		}
-		if caller == nil {
-			caller = b.principalFor(ctx, taskOpKey)
-		}
 		rawPayload, err := proto.Marshal(&nervv1.MessagePostedEvent{
 			Intent: nervv1.IntentKind_INTENT_KIND_MESSAGE,
 			Body:   body,
@@ -781,7 +780,7 @@ func (b *appBackend) postInitialTaskMessage(
 			OpKey:            taskOpKey,
 			Principal:        caller,
 			AuthorityId:      b.cfg.AuthorityID,
-			SubjectSubpath:   "board.post",
+			SubjectSubpath:   collab.SubpathInitialTask,
 			From:             caller.GetSubjectId(),
 			Channel:          "main",
 			ExplicitMentions: []string{agentID},
@@ -810,21 +809,38 @@ func (b *appBackend) postInitialTaskMessage(
 		return
 	}
 
-	resp, err := b.PostMessage(ctx, &nervv1.PostMessageRequest{
-		OpKey:            taskOpKey,
-		ScopeRef:         scopeRef,
-		Channel:          "main",
-		Intent:           nervv1.IntentKind_INTENT_KIND_MESSAGE,
-		Body:             body,
-		ExplicitMentions: []string{agentID},
-		RefUris:          refURIs,
-	})
-	if err == nil && resp != nil && resp.GetMessage() != nil && resp.GetMessage().GetBody() != "" {
-		b.mu.RLock()
-		streamHub := b.streams
-		b.mu.RUnlock()
-		if streamHub != nil {
-			streamHub.PublishScopeMessage(resp.GetMessage())
+	authCtx := ctx
+	if _, hasAuth := gateway.AuthFromContext(ctx); !hasAuth && caller != nil {
+		authCtx = gateway.WithAuthContext(ctx, gateway.AuthContext{Principal: caller})
+	}
+	res, err := b.submitToCollab(
+		authCtx,
+		taskOpKey,
+		sk,
+		collab.SubpathInitialTask,
+		caller.GetSubjectId(),
+		"",
+		"main",
+		[]string{agentID},
+		refURIs,
+		nil,
+		nil,
+		nil,
+		collab.PayloadMessagePosted,
+		&nervv1.MessagePostedEvent{
+			Intent: nervv1.IntentKind_INTENT_KIND_MESSAGE,
+			Body:   body,
+		},
+	)
+	if err == nil && res != nil && res.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED && res.GetReceipt().GetEventRef() != nil {
+		msg := b.broadcastCommittedAfterSeq(authCtx, sk, res.GetReceipt().GetEventRef().GetSeq())
+		if msg != nil && msg.GetBody() != "" {
+			b.mu.RLock()
+			streamHub := b.streams
+			b.mu.RUnlock()
+			if streamHub != nil {
+				streamHub.PublishScopeMessage(msg)
+			}
 		}
 	}
 }

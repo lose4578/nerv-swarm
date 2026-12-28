@@ -41,14 +41,20 @@ func (e *Engine) projectEnvelope(ctx context.Context, ev *nervv1.CanonicalEnvelo
 			if err := unmarshalPayload(ev.GetPayload(), msg); err != nil {
 				return err
 			}
-			if err := insertVisibleMessage(ctx, tx, skID, scopeRef, eventURI, ev, msg.GetIntent(), msg.GetTitle(), msg.GetBody(), msg.GetRound(), nowNs); err != nil {
+			msgTs := committedAtNsOf(ev, nowNs)
+			if err := insertVisibleMessage(ctx, tx, skID, scopeRef, eventURI, ev, msg.GetIntent(), msg.GetTitle(), msg.GetBody(), msg.GetRound(), msgTs); err != nil {
 				return err
 			}
 			if err := tx.IndexDocument(ctx, skID, ev.GetRef().GetSeq(), msg.GetTitle(), msg.GetBody()); err != nil {
 				return err
 			}
-			if err := applyDoneMessageToTasksTx(ctx, tx, skID, eventURI, ev, msg, nowNs); err != nil {
-				return err
+			if sk.GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_SWARM {
+				if err := applySwarmMessageToTasksTx(ctx, tx, swarmMessageFromEnvelope(skID, sk.GetScopeId(), scopeRef, eventURI, ev, msg, msgTs), false); err != nil {
+					return err
+				}
+				if err := markTaskBackfillProgressTx(ctx, tx, skID, ev.GetRef().GetSeq()); err != nil {
+					return err
+				}
 			}
 
 		case PayloadTaskPublished:
@@ -267,12 +273,13 @@ func insertVisibleMessage(ctx context.Context, tx *localstore.ProjectionTx, skID
 	_, err := tx.Exec(ctx, `
 INSERT OR REPLACE INTO collab_messages (
 	stream_key, seq, event_digest, scope_ref, event_uri, channel, subpath, sender,
-	issuer, subject_id, owner_id, intent, title, body,
+	issuer, subject_id, owner_id, principal_kind, intent, title, body,
 	explicit_mentions_json, resolved_mentions_json, parents_json, basis_json, ref_uris_json,
 	round, trace_id, created_at_ns
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		skID, ev.GetRef().GetSeq(), ev.GetRef().GetEventDigest(), scopeRef, eventURI, ev.GetChannel(), ev.GetSubjectSubpath(), ev.GetFrom(),
 		ev.GetPrincipal().GetIssuer(), ev.GetPrincipal().GetSubjectId(), ev.GetPrincipal().GetOwnerId(),
+		int(ev.GetPrincipal().GetKind()),
 		int(intent), title, body,
 		string(expJSON), string(resJSON), parJSON, basJSON, string(refJSON),
 		round, ev.GetTraceId(), ts,
