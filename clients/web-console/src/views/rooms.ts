@@ -133,6 +133,72 @@ export function parseRoomAllowedActions(
 // S2-P1-11：按房间持久化用户建房时指定的最低法定人数，供首轮/后续开轮精确复用
 const preferredQuorumByRoom = new Map<string, number>();
 
+const ROOMS_SHOW_CLOSED_STORAGE_KEY = "nerv.rooms.showClosed";
+let persistedShowClosed: boolean | null = null;
+
+/** 读取「显示已关闭会议室」开关偏好（默认开启，跨详情/列表重挂载与同标签页会话保持）。 */
+export function getRoomsShowClosedPref(): boolean {
+  if (persistedShowClosed !== null) return persistedShowClosed;
+  try {
+    const raw =
+      typeof window !== "undefined"
+        ? window.sessionStorage?.getItem(ROOMS_SHOW_CLOSED_STORAGE_KEY)
+        : null;
+    if (raw === "0") {
+      persistedShowClosed = false;
+      return false;
+    }
+    if (raw === "1") {
+      persistedShowClosed = true;
+      return true;
+    }
+  } catch {
+    // 忽略受限环境 sessionStorage 不可用
+  }
+  persistedShowClosed = true;
+  return true;
+}
+
+/** 持久化「显示已关闭会议室」开关偏好（模块级 + sessionStorage）。 */
+export function setRoomsShowClosedPref(value: boolean): void {
+  persistedShowClosed = value;
+  try {
+    if (typeof window !== "undefined") {
+      window.sessionStorage?.setItem(ROOMS_SHOW_CLOSED_STORAGE_KEY, value ? "1" : "0");
+    }
+  } catch {
+    // 忽略受限环境 sessionStorage 不可用
+  }
+}
+
+/** 重置会议室列表筛选偏好（供单元测试用例间清理隔离使用）。 */
+export function resetRoomsViewPreferences(): void {
+  persistedShowClosed = null;
+  try {
+    if (typeof window !== "undefined") {
+      window.sessionStorage?.removeItem(ROOMS_SHOW_CLOSED_STORAGE_KEY);
+    }
+  } catch {
+    // 忽略受限环境 sessionStorage 不可用
+  }
+}
+
+/** 会议室列表排序：进行中在前、已关闭在后（同状态按创建时间降序，无时间戳时稳定保序）。 */
+export function sortRoomsForList(rooms: readonly RoomSummary[]): RoomSummary[] {
+  return rooms.slice().sort((a, b) => {
+    if (Boolean(a.closed) !== Boolean(b.closed)) {
+      return a.closed ? 1 : -1;
+    }
+    const secA = a.createdAt?.seconds ?? 0n;
+    const secB = b.createdAt?.seconds ?? 0n;
+    if (secA !== secB) return secA > secB ? -1 : 1;
+    const nanoA = a.createdAt?.nanos ?? 0;
+    const nanoB = b.createdAt?.nanos ?? 0;
+    if (nanoA !== nanoB) return nanoB - nanoA;
+    return 0;
+  });
+}
+
 export function setPreferredRoomQuorum(roomScopeRef: string, quorum: number): void {
   if (roomScopeRef && Number.isFinite(quorum) && quorum >= 1) {
     preferredQuorumByRoom.set(roomScopeRef, Math.floor(quorum));
@@ -342,7 +408,7 @@ export function mountRoomsView(
   opts: RoomsMountOptions = {},
 ): RoomsViewHandle {
   let rhythmFilter: "all" | "free" | "blind" = "all";
-  let showClosed = false;
+  let showClosed = getRoomsShowClosedPref();
   let activeRef = selectedRoomRef || "";
   let activeRoom: RoomSummary | undefined;
   let activeHeader: RoomStateHeader | undefined;
@@ -583,7 +649,11 @@ export function mountRoomsView(
     const statusBadge = activeRoom?.redacted
       ? renderStatusCode({ code: "ISOLATED", label: "跨 Owner 裁剪只读", tone: "isolated", needsHuman: false })
       : isBlind
-        ? renderStatusCode(BLIND_PHASE_SEMANTICS[header?.phase ?? BlindRoundPhase.OPEN])
+        ? renderStatusCode(
+            activeRoom?.closed
+              ? BLIND_PHASE_SEMANTICS[BlindRoundPhase.CLOSED]
+              : BLIND_PHASE_SEMANTICS[header?.phase ?? BlindRoundPhase.OPEN],
+          )
         : renderStatusCode({
             code: activeRoom?.closed ? "已关闭" : "自由讨论",
             label: activeRoom?.closed ? "会议室已关闭" : "自由讨论进行中",
@@ -811,17 +881,80 @@ export function mountRoomsView(
     }
   };
 
+  const matchesRhythm = (r: RoomSummary): boolean => {
+    const rhythm = r.state?.rhythm || r.config?.rhythm;
+    if (rhythmFilter === "free") return rhythm === RoomRhythm.FREE_FLOOR;
+    if (rhythmFilter === "blind") return rhythm === RoomRhythm.BLIND_ROUND;
+    return true;
+  };
+
+  const closedCheckbox = el("input", {
+    type: "checkbox",
+    checked: showClosed,
+    "data-room-toggle": "show-closed",
+  }) as HTMLInputElement;
+  closedCheckbox.checked = showClosed;
+  const closedToggleText = el("span");
+  const closedToggle = el(
+    "label",
+    { class: "room-filter-toggle" },
+    closedCheckbox,
+    closedToggleText,
+  );
+
+  const syncClosedToggle = () => {
+    const closedCount = ctx.store
+      .get()
+      .rooms.filter((r) => matchesRhythm(r) && Boolean(r.closed)).length;
+    closedCheckbox.checked = showClosed;
+    closedToggleText.textContent = `显示已关闭 (${closedCount})`;
+  };
+
+  const setShowClosed = (next: boolean) => {
+    showClosed = next;
+    setRoomsShowClosedPref(next);
+    syncClosedToggle();
+  };
+
   const renderRoomList = () => {
     clearChildren(stageSlot);
+    syncClosedToggle();
     const st = ctx.store.get();
-    const filtered = st.rooms.filter((r) => {
-      if (!showClosed && r.closed) return false;
-      if (rhythmFilter === "free" && r.config?.rhythm !== RoomRhythm.FREE_FLOOR) return false;
-      if (rhythmFilter === "blind" && r.config?.rhythm !== RoomRhythm.BLIND_ROUND) return false;
-      return true;
-    });
+    const rhythmMatched = st.rooms.filter(matchesRhythm);
+    const hiddenClosedCount = showClosed
+      ? 0
+      : rhythmMatched.filter((r) => Boolean(r.closed)).length;
+    const filtered = sortRoomsForList(
+      showClosed ? rhythmMatched : rhythmMatched.filter((r) => !r.closed),
+    );
 
     if (filtered.length === 0) {
+      if (!showClosed && hiddenClosedCount > 0) {
+        const showClosedBtn = el(
+          "button",
+          {
+            type: "button",
+            class: "btn btn-primary",
+            "data-room-action": "show-closed",
+          },
+          "显示已关闭会议室",
+        );
+        showClosedBtn.addEventListener("click", () => {
+          setShowClosed(true);
+          renderRoomList();
+        });
+        const createBtn = el("button", { type: "button", class: "btn" }, "新建会议室");
+        createBtn.addEventListener("click", () => openCreateRoomDrawer(ctx));
+        stageSlot.appendChild(
+          el(
+            "div",
+            { class: "empty-state", "data-room-empty": "closed-hidden" },
+            el("div", undefined, `当前无进行中会议室（另有 ${hiddenClosedCount} 个已关闭会议室）`),
+            el("div", { class: "inline-bar" }, showClosedBtn, createBtn),
+          ),
+        );
+        return;
+      }
       stageSlot.appendChild(
         renderEmptyState("暂无符合条件的会议室。", "新建会议室", () => openCreateRoomDrawer(ctx)),
       );
@@ -836,13 +969,18 @@ export function mountRoomsView(
       const participantCount = r.config?.participants.length || h?.voterCount || 0;
       const topic = r.config?.topic?.trim() || "";
       const needsMyCommit =
+        !r.closed &&
         isBlind &&
         h?.phase === BlindRoundPhase.COMMITTING &&
         !h.myCommitRef;
       const statusCell = r.redacted
         ? renderStatusCode({ code: "ISOLATED", label: "跨 Owner 裁剪只读", tone: "isolated", needsHuman: false })
         : isBlind
-          ? renderStatusCode(BLIND_PHASE_SEMANTICS[h?.phase ?? BlindRoundPhase.OPEN])
+          ? renderStatusCode(
+              r.closed
+                ? BLIND_PHASE_SEMANTICS[BlindRoundPhase.CLOSED]
+                : BLIND_PHASE_SEMANTICS[h?.phase ?? BlindRoundPhase.OPEN],
+            )
           : renderStatusCode({
               code: r.closed ? "已关闭" : "进行中",
               label: r.closed ? "会议室已关闭" : "自由讨论进行中",
@@ -860,6 +998,7 @@ export function mountRoomsView(
           class: r.redacted ? "row-isolated cursor-pointer" : "cursor-pointer",
           "data-room-row": r.roomScopeRef,
           "data-room-rhythm": isBlind ? "blind" : "free",
+          "data-room-closed": r.closed ? "true" : "false",
         },
         el("td", { class: "mono" }, isBlind ? `盲评 · R${h?.round ?? 0}` : "自由讨论"),
         el(
@@ -998,17 +1137,20 @@ export function mountRoomsView(
       b.addEventListener("click", () => {
         rhythmFilter = k;
         renderFilterTabs();
-        renderRoomList();
+        syncClosedToggle();
+        if (!activeRef) {
+          renderRoomList();
+        }
       });
       tabs.appendChild(b);
     }
   };
 
-  const closedToggle = el("button", { type: "button", class: "btn btn-sm" }, "含已关闭");
-  closedToggle.addEventListener("click", () => {
-    showClosed = !showClosed;
-    closedToggle.textContent = showClosed ? "仅进行中" : "含已关闭";
-    renderRoomList();
+  closedCheckbox.addEventListener("change", () => {
+    setShowClosed(closedCheckbox.checked);
+    if (!activeRef) {
+      renderRoomList();
+    }
   });
 
   const newBtn = el("button", { type: "button", class: "btn btn-primary" }, icon("plus", 14), "新建会议室");
@@ -1024,6 +1166,7 @@ export function mountRoomsView(
     stageSlot,
   );
   renderFilterTabs();
+  syncClosedToggle();
   clearChildren(container);
   container.appendChild(root);
 
@@ -1054,6 +1197,7 @@ export function mountRoomsView(
         renderRoomList();
         return;
       }
+      syncClosedToggle();
       // 冷启动直达 /rooms/<scopeRef> 登录前挂空时，认证/快照就绪后自动重拉详情与订阅（通过 detailEpoch 抢占旧挂起请求）
       const nextAuthSig = computeDetailAuthSig();
       if (!detailLoaded && nextAuthSig !== lastDetailAuthSig) {

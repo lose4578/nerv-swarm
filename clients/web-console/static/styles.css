@@ -3104,3 +3104,29 @@ textarea {
   font-size: var(--fs-11);
   font-weight: 600;
 }
+
+.room-filter-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: var(--hairline) solid var(--line-2);
+  background: var(--bg-2);
+  color: var(--fg-2);
+  font-size: var(--fs-12);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.room-filter-toggle:hover {
+  border-color: var(--line-3);
+  color: var(--fg-1);
+}
+
+.room-filter-toggle input {
+  margin: 0;
+  accent-color: var(--signal);
+}

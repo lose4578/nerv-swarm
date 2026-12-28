@@ -93,6 +93,45 @@ test.describe("场景 8：Rooms / Forums / 治理设备管理 / 全路由巡检�
       await page.locator('[data-room-action="reveal"]').click();
       await expect(page.locator(".workspace")).toContainText("支持 /tcb/* 与 6 个签字 RPC 物理分流");
 
+      // 关闭盲评室后返回列表：校验默认显示已关闭会议室（进行中排前）、开关状态进出详情持久化
+      await page.locator('[data-room-action="close"]').click();
+      await expect(page.locator(".workspace")).toContainText("CLOSED");
+      await page.getByRole("button", { name: "← 返回会议室列表" }).click();
+      await page.waitForURL(/\/rooms$/);
+
+      const showClosedToggle = page.locator('[data-room-toggle="show-closed"]');
+      await expect(showClosedToggle).toBeChecked();
+      await expect(page.locator(".room-filter-toggle")).toContainText("显示已关闭 (1)");
+      const freeRoomRow = page.locator('tr[data-room-row]', { hasText: "rm-e2e-free" });
+      const blindRoomRow = page.locator('tr[data-room-row]', { hasText: "rm-e2e-blind" });
+      await expect(freeRoomRow).toBeVisible();
+      await expect(blindRoomRow).toBeVisible();
+      // 校验列表排序：进行中（rm-e2e-free）排在已关闭（rm-e2e-blind）之前
+      const rowTexts = await page.locator("tr[data-room-row]").allInnerTexts();
+      const freeIdx = rowTexts.findIndex((t) => t.includes("rm-e2e-free"));
+      const blindIdx = rowTexts.findIndex((t) => t.includes("rm-e2e-blind"));
+      expect(freeIdx).toBeGreaterThanOrEqual(0);
+      expect(blindIdx).toBeGreaterThan(freeIdx);
+
+      // 取消勾选后隐藏已关闭会议室，且进出活跃房间详情后仍保持取消勾选
+      await showClosedToggle.uncheck();
+      await expect(blindRoomRow).toBeHidden();
+      await expect(freeRoomRow).toBeVisible();
+      await freeRoomRow.click();
+      await page.getByRole("button", { name: "← 返回会议室列表" }).click();
+      await page.waitForURL(/\/rooms$/);
+      await expect(showClosedToggle).not.toBeChecked();
+      await expect(blindRoomRow).toBeHidden();
+
+      // 重新勾选并进入已关闭会议室再返回列表：已关闭会议室保持可见
+      await showClosedToggle.check();
+      await expect(blindRoomRow).toBeVisible();
+      await blindRoomRow.click();
+      await page.getByRole("button", { name: "← 返回会议室列表" }).click();
+      await page.waitForURL(/\/rooms$/);
+      await expect(showClosedToggle).toBeChecked();
+      await expect(blindRoomRow).toBeVisible();
+
       // 3. Forums：验证默认进入 /forums「全部」聚合视图、毕业帖直接可见、发新中文帖、中文 FTS 检索命中与详情展示
       await page.locator('[data-rail-section="forums"]').click();
       await page.waitForURL(/\/forums$/);

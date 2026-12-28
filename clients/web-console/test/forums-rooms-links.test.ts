@@ -33,7 +33,11 @@ import { parseRoute, parseRouteTarget } from "../src/shell/router";
 import { mountChatView } from "../src/views/chat";
 import { mountForumsView } from "../src/views/forums";
 import { renderOverviewView } from "../src/views/overview";
-import { buildRoomScopeConfig, mountRoomsView } from "../src/views/rooms";
+import {
+  buildRoomScopeConfig,
+  mountRoomsView,
+  resetRoomsViewPreferences,
+} from "../src/views/rooms";
 
 class FakeNode {
   tagName: string;
@@ -868,4 +872,157 @@ test("深链 ?seq=N 定位高亮（论坛 / 会议室 / 对话）与会议室 #s
   assert.equal(liveRoomsStore.get().rooms.length, 1);
   assert.ok(listHost.textAll().includes("room-mcp-fresh"));
   listHandle.destroy();
+});
+
+test("会议室列表默认显示已关闭房间（进行中排前）、支持无歧义开关与空态引导、进出详情不重置勾选状态", async () => {
+  installFakeDom("/rooms");
+  resetRoomsViewPreferences();
+
+  try {
+    const closedOld = create(RoomSummarySchema, {
+      roomScopeRef: "room://hub-aws/room-1798449355/1",
+      closed: true,
+      createdAt: create(TimestampSchema, { seconds: 1700000100n, nanos: 0 }),
+      config: buildRoomScopeConfig({
+        preset: "room_free_floor",
+        scopeId: "room-1798449355",
+        participants: [],
+        topic: "已完结自由讨论",
+      }),
+      state: create(RoomStateHeaderSchema, { rhythm: RoomRhythm.FREE_FLOOR }),
+    });
+    const activeMid = create(RoomSummarySchema, {
+      roomScopeRef: "room://hub-aws/room-1798449360/1",
+      closed: false,
+      createdAt: create(TimestampSchema, { seconds: 1700000200n, nanos: 0 }),
+      config: buildRoomScopeConfig({
+        preset: "room_free_floor",
+        scopeId: "room-1798449360",
+        participants: [],
+        topic: "进行中架构评审",
+      }),
+      state: create(RoomStateHeaderSchema, { rhythm: RoomRhythm.FREE_FLOOR }),
+    });
+    const closedBlind = create(RoomSummarySchema, {
+      roomScopeRef: "room://hub-aws/room-1798449359/1",
+      closed: true,
+      createdAt: create(TimestampSchema, { seconds: 1700000300n, nanos: 0 }),
+      config: buildRoomScopeConfig({
+        preset: "room_blind_round",
+        scopeId: "room-1798449359",
+        participants: [],
+        topic: "已关闭盲评室",
+      }),
+      state: create(RoomStateHeaderSchema, { rhythm: RoomRhythm.BLIND_ROUND }),
+    });
+
+    // 故意把已关闭房间排在前面，验证列表强制「进行中在前、已关闭在后」
+    const store = createStore({
+      ...createInitialConsoleState("dark"),
+      authorityId: "hub-aws",
+      rooms: [closedOld, closedBlind, activeMid],
+    });
+    const ctx = makeCtx(store, {
+      clients: {
+        collab: {
+          listRooms: async () => ({ rooms: store.get().rooms }),
+          getRoom: async (req: { roomScopeRef: string }) => ({
+            room: store.get().rooms.find((r) => r.roomScopeRef === req.roomScopeRef),
+          }),
+          readMessages: async () => ({ messages: [] }),
+        },
+        stream: { tailScope: async function* () {} },
+      } as never,
+    });
+
+    // 1. 默认勾选「显示已关闭 (2)」，全部会议室均可见且进行中排在最前
+    const host1 = new FakeNode("div");
+    const h1 = mountRoomsView(host1 as unknown as HTMLElement, ctx);
+    const toggle1 = host1.findAll((n) => n.attrs["data-room-toggle"] === "show-closed")[0];
+    assert.ok(toggle1);
+    assert.equal(toggle1.checked, true);
+    assert.ok(host1.textAll().includes("显示已关闭 (2)"));
+
+    const rows1 = host1.findAll((n) => n.tagName === "tr" && n.attrs["data-room-row"] !== undefined);
+    assert.deepEqual(
+      rows1.map((r) => r.attrs["data-room-row"]),
+      [activeMid.roomScopeRef, closedBlind.roomScopeRef, closedOld.roomScopeRef],
+    );
+
+    // 2. 从详情进入已关闭会议室再点返回重新挂载列表：已关闭会议室仍保持可见
+    h1.destroy();
+    const detailHost = new FakeNode("div");
+    const navigated: string[] = [];
+    const detailCtx = makeCtx(store, {
+      navigate: (p) => navigated.push(p),
+      clients: ctx.clients,
+    });
+    const detailHandle = mountRoomsView(
+      detailHost as unknown as HTMLElement,
+      detailCtx,
+      closedOld.roomScopeRef,
+    );
+    await flush();
+    const backBtn = detailHost.findAll(
+      (n) => n.tagName === "button" && n.textAll().includes("返回会议室列表"),
+    )[0];
+    assert.ok(backBtn);
+    backBtn.trigger("click");
+    assert.equal(navigated[0], "/rooms");
+    detailHandle.destroy();
+
+    const hostAfterReturn = new FakeNode("div");
+    const hReturn = mountRoomsView(hostAfterReturn as unknown as HTMLElement, ctx);
+    const toggleReturn = hostAfterReturn.findAll(
+      (n) => n.attrs["data-room-toggle"] === "show-closed",
+    )[0];
+    assert.equal(toggleReturn?.checked, true);
+    const rowsAfterReturn = hostAfterReturn.findAll(
+      (n) => n.tagName === "tr" && n.attrs["data-room-row"] !== undefined,
+    );
+    assert.ok(rowsAfterReturn.some((r) => r.attrs["data-room-row"] === closedOld.roomScopeRef));
+
+    // 3. 主动取消勾选「显示已关闭」后仅显示进行中房间，且进出详情重挂载仍保持取消勾选
+    toggleReturn.checked = false;
+    toggleReturn.trigger("change");
+    const activeOnlyRows = hostAfterReturn.findAll(
+      (n) => n.tagName === "tr" && n.attrs["data-room-row"] !== undefined,
+    );
+    assert.deepEqual(
+      activeOnlyRows.map((r) => r.attrs["data-room-row"]),
+      [activeMid.roomScopeRef],
+    );
+    hReturn.destroy();
+
+    const remountHost = new FakeNode("div");
+    const hRemount = mountRoomsView(remountHost as unknown as HTMLElement, ctx);
+    const toggleRemount = remountHost.findAll(
+      (n) => n.attrs["data-room-toggle"] === "show-closed",
+    )[0];
+    assert.equal(toggleRemount?.checked, false);
+    assert.equal(
+      remountHost.findAll((n) => n.tagName === "tr" && n.attrs["data-room-row"] !== undefined).length,
+      1,
+    );
+
+    // 4. 当仅有已关闭房间且取消勾选时，空态提示数量并提供一键「显示已关闭会议室」按钮
+    store.update((prev) => ({ ...prev, rooms: [closedOld, closedBlind] }));
+    hRemount.update();
+    assert.ok(remountHost.textAll().includes("当前无进行中会议室（另有 2 个已关闭会议室）"));
+    const restoreBtn = remountHost.findAll(
+      (n) => n.attrs["data-room-action"] === "show-closed",
+    )[0];
+    assert.ok(restoreBtn);
+    assert.equal(restoreBtn.textAll(), "显示已关闭会议室");
+    restoreBtn.trigger("click");
+
+    assert.equal(toggleRemount?.checked, true);
+    assert.equal(
+      remountHost.findAll((n) => n.tagName === "tr" && n.attrs["data-room-row"] !== undefined).length,
+      2,
+    );
+    hRemount.destroy();
+  } finally {
+    resetRoomsViewPreferences();
+  }
 });
