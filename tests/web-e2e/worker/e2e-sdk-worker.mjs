@@ -6,9 +6,10 @@
 //   2. 纯文本自动回板（不调 board_post，由 Runtime auto_reply 回板到原频道/DM）；
 //   3. 自定义频道回复（留在目标频道不串主对话）；
 //   4. 私信 DM 回复（支持显式 dm_send 与自动回板）；
-//   5. 实时 L2 surface_chunk（token_delta + tool_diff）；
-//   6. 可控长回合（[WAIT_CONTROL] 响应 Steer 热转向或 CancelTurn 实时中止）；
-//   7. 异常回合错误上报（[TRIGGER_ERROR]）。
+//   5. 实时 L2 surface_chunk（reasoning_delta / tool_call / pty_viewport / tool_result / tool_diff / token_delta）；
+//   6. 支持 [USE_DONE_POST]（intent=done 交付回板）与 [MENTION:<agent>] 跨代理点名协作；
+//   7. 可控长回合（[WAIT_CONTROL] 响应 Steer 热转向或 CancelTurn 实时中止）；
+//   8. 异常回合错误上报（[TRIGGER_ERROR]）。
 
 import readline from "node:readline";
 
@@ -89,6 +90,66 @@ async function callMcpTool(name, args) {
   return parsed.result;
 }
 
+/** 提取正文中的 [MENTION:<target>] 标记并返回去标签后的正文与 mentions 列表。 */
+function extractMentionTags(text) {
+  const mentions = [];
+  const cleaned = String(text ?? "").replace(/\[MENTION:([^\]]+)\]/g, (_, target) => {
+    const trimmed = String(target || "").trim();
+    if (trimmed) mentions.push(trimmed);
+    return "";
+  });
+  return { cleaned: cleaned.trim(), mentions };
+}
+
+/** 在真实回合中发射完整结构化活动序列（思考 → 工具调用 → 命令输出 → 工具结果 → 文件变更），同时写入 L2 缓冲。 */
+function emitStructuredActivitySequence(turnId, bodySummary) {
+  const preview = String(bodySummary || "").replace(/\s+/g, " ").trim().slice(0, 80);
+  send({
+    type: "surface_chunk",
+    turn_id: turnId,
+    chunk_kind: "reasoning_delta",
+    chunk_payload: `分析请求并制定执行计划：${preview || turnId}`,
+  });
+  send({
+    type: "surface_chunk",
+    turn_id: turnId,
+    chunk_kind: "tool_call",
+    chunk_payload: JSON.stringify({
+      tool: "workspace_probe",
+      command: "git status -sb",
+      turn_id: turnId,
+    }),
+    activity_title: "workspace_probe",
+    activity_summary: "检查仓库工作区与测试基线",
+    activity_status: "running",
+  });
+  send({
+    type: "surface_chunk",
+    turn_id: turnId,
+    chunk_kind: "pty_viewport",
+    chunk_payload: `$ git status -sb\n## main\nPASS workspace_probe (${turnId})\n`,
+  });
+  send({
+    type: "surface_chunk",
+    turn_id: turnId,
+    chunk_kind: "tool_result",
+    chunk_payload: JSON.stringify({
+      tool: "workspace_probe",
+      status: "ok",
+      output: `基线检查通过 (${turnId})`,
+    }),
+    activity_title: "workspace_probe",
+    activity_summary: "工作区基线检查通过 (exit=0)",
+    activity_status: "ok",
+  });
+  send({
+    type: "surface_chunk",
+    turn_id: turnId,
+    chunk_kind: "tool_diff",
+    chunk_payload: `--- a/work\n+++ b/work\n@@ -1 +1 @@\n+turn=${turnId} model=${modelName || "default"} perm=${permissionMode || "default"}`,
+  });
+}
+
 async function handleSubmitTurn(msg) {
   const turnId = msg.turn_id;
   const ctrl = { cancelled: false };
@@ -111,13 +172,8 @@ async function handleSubmitTurn(msg) {
       return;
     }
 
-    // 发射标准 L2 Tool Diff 与 Token 遥测块，供详情抽屉实时校验
-    send({
-      type: "surface_chunk",
-      turn_id: turnId,
-      chunk_kind: "tool_diff",
-      chunk_payload: `--- a/work\n+++ b/work\n@@ -1 +1 @@\n+turn=${turnId} model=${modelName || "default"} perm=${permissionMode || "default"}`,
-    });
+    // 发射完整结构化活动序列（思考 / 工具调用 / 命令输出 / 工具结果 / 文件 Diff），同时跑通活动时间线与 L2 回放
+    emitStructuredActivitySequence(turnId, body);
 
     // 1. 触发可控长回合，等待真实 Steer 或 CancelTurn 控制指令
     if (body.includes("[WAIT_CONTROL]")) {
@@ -187,11 +243,14 @@ async function handleSubmitTurn(msg) {
       return;
     }
 
-    // 3. 显式 MCP board_post（当处于主对话/未指定特殊频道时，故意不传 selector，严格测试 #126 契约！）
+    // 3a. 显式 MCP board_post（当处于主对话/未指定特殊频道时，故意不传 selector，严格测试 #126 契约；支持 [MENTION:<agent>] 转发给子 Worker）
     if (body.includes("[USE_BOARD_POST]")) {
-      const clean = body.replace("[USE_BOARD_POST]", "").trim();
-      const postText = `显式回板回复：${clean}`;
+      const { cleaned, mentions } = extractMentionTags(body.replace("[USE_BOARD_POST]", ""));
+      const postText = `显式回板回复：${cleaned}`;
       const args = { body: postText };
+      if (mentions.length > 0) {
+        args.mentions = mentions;
+      }
       if (parsed.channel && parsed.channel !== "main" && !parsed.channel.startsWith("dm.")) {
         args.selector = parsed.channel;
       }
@@ -201,6 +260,32 @@ async function handleSubmitTurn(msg) {
         turn_id: turnId,
         chunk_kind: "token_delta",
         chunk_payload: "board_post 已投递（尾随纯文本不应重复回板）",
+      });
+      send({
+        type: "turn_closed",
+        turn_id: turnId,
+        close_reason: "completed",
+      });
+      return;
+    }
+
+    // 3b. 显式 MCP board_post（intent=done 交付回板，用于验证 WorkerFold DONE 折叠与协作点名）
+    if (body.includes("[USE_DONE_POST]")) {
+      const { cleaned, mentions } = extractMentionTags(body.replace("[USE_DONE_POST]", ""));
+      const postText = `交付完成：${cleaned}`;
+      const args = { body: postText, intent: "done" };
+      if (mentions.length > 0) {
+        args.mentions = mentions;
+      }
+      if (parsed.channel && parsed.channel !== "main" && !parsed.channel.startsWith("dm.")) {
+        args.selector = parsed.channel;
+      }
+      await callMcpTool("board_post", args);
+      send({
+        type: "surface_chunk",
+        turn_id: turnId,
+        chunk_kind: "token_delta",
+        chunk_payload: postText,
       });
       send({
         type: "turn_closed",

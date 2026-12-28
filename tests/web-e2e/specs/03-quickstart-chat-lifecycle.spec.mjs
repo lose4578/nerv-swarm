@@ -156,15 +156,23 @@ test.describe("场景 4–7：一键开干、全链路对话收发、Agent 控�
       await overviewRow.locator(`[data-swarm-display-name="${swarmId}"]`).click();
       await page.waitForURL(new RegExp(`/chat/${swarmId}$`));
 
-      // ==================== 场景 5：对话 4 个标签页全链路实时收发 ====================
+      // ==================== 场景 5：4 正交对话标签页全链路实时收发 ====================
       const composer = page.locator(".composer-wrap textarea");
       const sendBtn = page.locator(".composer-wrap button", { hasText: "发送" });
       const msgList = page.locator(".chat-messages");
 
+      // 校验 4 正交标签（对话 / 任务看板 / 私信 / Agent 图谱），绝无重复的「看板 Board」与「频道」
+      await expect(page.locator(".chat-header .tabs .tab-btn")).toHaveText([
+        "对话",
+        "任务看板",
+        "私信",
+        "Agent 图谱",
+      ]);
+
       // 确认单 Agent / Coordinator 自动 @ 唤醒提示生效（无需手打 @）
       await expect(page.locator('[data-chat-wake-hint="true"]')).toContainText("当前消息将发给 @");
 
-      // 5A. 主对话：纯文本自动回板（不手打 @，经 TailScope 实时上屏，无重复渲染）
+      // 5A. 对话（#main）：纯文本自动回板（不手打 @，经 TailScope 实时上屏，无重复渲染）
       const plainToken = "主对话纯文本验证-A1";
       await composer.fill(plainToken);
       await sendBtn.click();
@@ -172,42 +180,42 @@ test.describe("场景 4–7：一键开干、全链路对话收发、Agent 控�
       await expect(msgList).toContainText(plainReplyText, { timeout: 20_000 });
       expect(await msgList.locator(".msg-body", { hasText: plainReplyText }).count()).toBe(1);
 
-      // 5B. 主对话：显式 MCP board_post（不传 selector！）— 明确断言实时出现在「主对话」且无重复！
-      // （注：若 #126 尚未合入，此处将忠实暴露「主对话不显示默认空频道 board_post 回复」的真实 Bug）
+      // 5B. 对话（#main）：显式 MCP board_post（不传 selector！）— 明确断言实时出现在「对话」且无重复！
       const explicitToken = "主对话显式回板验证-B2";
       await composer.fill(`[USE_BOARD_POST] ${explicitToken}`);
       await sendBtn.click();
       const explicitReplyText = `显式回板回复：${explicitToken}`;
       await expect(
         msgList,
-        "显式 board_post（不传 selector）回复必须实时出现在「主对话」（验证 #126 主对话默认频道契约）",
+        "显式 board_post（不传 selector）回复必须实时出现在主对话（验证 #126 主对话默认频道契约）",
       ).toContainText(explicitReplyText, { timeout: 15_000 });
       expect(await msgList.locator(".msg-body", { hasText: explicitReplyText }).count()).toBe(1);
 
-      // 5C. 整页 reload 后两条回复均持久化保留在「主对话」
+      // 5C. 整页 reload 后两条回复均持久化保留在「对话」
       await page.reload({ waitUntil: "domcontentloaded" });
       await expect(msgList).toContainText(plainReplyText);
       await expect(msgList).toContainText(explicitReplyText);
       await saveCoreScreenshot(page, "03-chat-main-realtime.png");
 
-      // 5D. 看板 Board 标签页：验证历史与实时消息一致
-      await page.locator(".chat-header .tab-btn", { hasText: "看板 Board" }).click();
+      // 5D. 切换「全部消息」视图模式：验证历史与实时消息一致，再切回「主控精简」
+      await page.locator('[data-chat-view-mode-btn="all"]').click();
       await expect(msgList).toContainText(plainReplyText);
       await expect(msgList).toContainText(explicitReplyText);
-      const boardToken = "看板实时同步验证-C3";
+      const boardToken = "全部消息实时同步验证-C3";
       await composer.fill(boardToken);
       await sendBtn.click();
       await expect(msgList).toContainText(`自动回板回复：${boardToken}`, { timeout: 20_000 });
+      await page.locator('[data-chat-view-mode-btn="compact"]').click();
 
-      // 5E. 自定义频道 #arch：新建频道、发消息、验证回复留在 #arch 不串主对话
-      await page.locator(".chat-header .tab-btn", { hasText: "频道" }).click();
-      await page.locator(".chat-header button", { hasText: "+ 频道" }).click();
+      // 5E. 自定义频道 #arch：通过顶部频道工具条新建频道、发消息、验证回复留在 #arch 不串 #main
+      await page.locator('[data-chat-action="new-channel"]').click();
       const chanModal = page.locator('[data-nerv-modal="true"]');
       await expect(chanModal).toBeVisible();
       await chanModal.locator('[data-modal-field="channel"]').fill("arch");
       await chanModal.locator('[data-modal-action="confirm"]').click();
       await expect(chanModal).toBeHidden();
-      await expect(page.locator(".chat-header select.select")).toHaveValue("arch");
+      const channelSelect = page.locator('[data-chat-channel-select="true"]');
+      await expect(channelSelect).toHaveValue("arch");
 
       const archToken = "架构频道隔离验证-D4";
       await composer.fill(archToken);
@@ -215,22 +223,22 @@ test.describe("场景 4–7：一键开干、全链路对话收发、Agent 控�
       const archReplyText = `频道[arch]回复：${archToken}`;
       await expect(msgList).toContainText(archReplyText, { timeout: 20_000 });
 
-      // 切回主对话验证不串台
-      await page.locator(".chat-header .tab-btn", { hasText: "主对话" }).click();
+      // 切回 #main 验证不串台
+      await channelSelect.selectOption("main");
       await expect(msgList).toContainText(plainReplyText);
       await expect(msgList).not.toContainText(archReplyText);
 
-      // 5F. 私信 DM：未选收件人时明确拦截禁用 → 选具体 Agent 发私信 → 回复仅在私信可见不泄露到主对话/看板
-      await page.locator(".chat-header .tab-btn", { hasText: "私信" }).click();
+      // 5F. 私信 DM：未选收件人时明确拦截禁用 → 选具体 Agent 发私信 → 回复仅在私信可见不泄露到公开对话
+      await page.locator('[data-chat-tab="dm"]').click();
       await expect(composer).toBeDisabled();
       await expect(sendBtn).toBeDisabled();
       await expect(page.locator('[data-chat-wake-hint="true"]')).toContainText("请先选择私信收件人");
       await expect(msgList).toContainText("未选择私信收件人");
 
       // 在左侧 DIRECT (DM) 选择该 Agent
-      const dmAgentBtn = page.locator(".chat-sidebar-scroll button.chat-conv-item", {
-        hasText: "coordinator",
-      }).first();
+      const dmAgentBtn = page
+        .locator(".chat-sidebar-scroll button.chat-conv-item", { hasText: "coordinator" })
+        .first();
       await dmAgentBtn.click();
       await expect(composer).toBeEnabled();
 
@@ -240,41 +248,43 @@ test.describe("场景 4–7：一键开干、全链路对话收发、Agent 控�
       const dmReplyText = `私信显式回执：${dmToken}`;
       await expect(msgList).toContainText(dmReplyText, { timeout: 20_000 });
 
-      // 验证私信不泄露到主对话与看板 Board
-      await page.locator(".chat-header .tab-btn", { hasText: "主对话" }).click();
+      // 验证私信不泄露到公开对话（主控精简 & 全部消息）
+      await page.locator('[data-chat-tab="chat"]').click();
       await expect(msgList).not.toContainText(dmReplyText);
-      await page.locator(".chat-header .tab-btn", { hasText: "看板 Board" }).click();
+      await page.locator('[data-chat-view-mode-btn="all"]').click();
       await expect(msgList).not.toContainText(dmReplyText);
-      await page.locator(".chat-header .tab-btn", { hasText: "主对话" }).click();
+      await page.locator('[data-chat-view-mode-btn="compact"]').click();
 
-      // ==================== 场景 6：Agent 详情抽屉、Explain、L2 实时流与四件套控制 ====================
-      // 先触发可控长回合，验证 L2 实时流 + Steer 热转向
+      // ==================== 场景 6：Agent 详情抽屉（就地打开）、活动时间线/L2/Explain 与四件套控制 ====================
+      // 先触发可控长回合，验证就地打开抽屉 + 活动时间线 + 原始 L2 流 + Explain 白盒 + Steer 热转向
       await composer.fill("[WAIT_CONTROL] 校验L2流与Steer");
       await sendBtn.click();
 
-      // 点击右侧上下文栏中的成员进入 Agent 详情抽屉
-      const memberBtn = page.locator(".chat-context button.chat-conv-item").first();
+      // 点击右侧上下文栏中的成员：必须就地弹出抽屉，不跳离 /chat/<swarmId> 上下文
+      const memberBtn = page.locator(".chat-context button[data-chat-member-btn]").first();
       await memberBtn.click();
-      await page.waitForURL(/\/agents\//);
       await expect(drawer).toBeVisible();
+      expect(new URL(page.url()).pathname).toBe(`/chat/${swarmId}`);
 
-      // 验证详情字段（节点、模型、角色、项目名）
+      // 验证详情字段（节点、模型、角色、项目名）及默认「活动时间线」非空
       await expect(drawer).toContainText(cluster.workerNodeId);
       await expect(drawer).toContainText("sdk / e2e-custom-sdk-v1");
       await expect(drawer).toContainText(customProjectName);
       await expect(drawer).toContainText("COORDINATOR");
+      await expect(drawer.locator('[data-agent-tab="timeline"]')).toHaveClass(/active/);
+      await expect(drawer.locator('[data-activity-timeline="true"]')).toBeVisible();
 
-      // 验证跨节点 Explain 白盒数据正常渲染无报错
+      // 切换「诊断 Explain」：验证跨节点 Explain 白盒数据正常渲染无报错
+      await drawer.locator('[data-agent-tab="explain"]').click();
       await expect(drawer).toContainText("EXPLAIN WHITEBOX");
       await expect(drawer).not.toContainText("Explain 失败");
       await expect(drawer).toContainText("1. 进程与所有权");
       await expect(drawer).toContainText("3. 双谓词与投递");
       await expect(drawer).toContainText("5. 策略、MCP 与联锁");
-      await drawer.getByRole("button", { name: "Explain", exact: true }).click();
-      await expect(drawer).toContainText("EXPLAIN WHITEBOX");
 
-      // 验证 L2 实时流连通（READY 或 LIVE）
-      const l2Panel = drawer.locator(".l2-viewport");
+      // 切换「原始 L2 流」：验证 L2 实时流连通（READY 或 LIVE）与历史回放文本
+      await drawer.locator('[data-agent-tab="l2"]').click();
+      const l2Panel = drawer.locator('[data-l2-viewport="true"]');
       await expect(l2Panel).toBeVisible();
       await expect(drawer).toContainText(/READY|LIVE/);
 
@@ -284,13 +294,14 @@ test.describe("场景 4–7：一键开干、全链路对话收发、Agent 控�
       await drawer.getByRole("button", { name: "发送 Steer" }).click();
       await expect(page.locator(".toast-host")).toContainText("Steer");
 
-      // 回对话页确认 Steer 回执已送达，再发起一个长回合测试 Cancel
-      await page.locator('[data-rail-section="chat"]').click();
+      // 关闭抽屉（验证零 404）并确认对话页已收到 Steer 回执，再发起长回合测试 Cancel
+      await drawer.locator('button[title="关闭 (Esc)"]').click();
+      await expect(drawer).toBeHidden();
       await expect(msgList).toContainText("转向回执：请转向快速验证路径", { timeout: 20_000 });
 
       await composer.fill("[WAIT_CONTROL] 校验Cancel中止");
       await sendBtn.click();
-      await page.locator(".chat-context button.chat-conv-item").first().click();
+      await page.locator(".chat-context button[data-chat-member-btn]").first().click();
       await expect(drawer).toBeVisible();
 
       // 执行 Cancel（结构化确认弹窗，零 window.confirm）
@@ -309,7 +320,8 @@ test.describe("场景 4–7：一键开干、全链路对话收发、Agent 控�
       await expect(respawnModal).toBeHidden();
       await expect(page.locator(".toast-host")).toContainText("Respawn");
 
-      // 重新点击该 Agent 行查看最新代次 run#2 并执行 Kill
+      // 跳转 Agents 页查看最新代次 run#2 并执行 Kill
+      await page.locator('[data-rail-section="agents"]').click();
       await page.locator("table.data-table tbody tr").first().click();
       await expect(drawer).toBeVisible();
       await expect(drawer).toContainText("run#2");

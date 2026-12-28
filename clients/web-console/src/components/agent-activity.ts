@@ -38,6 +38,7 @@ export interface AgentActivityController {
 }
 
 const textDecoder = new TextDecoder();
+let surfaceSubSeq = 0;
 
 /** 将 SurfaceDetailChunk 归一化为标准 SurfaceChunkKind 枚举（兼容仅填 chunk_kind 文本的旧帧）。 */
 export function normalizeSurfaceChunkKind(
@@ -453,7 +454,7 @@ export function createAgentActivityController(
     l2Status = "SUBSCRIBING";
     notify();
 
-    const subId = `l2-${ctx.clientId}-${agent.agentId}`;
+    const subId = `l2-${ctx.clientId}-${agent.agentId}-${++surfaceSubSeq}`;
     void (async () => {
       try {
         for await (const frame of ctx.v1alpha1.surfaceDetail.watchSurfaceDetail(

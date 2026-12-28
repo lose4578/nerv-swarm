@@ -599,8 +599,9 @@ func synthesizeActivityFromChunk(agentID, turnID, chunkKind string, payload []by
 
 func stripNervMessageHeader(s string) string {
 	trimmed := strings.TrimSpace(s)
-	if strings.HasPrefix(trimmed, "[nerv.message ") {
-		if _, rest, ok := strings.Cut(trimmed, "\n"); ok {
+	// 兼容与 Turn-0 [nerv.role_card ...] 合批投递场景，仅提取最后一个 [nerv.message ...] 后的真实任务正文。
+	if idx := strings.LastIndex(trimmed, "[nerv.message "); idx >= 0 {
+		if _, rest, ok := strings.Cut(trimmed[idx:], "\n"); ok {
 			return strings.TrimSpace(rest)
 		}
 	}

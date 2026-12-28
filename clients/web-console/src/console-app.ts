@@ -163,6 +163,9 @@ export function mountConsoleApp(
   let l1BeaconsAbort: AbortController | null = null;
   let summaryReconnectTimer = 0;
   let beaconsReconnectTimer = 0;
+  let lastRailSig = "";
+  let lastTopbarSig = "";
+  let lastStatusbarSig = "";
 
   // 壳层 DOM 骨架
   const shell = el("div", { class: opts.embedded ? "shell shell-embedded" : "shell" });
@@ -360,7 +363,6 @@ export function mountConsoleApp(
     const st = ctx.store.get();
     shell.classList.toggle("rail-expanded", st.railExpanded);
     drawer.style.setProperty("width", `${st.drawerWidth}px`);
-    clearChildren(rail);
 
     const baseSpec = computeReflexArcSpec(st, false);
     if (lastWaitingCount > 0 && baseSpec.waitingCount === 0 && st.connection === "live") {
@@ -374,6 +376,23 @@ export function mountConsoleApp(
     lastWaitingCount = baseSpec.waitingCount;
     const arcSpec = closingApplied ? computeReflexArcSpec(st, true) : baseSpec;
     syncFaviconAndTitle(arcSpec);
+
+    const pendingProposals = countPendingMyProposals(st);
+    const railSig = [
+      st.railExpanded ? "1" : "0",
+      st.theme,
+      currentRoute.section,
+      st.dashboard.pendingCardsTotal,
+      pendingProposals,
+      arcSpec.mode,
+      arcSpec.waitingCount,
+      arcSpec.ariaLabel,
+      closingApplied ? "1" : "0",
+    ].join("|");
+    if (railSig === lastRailSig && rail.childElementCount > 0) return;
+    lastRailSig = railSig;
+
+    clearChildren(rail);
     rail.appendChild(
       el(
         "div",
@@ -384,7 +403,6 @@ export function mountConsoleApp(
     );
 
     const nav = el("div", { class: "rail-nav" });
-    const pendingProposals = countPendingMyProposals(st);
     void NAV_ITEMS;
 
     for (const group of NAV_GROUPS) {
@@ -457,8 +475,23 @@ export function mountConsoleApp(
 
   const renderTopbar = () => {
     const st = ctx.store.get();
-    clearChildren(topbar);
     const crumbParam = resolveBreadcrumbParam();
+    const tone = computePulseTone(st);
+    const topbarSig = [
+      currentRoute.section,
+      crumbParam,
+      tone,
+      st.connection,
+      st.pulseBins.join(","),
+      st.nodes.length,
+      st.dashboard.swarms.length,
+      st.agents.length,
+      st.stopPhase,
+      st.stopEpoch.toString(),
+    ].join("|");
+    if (topbarSig === lastTopbarSig && topbar.childElementCount > 0) return;
+    lastTopbarSig = topbarSig;
+    clearChildren(topbar);
 
     const crumb = el(
       "div",
@@ -482,7 +515,6 @@ export function mountConsoleApp(
         : null,
     );
 
-    const tone = computePulseTone(st);
     const pulseBox = el(
       "button",
       { type: "button", class: "pulse-box", title: "集群实时脉冲（点击返回总览）" },
@@ -556,6 +588,23 @@ export function mountConsoleApp(
 
   const renderStatusbar = () => {
     const st = ctx.store.get();
+    const barrierSummary = formatBarrierSummary(st.dashboard.scopeBarriers);
+    const statusSig = [
+      st.connection,
+      barrierSummary,
+      st.authorityName,
+      st.authorityId,
+      st.principal?.ownerId || "",
+      st.principal?.subjectId || "",
+      authNeedsLogin ? "1" : "0",
+      hasAuthSession ? "1" : "0",
+      st.protocolVersion,
+      st.localTrustOnly ? "1" : "0",
+      st.dashboard.needsResync ? "1" : "0",
+      st.dashboard.resyncReason || "",
+    ].join("|");
+    if (statusSig === lastStatusbarSig && statusbar.childElementCount > 0) return;
+    lastStatusbarSig = statusSig;
     clearChildren(statusbar);
     const connText =
       st.connection === "live"
@@ -612,7 +661,7 @@ export function mountConsoleApp(
         "div",
         { class: "statusbar-group" },
         el("span", { class: "statusbar-item" }, connText),
-        el("span", { class: "statusbar-item" }, formatBarrierSummary(st.dashboard.scopeBarriers)),
+        el("span", { class: "statusbar-item" }, barrierSummary),
         el("span", { class: "statusbar-item" }, `authority ${st.authorityName || st.authorityId || "—"}`),
         el("span", { class: "statusbar-item" }, `you ${st.principal?.ownerId || st.principal?.subjectId || "—"}`),
       ),
@@ -900,33 +949,56 @@ export function mountConsoleApp(
           if (frame.node?.nodeId) {
             const updated = frame.node;
             ctx.store.update((prev) => {
-              const exists = prev.nodes.some((n) => n.nodeId === updated.nodeId);
+              const cur = prev.nodes.find((n) => n.nodeId === updated.nodeId);
+              if (!cur) {
+                return { ...prev, nodes: [...prev.nodes, updated] };
+              }
+              const merged = {
+                ...cur,
+                online: updated.online,
+                directLatencyMs: updated.directLatencyMs || cur.directLatencyMs,
+                relayRegion: updated.relayRegion || cur.relayRegion,
+                beacon: updated.beacon ?? cur.beacon,
+                ownerId: updated.ownerId || cur.ownerId,
+                state: updated.state || cur.state,
+                track: updated.track || cur.track,
+                nodeStateEpoch:
+                  updated.nodeStateEpoch > cur.nodeStateEpoch
+                    ? updated.nodeStateEpoch
+                    : cur.nodeStateEpoch,
+                resourceOwner: updated.resourceOwner || cur.resourceOwner,
+                billingPayer: updated.billingPayer || cur.billingPayer,
+                allowedSwarms:
+                  updated.allowedSwarms.length > 0 ? updated.allowedSwarms : cur.allowedSwarms,
+              };
+              const sameHarnesses =
+                (cur.beacon?.harnesses.length ?? 0) === (merged.beacon?.harnesses.length ?? 0) &&
+                (cur.beacon?.harnesses ?? []).every((h, idx) => h === merged.beacon?.harnesses[idx]);
+              const sameSwarms =
+                cur.allowedSwarms.length === merged.allowedSwarms.length &&
+                cur.allowedSwarms.every((s, idx) => s === merged.allowedSwarms[idx]);
+              // 若仅心跳时间戳刷新、UI 可见字段完全一致，则跳过 store 广播避免无谓重建 DOM 吞掉点击
+              if (
+                cur.online === merged.online &&
+                cur.directLatencyMs === merged.directLatencyMs &&
+                cur.relayRegion === merged.relayRegion &&
+                cur.ownerId === merged.ownerId &&
+                cur.state === merged.state &&
+                cur.track === merged.track &&
+                cur.nodeStateEpoch === merged.nodeStateEpoch &&
+                cur.resourceOwner === merged.resourceOwner &&
+                cur.billingPayer === merged.billingPayer &&
+                cur.beacon?.os === merged.beacon?.os &&
+                cur.beacon?.arch === merged.beacon?.arch &&
+                cur.beacon?.keepsRunningAfterLogout === merged.beacon?.keepsRunningAfterLogout &&
+                sameHarnesses &&
+                sameSwarms
+              ) {
+                return prev;
+              }
               return {
                 ...prev,
-                nodes: exists
-                  ? prev.nodes.map((n) =>
-                      n.nodeId === updated.nodeId
-                        ? {
-                            ...n,
-                            online: updated.online,
-                            directLatencyMs: updated.directLatencyMs || n.directLatencyMs,
-                            relayRegion: updated.relayRegion || n.relayRegion,
-                            beacon: updated.beacon ?? n.beacon,
-                            ownerId: updated.ownerId || n.ownerId,
-                            state: updated.state || n.state,
-                            track: updated.track || n.track,
-                            nodeStateEpoch:
-                              updated.nodeStateEpoch > n.nodeStateEpoch
-                                ? updated.nodeStateEpoch
-                                : n.nodeStateEpoch,
-                            resourceOwner: updated.resourceOwner || n.resourceOwner,
-                            billingPayer: updated.billingPayer || n.billingPayer,
-                            allowedSwarms:
-                              updated.allowedSwarms.length > 0 ? updated.allowedSwarms : n.allowedSwarms,
-                          }
-                        : n,
-                    )
-                  : [...prev.nodes, updated],
+                nodes: prev.nodes.map((n) => (n.nodeId === updated.nodeId ? merged : n)),
               };
             });
           }

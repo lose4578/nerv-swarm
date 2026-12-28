@@ -380,6 +380,9 @@ export function mountTaskBoardPanel(
   let workstreamFilter = "";
   let assigneeFilter = "";
   let lastPublishedNotice: { title: string; channel: string; eventUri: string; boardSeq: bigint } | null = null;
+  let lastGoalSig = "";
+  let lastColumnsSig = "";
+  let lastMembersSig = "";
 
   const root = el("div", { class: "task-board-shell", "data-task-board-root": "true" });
   const goalSlot = el("div");
@@ -900,14 +903,44 @@ export function mountTaskBoardPanel(
     );
   };
 
-  const renderAll = () => {
+  const computeMembersSig = (): string =>
+    opts
+      .getMembers()
+      .map((a) => `${a.agentId}:${a.name}:${a.role}:${a.runtimeState}:${a.blockedKind}:${a.nodeId}`)
+      .join("|");
+
+  const renderAll = (fromBackgroundUpdate = false) => {
     if (disposed) return;
-    renderGoalCard();
-    renderPublishPanel();
-    renderNotice();
-    renderFilters();
-    renderColumns();
-    renderMembersStrip();
+    const st = ctx.store.get();
+    const sw = st.swarms.find((s) => s.swarmId === opts.swarmId);
+    const goalSig = `${sw?.brief?.rev?.toString() ?? "0"}|${sw?.brief?.title ?? ""}|${sw?.brief?.body ?? ""}|${opts.isStopLocked() ? "1" : "0"}|${publishPanelOpen ? "1" : "0"}`;
+    const membersSig = computeMembersSig();
+    const tasksSig = tasks
+      .map(
+        (t) =>
+          `${t.taskId}:${t.status}:${t.priority}:${t.workstream}:${t.assigneeAgentId}:${t.title}:${t.body}:${t.blockedReason}:${t.sourceEventUri}:${t.resultEventUri}`,
+      )
+      .join("|");
+    const columnsSig = `${tasksSig}#${membersSig}#${statusFilter}#${workstreamFilter}#${assigneeFilter}`;
+
+    if (!fromBackgroundUpdate || goalSig !== lastGoalSig) {
+      lastGoalSig = goalSig;
+      renderGoalCard();
+    }
+    // 背景状态更新严禁重建已展开的发布任务表单，避免清空用户输入
+    if (!fromBackgroundUpdate) {
+      renderPublishPanel();
+      renderNotice();
+      renderFilters();
+    }
+    if (!fromBackgroundUpdate || columnsSig !== lastColumnsSig) {
+      lastColumnsSig = columnsSig;
+      renderColumns();
+    }
+    if (!fromBackgroundUpdate || membersSig !== lastMembersSig) {
+      lastMembersSig = membersSig;
+      renderMembersStrip();
+    }
   };
 
   const refresh = async (): Promise<void> => {
@@ -944,9 +977,10 @@ export function mountTaskBoardPanel(
 
   return {
     refresh,
-    update: renderAll,
+    update: () => renderAll(true),
     openPublishInline: () => {
       publishPanelOpen = true;
+      lastGoalSig = "";
       renderGoalCard();
       renderPublishPanel();
     },

@@ -289,9 +289,10 @@ export function mountChatView(
   let taskBoardHandle: TaskBoardHandle | null = null;
   let taskBoardSwarmId = "";
 
-  // 流复用状态
+  // 流复用状态（同时记录真实加载的 tailChannel，避免从全频道任务/图谱态切回 #main 时混入其他频道消息）
   let loadedStreamSwarmId = "";
   let loadedStreamWasDm = false;
+  let loadedStreamChannel = "";
 
   /** 构造与后端 pkg/spi/collab.go 逐字节一致的 dm.v2.<hex(min)>_<hex(max)> 频道名。 */
   const formatDmChannel = (peerId: string): string => {
@@ -698,7 +699,7 @@ export function mountChatView(
     const needReload =
       loadedStreamSwarmId !== activeSwarmId ||
       loadedStreamWasDm ||
-      resolvePublicChannel(activeChannel) !== targetChan;
+      loadedStreamChannel !== targetChan;
     mode = "chat";
     feedViewMode = "all";
     activeChannel = targetChan;
@@ -1551,7 +1552,12 @@ export function mountChatView(
             renderHeader();
             renderChatToolbar();
             renderTokens();
-            if (loadedStreamSwarmId === activeSwarmId && !loadedStreamWasDm && prevMode !== "dm") {
+            if (
+              loadedStreamSwarmId === activeSwarmId &&
+              !loadedStreamWasDm &&
+              prevMode !== "dm" &&
+              loadedStreamChannel === activeChannel
+            ) {
               renderMessages(false);
               syncLivePreviewStream();
               return;
@@ -2362,6 +2368,7 @@ export function mountChatView(
     messages = mergeBoardMessages(initialMsgs, buffered);
     loadedStreamSwarmId = reqSwarmId;
     loadedStreamWasDm = reqMode === "dm";
+    loadedStreamChannel = target.tailChannel;
     renderSidebar();
     renderHeader();
     renderChatToolbar();

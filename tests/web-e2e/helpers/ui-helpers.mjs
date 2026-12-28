@@ -14,6 +14,17 @@ export async function saveCoreScreenshot(page, fileName) {
   return abs;
 }
 
+/** 经真实导航栏主题切换按钮切至亮色（骨白纸面）统一主题。 */
+export async function ensureLightTheme(page) {
+  const cur = await page.evaluate(() => document.documentElement.getAttribute("data-theme"));
+  if (cur !== "light") {
+    await page.locator('button[title="切换暖石墨 / 骨白主题"]').click();
+  }
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.getAttribute("data-theme")))
+    .toBe("light");
+}
+
 /**
  * 在未登录浏览器会话中打开首页并完成真实 UI 令牌登录（同时放行登录前合法的 401 探活响应），
  * 登录成功后重置守卫放行列表并等待控制面数据就绪。

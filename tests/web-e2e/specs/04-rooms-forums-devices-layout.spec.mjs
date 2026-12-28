@@ -176,10 +176,31 @@ test.describe("场景 8：Rooms / Forums / 治理设备管理 / 全路由巡检�
       await expect(edPanel).toContainText(testDevId);
       await expect(edPanel).toContainText("REVOKED");
 
-      // 2. 全路由巡检与宽屏 (1440×900) / 窄屏 (1024×768) 布局溢出检查
+      // 先通过真实一键开干创建 1 个活跃 Swarm，使 /map、<swarmId> 图谱与任务看板均以真实数据纳入双视口巡检
+      await page.locator('[data-topbar-action="quick-start"]').click();
+      const qsDrawer = page.locator(".drawer");
+      await expect(qsDrawer).toBeVisible();
+      await qsDrawer.locator('[data-qs-field="projectName"]').fill("全路由布局巡检群");
+      await expect
+        .poll(async () =>
+          qsDrawer
+            .locator('[data-launch-field="harness"] option')
+            .evaluateAll((os) => os.map((o) => o.value)),
+        )
+        .toContain("sdk");
+      await qsDrawer.locator('[data-launch-field="harness"]').selectOption("sdk");
+      await qsDrawer.locator('[data-qs-action="submit"]').click();
+      await page.waitForURL(/\/chat\/swarm_/);
+      const layoutSwarmId = decodeURIComponent(new URL(page.url()).pathname.split("/chat/")[1]);
+
+      // 2. 全路由巡检与宽屏 (1440×900) / 窄屏 (1024×768) 布局溢出检查（含 /map 与 /map/<swarmId> 及 4 正交标签）
       const routes = [
         { path: "/overview", expectText: "总览指挥台" },
-        { path: "/chat", expectText: "CONVERSATIONS" },
+        { path: "/map", expectText: "蜂群星图" },
+        { path: `/map/${encodeURIComponent(layoutSwarmId)}`, expectText: "全路由布局巡检群" },
+        { path: `/chat/${encodeURIComponent(layoutSwarmId)}`, expectText: "CONVERSATIONS" },
+        { path: `/chat/${encodeURIComponent(layoutSwarmId)}?tab=tasks`, expectText: "SWARM GOAL" },
+        { path: `/chat/${encodeURIComponent(layoutSwarmId)}?tab=graph`, expectText: "按角色层级" },
         { path: "/agents", expectText: "Agent 与 L2 遥测" },
         { path: "/inbox", expectText: "收件箱" },
         { path: "/nodes", expectText: "多节点集群与能力矩阵" },

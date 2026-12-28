@@ -42,6 +42,32 @@ export interface SwarmGraphHandle {
 
 let instanceSeq = 0;
 
+/** 计算图谱视觉结构签名，避免数据未变时反复重建 SVG 导致双击/拖拽被中断。 */
+function graphVisualSignature(g: RenderableSwarmGraph): string {
+  const clusters = g.clusters
+    .map((c) => `${c.id}:${c.kind}:${c.label}:${c.subtitle}:${c.x},${c.y},${c.width},${c.height}:${c.tone}`)
+    .join(";");
+  const nodes = g.nodes
+    .map((n) => {
+      if (g.kind === "swarm-agents") {
+        const a = n as SwarmAgentNode;
+        return `${a.id}:${a.nodeType}:${a.displayName}:${a.role}:${a.statusBadge.code}:${a.isLive}:${a.x},${a.y},${a.width},${a.height}:${a.nodeId || ""}`;
+      }
+      const s = n as InterSwarmNode;
+      const dots = (s.agentDots ?? []).map((d) => `${d.agentId}:${d.category}`).join(",");
+      return `${s.id}:${s.nodeType}:${s.displayName}:${s.subtitle}:${s.statusCode}:${s.isLive}:${s.x},${s.y},${s.width},${s.height}:${dots}`;
+    })
+    .join(";");
+  const edges = g.edges
+    .map((e) =>
+      g.kind === "swarm-agents"
+        ? `${e.id}:${e.kind}:${(e as SwarmAgentEdge).count}:${(e as SwarmAgentEdge).recentActive}:${e.path}`
+        : `${e.id}:${e.kind}:${(e as InterSwarmEdge).label}:${(e as InterSwarmEdge).crossSwarm}:${e.path}`,
+    )
+    .join(";");
+  return `${g.kind}|${g.layoutMode}|${g.viewBox.x},${g.viewBox.y},${g.viewBox.width},${g.viewBox.height}|${clusters}|${nodes}|${edges}`;
+}
+
 /** 按中英文视觉宽度截断 SVG 文本，防止超出卡片边框。 */
 function clipSvgText(text: string, maxUnits: number): string {
   if (!text) return "";
@@ -429,8 +455,18 @@ function renderInterSwarmNodeSvg(node: InterSwarmNode): SVGGElement {
   return g;
 }
 
+/** 估算 SVG 徽章文本的视觉像素宽（区分 CJK 全角与 ASCII 半角），防止中文标签溢出椭圆胶囊。 */
+function estimateBadgeWidth(text: string): number {
+  let px = 0;
+  for (const ch of text) {
+    px += ch.charCodeAt(0) > 0x2e7f ? 11.5 : 6.8;
+  }
+  return Math.max(26, Math.min(156, Math.ceil(px + 18)));
+}
+
 function renderEdgeBadge(x: number, y: number, label: string, extraCls = ""): SVGGElement {
-  const estWidth = Math.max(26, Math.min(136, label.length * 7.2 + 14));
+  const clipped = clipSvgText(label, 18);
+  const estWidth = estimateBadgeWidth(clipped);
   return svgEl(
     "g",
     { class: `sg-edge-badge ${extraCls}`.trim() },
@@ -450,7 +486,7 @@ function renderEdgeBadge(x: number, y: number, label: string, extraCls = ""): SV
         y: Math.round((y + 3.5) * 10) / 10,
         "text-anchor": "middle",
       },
-      clipSvgText(label, 18),
+      clipped,
     ),
   );
 }
@@ -475,6 +511,7 @@ export function mountSwarmGraph(
   let dragStartVbX = 0;
   let dragStartVbY = 0;
   let svgElRef: SVGSVGElement | null = null;
+  let lastGraphSig = "";
 
   const root = el("div", {
     class: opts.compact ? "sg-wrap sg-wrap-compact" : "sg-wrap",
@@ -605,6 +642,7 @@ export function mountSwarmGraph(
     clearChildren(stage);
     nodeGroupMap.clear();
     edgeGroupMap.clear();
+    lastGraphSig = graphVisualSignature(graph);
     root.setAttribute("data-graph-kind", graph.kind);
     root.setAttribute("data-graph-layout", graph.layoutMode);
     renderLegend();
@@ -865,6 +903,8 @@ export function mountSwarmGraph(
   return {
     element: root,
     update: (nextGraph, selection) => {
+      const nextSig = graphVisualSignature(nextGraph);
+      const structureChanged = nextSig !== lastGraphSig;
       const resetNeeded =
         nextGraph.kind !== graph.kind ||
         nextGraph.layoutMode !== graph.layoutMode ||
@@ -887,7 +927,12 @@ export function mountSwarmGraph(
       if (selectedEdgeId && !graph.edges.some((e) => e.id === selectedEdgeId)) {
         selectedEdgeId = null;
       }
-      renderSvg();
+      if (structureChanged) {
+        renderSvg();
+      } else {
+        if (resetNeeded) syncViewBoxAttr();
+        applyFocusClasses();
+      }
     },
     zoomIn,
     zoomOut,
