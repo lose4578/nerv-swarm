@@ -23,6 +23,7 @@ import {
   isOwnedByPrincipal,
   resolveSwarmDisplayName,
 } from "@nerv/ui-core";
+import { createAgentActivityController } from "../components/agent-activity";
 import { createAgentLaunchFields, type AgentLaunchValues } from "../components/agent-launch-fields";
 import { icon } from "../components/icons";
 import { openConfirmModal, openDangerTypeConfirmModal } from "../components/modal";
@@ -232,7 +233,7 @@ export function openSpawnAgentDrawer(ctx: AppContext, defaultSwarmId = ""): void
   });
 }
 
-/** 渲染 Agent 详情 + Explain 五段白盒 + 卡住处置四件套 + L2 实时视口。 */
+/** 渲染 AGY 风格 Agent 活动时间线优先抽屉（活动时间线 / 原始 L2 流 / 诊断 Explain + 卡住处置四件套）。 */
 export function openAgentDetailDrawer(ctx: AppContext, agent: Agent): void {
   const me = ctx.store.get().principal;
   // G-30：优先以服务端 redacted 裁决为准，再结合本地 principal 校验
@@ -244,77 +245,53 @@ export function openAgentDetailDrawer(ctx: AppContext, agent: Agent): void {
     badge: agent.role.toUpperCase(),
     mode: "l2",
     render: (body) => {
-      let l2Abort: AbortController | null = null;
-      let interestRev = 0n;
-      let l2Paused = false;
-      let activeL2Tab: "token" | "tool" | "pty" = "token";
-      let tokenBuf = "";
-      let toolLogs: string[] = [];
-      let ptyText = "";
-      let l2Status = "IDLE";
+      let activeTab: "timeline" | "l2" | "explain" = "timeline";
+      let explainLoading = false;
+      let explainError = "";
       let lastExp: AgentExplanation | undefined;
+
+      const gotoAgentsBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "btn btn-ghost btn-sm",
+          "data-agent-drawer-action": "goto-agents",
+        },
+        "前往 Agents 页 ↗",
+      );
+      gotoAgentsBtn.addEventListener("click", () => {
+        ctx.navigate(`/agents/${encodeURIComponent(agent.agentId)}`);
+      });
 
       const headBar = el(
         "div",
-        { class: "inline-bar" },
-        renderStatusCode(describeAgentState(agent.runtimeState, agent.blockedKind)),
-        el("span", { class: "mono fg2" }, `turn_open=${String(agent.turnOpen)}`),
-        el("span", { class: "mono fg2" }, QuiesceState[agent.quiesceState] ?? "—"),
-        !owned
-          ? renderStatusCode({
-              code: `ISOLATED · owner=${agent.ownerId}`,
-              label: "跨 Owner 只读状态",
-              tone: "isolated",
-              needsHuman: false,
-            })
-          : null,
+        { class: "inline-bar row-between" },
+        el(
+          "div",
+          { class: "inline-bar" },
+          renderStatusCode(describeAgentState(agent.runtimeState, agent.blockedKind)),
+          el("span", { class: "mono fg2" }, `turn_open=${String(agent.turnOpen)}`),
+          el("span", { class: "mono fg2" }, QuiesceState[agent.quiesceState] ?? "—"),
+          !owned
+            ? renderStatusCode({
+                code: `ISOLATED · owner=${agent.ownerId}`,
+                label: "跨 Owner 只读状态",
+                tone: "isolated",
+                needsHuman: false,
+              })
+            : null,
+        ),
+        gotoAgentsBtn,
       );
 
-      const explainSlot = el("div", { class: "form-stack" });
       const steerSlot = el("div");
+      const tabBarSlot = el("div", { class: "inline-bar row-between", "data-agent-drawer-tabs": "true" });
+      const tabContentSlot = el("div", { class: "form-stack", "data-agent-drawer-content": "true" });
 
       // 仅同 Owner 渲染控制按钮（共看分控：跨 Owner 不渲染而非置灰诱导）
       const controlBar = el("div", { class: "inline-bar" });
-      const loadExplain = async () => {
-        clearChildren(explainSlot);
-        explainSlot.appendChild(el("div", { class: "muted mono" }, "正在拉取 ExplainAgent 白盒诊断…"));
-        try {
-          const res = await ctx.clients.diagnostic.explainAgent({ agentId: agent.agentId });
-          if (res.explanation) {
-            lastExp = res.explanation;
-            renderExplainWhitebox(explainSlot, res.explanation, refCb, ctx);
-          }
-        } catch (err) {
-          clearChildren(explainSlot);
-          explainSlot.appendChild(
-            el("div", { class: "muted" }, `Explain 失败：${err instanceof Error ? err.message : String(err)}`),
-          );
-        }
-      };
-
-      const explainBtn = el("button", { type: "button", class: "btn btn-sm" }, "Explain");
-      explainBtn.addEventListener("click", () => void loadExplain());
-      controlBar.appendChild(explainBtn);
 
       if (owned) {
-        const cancelBtn = el("button", { type: "button", class: "btn btn-sm" }, "Cancel");
-        cancelBtn.addEventListener("click", () => {
-          void (async () => {
-            const ok = await openConfirmModal({
-              title: "中止当前回合 (CancelTurn)",
-              badge: "CANCEL TURN",
-              message: `确认中止 ${agent.agentId} 当前回合？`,
-              confirmLabel: "中止回合",
-              tone: "signal",
-            });
-            if (!ok) return;
-            const opKey = ctx.makeOpKey(agent.agentId);
-            void ctx.executeOp(`CancelTurn ${agent.agentId}`, opKey, () =>
-              ctx.clients.swarm.cancelTurn({ opKey, agentId: agent.agentId, reason: "web-console cancel" }),
-            );
-          })();
-        });
-
         const steerBtn = el("button", { type: "button", class: "btn btn-sm" }, "Steer");
         steerBtn.addEventListener("click", () => {
           clearChildren(steerSlot);
@@ -340,6 +317,49 @@ export function openAgentDetailDrawer(ctx: AppContext, agent: Agent): void {
           });
           steerSlot.appendChild(el("div", { class: "inline-bar" }, inp, send));
           inp.focus();
+        });
+
+        const cancelBtn = el("button", { type: "button", class: "btn btn-sm" }, "Cancel");
+        cancelBtn.addEventListener("click", () => {
+          void (async () => {
+            const ok = await openConfirmModal({
+              title: "中止当前回合 (CancelTurn)",
+              badge: "CANCEL TURN",
+              message: `确认中止 ${agent.agentId} 当前回合？`,
+              confirmLabel: "中止回合",
+              tone: "signal",
+            });
+            if (!ok) return;
+            const opKey = ctx.makeOpKey(agent.agentId);
+            void ctx.executeOp(`CancelTurn ${agent.agentId}`, opKey, () =>
+              ctx.clients.swarm.cancelTurn({ opKey, agentId: agent.agentId, reason: "web-console cancel" }),
+            );
+          })();
+        });
+
+        const respawnBtn = el("button", { type: "button", class: "btn btn-sm" }, "Respawn");
+        respawnBtn.addEventListener("click", () => {
+          void (async () => {
+            const ok = await openConfirmModal({
+              title: "基于 Handoff 重生 Agent",
+              badge: "RESPAWN",
+              message: `确认基于最新 Handoff 快照重生 ${agent.agentId} (--from-handoff)？`,
+              confirmLabel: "确认 Respawn",
+              tone: "primary",
+            });
+            if (!ok) return;
+            const opKey = ctx.makeOpKey(agent.agentId);
+            void ctx
+              .executeOp(`Respawn ${agent.agentId}`, opKey, () =>
+                ctx.clients.swarm.controlAgent({
+                  opKey,
+                  agentId: agent.agentId,
+                  action: AgentControlAction.RESPAWN_FROM_HANDOFF,
+                  reason: "web-console respawn",
+                }),
+              )
+              .then(() => void ctx.refreshAll());
+          })();
         });
 
         const killBtn = el("button", { type: "button", class: "btn btn-danger btn-sm" }, "Kill");
@@ -369,32 +389,7 @@ export function openAgentDetailDrawer(ctx: AppContext, agent: Agent): void {
           })();
         });
 
-        const respawnBtn = el("button", { type: "button", class: "btn btn-sm" }, "Respawn");
-        respawnBtn.addEventListener("click", () => {
-          void (async () => {
-            const ok = await openConfirmModal({
-              title: "基于 Handoff 重生 Agent",
-              badge: "RESPAWN",
-              message: `确认基于最新 Handoff 快照重生 ${agent.agentId} (--from-handoff)？`,
-              confirmLabel: "确认 Respawn",
-              tone: "primary",
-            });
-            if (!ok) return;
-            const opKey = ctx.makeOpKey(agent.agentId);
-            void ctx
-              .executeOp(`Respawn ${agent.agentId}`, opKey, () =>
-                ctx.clients.swarm.controlAgent({
-                  opKey,
-                  agentId: agent.agentId,
-                  action: AgentControlAction.RESPAWN_FROM_HANDOFF,
-                  reason: "web-console respawn",
-                }),
-              )
-              .then(() => void ctx.refreshAll());
-          })();
-        });
-
-        controlBar.append(cancelBtn, steerBtn, killBtn, respawnBtn);
+        controlBar.append(steerBtn, cancelBtn, respawnBtn, killBtn);
 
         if (agent.ownership === OwnershipMode.BRIDGED) {
           const promoteBtn = el("button", { type: "button", class: "btn btn-ghost btn-sm" }, "Promote");
@@ -438,137 +433,116 @@ export function openAgentDetailDrawer(ctx: AppContext, agent: Agent): void {
         el("dd", { class: "mono" }, agent.workspaceBinding?.repoId || "—"),
       );
 
-      // L2 实时视口（干净面板，零角标装饰，跨 Owner 显式隔离且绝不发起订阅）
-      const l2Box = el("div", { class: "panel" });
-      const l2Head = el("div", { class: "panel-head" });
-      const l2Body = el("div", { class: "l2-viewport" });
-      l2Box.append(l2Head, l2Body);
+      let drawerDisposed = false;
 
-      const renderL2 = () => {
-        clearChildren(l2Head);
-        clearChildren(l2Body);
+      const renderExplainTab = () => {
+        clearChildren(tabContentSlot);
+        const refreshExpBtn = el("button", { type: "button", class: "btn btn-sm" }, "刷新 Explain");
+        refreshExpBtn.addEventListener("click", () => void loadExplain());
 
-        if (!owned) {
-          l2Head.append(el("span", { class: "caps" }, "L2 LIVE SURFACE"), el("span", { class: "mono muted" }, "ISOLATED"));
-          l2Body.appendChild(
-            el(
-              "div",
-              { class: "isolated-box" },
-              el("div", { class: "mono" }, `ISOLATED · 跨 Owner (${agent.ownerId || "redacted"}) 的 L2 详细流不可见`),
-              el("div", { class: "mt-6 text-12" }, "遵循 Doc 03 共看分控红线，不发起 SurfaceDetail 订阅。"),
-            ),
+        if (explainLoading && !lastExp) {
+          tabContentSlot.appendChild(el("div", { class: "muted mono" }, "正在拉取 ExplainAgent 白盒诊断…"));
+          return;
+        }
+        if (explainError && !lastExp) {
+          tabContentSlot.append(
+            el("div", { class: "modal-error" }, `Explain 失败：${explainError}`),
+            refreshExpBtn,
           );
           return;
         }
+        if (!lastExp) {
+          tabContentSlot.append(
+            el("div", { class: "muted text-12" }, "暂无 Explain 诊断快照。"),
+            refreshExpBtn,
+          );
+          return;
+        }
+        renderExplainWhitebox(tabContentSlot, lastExp, refCb, ctx, () => void loadExplain());
+      };
 
-        const tabBar = el(
+      const renderActiveTab = () => {
+        if (drawerDisposed) return;
+        clearChildren(tabBarSlot);
+        const tabs = el(
           "div",
           { class: "tabs" },
           ...(
             [
-              ["token", "Token"],
-              ["tool", "Tool"],
-              ["pty", "PTY"],
+              ["timeline", "活动时间线"],
+              ["l2", "原始 L2 流"],
+              ["explain", "诊断 Explain"],
             ] as const
-          ).map(([t, label]) => {
-            const b = el("button", { type: "button", class: activeL2Tab === t ? "tab-btn active" : "tab-btn" }, label);
-            b.addEventListener("click", () => {
-              activeL2Tab = t;
-              renderL2();
+          ).map(([key, label]) => {
+            const btn = el(
+              "button",
+              {
+                type: "button",
+                class: activeTab === key ? "tab-btn active" : "tab-btn",
+                "data-agent-tab": key,
+              },
+              label,
+            );
+            btn.addEventListener("click", () => {
+              activeTab = key;
+              renderActiveTab();
             });
-            return b;
+            return btn;
           }),
         );
+        tabBarSlot.appendChild(tabs);
 
-        const pauseBtn = el("button", { type: "button", class: "btn btn-sm" }, l2Paused ? "继续" : "暂停");
-        pauseBtn.addEventListener("click", () => {
-          l2Paused = !l2Paused;
-          renderL2();
-        });
-
-        l2Head.append(
-          el("div", { class: "inline-bar" }, tabBar, el("span", { class: "mono muted" }, `${l2Status} · rev ${interestRev.toString()}`)),
-          pauseBtn,
-        );
-
-        if (activeL2Tab === "token") {
-          l2Body.appendChild(
-            document.createTextNode(
-              tokenBuf || (l2Status === "READY" ? "已连接 L2 详细流，等待驱动输出增量…" : "暂无 L2 Token 增量流。"),
-            ),
-          );
-          if (l2Status === "LIVE") {
-            l2Body.appendChild(el("span", { class: "cursor-thin" }));
-          }
-        } else if (activeL2Tab === "tool") {
-          l2Body.textContent = toolLogs.length > 0 ? toolLogs.join("\n---\n") : "暂无 Tool Diff 增量。";
+        if (activeTab === "timeline") {
+          activityCtrl.renderTimeline(tabContentSlot);
+        } else if (activeTab === "l2") {
+          activityCtrl.renderRawL2(tabContentSlot);
         } else {
-          l2Body.textContent = ptyText || "暂无 PTY 视口帧。";
+          renderExplainTab();
         }
       };
 
-      const startL2Stream = () => {
-        if (!owned) return;
-        const ac = new AbortController();
-        l2Abort = ac;
-        interestRev += 1n;
-        l2Status = "SUBSCRIBING";
-        renderL2();
-        const subId = `l2-${ctx.clientId}-${agent.agentId}`;
-        const dec = new TextDecoder();
-        void (async () => {
-          try {
-            for await (const frame of ctx.v1alpha1.surfaceDetail.watchSurfaceDetail(
-              {
-                subscriptionId: subId,
-                interestRev,
-                scopeRefs: [],
-                agentIds: [agent.agentId],
-              },
-              { signal: ac.signal },
-            )) {
-              if (ac.signal.aborted) break;
-              if (frame.frame.case === "initialBarriers") {
-                // 仅屏障就绪时不伪装 LIVE，待收到真实增量块后切 LIVE
-                l2Status = "READY";
-                if (!l2Paused) renderL2();
-              } else if (frame.frame.case === "chunk") {
-                const c = frame.frame.value;
-                l2Status = c.transientGap || c.chunkKind === "transient_gap" ? "GAP" : "LIVE";
-                const text = c.payload.length > 0 ? dec.decode(c.payload) : "";
-                if (c.chunkKind === "token_delta" && text) {
-                  tokenBuf = (tokenBuf + text).slice(-20_000);
-                } else if (c.chunkKind === "tool_diff" && text) {
-                  toolLogs = [...toolLogs, text].slice(-50);
-                } else if (c.chunkKind === "pty_viewport" && text) {
-                  ptyText = text;
-                }
-                if (!l2Paused) renderL2();
-              } else if (frame.frame.case === "missed") {
-                l2Status = "GAP";
-                if (!l2Paused) renderL2();
-                break;
-              }
-            }
-          } catch {
-            if (!ac.signal.aborted) {
-              l2Status = "OFFLINE";
-              renderL2();
-            }
+      const loadExplain = async () => {
+        if (typeof ctx.clients?.diagnostic?.explainAgent !== "function") return;
+        explainLoading = true;
+        explainError = "";
+        if (activeTab === "explain") renderExplainTab();
+        try {
+          const res = await ctx.clients.diagnostic.explainAgent({ agentId: agent.agentId });
+          if (drawerDisposed) return;
+          if (res.explanation) {
+            lastExp = res.explanation;
           }
-        })();
+        } catch (err) {
+          if (drawerDisposed) return;
+          explainError = err instanceof Error ? err.message : String(err);
+        } finally {
+          if (!drawerDisposed) {
+            explainLoading = false;
+            if (activeTab === "explain") renderExplainTab();
+          }
+        }
       };
 
-      body.append(headBar, controlBar, steerSlot, summary, l2Box, explainSlot);
-      renderL2();
-      startL2Stream();
+      const activityCtrl = createAgentActivityController(ctx, agent, {
+        owned,
+        refCb,
+        onChange: () => {
+          if (activeTab === "timeline") {
+            activityCtrl.renderTimeline(tabContentSlot);
+          } else if (activeTab === "l2") {
+            activityCtrl.renderRawL2(tabContentSlot);
+          }
+        },
+      });
+
+      body.append(headBar, controlBar, steerSlot, summary, tabBarSlot, tabContentSlot);
+      renderActiveTab();
+      activityCtrl.start();
       void loadExplain();
 
       return () => {
-        // 中止独立的 WatchSurfaceDetail 流后，服务端 defer cleanup() 会立即释放订阅；
-        // 不再在 abort 之后追发 UpdateSurfaceInterest，避免必现的 404 NOT_FOUND 竞态。
-        l2Abort?.abort();
-        void lastExp;
+        drawerDisposed = true;
+        activityCtrl.destroy();
       };
     },
   });
@@ -579,6 +553,7 @@ function renderExplainWhitebox(
   exp: AgentExplanation,
   refCb: { resolveRef: (uri: string) => Promise<never> } | { resolveRef: (uri: string) => Promise<any> },
   ctx: AppContext,
+  onRefresh?: () => void,
 ): void {
   clearChildren(slot);
   const copyBtn = el("button", { type: "button", class: "btn btn-sm" }, "复制 JSON");
@@ -587,12 +562,24 @@ function renderExplainWhitebox(
     if (navigator.clipboard) void navigator.clipboard.writeText(json);
     ctx.pushToast({ title: "已复制 Explain JSON", tone: "neutral" });
   });
+  const refreshBtn = onRefresh
+    ? (() => {
+        const b = el("button", { type: "button", class: "btn btn-ghost btn-sm" }, "刷新");
+        b.addEventListener("click", onRefresh);
+        return b;
+      })()
+    : null;
 
   slot.appendChild(
     el(
       "div",
       { class: "panel" },
-      el("div", { class: "panel-head" }, el("span", { class: "caps" }, "EXPLAIN WHITEBOX"), copyBtn),
+      el(
+        "div",
+        { class: "panel-head" },
+        el("span", { class: "caps" }, "EXPLAIN WHITEBOX"),
+        el("div", { class: "inline-bar" }, refreshBtn, copyBtn),
+      ),
       el(
         "div",
         { class: "panel-body form-stack" },
@@ -707,6 +694,8 @@ export function mountAgentsView(
 ): { update: () => void } {
   let groupBy: "swarm" | "node" | "role" = "swarm";
   let search = "";
+  let pendingFocusAgentId = focusedAgentId?.trim() || "";
+  let focusRefreshRequested = false;
 
   const root = el("div", { class: "view-container" });
   const titleEl = el("h1", { class: "view-title" });
@@ -804,9 +793,10 @@ export function mountAgentsView(
             undefined,
             owned
               ? (() => {
-                  const detailBtn = el("button", { type: "button", class: "btn btn-sm" }, "详情 / L2");
+                  const detailBtn = el("button", { type: "button", class: "btn btn-sm" }, "活动 / L2");
                   detailBtn.addEventListener("click", (ev) => {
                     ev.stopPropagation();
+                    pendingFocusAgentId = "";
                     openAgentDetailDrawer(ctx, ag);
                   });
                   return detailBtn;
@@ -814,7 +804,10 @@ export function mountAgentsView(
               : el("span", { class: "mono muted" }, "仅状态可见"),
           ),
         );
-        row.addEventListener("click", () => openAgentDetailDrawer(ctx, ag));
+        row.addEventListener("click", () => {
+          pendingFocusAgentId = "";
+          openAgentDetailDrawer(ctx, ag);
+        });
         tbody.appendChild(row);
       }
 
@@ -877,16 +870,33 @@ export function mountAgentsView(
     listSlot,
   );
 
+  // 冷启动或子 Worker 刚拉起导致 store.agents 尚未命中时，触发一次 refreshAll 并在后续 update 首次命中时自动补开抽屉
+  const tryOpenPendingFocus = () => {
+    if (!pendingFocusAgentId) return;
+    const hit = ctx.store
+      .get()
+      .agents.find((a) => a.agentId === pendingFocusAgentId || a.name === pendingFocusAgentId);
+    if (hit) {
+      pendingFocusAgentId = "";
+      openAgentDetailDrawer(ctx, hit);
+      return;
+    }
+    if (!focusRefreshRequested) {
+      focusRefreshRequested = true;
+      void ctx.refreshAll();
+    }
+  };
+
   renderGroupTabs();
   renderList();
   clearChildren(container);
   container.appendChild(root);
+  tryOpenPendingFocus();
 
-  // 仅在首次路由进入时按 focusedAgentId 自动打开抽屉；后续 Store 刷新绝不重开已关闭抽屉
-  if (focusedAgentId) {
-    const hit = ctx.store.get().agents.find((a) => a.agentId === focusedAgentId || a.name === focusedAgentId);
-    if (hit) openAgentDetailDrawer(ctx, hit);
-  }
-
-  return { update: renderList };
+  return {
+    update: () => {
+      renderList();
+      tryOpenPendingFocus();
+    },
+  };
 }

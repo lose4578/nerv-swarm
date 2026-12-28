@@ -2597,3 +2597,426 @@ textarea {
     max-height: 260px;
   }
 }
+
+/* ===== 对话页紧凑工具条、消息语义高亮与 WorkerFold 摘要卡 ===== */
+.chat-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 6px var(--sp-4);
+  background: var(--bg-1);
+  border-bottom: var(--hairline) solid var(--line-1);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.msg-row.msg-task-publish {
+  background: var(--signal-soft);
+  border-left: 2px solid var(--signal);
+}
+
+.msg-row.msg-error {
+  background: var(--danger-soft);
+  border-left: 2px solid var(--danger);
+}
+
+.msg-row.msg-row-highlight {
+  background: var(--info-soft);
+  box-shadow: inset 2px 0 0 var(--info);
+}
+
+.worker-fold-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  border: var(--hairline) solid var(--line-2);
+  color: var(--fg-1);
+}
+
+.worker-fold-summary:hover {
+  border-color: var(--line-3);
+  background: var(--bg-3);
+}
+
+.worker-fold-preview {
+  font-family: var(--font-sans);
+  font-size: var(--fs-12);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+
+.live-preview-kind {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-3);
+  border: var(--hairline) solid var(--line-2);
+  color: var(--fg-2);
+  font-size: var(--fs-11);
+}
+
+.live-preview-body {
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+/* ===== AGY 风格结构化任务看板与发布面板 ===== */
+.chat-tasks-panel {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  background: var(--bg-0);
+}
+
+.task-board-shell {
+  padding: var(--sp-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  max-width: 1360px;
+}
+
+.task-goal-card {
+  border-left: 2px solid var(--fg-1);
+}
+
+.task-publish-panel {
+  border-color: var(--signal-line);
+}
+
+.task-publish-modal {
+  width: min(640px, 94vw);
+}
+
+.task-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3);
+}
+
+.task-published-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: var(--hairline) solid var(--ok);
+  background: var(--ok-soft);
+  color: var(--fg-1);
+  font-size: var(--fs-12);
+  flex-wrap: wrap;
+}
+
+.task-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.task-board-columns {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--sp-3);
+  align-items: start;
+}
+
+.task-column {
+  background: var(--bg-1);
+  border: var(--hairline) solid var(--line-2);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.task-column-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 8px 10px;
+  border-bottom: var(--hairline) solid var(--line-2);
+  background: var(--bg-2);
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+}
+
+.task-col-list {
+  padding: var(--sp-2);
+  min-height: 88px;
+}
+
+.task-col-empty {
+  padding: var(--sp-4) var(--sp-2);
+  text-align: center;
+}
+
+.task-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: var(--hairline) solid var(--line-2);
+  background: var(--bg-2);
+  transition: border-color var(--dur-1) var(--ease-out);
+}
+
+.task-card:hover {
+  border-color: var(--line-3);
+}
+
+.task-card-title {
+  font-size: var(--fs-13);
+  font-weight: 600;
+  color: var(--fg-1);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.task-card-body {
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.task-ws-chip {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  border: var(--hairline) solid var(--line-2);
+  background: var(--bg-3);
+  color: var(--fg-2);
+  font-size: var(--fs-11);
+}
+
+.task-blocked-box {
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  border: var(--hairline) solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--warn);
+  overflow-wrap: anywhere;
+}
+
+.task-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: var(--hairline) solid var(--line-1);
+}
+
+.task-assignee-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  border: var(--hairline) solid var(--line-2);
+  background: var(--bg-3);
+  color: var(--fg-1);
+  font-size: var(--fs-11);
+  cursor: pointer;
+}
+
+.task-assignee-btn:hover {
+  border-color: var(--line-3);
+  background: var(--bg-4);
+}
+
+.task-card-actions {
+  padding-top: 4px;
+  gap: 6px;
+}
+
+.task-reassign-select {
+  min-height: 24px;
+  padding: 2px 6px;
+  font-size: var(--fs-11);
+  max-width: 136px;
+}
+
+.task-members-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.task-member-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: var(--hairline) solid var(--line-2);
+  background: var(--bg-2);
+  color: var(--fg-1);
+  cursor: pointer;
+  text-align: left;
+}
+
+.task-member-pill:hover {
+  border-color: var(--line-3);
+  background: var(--bg-3);
+}
+
+/* ===== AGY 风格 Agent 活动时间线与原始 L2 流分轨 ===== */
+.activity-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.activity-source-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  border: var(--hairline) solid var(--line-2);
+  background: var(--bg-3);
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+}
+
+.activity-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.activity-turn-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding-left: 10px;
+  border-left: 2px solid var(--line-2);
+}
+
+.activity-turn-head {
+  color: var(--fg-3);
+}
+
+.activity-card {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: var(--hairline) solid var(--line-2);
+  background: var(--bg-2);
+}
+
+.activity-card.activity-task {
+  border-left: 3px solid var(--info);
+}
+
+.activity-card.activity-reasoning {
+  border-left: 3px solid var(--fg-3);
+}
+
+.activity-card.activity-tool {
+  border-left: 3px solid var(--line-3);
+}
+
+.activity-card.activity-output {
+  border-left: 3px solid var(--ok);
+}
+
+.activity-card.activity-error {
+  border-color: var(--danger);
+  border-left: 3px solid var(--danger);
+  background: var(--danger-soft);
+}
+
+.activity-card.activity-lifecycle {
+  background: var(--bg-1);
+}
+
+.activity-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.activity-icon {
+  font-size: var(--fs-13);
+  line-height: 1;
+}
+
+.activity-summary {
+  font-size: var(--fs-12);
+  color: var(--fg-1);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.activity-detail > summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.activity-live-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: var(--hairline) solid var(--signal-line);
+  border-left: 3px solid var(--signal);
+  background: var(--bg-2);
+}
+
+.activity-live-tool,
+.activity-live-output {
+  padding-top: 4px;
+  border-top: var(--hairline) solid var(--line-1);
+}
+
+.l2-section {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: var(--hairline) solid var(--line-1);
+  background: var(--bg-1);
+}
+
+.l2-section.l2-reasoning {
+  border-left: 2px solid var(--info);
+}
+
+.l2-section.l2-error {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.l2-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  line-height: 1.5;
+  color: var(--fg-1);
+}
+
+@media (max-width: 1200px) {
+  .task-board-columns {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 680px) {
+  .task-board-columns,
+  .task-form-grid {
+    grid-template-columns: 1fr;
+  }
+}

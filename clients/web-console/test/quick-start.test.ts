@@ -993,17 +993,17 @@ test("侧栏导航分组、单 Agent 自动 @mention、worker-fold 修复与 DM 
     assert.equal(chatHost.findAll((n) => n.attrs["data-chat-action"] === "spawn-agent").length, 1);
     assert.equal(chatHost.findAll((n) => n.attrs["data-chat-context-action"] === "spawn-agent").length, 1);
 
-    // main 与 board 模式发消息均自动 @ ag-solo
+    // 主控精简与全部消息模式下，单 Agent 均自动 @ ag-solo
     const ta = chatHost.findAll((n) => n.tagName === "textarea")[0];
     const sendBtn = chatHost.findAll((n) => n.tagName === "button" && n.textAll().includes("发送"))[0];
-    ta.value = "main 模式直发";
+    ta.value = "主控精简模式直发";
     sendBtn.trigger("click");
     await tick();
     assert.deepEqual(postedReqs[0]?.explicitMentions, ["ag-solo"]);
 
-    chatHost.findAll((n) => n.tagName === "button" && n.textAll() === "看板 Board")[0].trigger("click");
+    chatHost.findAll((n) => n.attrs["data-chat-view-mode-btn"] === "all")[0].trigger("click");
     await tick();
-    ta.value = "board 模式直发";
+    ta.value = "全部消息模式直发";
     sendBtn.trigger("click");
     await tick();
     assert.deepEqual(postedReqs[1]?.explicitMentions, ["ag-solo"]);

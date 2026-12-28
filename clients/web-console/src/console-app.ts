@@ -88,7 +88,7 @@ export const NAV_GROUPS: readonly NavGroupDef[] = [
 
 const NAV_ITEMS: readonly NavItemDef[] = NAV_GROUPS.flatMap((g) => g.items);
 
-/** 构造对话视图规范路径，确保侧栏切群/切图谱标签后 URL、面包屑与顶栏 STOP 单源同步。 */
+/** 构造对话视图规范路径，确保侧栏切群/切任务看板/切图谱标签后 URL、面包屑与顶栏 STOP 单源同步。 */
 export function buildChatRoutePath(swarmId: string, dmPeer = "", tab = ""): string {
   const sid = swarmId.trim();
   if (!sid) return "/chat";
@@ -96,9 +96,10 @@ export function buildChatRoutePath(swarmId: string, dmPeer = "", tab = ""): stri
   if (peer) {
     return `/chat/${encodeURIComponent(sid)}/dm/${encodeURIComponent(peer)}`;
   }
-  return tab === "graph"
-    ? `/chat/${encodeURIComponent(sid)}?tab=graph`
-    : `/chat/${encodeURIComponent(sid)}`;
+  if (tab === "graph" || tab === "tasks") {
+    return `/chat/${encodeURIComponent(sid)}?tab=${tab}`;
+  }
+  return `/chat/${encodeURIComponent(sid)}`;
 }
 
 /** 单源解析顶栏 Emergency STOP 默认作用域（优先对齐当前会话实时选中的 Swarm）。 */

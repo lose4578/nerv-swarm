@@ -18,6 +18,7 @@ import {
   formatClockTime,
   formatId,
   mergeBoardMessages,
+  mergeSwarmAgentsIntoState,
   NODE_STATE_SEMANTICS,
   NODE_TRACK_LABELS,
   peerFromDmChannel,
@@ -998,17 +999,22 @@ function mountSwarmAgentMap(
             }
           } else if (frame.frame.case === "agentPresence") {
             const p = frame.frame.value;
-            members = members.map((a) =>
-              a.agentId === p.agentId
-                ? {
-                    ...a,
-                    runtimeState: p.runtimeState,
-                    turnOpen: p.turnOpen,
-                    quiesceState: p.quiesceState,
-                    blockedKind: p.blockedKind,
-                  }
-                : a,
-            );
+            let updatedAgent: Agent | undefined;
+            members = members.map((a) => {
+              if (a.agentId !== p.agentId) return a;
+              updatedAgent = {
+                ...a,
+                runtimeState: p.runtimeState,
+                turnOpen: p.turnOpen,
+                quiesceState: p.quiesceState,
+                blockedKind: p.blockedKind,
+              };
+              return updatedAgent;
+            });
+            if (updatedAgent) {
+              const merged = updatedAgent;
+              ctx.store.update((prev) => mergeSwarmAgentsIntoState(prev, swarmId, [merged]));
+            }
             rebuild();
           } else if (frame.frame.case === "missed") {
             if (myEpoch === loadEpoch) void loadSwarmData();
@@ -1032,6 +1038,7 @@ function mountSwarmAgentMap(
     snapshotDone = true;
     if (snapRes) {
       members = snapRes.agents;
+      ctx.store.update((prev) => mergeSwarmAgentsIntoState(prev, swarmId, snapRes.agents));
       if (snapRes.swarm?.homeStream) {
         loadedSwarmHomeStream = snapRes.swarm.homeStream;
         const authoritativeScope = currentScopeRef();

@@ -792,7 +792,7 @@ test("蜂群图谱主视图：/map 星图图层开关、双击下钻与 /map/:sw
   agentHandle.destroy();
 });
 
-test("对话页第 5 标签「Agent 图谱」（复用数据不重拉流 + ?tab=graph）与总览页全部入口打通", async () => {
+test("对话页 4 正交标签中「Agent 图谱」（复用数据不重拉流 + ?tab=graph）与总览页全部入口打通", async () => {
   installFakeEnv("/chat/sw-1");
   const state = makeRichConsoleState();
   let tailCalls = 0;
@@ -821,31 +821,37 @@ test("对话页第 5 标签「Agent 图谱」（复用数据不重拉流 + ?tab=
     },
   });
 
-  // 1. 常规进入对话页，加载 1 次消息与 1 次 TailScope，切到第 5 标签「Agent 图谱」不得重复拉流
+  // 1. 常规进入对话页，加载 1 次消息与 1 次 TailScope，切到「Agent 图谱」不得重复拉流
   const chatHost = new FakeNode("div");
   const chatHandle = mountChatView(chatHost as unknown as HTMLElement, ctx, { swarmId: "sw-1" });
-  await flushMicrotasks();
-  assert.equal(readCalls, 1);
-  assert.equal(tailCalls, 1);
+  try {
+    await flushMicrotasks();
+    assert.equal(readCalls, 1);
+    assert.equal(tailCalls, 1);
 
-  const tabs = chatHost.findAll((n) => n.attrs["data-chat-tab"] !== undefined);
-  assert.equal(tabs.length, 5);
-  const graphTab = tabs.find((t) => t.attrs["data-chat-tab"] === "graph")!;
-  assert.equal(graphTab.textAll(), "Agent 图谱");
+    const tabs = chatHost.findAll((n) => n.attrs["data-chat-tab"] !== undefined);
+    assert.deepEqual(
+      tabs.map((t) => t.attrs["data-chat-tab"]),
+      ["chat", "tasks", "dm", "graph"],
+    );
+    const graphTab = tabs.find((t) => t.attrs["data-chat-tab"] === "graph")!;
+    assert.equal(graphTab.textAll(), "Agent 图谱");
 
-  graphTab.trigger("click");
-  await flushMicrotasks();
-  assert.equal(readCalls, 1, "切换到 Agent 图谱标签应复用已加载消息，不得重复调用 readMessages");
-  assert.equal(tailCalls, 1, "切换到 Agent 图谱标签应复用当前 TailScope，不得重复建流");
-  assert.equal(chatHost.findAll((n) => n.attrs["data-graph-svg"] === "swarm-agents").length, 1);
-  assert.equal(chatHost.findAll((n) => n.attrs["data-graph-edge-kind"] === "mention").length, 1);
+    graphTab.trigger("click");
+    await flushMicrotasks();
+    assert.equal(readCalls, 1, "切换到 Agent 图谱标签应复用已加载消息，不得重复调用 readMessages");
+    assert.equal(tailCalls, 1, "切换到 Agent 图谱标签应复用当前 TailScope，不得重复建流");
+    assert.equal(chatHost.findAll((n) => n.attrs["data-graph-svg"] === "swarm-agents").length, 1);
+    assert.equal(chatHost.findAll((n) => n.attrs["data-graph-edge-kind"] === "mention").length, 1);
 
-  // 右侧成员区「全屏图谱」跳转 /map/sw-1
-  const fullMapBtn = chatHost.findAll((n) => n.attrs["data-chat-context-action"] === "open-swarm-map")[0];
-  assert.ok(fullMapBtn);
-  fullMapBtn.trigger("click");
-  assert.equal(navigated.at(-1), "/map/sw-1");
-  chatHandle.destroy();
+    // 右侧成员区「全屏图谱」跳转 /map/sw-1
+    const fullMapBtn = chatHost.findAll((n) => n.attrs["data-chat-context-action"] === "open-swarm-map")[0];
+    assert.ok(fullMapBtn);
+    fullMapBtn.trigger("click");
+    assert.equal(navigated.at(-1), "/map/sw-1");
+  } finally {
+    chatHandle.destroy();
+  }
 
   // 2. 支持 ?tab=graph 直达 Agent 图谱标签
   const directHost = new FakeNode("div");
@@ -853,11 +859,14 @@ test("对话页第 5 标签「Agent 图谱」（复用数据不重拉流 + ?tab=
     swarmId: "sw-1",
     initialTab: "graph",
   });
-  await flushMicrotasks();
-  const graphPanel = directHost.findAll((n) => n.attrs["data-chat-graph-panel"] === "true")[0];
-  assert.equal(graphPanel.classList.contains("hidden"), false);
-  assert.equal(directHost.findAll((n) => n.attrs["data-graph-svg"] === "swarm-agents").length, 1);
-  directHandle.destroy();
+  try {
+    await flushMicrotasks();
+    const graphPanel = directHost.findAll((n) => n.attrs["data-chat-graph-panel"] === "true")[0];
+    assert.equal(graphPanel.classList.contains("hidden"), false);
+    assert.equal(directHost.findAll((n) => n.attrs["data-graph-svg"] === "swarm-agents").length, 1);
+  } finally {
+    directHandle.destroy();
+  }
 
   // 3. Overview 总览页入口：「蜂群星图 →」跳转 /map，每行「图谱」跳转 /map/:swarmId
   const ovHost = new FakeNode("div");
