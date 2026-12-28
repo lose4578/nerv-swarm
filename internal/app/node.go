@@ -50,11 +50,16 @@ type NodeInstance struct {
 	Gateway     *gwserver.Server
 	LocalDB     *localstore.LocalStateDB
 	ProjDB      *localstore.ProjectionDB
-	ListenURL    string
-	TCBListenURL string
-	MCPURL       string
-	mcpServer   *http.Server
-	bcastSub    spi.ControlSubscription
+	ListenURL     string
+	TCBListenURL  string
+	UDSPath       string
+	MCPURL        string
+	mcpServer     *http.Server
+	udsServer     *http.Server
+	gwBaseCancel  context.CancelFunc
+	gwServeCancel context.CancelFunc
+	gwWG          sync.WaitGroup
+	bcastSub      spi.ControlSubscription
 	deliverySub spi.ControlSubscription
 	unsubCancel func() error
 	unsubResume func() error
@@ -661,14 +666,18 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 	agentSyncer := newNodeAgentStateSyncer(cfg, tr, rt, &backendRef)
 	rt.SetOnAgentStateChanged(func(agentID string) {
 		agentSyncer.Trigger()
-		if mcpProxy.HasAgent(agentID) {
-			if rec, gErr := rt.Runner.GetAgent(bgCtx, agentID); gErr == nil && rec != nil && rec.Agent != nil &&
-				rec.Agent.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+		if rec, gErr := rt.Runner.GetAgent(bgCtx, agentID); gErr == nil && rec != nil && rec.Agent != nil &&
+			rec.Agent.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+			if mcpProxy.HasAgent(agentID) {
 				mcpProxy.RevokeInstance(agentID, rec.Agent.GetInstanceId(), rec.Agent.GetRunEpoch())
+			}
+			if b := backendRef.Load(); b != nil && b.hubCollab == nil {
+				b.cancelAutoTasksForAgent(bgCtx, agentID, "agent_dead")
+				b.reapStaleAndExpiredCards(bgCtx)
 			}
 		}
 	})
-	go runNodeScopeDeliveryPump(bgCtx, deliverySub, rt)
+	go runNodeScopeDeliveryPump(bgCtx, deliverySub, rt, localDB)
 	go agentSyncer.Run(bgCtx)
 	go runNodeAuthorityVersionWatch(bgCtx, cfg, tr.KVStore(), rt)
 	go watchStopResumedEpochs(bgCtx, cfg, tr.KVStore(), localDB, rt, &backendRef)
@@ -813,12 +822,11 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 		_ = tr.Close(ctx)
 		return nil, fmt.Errorf("监听网关 %s 失败: %w", cfg.ListenAddr, err)
 	}
-	go func() {
-		_ = gw.Serve(ctx, ln)
-	}()
+	var tcbLn net.Listener
 	var tcbListenURL string
 	if cfg.TCBListenAddr != "" {
-		tcbLn, tErr := net.Listen("tcp", cfg.TCBListenAddr)
+		var tErr error
+		tcbLn, tErr = net.Listen("tcp", cfg.TCBListenAddr)
 		if tErr != nil {
 			_ = ln.Close()
 			_ = mcpSrv.Close()
@@ -839,44 +847,86 @@ func startRuntimeRole(ctx context.Context, role Role, cfg CommonFlags, customDri
 			return nil, fmt.Errorf("独立 TCB 监听 %s 失败: %w", cfg.TCBListenAddr, tErr)
 		}
 		tcbListenURL = "http://" + tcbLn.Addr().String()
-		go func() {
-			_ = gw.ServeTCB(ctx, tcbLn)
-		}()
-	}
-	if cfg.UDSPath != "" {
-		go func() {
-			_ = gw.ListenAndServeUDS(ctx, cfg.UDSPath)
-		}()
 	}
 
-	return &NodeInstance{
-		Role:         role,
-		Config:       cfg,
-		Transport:    tr,
-		Policy:       pe,
-		Collab:       ce,
-		Runtime:      rt,
-		Drivers:      drivers,
-		Gateway:      gw,
-		LocalDB:      localDB,
-		ProjDB:       projDB,
-		ListenURL:    "http://" + ln.Addr().String(),
-		TCBListenURL: tcbListenURL,
-		MCPURL:       mcpURL,
-		mcpServer:    mcpSrv,
-		bcastSub:     bcastSub,
-		deliverySub:  deliverySub,
-		unsubCancel:  unsubCancel,
-		unsubResume:  unsubResume,
-		unsubAgent:   unsubAgent,
-		unsubBrowse:  unsubBrowse,
+	gwBaseCtx, gwBaseCancel := context.WithCancel(context.Background())
+	gwServeCtx, gwServeCancel := context.WithCancel(context.Background())
+	inst := &NodeInstance{
+		Role:          role,
+		Config:        cfg,
+		Transport:     tr,
+		Policy:        pe,
+		Collab:        ce,
+		Runtime:       rt,
+		Drivers:       drivers,
+		Gateway:       gw,
+		LocalDB:       localDB,
+		ProjDB:        projDB,
+		ListenURL:     "http://" + ln.Addr().String(),
+		TCBListenURL:  tcbListenURL,
+		MCPURL:        mcpURL,
+		mcpServer:     mcpSrv,
+		gwBaseCancel:  gwBaseCancel,
+		gwServeCancel: gwServeCancel,
+		bcastSub:      bcastSub,
+		deliverySub:   deliverySub,
+		unsubCancel:   unsubCancel,
+		unsubResume:   unsubResume,
+		unsubAgent:    unsubAgent,
+		unsubBrowse:   unsubBrowse,
 		unsubModels:   unsubModels,
 		unsubExplain:  unsubExplain,
 		unsubActivity: unsubActivity,
 		agentSyncer:   agentSyncer,
-		bgCancel:     bgCancel,
-		backend:      backend,
-	}, nil
+		bgCancel:      bgCancel,
+		backend:       backend,
+	}
+
+	udsSrv, actualUDS, uErr := startGatewayUDS(gwBaseCtx, gw, role, &inst.Config, &inst.gwWG)
+	if uErr != nil {
+		gwServeCancel()
+		gwBaseCancel()
+		if tcbLn != nil {
+			_ = tcbLn.Close()
+		}
+		_ = ln.Close()
+		_ = mcpSrv.Close()
+		bgCancel()
+		backend.stopControlLoops()
+		_ = deliverySub.Close()
+		_ = unsubActivity()
+		_ = unsubExplain()
+		_ = unsubModels()
+		_ = unsubBrowse()
+		_ = unsubAgent()
+		_ = unsubResume()
+		_ = unsubCancel()
+		_ = bcastSub.Close()
+		_ = rt.Close()
+		_ = projDB.Close()
+		_ = localDB.Close()
+		_ = tr.Close(ctx)
+		return nil, fmt.Errorf("%s UDS 监听失败: %w", role, uErr)
+	}
+	inst.udsServer = udsSrv
+	inst.UDSPath = actualUDS
+
+	// 使用独立的 gwServeCtx 驱动 Serve/ServeTCB，停机时统一由 NodeInstance.Close -> Gateway.Shutdown 控制，
+	// 消除 ctx 取消时 gw.Serve 与 inst.Close 竞态双调 Shutdown。
+	inst.gwWG.Add(1)
+	go func() {
+		defer inst.gwWG.Done()
+		_ = gw.Serve(gwServeCtx, ln)
+	}()
+	if tcbLn != nil {
+		inst.gwWG.Add(1)
+		go func() {
+			defer inst.gwWG.Done()
+			_ = gw.ServeTCB(gwServeCtx, tcbLn)
+		}()
+	}
+
+	return inst, nil
 }
 
 // TriggerAgentStateSync 立即触发一轮本节点 Agent 运行态向 Hub KV 的回写与在线态广播（供状态回调挂接）。
@@ -901,10 +951,20 @@ func (n *NodeInstance) Close(ctx context.Context) error {
 	if n.bgCancel != nil {
 		n.bgCancel()
 	}
-	_ = n.Gateway.Shutdown(ctx)
-	if n.mcpServer != nil {
-		_ = n.mcpServer.Shutdown(ctx)
+	if n.gwBaseCancel != nil {
+		n.gwBaseCancel()
 	}
+	_ = n.Gateway.Shutdown(ctx)
+	if n.udsServer != nil {
+		_ = shutdownHTTPServerWithFallback(ctx, n.udsServer)
+	}
+	if n.mcpServer != nil {
+		_ = shutdownHTTPServerWithFallback(ctx, n.mcpServer)
+	}
+	if n.gwServeCancel != nil {
+		n.gwServeCancel()
+	}
+	n.gwWG.Wait()
 	if n.unsubCancel != nil {
 		_ = n.unsubCancel()
 	}
@@ -1188,10 +1248,40 @@ func runNodeAuthorityVersionWatch(ctx context.Context, cfg CommonFlags, kv spi.K
 	})
 }
 
+// isAgentStopLockedLocally 判断目标 Agent 是否已处于 stop_locked 或命中本地三级持久化 STOP 锁。
+func isAgentStopLockedLocally(ctx context.Context, localDB *localstore.LocalStateDB, ag *nervv1.Agent) bool {
+	if ag == nil {
+		return false
+	}
+	if strings.HasPrefix(strings.TrimSpace(ag.GetBlockedReason()), "stop_locked") {
+		return true
+	}
+	if localDB == nil {
+		return false
+	}
+	scopes := make([]string, 0, 3)
+	if nid := strings.TrimSpace(ag.GetNodeId()); nid != "" {
+		scopes = append(scopes, "node:"+nid)
+	}
+	if sid := strings.TrimSpace(ag.GetSwarmId()); sid != "" {
+		scopes = append(scopes, "swarm:"+sid)
+	}
+	if aid := strings.TrimSpace(ag.GetAgentId()); aid != "" {
+		scopes = append(scopes, "agent:"+aid)
+	}
+	for _, sc := range scopes {
+		if st, found, err := localDB.GetStopState(ctx, sc); err == nil && found && st.DesiredState == "stopped" {
+			return true
+		}
+	}
+	return false
+}
+
 // runNodeScopeDeliveryPump 生产级权威消息自动投递泵：
 // 1. FA-11（R4-P1-03）：保留权威发送者 PrincipalKind/OwnerId；共享聊天中人类未显式 @mention 绝不唤醒任何 Agent（即便 mentions_only=false）；
-// 2. R4-P1-02：严格先 EnqueueEventWithMeta 落盘成功后再登记去重并 Ack；任一目标因关闸等暂时失败绝不 Ack、绝不污染去重表，并保留重试与 JetStream 重投！
-func runNodeScopeDeliveryPump(ctx context.Context, sub spi.ControlSubscription, rt *runtime.Runtime) {
+// 2. R4-P1-02：严格先 EnqueueEventWithMeta 落盘成功后再登记去重并 Ack；任一目标因关闸等暂时失败绝不 Ack、绝不污染去重表，并保留重试与 JetStream 重投；
+// 3. 急停联动：跳过处于 stop_locked 或命中本地 STOP 锁的 Agent，并将 ERROR_CODE_STOP_EPOCH_ACTIVE 视为终态正常 Ack，绝不重试阻塞流。
+func runNodeScopeDeliveryPump(ctx context.Context, sub spi.ControlSubscription, rt *runtime.Runtime, localDB *localstore.LocalStateDB) {
 	defer sub.Close()
 	var mu sync.Mutex
 	delivered := make(map[string]struct{})
@@ -1245,6 +1335,9 @@ func runNodeScopeDeliveryPump(ctx context.Context, sub spi.ControlSubscription, 
 				continue
 			}
 			ag := rec.Agent
+			if isAgentStopLockedLocally(ctx, localDB, ag) {
+				continue
+			}
 			if bm.GetFrom() != "" && bm.GetFrom() == ag.GetAgentId() {
 				continue
 			}
@@ -1262,7 +1355,8 @@ func runNodeScopeDeliveryPump(ctx context.Context, sub spi.ControlSubscription, 
 				}
 				mentioned = true
 			} else {
-				mentioned = matchesAgentMention(bm.GetExplicitMentions(), ag.GetAgentId(), ag.GetName())
+				mentioned = matchesAgentMention(bm.GetExplicitMentions(), ag.GetAgentId(), ag.GetName()) ||
+					matchesAgentMention(bm.GetResolvedMentions(), ag.GetAgentId(), ag.GetName())
 				sameSwarm := swarmID != "" && ag.GetSwarmId() == swarmID
 				if !sameSwarm && !mentioned {
 					continue
@@ -1325,7 +1419,9 @@ func runNodeScopeDeliveryPump(ctx context.Context, sub spi.ControlSubscription, 
 			}
 			if err := rt.Runner.EnqueueEventWithMeta(ctx, ag.GetAgentId(), frame, mentioned); err != nil {
 				code := spi.ErrorCodeOf(err)
-				if code == nervv1.ErrorCode_ERROR_CODE_NOT_FOUND || code == nervv1.ErrorCode_ERROR_CODE_ALREADY_COMMITTED {
+				if code == nervv1.ErrorCode_ERROR_CODE_NOT_FOUND ||
+					code == nervv1.ErrorCode_ERROR_CODE_ALREADY_COMMITTED ||
+					code == nervv1.ErrorCode_ERROR_CODE_STOP_EPOCH_ACTIVE {
 					continue
 				}
 				// 关闸/恢复态/瞬时失败：严禁记录去重、严禁 Ack，留待后续重试或 JetStream 重投！
@@ -1419,9 +1515,11 @@ func RunNodeArgs(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	logDaemonReady(RoleNode, inst.ListenURL, inst.TCBListenURL, cfg.UDSPath, cfg.ConfigFile)
+	logDaemonReady(RoleNode, inst.ListenURL, inst.TCBListenURL, inst.UDSPath, cfg.ConfigFile)
 	<-ctx.Done()
-	return inst.Close(context.Background())
+	shutCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
+	defer cancel()
+	return inst.Close(shutCtx)
 }
 
 // RunStandaloneArgs 解析参数并阻塞运行单机零仪式 Standalone 角色直至 ctx 取消。
@@ -1434,9 +1532,11 @@ func RunStandaloneArgs(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	logDaemonReady(RoleStandalone, inst.ListenURL, inst.TCBListenURL, cfg.UDSPath, cfg.ConfigFile)
+	logDaemonReady(RoleStandalone, inst.ListenURL, inst.TCBListenURL, inst.UDSPath, cfg.ConfigFile)
 	<-ctx.Done()
-	return inst.Close(context.Background())
+	shutCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
+	defer cancel()
+	return inst.Close(shutCtx)
 }
 
 func sanitizeNATSDomain(s string) string {

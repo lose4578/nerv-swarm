@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/nerv-project/nerv/internal/collab"
 	"github.com/nerv-project/nerv/internal/gateway"
@@ -34,6 +35,7 @@ type HubInstance struct {
 	ProjDB            *localstore.ProjectionDB
 	ListenURL         string
 	TCBListenURL      string
+	UDSPath           string
 	FederationMTLSURL string
 	LeafPort          int
 	LeafURL           string
@@ -41,6 +43,10 @@ type HubInstance struct {
 	AuthStore         *gateway.TokenAuthStore
 	DeviceAuth        *DeviceRegistryStore
 	fedMTLSServer     *http.Server
+	udsServer         *http.Server
+	gwBaseCancel      context.CancelFunc
+	gwServeCancel     context.CancelFunc
+	gwWG              sync.WaitGroup
 	unsubQuery        func() error
 	unsubSurface      func() error
 	backend           *appBackend
@@ -281,12 +287,19 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 	}
 	backend.setStreamHub(gw.StreamHub())
 
+	gwBaseCtx, gwBaseCancel := context.WithCancel(context.Background())
+	gwServeCtx, gwServeCancel := context.WithCancel(context.Background())
+
 	var fedMTLSURL string
 	var fedMTLSSrv *http.Server
 	if cfg.FederationMTLSListenAddr != "" || cfg.FederationMTLSServerTLS != nil || cfg.FederationMTLSCertFile != "" {
-		u, srv, fErr := startFederationMTLSServer(ctx, cfg, backend)
+		u, srv, fErr := startFederationMTLSServer(gwBaseCtx, cfg, backend)
 		if fErr != nil {
+			gwServeCancel()
+			gwBaseCancel()
 			backend.stopControlLoops()
+			_ = unsubSurface()
+			_ = unsubQuery()
 			_ = projDB.Close()
 			_ = localDB.Close()
 			_ = tr.Close(ctx)
@@ -298,47 +311,44 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
+		gwServeCancel()
+		gwBaseCancel()
 		if fedMTLSSrv != nil {
 			_ = fedMTLSSrv.Close()
 		}
 		backend.stopControlLoops()
+		_ = unsubSurface()
+		_ = unsubQuery()
 		_ = projDB.Close()
 		_ = localDB.Close()
 		_ = tr.Close(ctx)
 		return nil, fmt.Errorf("Hub 网关监听 %s 失败: %w", cfg.ListenAddr, err)
 	}
 
-	listenURL := "http://" + ln.Addr().String()
-	backend.setHubJoinMeta(hubPub, leafHost, seqUser, seqPass, listenURL)
-	go func() {
-		_ = gw.Serve(ctx, ln)
-	}()
+	var tcbLn net.Listener
 	var tcbListenURL string
 	if cfg.TCBListenAddr != "" {
-		tcbLn, tErr := net.Listen("tcp", cfg.TCBListenAddr)
+		var tErr error
+		tcbLn, tErr = net.Listen("tcp", cfg.TCBListenAddr)
 		if tErr != nil {
+			gwServeCancel()
+			gwBaseCancel()
 			_ = ln.Close()
 			if fedMTLSSrv != nil {
 				_ = fedMTLSSrv.Close()
 			}
 			backend.stopControlLoops()
+			_ = unsubSurface()
+			_ = unsubQuery()
 			_ = projDB.Close()
 			_ = localDB.Close()
 			_ = tr.Close(ctx)
 			return nil, fmt.Errorf("Hub 独立 TCB 监听 %s 失败: %w", cfg.TCBListenAddr, tErr)
 		}
 		tcbListenURL = "http://" + tcbLn.Addr().String()
-		go func() {
-			_ = gw.ServeTCB(ctx, tcbLn)
-		}()
-	}
-	if cfg.UDSPath != "" {
-		go func() {
-			_ = gw.ListenAndServeUDS(ctx, cfg.UDSPath)
-		}()
 	}
 
-	return &HubInstance{
+	inst := &HubInstance{
 		Config:            cfg,
 		Transport:         tr,
 		Policy:            pe,
@@ -355,10 +365,53 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		AuthStore:         authStore,
 		DeviceAuth:        devRegistry,
 		fedMTLSServer:     fedMTLSSrv,
+		gwBaseCancel:      gwBaseCancel,
+		gwServeCancel:     gwServeCancel,
 		unsubQuery:        unsubQuery,
 		unsubSurface:      unsubSurface,
 		backend:           backend,
-	}, nil
+	}
+
+	udsSrv, actualUDS, uErr := startGatewayUDS(gwBaseCtx, gw, RoleHub, &inst.Config, &inst.gwWG)
+	if uErr != nil {
+		gwServeCancel()
+		gwBaseCancel()
+		if tcbLn != nil {
+			_ = tcbLn.Close()
+		}
+		_ = ln.Close()
+		if fedMTLSSrv != nil {
+			_ = fedMTLSSrv.Close()
+		}
+		backend.stopControlLoops()
+		_ = unsubSurface()
+		_ = unsubQuery()
+		_ = projDB.Close()
+		_ = localDB.Close()
+		_ = tr.Close(ctx)
+		return nil, fmt.Errorf("Hub UDS 监听失败: %w", uErr)
+	}
+	inst.udsServer = udsSrv
+	inst.UDSPath = actualUDS
+
+	listenURL := inst.ListenURL
+	backend.setHubJoinMeta(hubPub, leafHost, seqUser, seqPass, listenURL)
+	// 使用独立的 gwServeCtx 驱动 Serve/ServeTCB，停机时统一由 HubInstance.Close -> Gateway.Shutdown 控制，
+	// 消除 ctx 取消时 gw.Serve 与 inst.Close 竞态双调 Shutdown。
+	inst.gwWG.Add(1)
+	go func() {
+		defer inst.gwWG.Done()
+		_ = gw.Serve(gwServeCtx, ln)
+	}()
+	if tcbLn != nil {
+		inst.gwWG.Add(1)
+		go func() {
+			defer inst.gwWG.Done()
+			_ = gw.ServeTCB(gwServeCtx, tcbLn)
+		}()
+	}
+
+	return inst, nil
 }
 
 // EmitSurfaceDetailChunk 向同 Owner 的 L2 SurfaceDetail 订阅者推送详细流块。
@@ -379,10 +432,20 @@ func (h *HubInstance) Close(ctx context.Context) error {
 	if h.unsubQuery != nil {
 		_ = h.unsubQuery()
 	}
+	if h.gwBaseCancel != nil {
+		h.gwBaseCancel()
+	}
 	if h.fedMTLSServer != nil {
-		_ = h.fedMTLSServer.Shutdown(ctx)
+		_ = shutdownHTTPServerWithFallback(ctx, h.fedMTLSServer)
 	}
 	_ = h.Gateway.Shutdown(ctx)
+	if h.udsServer != nil {
+		_ = shutdownHTTPServerWithFallback(ctx, h.udsServer)
+	}
+	if h.gwServeCancel != nil {
+		h.gwServeCancel()
+	}
+	h.gwWG.Wait()
 	_ = h.ProjDB.Close()
 	_ = h.LocalDB.Close()
 	return h.Transport.Close(ctx)
@@ -398,9 +461,11 @@ func RunHubArgs(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	logDaemonReady(RoleHub, inst.ListenURL, inst.TCBListenURL, cfg.UDSPath, cfg.ConfigFile)
+	logDaemonReady(RoleHub, inst.ListenURL, inst.TCBListenURL, inst.UDSPath, cfg.ConfigFile)
 	<-ctx.Done()
-	return inst.Close(context.Background())
+	shutCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
+	defer cancel()
+	return inst.Close(shutCtx)
 }
 
 func buildPresenceConfig(cfg CommonFlags, enrolledDevices map[string]policy.EnrolledDevice, authStore *gateway.TokenAuthStore) policy.PresenceConfig {

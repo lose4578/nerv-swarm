@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/nerv-project/nerv/internal/collab"
 	"github.com/nerv-project/nerv/internal/gateway"
 	"github.com/nerv-project/nerv/internal/platform/localstore"
@@ -79,7 +78,9 @@ func (b *appBackend) ListAgents(ctx context.Context, viewer *nervv1.Principal, r
 		if recs, err := b.rt.Runner.ListAgents(ctx); err == nil {
 			for _, rec := range recs {
 				if rec != nil && rec.Agent != nil && rec.Agent.GetAgentId() != "" {
-					byID[rec.Agent.GetAgentId()] = proto.Clone(rec.Agent).(*nervv1.Agent)
+					cp := proto.Clone(rec.Agent).(*nervv1.Agent)
+					applyAgentLaunchDisplayMeta(cp, rec.WorkDir, rec.PermissionMode, rec.Effort)
+					byID[cp.GetAgentId()] = cp
 				}
 			}
 		}
@@ -199,8 +200,8 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 		return b.dispatchRemoteStartAgent(ctx, caller, req)
 	}
 
-	// 本机执行前先展开 ~ 并校验工作目录真实存在且为目录。
-	workDir, err := resolveLocalWorkDir(req.GetWorkDir())
+	// 本机执行前先展开 ~ 并校验工作目录真实存在；留空时显式回落至安全隔离工作目录，严禁继承 nervd data_dir。
+	workDir, err := resolveLocalWorkDir(req.GetWorkDir(), b.cfg.DataDir, req.GetSwarmId())
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +261,7 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 		}
 	}()
 
-	agID := "agent_" + uuid.NewString()[:8]
+	agID := deterministicAgentIDForStart(req.GetOpKey())
 	name := strings.TrimSpace(req.GetName())
 	if name == "" {
 		name = role + "-" + agID[len(agID)-4:]
@@ -323,7 +324,7 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 	}
 	applyAgentLaunchDisplayMeta(ag, workDir, req.GetPermissionMode(), effort)
 
-	mcpBaseURL := b.mcpProxy.IssueBaseURL(ag.GetAgentId(), ag.GetInstanceId(), ag.GetRunEpoch())
+	mcpBaseURL := b.mcpProxy.EnsureBaseURL(ag.GetAgentId(), ag.GetInstanceId(), ag.GetRunEpoch())
 	started, opRes, err := b.rt.Runner.StartAgent(ctx, req.GetOpKey(), spi.AgentStartSpec{
 		Agent:      ag,
 		McpBaseURL: mcpBaseURL,
@@ -354,24 +355,6 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 	b.agentKeys[ag.GetAgentId()] = struct{}{}
 	b.mu.Unlock()
 
-	resp := &nervv1alpha1.StartAgentResponse{
-		Result:              opRes,
-		Agent:               ag,
-		EffectivePlanDigest: effectivePlanDigest,
-	}
-	opPB, _ := proto.Marshal(opRes)
-	respPB, _ := proto.Marshal(resp)
-	if err := b.commitControlOp(ctx, opKVKey, claimRev, storedControlOp{
-		Kind:             "start_agent",
-		AgentID:          ag.GetAgentId(),
-		RequestDigest:    reqDigest,
-		OpResultPB:       opPB,
-		StartAgentRespPB: respPB,
-	}); err != nil {
-		return nil, err
-	}
-	committed = true
-
 	// 向 TailScope 与 L1 摘要流广播上线事件。
 	scopeRef := fmt.Sprintf("board://%s/%s/1", b.cfg.AuthorityID, ag.GetSwarmId())
 	b.mu.RLock()
@@ -396,9 +379,32 @@ func (b *appBackend) StartAgent(ctx context.Context, req *nervv1alpha1.StartAgen
 	}
 
 	if body := strings.TrimSpace(req.GetInitialTaskBody()); body != "" {
-		b.autoPublishSpawnTask(ctx, caller, req.GetOpKey(), ag, body)
-		b.postInitialTaskMessage(ctx, caller, req.GetOpKey(), ag.GetSwarmId(), ag.GetAgentId(), body, req.GetRefUris())
+		if taskErr := b.autoPublishSpawnTask(ctx, caller, req.GetOpKey(), ag, body); taskErr != nil {
+			fmt.Fprintf(os.Stderr, "[nerv] 警告: StartAgent(%s) 自动创建初始任务卡失败: %v\n", ag.GetAgentId(), taskErr)
+		}
+		if briefErr := b.postInitialTaskMessage(ctx, caller, req.GetOpKey(), ag.GetSwarmId(), ag.GetAgentId(), body, req.GetRefUris()); briefErr != nil {
+			fmt.Fprintf(os.Stderr, "[nerv] 警告: StartAgent(%s) 发送初始任务简报失败: %v\n", ag.GetAgentId(), briefErr)
+			return nil, fmt.Errorf("Agent %s 已启动但初始任务简报发送失败（可使用相同 OpKey 重试补发）: %w", ag.GetAgentId(), briefErr)
+		}
 	}
+
+	resp := &nervv1alpha1.StartAgentResponse{
+		Result:              opRes,
+		Agent:               ag,
+		EffectivePlanDigest: effectivePlanDigest,
+	}
+	opPB, _ := proto.Marshal(opRes)
+	respPB, _ := proto.Marshal(resp)
+	if err := b.commitControlOp(ctx, opKVKey, claimRev, storedControlOp{
+		Kind:             "start_agent",
+		AgentID:          ag.GetAgentId(),
+		RequestDigest:    reqDigest,
+		OpResultPB:       opPB,
+		StartAgentRespPB: respPB,
+	}); err != nil {
+		return nil, err
+	}
+	committed = true
 
 	return resp, nil
 }

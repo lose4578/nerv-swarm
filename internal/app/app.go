@@ -43,6 +43,7 @@ type CommonFlags struct {
 	ListenAddr          string
 	MCPListenAddr       string
 	UDSPath             string
+	UDSAutoDefault      bool
 	NATSAddr            string
 	NATSUser            string
 	NATSPass            string

@@ -8,10 +8,7 @@ package runtime
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
@@ -226,6 +223,7 @@ func New(cfg Config) (*Runtime, error) {
 			_ = submitTurnAutoReplyWithRunner(callCtx, cfg.AuthorityID, cfg.NodeID, cfg.Collab, runnerRef, nowFn, reply)
 		},
 		Now:                    cfg.Now,
+		CardIDFunc:             delivery.DeterministicNativeCardID,
 		RoleHeaderFunc:         mcp.RenderTurn0Header,
 		EndpointMetaFunc: func(role nervv1.McpEndpointRole) (string, string) {
 			if poolRef != nil {
@@ -246,8 +244,30 @@ func New(cfg Config) (*Runtime, error) {
 					optsCopy[i] = proto.Clone(o).(*nervv1.PermissionOption)
 				}
 			}
-			cardID := deterministicNativeCardID(rkCopy)
-			if err := tryReportCardOpen(ctx, agentID, cardID, rkCopy, req.Kind, req.ExpiresAt, optsCopy); err == nil || errors.Is(err, errCardOpenObsolete) {
+			reqCopy := req
+			reqCopy.RequestKey = rkCopy
+			reqCopy.Options = optsCopy
+			if reqCopy.ExpiresAt.IsZero() {
+				reqCopy.ExpiresAt = nowFn().Add(delivery.DefaultPendingRequestTTL)
+			}
+			cardID := delivery.DeterministicNativeCardID(rkCopy)
+			if runnerRef != nil && cardID != "" {
+				needAttach := true
+				if entries, lErr := runnerRef.ListPendingRequestEntries(ctx, agentID); lErr == nil {
+					for _, ent := range entries {
+						if ent.RequestKey != nil && samePendingRequestKey(ent.RequestKey, rkCopy) {
+							if ent.CardID == cardID && !ent.ExpiresAt.IsZero() {
+								needAttach = false
+							}
+							break
+						}
+					}
+				}
+				if needAttach {
+					_ = runnerRef.AttachCardToPendingRequest(ctx, agentID, cardID, reqCopy)
+				}
+			}
+			if err := tryReportCardOpen(ctx, agentID, cardID, rkCopy, reqCopy.Kind, reqCopy.ExpiresAt, optsCopy); err == nil || errors.Is(err, errCardOpenObsolete) {
 				return
 			}
 
@@ -273,7 +293,7 @@ func New(cfg Config) (*Runtime, error) {
 					case <-timer.C:
 					}
 					attemptCtx, cancel := context.WithTimeout(retryCtx, cardOpenAttemptTimeout)
-					err := tryReportCardOpen(attemptCtx, agentID, cardID, rkCopy, req.Kind, req.ExpiresAt, optsCopy)
+					err := tryReportCardOpen(attemptCtx, agentID, cardID, rkCopy, reqCopy.Kind, reqCopy.ExpiresAt, optsCopy)
 					cancel()
 					if err == nil || errors.Is(err, errCardOpenObsolete) {
 						return
@@ -326,6 +346,15 @@ func New(cfg Config) (*Runtime, error) {
 	}
 	supRef = sup
 
+	// 在 rt.Start -> ReconcileOnStartup 执行前完成挂起权限请求关闭回调接线，
+	// 确保启动期对账清理及运行期取消/退出清理的挂起权限卡均第一时间上报 Hub 收口。
+	runner.SetOnPendingRequestClosed(func(cCtx context.Context, closures []delivery.PendingRequestClosure) {
+		if len(closures) == 0 {
+			return
+		}
+		_ = sup.ReportPendingRequestClosed(cCtx, closures)
+	})
+
 	return &Runtime{
 		Runner:              runner,
 		Supervisor:          sup,
@@ -368,22 +397,25 @@ func (rt *Runtime) Close() error {
 	return runErr
 }
 
-// deterministicNativeCardID 基于 10 元组 RequestKey 生成确定性卡片 ID，确保跨广域网 card.open 退避重试 100% 幂等（#307）。
+// deterministicNativeCardID 复用 delivery.DeterministicNativeCardID，确保本地挂起表与 Hub 卡片 ID 字节级一致。
 func deterministicNativeCardID(rk *nervv1.RequestKey) string {
-	h := sha256.New()
-	fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%d\x1f%d\x1f%s\x1f%d\x1f%d\x1f%x\x1f%x",
-		rk.GetOwnerId(),
-		rk.GetNodeId(),
-		rk.GetInstanceId(),
-		rk.GetRunEpoch(),
-		rk.GetConnEpoch(),
-		rk.GetNativeRequestId(),
-		rk.GetRequestGeneration(),
-		rk.GetCardRev(),
-		rk.GetRequestDigest(),
-		rk.GetOptionsDigest(),
-	)
-	return "card_" + hex.EncodeToString(h.Sum(nil)[:8])
+	return delivery.DeterministicNativeCardID(rk)
+}
+
+func samePendingRequestKey(a, b *nervv1.RequestKey) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.GetOwnerId() == b.GetOwnerId() &&
+		a.GetNodeId() == b.GetNodeId() &&
+		a.GetInstanceId() == b.GetInstanceId() &&
+		a.GetRunEpoch() == b.GetRunEpoch() &&
+		a.GetConnEpoch() == b.GetConnEpoch() &&
+		a.GetNativeRequestId() == b.GetNativeRequestId() &&
+		a.GetRequestGeneration() == b.GetRequestGeneration() &&
+		a.GetCardRev() == b.GetCardRev() &&
+		bytes.Equal(a.GetRequestDigest(), b.GetRequestDigest()) &&
+		bytes.Equal(a.GetOptionsDigest(), b.GetOptionsDigest())
 }
 
 func hasMatchingPendingRequest(entries []delivery.PendingRequestEntry, want *nervv1.RequestKey, now time.Time) bool {
@@ -399,16 +431,7 @@ func hasMatchingPendingRequest(entries []delivery.PendingRequestEntry, want *ner
 			continue
 		}
 		// R7-P1-08：严格比对完整 10 元组 RequestKey（含 OwnerId / NodeId / CardRev），杜绝旧 rev1 被 rev2 取代后发出双 OPEN 卡。
-		if p.GetOwnerId() == want.GetOwnerId() &&
-			p.GetNodeId() == want.GetNodeId() &&
-			p.GetInstanceId() == want.GetInstanceId() &&
-			p.GetRunEpoch() == want.GetRunEpoch() &&
-			p.GetConnEpoch() == want.GetConnEpoch() &&
-			p.GetNativeRequestId() == want.GetNativeRequestId() &&
-			p.GetRequestGeneration() == want.GetRequestGeneration() &&
-			p.GetCardRev() == want.GetCardRev() &&
-			bytes.Equal(p.GetRequestDigest(), want.GetRequestDigest()) &&
-			bytes.Equal(p.GetOptionsDigest(), want.GetOptionsDigest()) {
+		if samePendingRequestKey(p, want) {
 			return true
 		}
 	}

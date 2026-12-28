@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -321,17 +322,12 @@ func startFederationMTLSServer(ctx context.Context, cfg CommonFlags, backend *ap
 		Handler:           wrapped,
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 15 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			_ = err
 		}
-	}()
-	go func() {
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutCtx)
 	}()
 
 	return "https://" + ln.Addr().String(), srv, nil

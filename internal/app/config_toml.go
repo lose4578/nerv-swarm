@@ -518,26 +518,31 @@ func applySmartOriginDefaults(cfg *CommonFlags) {
 	}
 }
 
-// resolveDefaultUDSPath 统一 standalone 默认 UDS 与 nervctl 对齐（~/.nerv/nervd.sock），并保留 <100 字节路径约束。
+// resolveDefaultUDSPath 统一 standalone 默认 UDS 与 nervctl 对齐（~/.nerv/nervd.sock），
+// 当默认路径 >=100 字节或所在文件系统不支持 UDS bind()（如 FUSE/CPFS）时，自动迁移至本地运行期目录。
 func resolveDefaultUDSPath(role Role, cfg *CommonFlags) {
 	if strings.TrimSpace(cfg.UDSPath) != "" {
 		cfg.UDSPath = expandHomePath(strings.TrimSpace(cfg.UDSPath))
+		cfg.UDSAutoDefault = false
 		return
 	}
+	var cand string
 	if role == RoleStandalone {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			cand := filepath.Join(home, ".nerv", "nervd.sock")
-			if len(cand) < 100 {
-				cfg.UDSPath = cand
-				return
-			}
+			cand = filepath.Join(home, ".nerv", "nervd.sock")
 		}
 	}
-	if cfg.DataDir != "" {
-		cand := filepath.Join(cfg.DataDir, "nervd.sock")
-		if len(cand) < 100 {
-			cfg.UDSPath = cand
-		}
+	if cand == "" && cfg.DataDir != "" {
+		cand = filepath.Join(cfg.DataDir, "nervd.sock")
+	}
+	if cand != "" && len(cand) < maxDefaultUDSPathLen && probeDirSupportsUDS(filepath.Dir(cand)) {
+		cfg.UDSPath = cand
+		cfg.UDSAutoDefault = true
+		return
+	}
+	if cand != "" || cfg.DataDir != "" {
+		cfg.UDSPath = fallbackRuntimeUDSPath(role, cfg.DataDir)
+		cfg.UDSAutoDefault = true
 	}
 }
 

@@ -132,15 +132,36 @@ type surfaceAgentRing struct {
 }
 
 type surfaceDetailHub struct {
-	mu    sync.RWMutex
-	subs  map[string]*surfaceDetailSub
-	rings map[string]*surfaceAgentRing
+	mu     sync.RWMutex
+	closed bool
+	subs   map[string]*surfaceDetailSub
+	rings  map[string]*surfaceAgentRing
 }
 
 func newSurfaceDetailHub() *surfaceDetailHub {
 	return &surfaceDetailHub{
 		subs:  make(map[string]*surfaceDetailSub),
 		rings: make(map[string]*surfaceAgentRing),
+	}
+}
+
+// Close 关闭全部活跃 L2 详细流订阅通道并拒绝新订阅，避免优雅停机时流式 RPC 无限挂起。
+func (h *surfaceDetailHub) Close() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return
+	}
+	h.closed = true
+	for id, sub := range h.subs {
+		if !sub.closed {
+			sub.closed = true
+			close(sub.ch)
+		}
+		delete(h.subs, id)
 	}
 }
 
@@ -308,6 +329,10 @@ func (b *appBackend) WatchSurfaceDetail(
 	ownerID := viewer.GetOwnerId()
 
 	b.surfaceHub.mu.Lock()
+	if b.surfaceHub.closed {
+		b.surfaceHub.mu.Unlock()
+		return nil, nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "服务正在停机，拒绝新建 L2 详细流订阅")
+	}
 	if existing, ok := b.surfaceHub.subs[subID]; ok {
 		if existing.ownerID != ownerID {
 			b.surfaceHub.mu.Unlock()
@@ -423,6 +448,9 @@ func (b *appBackend) UpdateSurfaceInterest(
 
 	b.surfaceHub.mu.Lock()
 	defer b.surfaceHub.mu.Unlock()
+	if b.surfaceHub.closed {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "服务正在停机，L2 订阅已关闭")
+	}
 	sub, ok := b.surfaceHub.subs[subID]
 	if !ok || sub.closed {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "未找到活跃 L2 订阅 %q", subID)
@@ -456,6 +484,9 @@ func (b *appBackend) EmitSurfaceDetailChunk(ownerID string, chunk *nervv1alpha1.
 
 	b.surfaceHub.mu.Lock()
 	defer b.surfaceHub.mu.Unlock()
+	if b.surfaceHub.closed {
+		return
+	}
 
 	// 写入该 Agent 的轻量内存环形缓冲并分配单调 chunk_seq（同 Owner 隔离）。
 	if agID := strings.TrimSpace(cloned.GetAgentId()); agID != "" {

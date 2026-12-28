@@ -368,22 +368,22 @@ func (b *appBackend) autoPublishSpawnTask(
 	startOpKey *nervv1.OpKey,
 	ag *nervv1.Agent,
 	body string,
-) {
+) error {
 	body = strings.TrimSpace(body)
 	if ag == nil || body == "" || startOpKey == nil {
-		return
+		return nil
 	}
 	swarmID := strings.TrimSpace(ag.GetSwarmId())
 	agentID := strings.TrimSpace(ag.GetAgentId())
 	if swarmID == "" || agentID == "" {
-		return
+		return nil
 	}
 	if b.hubCollab == nil && (b.collabEngine == nil || !b.ready.Load()) {
-		return
+		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "CollabEngine 未就绪，无法自动创建初始任务卡")
 	}
 	title := collab.ExtractTaskTitle(body)
 	if title == "" {
-		return
+		return nil
 	}
 	workstream := strings.TrimSpace(ag.GetRole())
 	if workstream == "" {
@@ -401,7 +401,7 @@ func (b *appBackend) autoPublishSpawnTask(
 			authCtx = gateway.WithAuthContext(ctx, gateway.AuthContext{Principal: caller})
 		}
 	}
-	_, _ = b.PublishTask(authCtx, caller, &nervv1alpha1.PublishTaskRequest{
+	resp, err := b.PublishTask(authCtx, caller, &nervv1alpha1.PublishTaskRequest{
 		OpKey:           autoOpKey,
 		SwarmId:         swarmID,
 		Title:           title,
@@ -412,4 +412,21 @@ func (b *appBackend) autoPublishSpawnTask(
 		Channel:         "main",
 		WakeAssignee:    false,
 	})
+	if err != nil {
+		return err
+	}
+	if resp == nil || resp.GetResult() == nil || resp.GetResult().GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		code := nervv1.ErrorCode_ERROR_CODE_OUTCOME_UNKNOWN
+		reason := "autoPublishSpawnTask 未被接受"
+		if resp != nil && resp.GetResult() != nil {
+			if resp.GetResult().GetErrorCode() != nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED {
+				code = resp.GetResult().GetErrorCode()
+			}
+			if resp.GetResult().GetReason() != "" {
+				reason = resp.GetResult().GetReason()
+			}
+		}
+		return spi.NewError(code, "%s", reason)
+	}
+	return nil
 }

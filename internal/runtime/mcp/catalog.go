@@ -325,7 +325,7 @@ func workerBaseTools() []ToolSpec {
 				{Name: "body", Type: "string", Description: rules[1].Rule},
 				{Name: "intent", Type: "string", Description: rules[2].Rule, Enum: []string{"done", "message", "round_entry"}},
 				{Name: "mentions", Type: "array", Description: rules[0].Rule, ItemType: "string"},
-				{Name: "parents", Type: "array", Description: "父事件规范 URI 列表。", ItemType: "string"},
+				{Name: "parents", Type: "array", Description: "父事件引用列表，支持 4 段规范 URI（如 board://<authority>/<swarm_id>/<epoch>/<seq> 或 room://.../<seq>）以及当前作用域 #<seq> 短引用。", ItemType: "string"},
 				{Name: "round", Type: "integer", Description: "盲评提交时的当前开放轮次号。"},
 				{Name: "scope_ref", Type: "string", Description: "省略即本群看板；支持 board:// 或 room:// 作用域根。"},
 				{Name: "selector", Type: "string", Description: "可选频道选择器。"},

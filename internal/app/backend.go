@@ -138,9 +138,13 @@ func (b *appBackend) stopControlLoops() {
 	b.mu.Lock()
 	cancel := b.ctlCancel
 	b.ctlCancel = nil
+	sHub := b.surfaceHub
 	b.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if sHub != nil {
+		sHub.Close()
 	}
 }
 
@@ -195,21 +199,21 @@ func newAppBackend(
 	ce *collab.Engine,
 	rt *runtime.Runtime,
 ) *appBackend {
-	return &appBackend{
-		cfg:            cfg,
-		bootID:         uuid.NewString(),
-		transport:      tr,
-		policyEngine:   pe,
-		profileLoader:  pl,
-		collabEngine:   ce,
-		rt:             rt,
-		nodeKeys:       make(map[string]struct{}),
-		projectKeys:    make(map[string]struct{}),
-		swarmKeys:      make(map[string]struct{}),
-		agentKeys:      make(map[string]struct{}),
-		cardKeys:       make(map[string]struct{}),
-		cardTargets:    make(map[string]string),
-		cardPayloads:   make(map[string][]byte),
+	b := &appBackend{
+		cfg:               cfg,
+		bootID:            uuid.NewString(),
+		transport:         tr,
+		policyEngine:      pe,
+		profileLoader:     pl,
+		collabEngine:      ce,
+		rt:                rt,
+		nodeKeys:          make(map[string]struct{}),
+		projectKeys:       make(map[string]struct{}),
+		swarmKeys:         make(map[string]struct{}),
+		agentKeys:         make(map[string]struct{}),
+		cardKeys:          make(map[string]struct{}),
+		cardTargets:       make(map[string]string),
+		cardPayloads:      make(map[string][]byte),
 		proposalKeys:      make(map[string]struct{}),
 		delegationKeys:    make(map[string]struct{}),
 		revocationKeys:    make(map[string]struct{}),
@@ -224,6 +228,10 @@ func newAppBackend(
 		surfaceHub:        newSurfaceDetailHub(),
 		peerMTLSStatus:    make(map[string]*peerMTLSObs),
 	}
+	if ce != nil {
+		ce.SetAgentDirectory(newAppAgentDirectory(b))
+	}
+	return b
 }
 
 func (b *appBackend) setStreamHub(h *streaming.Hub) {
@@ -322,6 +330,7 @@ func (b *appBackend) StartHubControlLoop(ctx context.Context) error {
 	b.reconcilePendingDecideOps(loopCtx, true)
 	b.replayPendingDeliveries(loopCtx)
 	b.reconcileAuthorityDeliveries(loopCtx)
+	b.reapStaleAndExpiredCards(loopCtx)
 
 	openSub, err := cb.SubscribeControl(loopCtx, "nerv-hub-card-open-"+sanitizeSegment(b.cfg.AuthorityID), "nerv.ctl.card.open.>")
 	if err != nil {
@@ -369,10 +378,13 @@ func (b *appBackend) StartHubControlLoop(ctx context.Context) error {
 		}
 	}()
 
-	// 后台定时补发未成功写入控制流的权威消息广播（含权威日志游标对账）、待发布/过期占位 STOP 与待派发卡片。
+	// 后台定时补发未成功写入控制流的权威消息广播（含权威日志游标对账）、待发布/过期占位 STOP 与待派发卡片，
+	// 并定期收口已过期或目标 Agent 已死亡的僵尸 OPEN 权限卡。
 	go func() {
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
+		reapTicker := time.NewTicker(cardReapInterval)
+		defer reapTicker.Stop()
 		for {
 			select {
 			case <-loopCtx.Done():
@@ -383,6 +395,8 @@ func (b *appBackend) StartHubControlLoop(ctx context.Context) error {
 				b.replayPendingControlStops(loopCtx, false)
 				b.reconcilePendingDecideOps(loopCtx, false)
 				b.replayPendingCardDispatches(loopCtx, false)
+			case <-reapTicker.C:
+				b.reapStaleAndExpiredCards(loopCtx)
 			}
 		}
 	}()
@@ -2992,13 +3006,18 @@ func (b *appBackend) WatchNodeBeacons(ctx context.Context, _ *nervv1.WatchNodeBe
 				if !ok {
 					return
 				}
-				out <- &nervv1.WatchNodeBeaconsResponse{
+				resp := &nervv1.WatchNodeBeaconsResponse{
 					Node: &nervv1.Node{
 						NodeId:    bc.GetNodeId(),
 						Beacon:    bc,
 						Online:    true,
 						UpdatedAt: timestamppb.Now(),
 					},
+				}
+				select {
+				case out <- resp:
+				case <-ctx.Done():
+					return
 				}
 			}
 		}
@@ -4067,6 +4086,7 @@ func (b *appBackend) executeClaimedStop(
 		normalizeLocalStopTargets(req, b.cfg.NodeID, resp)
 		resp.Result.Reason = formatStopControlOpReason("emergency_stop", scopeKey, resp.GetStopEpoch(), resp.Result.GetReason())
 		b.publishStopControlSummary(req.GetNodeId(), req.GetSwarmId(), req.GetAgentId(), resp.GetOverallPhase(), resp.GetStopEpoch())
+		b.cancelAutoTasksForEmergencyStop(ctx, req, []string{b.cfg.NodeID})
 
 		opPB, _ := proto.Marshal(resp.GetResult())
 		spb, _ := proto.Marshal(resp)
@@ -4218,6 +4238,15 @@ func (b *appBackend) executeClaimedStop(
 			opRes.Reason = formatStopControlOpReason("emergency_stop", "all_owned_nodes", maxEpoch,
 				fmt.Sprintf("stop_all_owned_partial: succeeded=%d failed=%d targets=%s", succeeded, failed, strings.Join(targetIDs, ",")))
 		}
+		if succeeded > 0 {
+			var stoppedNodes []string
+			for _, out := range outcomes {
+				if out.GetPhase() == nervv1.StopPhase_STOP_PHASE_STOP_REQUESTED || out.GetPhase() == nervv1.StopPhase_STOP_PHASE_STOPPED {
+					stoppedNodes = append(stoppedNodes, out.GetTargetId())
+				}
+			}
+			b.cancelAutoTasksForEmergencyStop(ctx, req, stoppedNodes)
+		}
 		resp := &nervv1.EmergencyStopResponse{
 			Result:       opRes,
 			OverallPhase: overall,
@@ -4333,6 +4362,7 @@ func (b *appBackend) executeClaimedStop(
 		return nil, err
 	}
 	b.publishStopControlSummary(req.GetNodeId(), req.GetSwarmId(), req.GetAgentId(), nervv1.StopPhase_STOP_PHASE_STOP_REQUESTED, epoch)
+	b.cancelAutoTasksForEmergencyStop(ctx, req, nil)
 
 	pendingRec.PublishEnvPB = nil
 	if err := b.commitControlOp(ctx, opKVKey, pendRev, pendingRec); err != nil {
@@ -4832,8 +4862,9 @@ func (b *appBackend) ControlRoom(ctx context.Context, req *nervv1.ControlRoomReq
 		payloadType = collab.PayloadRoomRoundOpened
 		payloadMsg = &nervv1.RoomRoundOpenedEvent{Spec: req.GetRoundSpec()}
 	case nervv1.RoomControlAction_ROOM_CONTROL_ACTION_CLOSE:
-		payloadType = collab.PayloadRoomArchived
-		payloadMsg = &nervv1.RoomArchivedEvent{Reason: "closed"}
+		// 经 PayloadRoomRevealReq(ControlRoomRequest) 走 M3 定序器受控流与主持人（MODERATOR）鉴权闭环。
+		payloadType = collab.PayloadRoomRevealReq
+		payloadMsg = req
 	case nervv1.RoomControlAction_ROOM_CONTROL_ACTION_VOID_ROUND:
 		// B-09：仅作废当前盲评轮次（严禁提交 RoomArchivedEvent 归档整个房间），并强验主持人角色。
 		caller := b.principalFor(ctx, req.GetOpKey())
@@ -4964,6 +4995,9 @@ func (b *appBackend) ListInbox(ctx context.Context, req *nervv1.ListInboxRequest
 	}
 	slices.Sort(keys)
 
+	now := time.Now().UTC()
+	var agentSnap map[string]*nervv1.Agent
+	agentSnapLoaded := false
 	var items []*nervv1.InboxItem
 	var pending uint32
 	for _, k := range keys {
@@ -4972,6 +5006,17 @@ func (b *appBackend) ListInbox(ctx context.Context, req *nervv1.ListInboxRequest
 			continue
 		}
 		c := rec.Card
+		if c.GetState() == nervv1.CardState_CARD_STATE_OPEN {
+			if c.GetRequestKey() != nil && !agentSnapLoaded {
+				agentSnap = b.loadAgentSnapshotMap(ctx)
+				agentSnapLoaded = true
+			}
+			if targetState, shouldClose := determineOpenCardClosure(c, now, agentSnap); shouldClose {
+				if updated, closed := b.closeOpenCardCAS(ctx, c.GetCardId(), targetState); closed && updated != nil {
+					c = updated
+				}
+			}
+		}
 		// S-03：严格按 Owner 过滤 Attention Inbox，禁止跨 Owner 窃看他人待批卡片。
 		if viewerOwner != "" && c.GetOwnerId() != "" && c.GetOwnerId() != viewerOwner && c.GetOwnerId() != viewerSub {
 			continue
@@ -5619,8 +5664,16 @@ func (b *appBackend) decideCardInternal(ctx context.Context, req *nervv1.DecideC
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "action_digest 不匹配")
 	}
 	now := time.Now().UTC()
-	if card.GetExpiresAt() != nil && now.After(card.GetExpiresAt().AsTime()) {
+	if card.GetExpiresAt() != nil && !now.Before(card.GetExpiresAt().AsTime()) {
+		_, _ = b.closeOpenCardCAS(ctx, card.GetCardId(), nervv1.CardState_CARD_STATE_EXPIRED)
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "确认卡已过期，拒绝审批")
+	}
+	if card.GetRequestKey() != nil {
+		agentSnap := b.loadAgentSnapshotMap(ctx)
+		if targetState, shouldClose := determineOpenCardClosure(card, now, agentSnap); shouldClose {
+			_, _ = b.closeOpenCardCAS(ctx, card.GetCardId(), targetState)
+			return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "确认卡目标 Agent 已终止，卡片已自动置为 %s", targetState)
+		}
 	}
 	if len(card.GetOptions()) > 0 {
 		optValid := false

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
@@ -150,6 +151,7 @@ func execLocalControlAgent(
 		}
 		var respawnMCPBase string
 		var respawnExtraEnv map[string]string
+		var respawnWorkDir string
 		var nextEpoch uint64
 		var nextInst string
 		if oldRec, gErr := rt.Runner.GetAgent(ctx, agentID); gErr == nil && oldRec != nil && oldRec.Agent != nil {
@@ -159,11 +161,17 @@ func execLocalControlAgent(
 				respawnMCPBase = mcpProxy.IssueBaseURL(agentID, nextInst, nextEpoch)
 			}
 			respawnExtraEnv = resolveDriverExtraEnv(cfg, oldRec.Agent.GetHarness())
+			if strings.TrimSpace(oldRec.WorkDir) == "" {
+				if safeDir, wErr := resolveDefaultSafeWorkDir(cfg.DataDir, oldRec.Agent.GetSwarmId()); wErr == nil {
+					respawnWorkDir = safeDir
+				}
+			}
 		}
 		ag, res, err := rt.Runner.RespawnFromHandoff(ctx, req.GetOpKey(), agentID, spi.AgentStartSpec{
 			McpBaseURL: respawnMCPBase,
 			Handoff:    req.GetHandoff(),
 			SpawnSpec: spi.SpawnSpec{
+				WorkDir:  respawnWorkDir,
 				ExtraEnv: respawnExtraEnv,
 			},
 		})
@@ -251,8 +259,8 @@ func registerNodeAgentIngressHandlers(
 		if ag.GetInstanceId() == "" {
 			ag.InstanceId = fmt.Sprintf("inst-%s-%d", ag.GetAgentId(), ag.GetRunEpoch())
 		}
-		// 在目标执行节点展开 ~ 并校验工作目录真实存在。
-		workDir, err := resolveLocalWorkDir(payload.WorkDir)
+		// 在目标执行节点展开 ~ 并校验工作目录真实存在；留空时安全回落隔离工作目录，严禁继承 nervd data_dir。
+		workDir, err := resolveLocalWorkDir(payload.WorkDir, cfg.DataDir, ag.GetSwarmId())
 		if err != nil {
 			return nil, err
 		}
@@ -260,7 +268,7 @@ func registerNodeAgentIngressHandlers(
 		effort := strings.TrimSpace(payload.Effort)
 		applyAgentLaunchDisplayMeta(&ag, workDir, permMode, effort)
 
-		mcpBaseURL := mcpProxy.IssueBaseURL(ag.GetAgentId(), ag.GetInstanceId(), ag.GetRunEpoch())
+		mcpBaseURL := mcpProxy.EnsureBaseURL(ag.GetAgentId(), ag.GetInstanceId(), ag.GetRunEpoch())
 		started, opRes, err := rt.Runner.StartAgent(hCtx, opKey, spi.AgentStartSpec{
 			Agent:      &ag,
 			McpBaseURL: mcpBaseURL,
@@ -541,6 +549,20 @@ func (b *appBackend) dispatchRemoteStartAgent(
 	b.agentKeys[started.GetAgentId()] = struct{}{}
 	b.mu.Unlock()
 
+	b.publishAgentPresenceEvent(started, "agent_started")
+
+	// 在持久化 ACCEPTED 控制操作回执之前先完成初始任务简报发送：
+	// 若初始简报发送失败则显式告警并返回错误（不锁定缓存），调用方可用相同 OpKey 幂等重试补发而不触发 IDEMPOTENCY_CONFLICT。
+	if body := strings.TrimSpace(req.GetInitialTaskBody()); body != "" {
+		if taskErr := b.autoPublishSpawnTask(ctx, caller, req.GetOpKey(), started, body); taskErr != nil {
+			fmt.Fprintf(os.Stderr, "[nerv] 警告: StartAgent(%s) 自动创建初始任务卡失败: %v\n", started.GetAgentId(), taskErr)
+		}
+		if briefErr := b.postInitialTaskMessage(ctx, caller, req.GetOpKey(), started.GetSwarmId(), started.GetAgentId(), body, req.GetRefUris()); briefErr != nil {
+			fmt.Fprintf(os.Stderr, "[nerv] 警告: StartAgent(%s) 发送初始任务简报失败: %v\n", started.GetAgentId(), briefErr)
+			return nil, fmt.Errorf("Agent %s 已启动但初始任务简报发送失败（可使用相同 OpKey 重试补发）: %w", started.GetAgentId(), briefErr)
+		}
+	}
+
 	resp := &nervv1alpha1.StartAgentResponse{
 		Result:              opRes,
 		Agent:               started,
@@ -559,12 +581,6 @@ func (b *appBackend) dispatchRemoteStartAgent(
 	}
 	committed = true
 
-	b.publishAgentPresenceEvent(started, "agent_started")
-
-	if body := strings.TrimSpace(req.GetInitialTaskBody()); body != "" {
-		b.autoPublishSpawnTask(ctx, caller, req.GetOpKey(), started, body)
-		b.postInitialTaskMessage(ctx, caller, req.GetOpKey(), started.GetSwarmId(), started.GetAgentId(), body, req.GetRefUris())
-	}
 	return resp, nil
 }
 
@@ -750,6 +766,22 @@ func (b *appBackend) dispatchRemoteControlAgent(
 	}, nil
 }
 
+// deterministicAgentIDForStart 基于 StartAgent 四元组 OpKey 确定性派生 agent_id，
+// 防止跨节点回执丢失/超时后同 OpKey 重试派生新随机 ID 撞上 Node runtime_op_results 报 IDEMPOTENCY_CONFLICT。
+func deterministicAgentIDForStart(key *nervv1.OpKey) string {
+	if key == nil || strings.TrimSpace(key.GetOpId()) == "" {
+		return "agent_" + uuid.NewString()[:8]
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "start_agent\x1f%s\x1f%s\x1f%s\x1f%s",
+		key.GetIssuer(),
+		key.GetSubjectId(),
+		key.GetTargetScope(),
+		key.GetOpId(),
+	)
+	return "agent_" + hex.EncodeToString(h.Sum(nil)[:6])
+}
+
 func buildAgentFromLaunchPlan(
 	caller *nervv1.Principal,
 	req *nervv1alpha1.StartAgentRequest,
@@ -757,7 +789,7 @@ func buildAgentFromLaunchPlan(
 	promptMode nervv1.PromptMode,
 	frozenPlan *spi.EffectiveLaunchPlan,
 ) (*nervv1.Agent, nervv1.TrustMode) {
-	agID := "agent_" + uuid.NewString()[:8]
+	agID := deterministicAgentIDForStart(req.GetOpKey())
 	name := strings.TrimSpace(req.GetName())
 	if name == "" {
 		name = role + "-" + agID[len(agID)-4:]
@@ -826,7 +858,9 @@ func runnerAgentSnapshot(ctx context.Context, rt *runtime.Runtime, agentID strin
 		return nil
 	}
 	if rec, err := rt.Runner.GetAgent(ctx, agentID); err == nil && rec != nil && rec.Agent != nil {
-		return proto.Clone(rec.Agent).(*nervv1.Agent)
+		cp := proto.Clone(rec.Agent).(*nervv1.Agent)
+		applyAgentLaunchDisplayMeta(cp, rec.WorkDir, rec.PermissionMode, rec.Effort)
+		return cp
 	}
 	return nil
 }
@@ -965,6 +999,12 @@ func (b *appBackend) syncControlledAgentProjection(
 			b.agentKeys[updated.GetAgentId()] = struct{}{}
 			b.mu.Unlock()
 			b.publishAgentPresenceEvent(updated, "")
+		}
+		if action == nervv1.AgentControlAction_AGENT_CONTROL_ACTION_KILL ||
+			action == nervv1.AgentControlAction_AGENT_CONTROL_ACTION_RETIRE ||
+			(updated != nil && updated.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD) {
+			b.cancelAutoTasksForAgent(ctx, agentID, "agent_terminated")
+			b.reapStaleAndExpiredCards(ctx)
 		}
 		return updated, nil
 	default:

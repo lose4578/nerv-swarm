@@ -20,6 +20,16 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+// directMessageReader 为可选扩展接口：支持 board_read(selector="dm.*") 路由至隔离私信表 ReadDirectMessages。
+type directMessageReader interface {
+	ReadDirectMessages(ctx context.Context, viewer *nervv1.Principal, req *nervv1.ReadDirectMessagesRequest) (*nervv1.ReadDirectMessagesResponse, error)
+}
+
+// swarmProjectResolver 为可选扩展接口：支持 swarm_ctl(status/list) 查询 Swarm 关联的 project_id。
+type swarmProjectResolver interface {
+	GetSwarmProjectID(ctx context.Context, caller *nervv1.Principal, swarmID string) string
+}
+
 // SwarmEnvelopePolicy 定义 Gatekeeper swarm_ctl(add) 的 Owner Profile 包络约束。
 type SwarmEnvelopePolicy struct {
 	MaxMembers       int
@@ -406,7 +416,7 @@ func (p *Pool) toolBoardPost(ctx context.Context, attr CallAttribution, rawArgs 
 		return nil, err
 	}
 
-	parentRefs, err := p.resolveEventRefURIs(ctx, attr, principal, args.Parents)
+	parentRefs, err := p.resolveEventRefURIs(ctx, attr, principal, normalizeScopeEventRefURIs(scopeRef, args.Parents))
 	if err != nil {
 		return nil, err
 	}
@@ -450,13 +460,18 @@ func (p *Pool) toolBoardRead(ctx context.Context, attr CallAttribution, rawArgs 
 		args.Limit = 20
 	}
 
-	_, swarmID, err := p.resolveCallerIdentity(ctx, attr)
+	principal, swarmID, err := p.resolveCallerIdentity(ctx, attr)
 	if err != nil {
 		return nil, err
 	}
 	scopeRef := args.ScopeRef
 	if scopeRef == "" && swarmID != "" {
 		scopeRef = fmt.Sprintf("board://%s/%s/1", p.authorityID, swarmID)
+	}
+
+	selector := strings.TrimSpace(args.Selector)
+	if strings.HasPrefix(selector, "dm.") {
+		return p.readDirectMessagesViaBoardRead(ctx, attr, principal, scopeRef, swarmID, selector, args.Seqs, args.Limit)
 	}
 
 	// 定点 seqs[] 拉取：直走 CollabEngine.ReadMessages，绝不推进服务端增量游标！
@@ -466,7 +481,7 @@ func (p *Pool) toolBoardRead(ctx context.Context, attr CallAttribution, rawArgs 
 		}
 		resp, err := p.collab.ReadMessages(ctx, &nervv1.ReadMessagesRequest{
 			ScopeRef: scopeRef,
-			Channel:  args.Selector,
+			Channel:  selector,
 			Seqs:     args.Seqs,
 			Limit:    args.Limit,
 		})
@@ -481,7 +496,7 @@ func (p *Pool) toolBoardRead(ctx context.Context, attr CallAttribution, rawArgs 
 		}, nil
 	}
 
-	// 不带 seqs：按服务端托管游标（last_offered_seq）翻页未读批次，模型无需手填 since；
+	// 不带 seqs：按已与入箱解耦的模型可见读游标（read_cursor_seq）翻页未读批次，模型无需手填 since；
 	// 子代理读绝不推进父会话游标，且生成读响应绝不推进 acknowledged_coverage。
 	if p.collab != nil {
 		var afterRef *nervv1.EventRef
@@ -494,7 +509,7 @@ func (p *Pool) toolBoardRead(ctx context.Context, attr CallAttribution, rawArgs 
 		}
 		resp, err := p.collab.ReadMessages(ctx, &nervv1.ReadMessagesRequest{
 			ScopeRef: scopeRef,
-			Channel:  args.Selector,
+			Channel:  selector,
 			AfterRef: afterRef,
 			Limit:    args.Limit,
 		})
@@ -509,7 +524,7 @@ func (p *Pool) toolBoardRead(ctx context.Context, attr CallAttribution, rawArgs 
 		}
 		advanced := false
 		if !attr.IsSubagent && maxSeq > 0 && p.runner != nil && attr.AgentID != "" {
-			if err := p.runner.AdvanceOfferedCursor(ctx, attr.AgentID, scopeRef, maxSeq, false); err == nil {
+			if err := p.runner.AdvanceReadCursor(ctx, attr.AgentID, scopeRef, maxSeq, false); err == nil {
 				advanced = true
 			}
 		}
@@ -834,7 +849,7 @@ func (p *Pool) toolForumPost(ctx context.Context, attr CallAttribution, rawArgs 
 	if err != nil {
 		return nil, err
 	}
-	parentRefs, err := p.resolveEventRefURIs(ctx, attr, principal, args.Parents)
+	parentRefs, err := p.resolveEventRefURIs(ctx, attr, principal, normalizeScopeEventRefURIs(scopeRef, args.Parents))
 	if err != nil {
 		return nil, err
 	}
@@ -968,28 +983,52 @@ func (p *Pool) toolSwarmCtl(ctx context.Context, attr CallAttribution, rawArgs j
 		}, nil
 
 	case "status", "list":
+		projectID := ""
 		if ctl != nil {
+			if pr, ok := ctl.(swarmProjectResolver); ok && swarmID != "" {
+				projectID = pr.GetSwarmProjectID(ctx, principal, swarmID)
+			}
 			members, err := ctl.ListMembers(ctx, principal, swarmID)
 			if err != nil {
 				return nil, err
 			}
 			summaries := make([]map[string]any, 0, len(members))
 			for _, ag := range members {
+				mSwarmID := ag.GetSwarmId()
+				if mSwarmID == "" {
+					mSwarmID = swarmID
+				}
+				mProjectID := projectID
+				if mSwarmID != swarmID {
+					if pr, ok := ctl.(swarmProjectResolver); ok {
+						mProjectID = pr.GetSwarmProjectID(ctx, principal, mSwarmID)
+					}
+				}
+				tokens := ag.GetDisplayMeta().GetTokens()
 				summaries = append(summaries, map[string]any{
-					"agent_id":       ag.GetAgentId(),
-					"name":           ag.GetName(),
-					"node_id":        ag.GetNodeId(),
-					"role":           ag.GetRole(),
-					"harness":        ag.GetHarness(),
-					"model":          ag.GetModel(),
-					"ownership":      ag.GetOwnership().String(),
-					"runtime_state":  ag.GetRuntimeState().String(),
-					"turn_open":      ag.GetTurnOpen(),
-					"quiesce_state":  ag.GetQuiesceState().String(),
-					"blocked_reason": ag.GetBlockedReason(),
+					"agent_id":        ag.GetAgentId(),
+					"name":            ag.GetName(),
+					"swarm_id":        mSwarmID,
+					"project_id":      mProjectID,
+					"node_id":         ag.GetNodeId(),
+					"role":            ag.GetRole(),
+					"harness":         ag.GetHarness(),
+					"model":           ag.GetModel(),
+					"effort":          tokens["effort"],
+					"work_dir":        tokens["work_dir"],
+					"permission_mode": tokens["permission_mode"],
+					"ownership":       ag.GetOwnership().String(),
+					"runtime_state":   ag.GetRuntimeState().String(),
+					"turn_open":       ag.GetTurnOpen(),
+					"quiesce_state":   ag.GetQuiesceState().String(),
+					"blocked_reason":  ag.GetBlockedReason(),
 				})
 			}
-			return map[string]any{"members": summaries}, nil
+			return map[string]any{
+				"swarm_id":   swarmID,
+				"project_id": projectID,
+				"members":    summaries,
+			}, nil
 		}
 		agents, err := p.runner.ListAgents(ctx)
 		if err != nil {
@@ -997,19 +1036,47 @@ func (p *Pool) toolSwarmCtl(ctx context.Context, attr CallAttribution, rawArgs j
 		}
 		summaries := make([]map[string]any, 0, len(agents))
 		for _, a := range agents {
+			tokens := a.Agent.GetDisplayMeta().GetTokens()
+			effort := tokens["effort"]
+			if effort == "" {
+				effort = a.Effort
+			}
+			workDir := tokens["work_dir"]
+			if workDir == "" {
+				workDir = a.WorkDir
+			}
+			permMode := tokens["permission_mode"]
+			if permMode == "" && a.PermissionMode != 0 {
+				permMode = a.PermissionMode.String()
+			}
+			mSwarmID := a.Agent.GetSwarmId()
+			if mSwarmID == "" {
+				mSwarmID = swarmID
+			}
 			summaries = append(summaries, map[string]any{
-				"agent_id":       a.Agent.GetAgentId(),
-				"name":           a.Agent.GetName(),
-				"node_id":        a.Agent.GetNodeId(),
-				"role":           a.Agent.GetRole(),
-				"ownership":      a.Agent.GetOwnership().String(),
-				"runtime_state":  a.Agent.GetRuntimeState().String(),
-				"turn_open":      a.Agent.GetTurnOpen(),
-				"quiesce_state":  a.Agent.GetQuiesceState().String(),
-				"blocked_reason": a.Agent.GetBlockedReason(),
+				"agent_id":        a.Agent.GetAgentId(),
+				"name":            a.Agent.GetName(),
+				"swarm_id":        mSwarmID,
+				"project_id":      projectID,
+				"node_id":         a.Agent.GetNodeId(),
+				"role":            a.Agent.GetRole(),
+				"harness":         a.Agent.GetHarness(),
+				"model":           a.Agent.GetModel(),
+				"effort":          effort,
+				"work_dir":        workDir,
+				"permission_mode": permMode,
+				"ownership":       a.Agent.GetOwnership().String(),
+				"runtime_state":   a.Agent.GetRuntimeState().String(),
+				"turn_open":       a.Agent.GetTurnOpen(),
+				"quiesce_state":   a.Agent.GetQuiesceState().String(),
+				"blocked_reason":  a.Agent.GetBlockedReason(),
 			})
 		}
-		return map[string]any{"members": summaries}, nil
+		return map[string]any{
+			"swarm_id":   swarmID,
+			"project_id": projectID,
+			"members":    summaries,
+		}, nil
 
 	case "add":
 		// 严格执行 Owner Profile 包络限制：超最大人数或非白名单模板强制转主权待签卡。
@@ -1365,11 +1432,19 @@ func (p *Pool) toolRoomCtl(ctx context.Context, attr CallAttribution, rawArgs js
 		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.ControlRoomRequest", payloadBytes)
 
 	case "close":
-		payloadBytes, err := proto.Marshal(&nervv1.RoomArchivedEvent{Reason: "close"})
+		// 统一走 ControlRoomRequest(CLOSE) 经 M3 定序器强制校验主持人（MODERATOR）权限。
+		roomRef, err := spi.FormatScopeRef(sk)
 		if err != nil {
 			return nil, err
 		}
-		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.RoomArchivedEvent", payloadBytes)
+		payloadBytes, err := proto.Marshal(&nervv1.ControlRoomRequest{
+			RoomScopeRef: roomRef,
+			Action:       nervv1.RoomControlAction_ROOM_CONTROL_ACTION_CLOSE,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return p.submitEnvelope(ctx, principal, opID, sk, "", nil, nil, nil, "nerv.v1.ControlRoomRequest", payloadBytes)
 
 	default:
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法 room_ctl.action=%q", args.Action)
@@ -1408,6 +1483,183 @@ func (p *Pool) buildRoomParticipant(ctx context.Context, caller *nervv1.Principa
 		Principal:     partPrincipal,
 		Role:          role,
 	}
+}
+
+// normalizeScopeEventRefURIs 将 "#<seq>" 短引用按当前作用域 scopeRef 展开为规范 4 段事件 URI（<scopeRef>/<seq>）。
+func normalizeScopeEventRefURIs(scopeRef string, rawRefs []string) []string {
+	if len(rawRefs) == 0 {
+		return nil
+	}
+	base := strings.TrimRight(strings.TrimSpace(scopeRef), "/")
+	out := make([]string, 0, len(rawRefs))
+	for _, raw := range rawRefs {
+		s := strings.TrimSpace(raw)
+		if strings.HasPrefix(s, "#") && base != "" {
+			if seq, ok := parsePositiveRoomSeq(s); ok {
+				out = append(out, fmt.Sprintf("%s/%d", base, seq))
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// resolveDMSelectorPeer 解析并校验 board_read 的 dm.* 选择器，确保调用方必须是该私信频道的合法当事人。
+func resolveDMSelectorPeer(self, selector string) (peer string, canonChannel string, err error) {
+	self = strings.TrimSpace(self)
+	if self == "" {
+		return "", "", spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "读取私信需要有效的调用方主体身份")
+	}
+	if strings.HasPrefix(selector, spi.DMChannelV2Prefix) {
+		if p1, p2, pErr := spi.ParseDMChannel(selector); pErr == nil {
+			switch self {
+			case p1:
+				return p2, selector, nil
+			case p2:
+				return p1, selector, nil
+			default:
+				return "", "", spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "无权读取非本人参与的私信频道 %q", selector)
+			}
+		}
+		// 兼容形如 dm.v2.<partyA>.<partyB> 的人类可读私信频道选择器。
+		rest := strings.TrimPrefix(selector, spi.DMChannelV2Prefix)
+		a, b, ok := strings.Cut(rest, ".")
+		if !ok || a == "" || b == "" || strings.Contains(b, ".") {
+			return "", "", spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法私信频道选择器: %q", selector)
+		}
+		switch self {
+		case a:
+			peer = b
+		case b:
+			peer = a
+		default:
+			return "", "", spi.NewError(nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "无权读取非本人参与的私信频道 %q", selector)
+		}
+		ch, cErr := spi.FormatDMChannel(self, peer)
+		if cErr != nil {
+			return "", "", cErr
+		}
+		return peer, ch, nil
+	}
+
+	peer = strings.TrimSpace(strings.TrimPrefix(selector, "dm."))
+	if peer == "" || peer == self {
+		return "", "", spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "非法私信频道选择器: %q", selector)
+	}
+	ch, cErr := spi.FormatDMChannel(self, peer)
+	if cErr != nil {
+		return "", "", cErr
+	}
+	return peer, ch, nil
+}
+
+// readDirectMessagesViaBoardRead 处理 board_read(selector="dm.*")，严格鉴权后路由至隔离私信查询 ReadDirectMessages。
+func (p *Pool) readDirectMessagesViaBoardRead(
+	ctx context.Context,
+	attr CallAttribution,
+	principal *nervv1.Principal,
+	scopeRef, swarmID, selector string,
+	seqs []uint64,
+	limit uint32,
+) (any, error) {
+	if p.collab == nil {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "CollabEngine 未装配")
+	}
+	dmReader, ok := p.collab.(directMessageReader)
+	if !ok {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "当前 CollabEngine 不支持私信回读（ReadDirectMessages）")
+	}
+	parsed, err := spi.ParseScopeRef(scopeRef)
+	if err != nil {
+		return nil, err
+	}
+	if parsed.StreamKey.GetScopeKind() != nervv1.ScopeKind_SCOPE_KIND_SWARM {
+		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "私信频道仅支持 Swarm 作用域，收到 %q", scopeRef)
+	}
+	dmSwarmID := parsed.StreamKey.GetScopeId()
+	if dmSwarmID == "" {
+		dmSwarmID = swarmID
+	}
+	peer, canonChannel, err := resolveDMSelectorPeer(principal.GetSubjectId(), selector)
+	if err != nil {
+		return nil, err
+	}
+
+	// 定点 seqs[] 回查：不推进读游标，从私信记录按 seq 集合精确过滤。
+	if len(seqs) > 0 {
+		seqSet := make(map[uint64]struct{}, len(seqs))
+		var maxWanted uint64
+		for _, s := range seqs {
+			seqSet[s] = struct{}{}
+			if s > maxWanted {
+				maxWanted = s
+			}
+		}
+		queryLimit := limit
+		if queryLimit < 200 {
+			queryLimit = 200
+		}
+		req := &nervv1.ReadDirectMessagesRequest{
+			SwarmId: dmSwarmID,
+			Peer:    peer,
+			Limit:   queryLimit,
+		}
+		if maxWanted > 0 {
+			req.BeforeRef = &nervv1.EventRef{StreamKey: parsed.StreamKey, Seq: maxWanted + 1}
+		}
+		resp, err := dmReader.ReadDirectMessages(ctx, principal, req)
+		if err != nil {
+			return nil, err
+		}
+		var matched []*nervv1.BoardMessage
+		for _, m := range resp.GetMessages() {
+			if _, hit := seqSet[m.GetRef().GetSeq()]; hit {
+				matched = append(matched, m)
+			}
+		}
+		return map[string]any{
+			"messages":        matched,
+			"applied_through": resp.GetAppliedThrough(),
+			"cursor_advanced": false,
+		}, nil
+	}
+
+	// 未指定 seqs：使用独立私信读游标（<scopeRef>#<canonDMChannel>）拉取未读私信，与公开看板游标隔离。
+	dmCursorScope := scopeRef + "#" + canonChannel
+	var afterRef *nervv1.EventRef
+	if p.runner != nil && attr.AgentID != "" {
+		if lastSeq, cErr := p.runner.ReadCursorSeq(ctx, attr.AgentID, dmCursorScope); cErr == nil && lastSeq > 0 {
+			afterRef = &nervv1.EventRef{StreamKey: parsed.StreamKey, Seq: lastSeq}
+		}
+	}
+	resp, err := dmReader.ReadDirectMessages(ctx, principal, &nervv1.ReadDirectMessagesRequest{
+		SwarmId:  dmSwarmID,
+		Peer:     peer,
+		AfterRef: afterRef,
+		Limit:    limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var maxSeq uint64
+	for _, m := range resp.GetMessages() {
+		if s := m.GetRef().GetSeq(); s > maxSeq {
+			maxSeq = s
+		}
+	}
+	advanced := false
+	if !attr.IsSubagent && maxSeq > 0 && p.runner != nil && attr.AgentID != "" {
+		if err := p.runner.AdvanceReadCursor(ctx, attr.AgentID, dmCursorScope, maxSeq, false); err == nil {
+			advanced = true
+		}
+	}
+	return map[string]any{
+		"messages":        resp.GetMessages(),
+		"applied_through": resp.GetAppliedThrough(),
+		"subagent_read":   attr.IsSubagent,
+		"cursor_advanced": advanced,
+	}, nil
 }
 
 // normalizeRoomIncludedRefURIs 将会议室毕业引用中的纯序号或 "#<seq>" 相对引用展开为标准 room://.../<seq> URI。
@@ -1553,8 +1805,21 @@ func (p *Pool) submitEnvelope(
 		return nil, err
 	}
 	toAddr := ""
-	if payloadType == "nerv.v1.DirectMessageSentEvent" && strings.HasPrefix(channel, "dm.") {
-		toAddr = strings.TrimPrefix(channel, "dm.")
+	subjectSubpath := ""
+	switch payloadType {
+	case "nerv.v1.MessagePostedEvent":
+		switch stream.GetScopeKind() {
+		case nervv1.ScopeKind_SCOPE_KIND_SWARM,
+			nervv1.ScopeKind_SCOPE_KIND_ROOM,
+			nervv1.ScopeKind_SCOPE_KIND_FORUM_PROJECT,
+			nervv1.ScopeKind_SCOPE_KIND_FORUM_GLOBAL:
+			subjectSubpath = "board.post"
+		}
+	case "nerv.v1.DirectMessageSentEvent":
+		subjectSubpath = "dm"
+		if strings.HasPrefix(channel, "dm.") {
+			toAddr = strings.TrimPrefix(channel, "dm.")
+		}
 	}
 	reqFeatures := spi.RequiredFeaturesFromContext(ctx)
 	env := &nervv1.CanonicalEnvelope{
@@ -1566,6 +1831,7 @@ func (p *Pool) submitEnvelope(
 		Parents:          parents,
 		Principal:        principal,
 		AuthorityId:      stream.GetAuthorityId(),
+		SubjectSubpath:   subjectSubpath,
 		From:             principal.GetSubjectId(),
 		To:               toAddr,
 		Channel:          channel,

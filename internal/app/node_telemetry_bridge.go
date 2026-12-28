@@ -141,6 +141,7 @@ func (s *nodeAgentStateSyncer) SyncOnce(ctx context.Context, forceKVCheck bool) 
 		}
 		ag := proto.Clone(rec.Agent).(*nervv1.Agent)
 		ag.NodeId = s.cfg.NodeID
+		applyAgentLaunchDisplayMeta(ag, rec.WorkDir, rec.PermissionMode, rec.Effort)
 		agentID := ag.GetAgentId()
 
 		if !forceKVCheck {
@@ -274,6 +275,11 @@ func (b *appBackend) startHubAgentPresenceWatch(ctx context.Context) {
 					cloned := proto.Clone(&ag).(*nervv1.Agent)
 					lastSeen[agentID] = cloned
 					b.publishAgentPresenceEvent(cloned, "")
+					if cloned.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD &&
+						(prev == nil || prev.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_DEAD) {
+						b.cancelAutoTasksForAgent(ctx, agentID, "agent_dead")
+						b.reapStaleAndExpiredCards(ctx)
+					}
 				}
 			}
 		reconnect:

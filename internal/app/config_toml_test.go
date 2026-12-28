@@ -7,6 +7,8 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"github.com/nerv-project/nerv/internal/drivers/shared/holder"
 )
 
 func TestTOMLConfigDiscoveryAndPrecedence(t *testing.T) {
@@ -181,13 +183,19 @@ func TestStandaloneDefaultUDSAlignmentAndLengthGuard(t *testing.T) {
 		t.Fatalf("standalone 默认 UDS 应对齐 %s，实际 %s", want, cfg.UDSPath)
 	}
 
-	// 超长路径 HOME（>=100 字节）：必须保留 <100 字节保护，不写出超长 UDS
+	// 超长路径 HOME（>=100 字节）：必须自动迁移至本地运行期目录（<100 字节确定性路径），绝不写出超长 UDS
 	longHome := filepath.Join(shortHome, strings.Repeat("a", 95))
 	t.Setenv("HOME", longHome)
 	cfgLong := CommonFlags{DataDir: filepath.Join(longHome, "data")}
 	resolveDefaultUDSPath(RoleStandalone, &cfgLong)
-	if cfgLong.UDSPath != "" {
-		t.Fatalf("路径 >=100 字节时不应自动设置 UDSPath，实际 %q (len=%d)", cfgLong.UDSPath, len(cfgLong.UDSPath))
+	if cfgLong.UDSPath == "" || len(cfgLong.UDSPath) >= maxDefaultUDSPathLen {
+		t.Fatalf("路径 >=100 字节时应回退到运行期短 UDS 路径，实际 %q (len=%d)", cfgLong.UDSPath, len(cfgLong.UDSPath))
+	}
+	if filepath.Dir(cfgLong.UDSPath) != filepath.Clean(holder.RuntimeUDSDir()) {
+		t.Fatalf("超长路径应迁移至运行期目录 %q，实际 %q", holder.RuntimeUDSDir(), cfgLong.UDSPath)
+	}
+	if !cfgLong.UDSAutoDefault {
+		t.Fatalf("自动回退的默认 UDS 应标记 UDSAutoDefault=true")
 	}
 }
 

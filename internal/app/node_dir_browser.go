@@ -54,10 +54,39 @@ func expandLocalHomePath(raw string) (homeDir, resolved string, err error) {
 	return homeDir, resolved, nil
 }
 
-// resolveLocalWorkDir 在目标执行节点展开 ~ 并校验工作目录真实存在且为目录；留空返回空串沿用驱动默认行为。
-func resolveLocalWorkDir(raw string) (string, error) {
+// resolveDefaultSafeWorkDir 为未显式指定 work_dir 的 Agent 生成安全隔离的默认工作目录：
+// 优先落在 <data_dir>/workspaces/<swarm_id>（自动创建目录），无 data_dir 或 swarm_id 时回落至用户主目录，
+// 严禁留空直接继承 nervd-node.service 的 WorkingDirectory=data_dir（内含 local-state.db/state.anchor/mcp-tokens.json）。
+func resolveDefaultSafeWorkDir(dataDir, swarmID string) (string, error) {
+	cleanData := strings.TrimSpace(dataDir)
+	cleanSwarm := strings.TrimSpace(swarmID)
+	if cleanData != "" && cleanSwarm != "" {
+		absData, err := filepath.Abs(cleanData)
+		if err != nil {
+			return "", spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "解析数据目录绝对路径失败 %s: %v", cleanData, err)
+		}
+		wsDir := filepath.Join(absData, "workspaces", sanitizeSegment(cleanSwarm))
+		if err := os.MkdirAll(wsDir, 0o700); err != nil {
+			return "", spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "创建默认隔离工作目录失败 %s: %v", wsDir, err)
+		}
+		return wsDir, nil
+	}
+	homeDir, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(homeDir) == "" {
+		return "", spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "未指定 work_dir 且无法获取用户主目录: %v", err)
+	}
+	homeDir = filepath.Clean(homeDir)
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		return "", spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "准备默认用户主目录失败 %s: %v", homeDir, err)
+	}
+	return homeDir, nil
+}
+
+// resolveLocalWorkDir 在目标执行节点展开 ~ 并校验工作目录真实存在且为目录；
+// 调用方未指定 work_dir（""）时显式回落至安全隔离工作目录，严禁留空落入 nervd 的 data_dir。
+func resolveLocalWorkDir(raw, dataDir, swarmID string) (string, error) {
 	if strings.TrimSpace(raw) == "" {
-		return "", nil
+		return resolveDefaultSafeWorkDir(dataDir, swarmID)
 	}
 	_, resolved, err := expandLocalHomePath(raw)
 	if err != nil {

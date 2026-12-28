@@ -27,18 +27,20 @@ import (
 )
 
 const (
-	payloadTypeQueryReadMessages   = "nerv.v1.ReadMessagesRequest"
-	payloadTypeQuerySearchForum    = "nerv.v1.SearchForumRequest"
-	payloadTypeQueryResolveRef     = "nerv.v1.ResolveRefRequest"
-	payloadTypeQueryTrace          = "nerv.v1.QueryTraceRequest"
-	payloadTypeQueryLookupOpKey    = "nerv.v1.LookupOpKeyRequest"
-	payloadTypeQueryAppliedThrough = "nerv.v1.AppliedThroughRequest"
+	payloadTypeQueryReadMessages       = "nerv.v1.ReadMessagesRequest"
+	payloadTypeQueryReadDirectMessages = "nerv.v1.ReadDirectMessagesRequest"
+	payloadTypeQuerySearchForum        = "nerv.v1.SearchForumRequest"
+	payloadTypeQueryResolveRef         = "nerv.v1.ResolveRefRequest"
+	payloadTypeQueryTrace              = "nerv.v1.QueryTraceRequest"
+	payloadTypeQueryLookupOpKey        = "nerv.v1.LookupOpKeyRequest"
+	payloadTypeQueryAppliedThrough     = "nerv.v1.AppliedThroughRequest"
 
-	effectDetailTypeReadMessages   = "nerv.v1.ReadMessagesResponse"
-	effectDetailTypeSearchForum    = "nerv.v1.SearchForumResponse"
-	effectDetailTypeResolveRef     = "nerv.v1.ResolveRefResponse"
-	effectDetailTypeQueryTrace     = "nerv.v1.QueryTraceResponse"
-	effectDetailTypeAppliedThrough = "nerv.v1.EventRef"
+	effectDetailTypeReadMessages       = "nerv.v1.ReadMessagesResponse"
+	effectDetailTypeReadDirectMessages = "nerv.v1.ReadDirectMessagesResponse"
+	effectDetailTypeSearchForum        = "nerv.v1.SearchForumResponse"
+	effectDetailTypeResolveRef         = "nerv.v1.ResolveRefResponse"
+	effectDetailTypeQueryTrace         = "nerv.v1.QueryTraceResponse"
+	effectDetailTypeAppliedThrough     = "nerv.v1.EventRef"
 )
 
 // ---------------- 1. per-agent 能力路径 MCP 代理与端口持久化 ----------------
@@ -156,6 +158,24 @@ func (p *mcpCapabilityProxy) persist() {
 	}
 	_ = os.MkdirAll(filepath.Dir(p.tokenFile), 0o700)
 	_ = writeFileAtomic0600(p.tokenFile, raw)
+}
+
+// EnsureBaseURL 在目标 (agentID, instanceID, runEpoch) 已有有效令牌时幂等复用，避免 StartAgent 重试吊销运行中实例的 MCP 令牌；
+// 若尚未签发或实例/代次已变更则签发新令牌。
+func (p *mcpCapabilityProxy) EnsureBaseURL(agentID, instanceID string, runEpoch uint64) string {
+	if p == nil || p.baseURL == "" || strings.TrimSpace(agentID) == "" {
+		return ""
+	}
+	p.mu.RLock()
+	if tok, ok := p.byAgent[agentID]; ok {
+		b := p.tokens[tok]
+		if b.InstanceID == instanceID && b.RunEpoch == runEpoch {
+			p.mu.RUnlock()
+			return p.baseURL + "/a/" + tok
+		}
+	}
+	p.mu.RUnlock()
+	return p.IssueBaseURL(agentID, instanceID, runEpoch)
 }
 
 // IssueBaseURL 为指定 Agent 实例签发独占能力路径前缀（形如 http://127.0.0.1:<port>/a/<token>）。
@@ -385,6 +405,18 @@ func (e *hubProxyCollabEngine) ReadMessages(ctx context.Context, req *nervv1.Rea
 	return &out, nil
 }
 
+// ReadDirectMessages 经 Hub 只读查询入口透传调用方 Principal 读取隔离私信表 collab_dm_messages。
+func (e *hubProxyCollabEngine) ReadDirectMessages(ctx context.Context, viewer *nervv1.Principal, req *nervv1.ReadDirectMessagesRequest) (*nervv1.ReadDirectMessagesResponse, error) {
+	if viewer == nil {
+		viewer = e.defaultCaller()
+	}
+	var out nervv1.ReadDirectMessagesResponse
+	if err := e.queryRPC(ctx, viewer, "dm_read", payloadTypeQueryReadDirectMessages, req, effectDetailTypeReadDirectMessages, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 func (e *hubProxyCollabEngine) SearchForum(ctx context.Context, req *nervv1.SearchForumRequest) (*nervv1.SearchForumResponse, error) {
 	var out nervv1.SearchForumResponse
 	if err := e.queryRPC(ctx, e.defaultCaller(), "search", payloadTypeQuerySearchForum, req, effectDetailTypeSearchForum, &out); err != nil {
@@ -527,6 +559,17 @@ func (b *appBackend) registerHubCollabQueryIngress(cb *mesh.NATSControlBus, auth
 				return nil, err
 			}
 			return wrapEffectEvidenceOpResult(in.GetOpKey(), authorityID, effectDetailTypeReadMessages, resp)
+
+		case payloadTypeQueryReadDirectMessages:
+			var req nervv1.ReadDirectMessagesRequest
+			if err := proto.Unmarshal(env.GetPayload(), &req); err != nil {
+				return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "解析 ReadDirectMessagesRequest 失败: %v", err)
+			}
+			resp, err := b.collabEngine.ReadDirectMessages(hCtx, viewer, &req)
+			if err != nil {
+				return nil, err
+			}
+			return wrapEffectEvidenceOpResult(in.GetOpKey(), authorityID, effectDetailTypeReadDirectMessages, resp)
 
 		case payloadTypeQuerySearchForum:
 			var req nervv1.SearchForumRequest
@@ -737,17 +780,21 @@ func (b *appBackend) publishHubRoomState(ctx context.Context, streamHub interfac
 }
 
 // postInitialTaskMessage 发送 StartAgent 附带的初始任务并显式点名新 Agent：
-// Worker Node 经 hubCollab 直送 Hub 权威流，Hub/Standalone 直接落权威流并推送 streamHub。
+// Worker Node 经 hubCollab 直送 Hub 权威流，Hub/Standalone 直接落权威流并推送 streamHub；
+// 失败时显式返回错误，绝不静默吞掉。
 func (b *appBackend) postInitialTaskMessage(
 	ctx context.Context,
 	caller *nervv1.Principal,
 	startOpKey *nervv1.OpKey,
 	swarmID, agentID, body string,
 	refURIs []string,
-) {
+) error {
 	body = strings.TrimSpace(body)
-	if body == "" || swarmID == "" || agentID == "" {
-		return
+	if body == "" {
+		return nil
+	}
+	if strings.TrimSpace(swarmID) == "" || strings.TrimSpace(agentID) == "" {
+		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "发送初始简报缺少 swarm_id 或 agent_id")
 	}
 	taskOpKey := &nervv1.OpKey{
 		Issuer:      startOpKey.GetIssuer(),
@@ -771,7 +818,7 @@ func (b *appBackend) postInitialTaskMessage(
 			Body:   body,
 		})
 		if err != nil {
-			return
+			return err
 		}
 		env := &nervv1.CanonicalEnvelope{
 			ProtocolVersion:  gateway.DefaultProtocolVersion,
@@ -790,14 +837,14 @@ func (b *appBackend) postInitialTaskMessage(
 		}
 		digest, err := spi.ComputeIntentDigest(env)
 		if err != nil {
-			return
+			return err
 		}
 		env.IntentDigest = digest
 		rawEnv, err := proto.Marshal(env)
 		if err != nil {
-			return
+			return err
 		}
-		_, _ = b.hubCollab.Submit(ctx, &nervv1.SignedIntent{
+		res, err := b.hubCollab.Submit(ctx, &nervv1.SignedIntent{
 			ProtocolVersion:   gateway.DefaultProtocolVersion,
 			OpKey:             taskOpKey,
 			IntentDigest:      digest,
@@ -806,9 +853,22 @@ func (b *appBackend) postInitialTaskMessage(
 			TargetAuthorityId: b.cfg.AuthorityID,
 			SignedAt:          timestamppb.Now(),
 		})
-		return
+		if err != nil {
+			return err
+		}
+		if res == nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+			code := res.GetErrorCode()
+			if code == nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED {
+				code = nervv1.ErrorCode_ERROR_CODE_OUTCOME_UNKNOWN
+			}
+			return spi.NewError(code, "Hub 拒绝写入初始任务简报: %s", res.GetReason())
+		}
+		return nil
 	}
 
+	if b.collabEngine == nil {
+		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_HOME_UNAVAILABLE, "CollabEngine 未就绪，无法写入初始任务简报")
+	}
 	authCtx := ctx
 	if _, hasAuth := gateway.AuthFromContext(ctx); !hasAuth && caller != nil {
 		authCtx = gateway.WithAuthContext(ctx, gateway.AuthContext{Principal: caller})
@@ -832,7 +892,17 @@ func (b *appBackend) postInitialTaskMessage(
 			Body:   body,
 		},
 	)
-	if err == nil && res != nil && res.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED && res.GetReceipt().GetEventRef() != nil {
+	if err != nil {
+		return err
+	}
+	if res == nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		code := res.GetErrorCode()
+		if code == nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED {
+			code = nervv1.ErrorCode_ERROR_CODE_OUTCOME_UNKNOWN
+		}
+		return spi.NewError(code, "写入初始任务简报被拒绝: %s", res.GetReason())
+	}
+	if res.GetReceipt().GetEventRef() != nil {
 		msg := b.broadcastCommittedAfterSeq(authCtx, sk, res.GetReceipt().GetEventRef().GetSeq())
 		if msg != nil && msg.GetBody() != "" {
 			b.mu.RLock()
@@ -843,6 +913,7 @@ func (b *appBackend) postInitialTaskMessage(
 			}
 		}
 	}
+	return nil
 }
 
 // ---------------- 3. appSwarmController（Gatekeeper 跨节点编排实现） ----------------
@@ -899,6 +970,19 @@ func (c *appSwarmController) ListMembers(ctx context.Context, caller *nervv1.Pri
 		return nil, err
 	}
 	return resp.GetAgents(), nil
+}
+
+// GetSwarmProjectID 查询指定 Swarm 所属的 project_id，供 swarm_ctl(status/list) 补齐项目元信息。
+func (c *appSwarmController) GetSwarmProjectID(ctx context.Context, _ *nervv1.Principal, swarmID string) string {
+	swarmID = strings.TrimSpace(swarmID)
+	if swarmID == "" || c.backend == nil || c.backend.kvStore() == nil {
+		return ""
+	}
+	var sw nervv1.Swarm
+	if err := c.backend.getProtoKV(ctx, kvBucketSwarms, swarmID, &sw); err == nil {
+		return strings.TrimSpace(sw.GetProjectId())
+	}
+	return ""
 }
 
 func (c *appSwarmController) StartWorker(ctx context.Context, req mcp.SwarmWorkerStartRequest) (*nervv1.Agent, *nervv1.OpResult, error) {
