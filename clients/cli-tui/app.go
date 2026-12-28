@@ -13,13 +13,16 @@ import (
 // DaemonLauncher 用于 nervctl up 在本机 standalone 守护进程未运行时拉起 nervd。
 type DaemonLauncher func(ctx context.Context, bin, endpoint string) error
 
-// App 封装 nervctl 命令行执行器，支持单测注入 HTTP 客户端、IO 流、守护进程启动器与 RLIMIT_AS 探测函数。
+// App 封装 nervctl 命令行执行器，支持单测注入 HTTP 客户端、IO 流、守护进程启动器、终端宿主执行器与 RLIMIT_AS 探测函数。
 type App struct {
 	IO                      IOStreams
 	HTTPClient              *http.Client
 	Launcher                DaemonLauncher
 	NowUnix                 func() int64
 	AddressSpaceLimitReader func() (AddressSpaceLimit, error)
+	TermRunner              TermCommandRunner
+	HerdrSocketCall         HerdrSocketCaller
+	TermProbe               *TermHostProbe
 }
 
 // NewApp 创建默认配置的 App 实例。
@@ -184,6 +187,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		err = a.runDown(ctx, &g, subArgs)
 	case "status":
 		err = a.runStatus(ctx, &g, subArgs)
+	case "board":
+		err = a.runBoard(ctx, &g, subArgs)
 	case "logs":
 		err = a.runLogs(ctx, &g, subArgs)
 	case "doctor":
@@ -275,11 +280,12 @@ func (a *App) printHelp() {
 常用子命令:
   up                                幂等探测或拉起本机 standalone nervd（LOCAL_TRUST_ONLY）
   down                              停止本机 nervd 守护进程（读 ~/.nerv/nervd.pid）
-  status                            查看本机守护进程、端点、TCB 与 Swarm 概览状态
+  status [--oneline]                查看本机守护进程、端点、TCB 与 Swarm 概览状态（--oneline 供状态栏极速轮询）
+  board [--popup|--split|--tab|--bg] 交互式单二进制看板 TUI（herdr 一等优先 / tmux 次优先，支持 --json / --watch）
   logs [-n N] [-f]                  查看或实时追踪守护进程日志（~/.nerv/logs/nervd.log）
   doctor                            自检二进制、配置、UDS、网关、TCB 隔离与本机 Harness
   init                              交互或参数化生成 nervd.toml 声明式配置
-  install <target>                  一键向 claude/codex/antigravity/opencode/pi/all 安装或卸载 MCP 与 L2/L4 Skill
+  install <target>                  一键安装或卸载 MCP/Skill（claude/codex/antigravity/opencode/pi/all）或终端宿主集成（herdr/tmux/terminal）
   resume                            急停后显式授权解除停止锁（SwarmService.ResumeAfterStop）
   node list                         列出集群节点与在线/Harness 状态
   project list|create               列出或创建 Project（支持 --name 与 --path）

@@ -36,21 +36,23 @@ type installReport struct {
 	DryRun  bool            `json:"dry_run"`
 	Target  string          `json:"target"`
 	Nervd   string          `json:"nervd,omitempty"`
+	Nervctl string          `json:"nervctl,omitempty"`
 	Home    string          `json:"home"`
 	Changes []installChange `json:"changes"`
 	Notes   []string        `json:"notes,omitempty"`
 }
 
-// runInstall 实现 `nervctl install <claude|codex|antigravity|opencode|pi|all> [--uninstall] [--dry-run] [--nervd <path>] [--home <dir>]`。
-// 原子、无损、可逆地向各家 Coding Agent 真实原生配置文件写入 NERV MCP Server 与 L2/L4 Skill。
-func (a *App) runInstall(_ context.Context, g *GlobalConfig, args []string) error {
+// runInstall 实现 `nervctl install <claude|codex|antigravity|opencode|pi|all|herdr|tmux|terminal> [--uninstall] [--dry-run] [--nervd <path>] [--nervctl <path>] [--home <dir>]`。
+// 原子、无损、可逆地向各家 Coding Agent 写入 MCP/Skill，或向 herdr/tmux 写入原生状态栏与弹窗快捷键。
+func (a *App) runInstall(ctx context.Context, g *GlobalConfig, args []string) error {
 	fs := newFlagSet("install")
 	bindGlobalFlags(fs, g, false)
 	var uninstall, dryRun bool
-	var nervdOverride, homeOverride string
-	fs.BoolVar(&uninstall, "uninstall", false, "精确卸载 NERV 写入的 MCP 条目与 nerv* Skill 文件")
+	var nervdOverride, nervctlOverride, homeOverride string
+	fs.BoolVar(&uninstall, "uninstall", false, "精确卸载 NERV 写入的 MCP/Skill 或终端宿主托管配置")
 	fs.BoolVar(&dryRun, "dry-run", false, "仅预览计划变更，不修改磁盘文件")
-	fs.StringVar(&nervdOverride, "nervd", "", "显式指定 nervd 可执行文件路径（默认自动探测：同目录 -> PATH）")
+	fs.StringVar(&nervdOverride, "nervd", "", "显式指定 nervd 可执行文件路径（Agent 目标使用；默认同目录 -> PATH）")
+	fs.StringVar(&nervctlOverride, "nervctl", "", "显式指定 nervctl 可执行文件路径（herdr/tmux/terminal 目标使用；默认当前二进制）")
 	fs.StringVar(&homeOverride, "home", "", "覆写用户主目录")
 
 	pos, err := parseFlagsInterleaved(fs, args)
@@ -62,12 +64,17 @@ func (a *App) runInstall(_ context.Context, g *GlobalConfig, args []string) erro
 			ExitInvalidArgument,
 			"invalid_argument",
 			"install 需要且仅需指定一个目标宿主",
-			"用法: nervctl install <claude|codex|antigravity|opencode|pi|all> [--uninstall] [--dry-run] [--nervd <path>] [--home <dir>]",
+			"用法: nervctl install <claude|codex|antigravity|opencode|pi|all|herdr|tmux|terminal> [--uninstall] [--dry-run] [--nervd <path>] [--nervctl <path>] [--home <dir>]",
 			"",
 		)
 	}
 
-	targets, canonicalTarget, err := resolveInstallTargets(pos[0])
+	probe := TermHostProbe{}
+	if a.TermProbe != nil {
+		probe = *a.TermProbe
+	}
+
+	targets, canonicalTarget, err := resolveInstallTargets(pos[0], probe)
 	if err != nil {
 		return err
 	}
@@ -76,12 +83,31 @@ func (a *App) runInstall(_ context.Context, g *GlobalConfig, args []string) erro
 	if err != nil {
 		return err
 	}
+	usingRealHome := strings.TrimSpace(homeOverride) == ""
 
-	var nervdPath string
+	needNervd := false
+	needNervctl := false
+	for _, t := range targets {
+		if isTerminalInstallTarget(t) {
+			needNervctl = true
+		} else {
+			needNervd = true
+		}
+	}
+
+	var nervdPath, nervctlPath string
 	if !uninstall {
-		nervdPath, err = resolveInstallNervdPath(nervdOverride)
-		if err != nil {
-			return err
+		if needNervd {
+			nervdPath, err = resolveInstallNervdPath(nervdOverride)
+			if err != nil {
+				return err
+			}
+		}
+		if needNervctl {
+			nervctlPath, err = resolveInstallNervctlPath(nervctlOverride)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -90,15 +116,30 @@ func (a *App) runInstall(_ context.Context, g *GlobalConfig, args []string) erro
 		mode = "uninstall"
 	}
 	report := installReport{
-		Mode:   mode,
-		DryRun: dryRun,
-		Target: canonicalTarget,
-		Nervd:  nervdPath,
-		Home:   homeDir,
+		Mode:    mode,
+		DryRun:  dryRun,
+		Target:  canonicalTarget,
+		Nervd:   nervdPath,
+		Nervctl: nervctlPath,
+		Home:    homeDir,
 	}
 
 	for _, target := range targets {
-		changes, notes, err := executeInstallTarget(target, homeDir, nervdPath, uninstall, dryRun)
+		var changes []installChange
+		var notes []string
+		if isTerminalInstallTarget(target) {
+			changes, notes, err = executeTerminalInstallTarget(ctx, target, terminalInstallEnv{
+				HomeDir:       homeDir,
+				UsingRealHome: usingRealHome,
+				NervctlPath:   nervctlPath,
+				Uninstall:     uninstall,
+				DryRun:        dryRun,
+				Runner:        a.TermRunner,
+				Probe:         probe,
+			})
+		} else {
+			changes, notes, err = executeInstallTarget(target, homeDir, nervdPath, uninstall, dryRun)
+		}
 		if err != nil {
 			return err
 		}
@@ -126,7 +167,7 @@ func (a *App) runInstall(_ context.Context, g *GlobalConfig, args []string) erro
 	return nil
 }
 
-func resolveInstallTargets(raw string) ([]string, string, error) {
+func resolveInstallTargets(raw string, probe TermHostProbe) ([]string, string, error) {
 	t := strings.ToLower(strings.TrimSpace(raw))
 	switch t {
 	case "all":
@@ -135,12 +176,20 @@ func resolveInstallTargets(raw string) ([]string, string, error) {
 		return []string{t}, t, nil
 	case "agy":
 		return []string{"antigravity"}, "antigravity", nil
+	case "herdr", "tmux":
+		return []string{t}, t, nil
+	case "terminal":
+		detected, err := detectTerminalInstallTargets(probe)
+		if err != nil {
+			return nil, "", err
+		}
+		return detected, "terminal", nil
 	default:
 		return nil, "", NewCLIError(
 			ExitInvalidArgument,
 			"invalid_argument",
 			fmt.Sprintf("不支持的安装目标: %q", raw),
-			"支持: claude | codex | antigravity | opencode | pi | all",
+			"支持: claude | codex | antigravity | opencode | pi | all | herdr | tmux | terminal",
 			"",
 		)
 	}

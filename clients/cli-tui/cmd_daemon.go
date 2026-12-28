@@ -193,15 +193,22 @@ func (a *App) runDown(ctx context.Context, g *GlobalConfig, args []string) error
 	)
 }
 
-// runStatus 实现 `nervctl status`：综合检测本机 PID 与北向网关能力/概览状态。
+// runStatus 实现 `nervctl status`：综合检测本机 PID 与北向网关能力/概览状态，支持 `--oneline` 极速状态栏摘要。
 func (a *App) runStatus(ctx context.Context, g *GlobalConfig, args []string) error {
 	fs := newFlagSet("status")
 	bindGlobalFlags(fs, g, true)
-	var pidFile string
+	var pidFile, cwd string
+	var oneline bool
 	fs.StringVar(&pidFile, "pid-file", defaultDaemonPIDPath(), "nervd PID 文件路径")
+	fs.BoolVar(&oneline, "oneline", false, "输出严格单行极速状态栏摘要（超时 <= 800ms，不可达时输出 NERV off 并以 0 退出）")
+	fs.StringVar(&cwd, "cwd", "", "可选工作目录（用于 --oneline 按项目上下文过滤或优先展示）")
 
 	if _, err := parseFlagsInterleaved(fs, args); err != nil {
 		return err
+	}
+
+	if oneline {
+		return a.runStatusOneline(ctx, *g, cwd)
 	}
 
 	pid, _, _ := readDaemonPID(pidFile)
@@ -285,6 +292,124 @@ func (a *App) runStatus(ctx context.Context, g *GlobalConfig, args []string) err
 	}
 	pairs = append(pairs, [2]string{"日志文件", out.LogPath})
 	return WriteKV(a.IO.Out, pairs)
+}
+
+// runStatusOneline 实现 `nervctl status --oneline [--cwd <dir>]`：
+// 面向 herdr tab_bar_right / tmux status-right / statusLine 轮询，严格 <= 800ms 超时与单行输出，不可达时输出 "NERV off" 且退出码为 0。
+func (a *App) runStatusOneline(ctx context.Context, g GlobalConfig, cwd string) error {
+	c, err := a.clients(g)
+	if err != nil {
+		_, writeErr := fmt.Fprintln(a.IO.Out, "NERV off")
+		return writeErr
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+	defer cancel()
+
+	ovResp, ovErr := c.Swarm.GetMeshOverview(probeCtx, connect.NewRequest(&nervv1.GetMeshOverviewRequest{}))
+	if ovErr != nil {
+		_, writeErr := fmt.Fprintln(a.IO.Out, "NERV off")
+		return writeErr
+	}
+
+	swarms := ovResp.Msg.GetSwarms()
+	swarmsCount := len(swarms)
+	var liveAgents, blockedAgents uint32
+	for _, sw := range swarms {
+		liveAgents += sw.GetWorkingAgents() + sw.GetWaitingAgents() + sw.GetBlockedAgents()
+		blockedAgents += sw.GetBlockedAgents()
+	}
+	pendingCards := ovResp.Msg.GetPendingCardsTotal()
+
+	// 若显式传入 --cwd，尝试按项目路径或 Agent 工作区匹配过滤当前目录关联的 Swarm；
+	// 若 MeshOverview 未返回单群 Agent 计数（如轻量网关桩），则在预算内补查 ListAgents。
+	normCWD := normalizeMatchPath(cwd)
+	if normCWD != "" || (swarmsCount > 0 && liveAgents == 0) {
+		var agents []*nervv1.Agent
+		if agResp, agErr := c.Swarm.ListAgents(probeCtx, connect.NewRequest(&nervv1.ListAgentsRequest{})); agErr == nil {
+			agents = agResp.Msg.GetAgents()
+		}
+
+		matchedSwarms := make(map[string]bool)
+		if normCWD != "" {
+			matchedProjects := make(map[string]bool)
+			if pResp, pErr := c.Swarm.ListProjects(probeCtx, connect.NewRequest(&nervv1.ListProjectsRequest{})); pErr == nil {
+				for _, p := range pResp.Msg.GetProjects() {
+					for _, rp := range p.GetRepoIds() {
+						if pathMatchesCWD(normCWD, rp) {
+							matchedProjects[p.GetProjectId()] = true
+							break
+						}
+					}
+				}
+			}
+			for _, sw := range swarms {
+				if matchedProjects[sw.GetProjectId()] {
+					matchedSwarms[sw.GetSwarmId()] = true
+				}
+			}
+			for _, ag := range agents {
+				wb := ag.GetWorkspaceBinding()
+				if wb != nil && (pathMatchesCWD(normCWD, wb.GetRepoId()) || pathMatchesCWD(normCWD, wb.GetWorktreeId())) {
+					matchedSwarms[ag.GetSwarmId()] = true
+				}
+			}
+		}
+
+		if len(matchedSwarms) > 0 {
+			swarmsCount = len(matchedSwarms)
+			liveAgents = 0
+			blockedAgents = 0
+			var matchedPending uint32
+			for _, sw := range swarms {
+				if !matchedSwarms[sw.GetSwarmId()] {
+					continue
+				}
+				liveAgents += sw.GetWorkingAgents() + sw.GetWaitingAgents() + sw.GetBlockedAgents()
+				blockedAgents += sw.GetBlockedAgents()
+				matchedPending += sw.GetPendingSovereignCards()
+			}
+			if liveAgents == 0 && len(agents) > 0 {
+				for _, ag := range agents {
+					if !matchedSwarms[ag.GetSwarmId()] {
+						continue
+					}
+					st := normalizeAgentBoardState(ag.GetRuntimeState())
+					if st == "DEAD" {
+						continue
+					}
+					liveAgents++
+					if st == "BLOCKED" {
+						blockedAgents++
+					}
+				}
+			}
+			if matchedPending > 0 {
+				pendingCards = matchedPending
+			}
+		} else if liveAgents == 0 && len(agents) > 0 {
+			for _, ag := range agents {
+				st := normalizeAgentBoardState(ag.GetRuntimeState())
+				if st == "DEAD" {
+					continue
+				}
+				liveAgents++
+				if st == "BLOCKED" {
+					blockedAgents++
+				}
+			}
+		}
+	}
+
+	line := fmt.Sprintf("NERV sw:%d ag:%d", swarmsCount, liveAgents)
+	if pendingCards > 0 {
+		line += fmt.Sprintf(" !%d", pendingCards)
+	}
+	if blockedAgents > 0 {
+		line += fmt.Sprintf(" blk:%d", blockedAgents)
+	}
+	_, writeErr := fmt.Fprintln(a.IO.Out, line)
+	return writeErr
 }
 
 // runLogs 实现 `nervctl logs`：查看或持续追踪 ~/.nerv/logs/nervd.log。

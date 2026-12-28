@@ -1,0 +1,1011 @@
+package clitui
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"connectrpc.com/connect"
+	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
+)
+
+// BoardSnapshot 是 `nervctl board --json` 与交互式 TUI 共享的单一数据源快照。
+type BoardSnapshot struct {
+	Swarms          []BoardSwarmItem   `json:"swarms"`
+	SelectedSwarmID string             `json:"selected_swarm_id"`
+	Agents          []BoardAgentItem   `json:"agents"`
+	Messages        []BoardMessageItem `json:"messages"`
+	Rooms           []BoardRoomItem    `json:"rooms"`
+	Tasks           []BoardTaskItem    `json:"tasks"`
+	InboxCards      []BoardInboxCard   `json:"inbox_cards"`
+	Summary         BoardSummaryCounts `json:"summary"`
+	WebURL          string             `json:"web_url,omitempty"`
+	TCBURL          string             `json:"tcb_url,omitempty"`
+	UpdatedAt       string             `json:"updated_at"`
+}
+
+// BoardSummaryCounts 汇总当前集群与活跃群的核心状态计数。
+type BoardSummaryCounts struct {
+	SwarmsTotal   int    `json:"swarms_total"`
+	LiveAgents    int    `json:"live_agents"`
+	WorkingAgents int    `json:"working_agents"`
+	WaitingAgents int    `json:"waiting_agents"`
+	BlockedAgents int    `json:"blocked_agents"`
+	DeadAgents    int    `json:"dead_agents"`
+	PendingCards  uint32 `json:"pending_cards"`
+	TasksOpen     int    `json:"tasks_open"`
+	TasksInProg   int    `json:"tasks_in_progress"`
+	TasksBlocked  int    `json:"tasks_blocked"`
+	TasksDone     int    `json:"tasks_done"`
+	TasksTotal    int    `json:"tasks_total"`
+}
+
+// BoardSwarmItem 表示看板中的单个 Swarm 摘要行。
+type BoardSwarmItem struct {
+	SwarmID       string   `json:"swarm_id"`
+	ProjectID     string   `json:"project_id"`
+	ProjectName   string   `json:"project_name,omitempty"`
+	AuthorityID   string   `json:"authority_id,omitempty"`
+	HomeEpoch     uint64   `json:"home_epoch,omitempty"`
+	Title         string   `json:"title,omitempty"`
+	TrustMode     string   `json:"trust_mode,omitempty"`
+	StatusBadge   string   `json:"status_badge,omitempty"`
+	WorkingAgents uint32   `json:"working_agents"`
+	WaitingAgents uint32   `json:"waiting_agents"`
+	BlockedAgents uint32   `json:"blocked_agents"`
+	PendingCards  uint32   `json:"pending_cards"`
+	RepoPaths     []string `json:"repo_paths,omitempty"`
+	CWDMatched    bool     `json:"cwd_matched"`
+}
+
+// BoardAgentItem 表示看板中的单个 Agent 运行态行。
+type BoardAgentItem struct {
+	AgentID       string `json:"agent_id"`
+	SwarmID       string `json:"swarm_id"`
+	Name          string `json:"name"`
+	Role          string `json:"role"`
+	Harness       string `json:"harness"`
+	Model         string `json:"model,omitempty"`
+	NodeID        string `json:"node_id,omitempty"`
+	State         string `json:"state"`         // RUNNING | WAITING | BLOCKED | DEAD | SUSPENDED
+	RuntimeState  string `json:"runtime_state"` // 原始 protobuf 枚举名
+	BlockedKind   string `json:"blocked_kind,omitempty"`
+	BlockedReason string `json:"blocked_reason,omitempty"`
+	Worktree      string `json:"worktree,omitempty"`
+	RepoID        string `json:"repo_id,omitempty"`
+	PendingCards  uint32 `json:"pending_cards"`
+}
+
+// BoardMessageItem 表示当前选中 Swarm 的最新 #seq 协作消息。
+type BoardMessageItem struct {
+	Seq       uint64   `json:"seq"`
+	EventURI  string   `json:"event_uri,omitempty"`
+	Channel   string   `json:"channel,omitempty"`
+	From      string   `json:"from"`
+	Intent    string   `json:"intent"`
+	Done      bool     `json:"done"`
+	Title     string   `json:"title,omitempty"`
+	Body      string   `json:"body"`
+	Mentions  []string `json:"mentions,omitempty"`
+	CreatedAt string   `json:"created_at,omitempty"`
+}
+
+// BoardRoomItem 表示与当前 Swarm/Project 关联的讨论室或盲评室。
+type BoardRoomItem struct {
+	RoomScopeRef   string `json:"room_scope_ref"`
+	ProjectID      string `json:"project_id,omitempty"`
+	Topic          string `json:"topic,omitempty"`
+	Rhythm         string `json:"rhythm"`
+	Phase          string `json:"phase,omitempty"`
+	Round          uint32 `json:"round,omitempty"`
+	CommittedCount uint32 `json:"committed_count,omitempty"`
+	VoterCount     uint32 `json:"voter_count,omitempty"`
+	Closed         bool   `json:"closed"`
+}
+
+// BoardTaskItem 表示当前 Swarm 的结构化任务卡片。
+type BoardTaskItem struct {
+	TaskID          string `json:"task_id"`
+	SwarmID         string `json:"swarm_id"`
+	Title           string `json:"title"`
+	Status          string `json:"status"`
+	Priority        string `json:"priority,omitempty"`
+	Workstream      string `json:"workstream,omitempty"`
+	AssigneeAgentID string `json:"assignee_agent_id,omitempty"`
+	Channel         string `json:"channel,omitempty"`
+	BlockedReason   string `json:"blocked_reason,omitempty"`
+}
+
+// BoardInboxCard 表示待处理审批卡或阻塞告警卡。
+type BoardInboxCard struct {
+	ItemID        string `json:"item_id"`
+	CardID        string `json:"card_id,omitempty"`
+	ShortCode     string `json:"short_code,omitempty"`
+	Kind          string `json:"kind"`
+	State         string `json:"state,omitempty"`
+	ActionType    string `json:"action_type,omitempty"`
+	Summary       string `json:"summary"`
+	SwarmID       string `json:"swarm_id,omitempty"`
+	AgentID       string `json:"agent_id,omitempty"`
+	AuthorityName string `json:"authority_name,omitempty"`
+	ExpiresAt     string `json:"expires_at,omitempty"`
+	ExpiresInSec  int64  `json:"expires_in_sec,omitempty"`
+	Expired       bool   `json:"expired,omitempty"`
+	DirectHint    string `json:"direct_hint,omitempty"`
+}
+
+// runBoard 实现 `nervctl board`：支持前景交互 TUI、herdr/hc/tmux 一等面板拉起、单次 --json 与 --json --watch 流式快照。
+func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) error {
+	normArgs := normalizeBoardSplitFlag(args)
+
+	fs := newFlagSet("board")
+	bindGlobalFlags(fs, g, true)
+	var (
+		swarmID     string
+		cwd         string
+		popup       bool
+		splitDir    string
+		tab         bool
+		bg          bool
+		hostRaw     string
+		watch       bool
+		intervalRaw string
+	)
+	fs.StringVar(&swarmID, "swarm", strings.TrimSpace(os.Getenv("NERV_BOARD_SWARM")), "默认选中的 Swarm ID")
+	fs.StringVar(&cwd, "cwd", strings.TrimSpace(os.Getenv("NERV_BOARD_CWD")), "工作目录（用于按项目路径置顶匹配 Swarm 与面板启动目录）")
+	fs.BoolVar(&popup, "popup", false, "在宿主模态浮窗中打开看板（herdr 插件弹窗 / tmux display-popup）")
+	fs.StringVar(&splitDir, "split", "", "在宿主分屏中打开看板（可选方向: auto|right|down，省略取值默认 auto）")
+	fs.BoolVar(&tab, "tab", false, "在宿主新标签页/窗口中打开看板（herdr tab / tmux window）")
+	fs.BoolVar(&bg, "bg", false, "在 herdr-core (hc) 持久化后台终端中托管运行看板")
+	fs.StringVar(&hostRaw, "host", string(TermHostAuto), "终端宿主覆写: auto|herdr|hc|tmux|plain")
+	fs.BoolVar(&watch, "watch", false, "持续刷新并流式输出 NDJSON 快照（与 --json 或管道联用）")
+	fs.StringVar(&intervalRaw, "interval", "2s", "自动刷新周期（如 2s、500ms）")
+
+	pos, err := parseFlagsInterleaved(fs, normArgs)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return NewCLIError(
+			ExitInvalidArgument,
+			"invalid_argument",
+			fmt.Sprintf("board 不接受额外位置参数: %s", strings.Join(pos, " ")),
+			"用法: nervctl board [--swarm <id>] [--cwd <dir>] [--popup|--split [auto|right|down]|--tab|--bg] [--host auto|herdr|hc|tmux|plain] [--json] [--watch] [--interval 2s]",
+			"",
+		)
+	}
+
+	hostOverride, err := ParseTermHostKind(hostRaw)
+	if err != nil {
+		return err
+	}
+
+	interval, err := time.ParseDuration(strings.TrimSpace(intervalRaw))
+	if err != nil || interval < 200*time.Millisecond {
+		return NewCLIError(
+			ExitInvalidArgument,
+			"invalid_argument",
+			fmt.Sprintf("非法 --interval 参数 %q（需为合法时长且不小于 200ms）", intervalRaw),
+			"示例: --interval 2s 或 --interval 500ms",
+			"",
+		)
+	}
+
+	cwdExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "cwd" {
+			cwdExplicit = true
+		}
+	})
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		if wd, wdErr := os.Getwd(); wdErr == nil {
+			cwd = wd
+		}
+	}
+
+	// 校验布局模式互斥性
+	layoutModes := 0
+	var launchMode BoardLaunchMode
+	if popup {
+		layoutModes++
+		launchMode = BoardLaunchPopup
+	}
+	if splitDir != "" {
+		layoutModes++
+		launchMode = BoardLaunchSplit
+		normDir := strings.ToLower(strings.TrimSpace(splitDir))
+		if normDir != "auto" && normDir != "right" && normDir != "down" {
+			return NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("非法 --split 方向: %q", splitDir), "支持: auto | right | down", "")
+		}
+		splitDir = normDir
+	}
+	if tab {
+		layoutModes++
+		launchMode = BoardLaunchTab
+	}
+	if bg {
+		layoutModes++
+		launchMode = BoardLaunchBg
+	}
+	if layoutModes > 1 {
+		return NewCLIError(
+			ExitInvalidArgument,
+			"invalid_argument",
+			"--popup、--split、--tab、--bg 互斥，每次只能指定一种布局模式",
+			"示例: nervctl board --split right 或 nervctl board --popup",
+			"",
+		)
+	}
+	if launchMode != BoardLaunchForeground && (g.JSON || watch) {
+		return NewCLIError(
+			ExitInvalidArgument,
+			"invalid_argument",
+			"--json / --watch 仅用于前景数据输出，不能与 --popup/--split/--tab/--bg 同时使用",
+			"请去掉布局参数直接运行 nervctl board --json [--watch]",
+			"",
+		)
+	}
+
+	probe := TermHostProbe{}
+	if a.TermProbe != nil {
+		probe = *a.TermProbe
+	}
+	hostInfo, err := DetectTermHost(hostOverride, probe)
+	if err != nil {
+		return err
+	}
+
+	// 1. 布局拉起模式：交由一等终端宿主引擎打开面板，子进程不携带布局参数防止二次套娃
+	if launchMode != BoardLaunchForeground {
+		fwdArgs, fwdEnv := buildBoardForwardParams(*g, swarmID, cwd, cwdExplicit, intervalRaw)
+		res, launchErr := LaunchBoardInHost(ctx, BoardLaunchOptions{
+			Host:            hostInfo,
+			Mode:            launchMode,
+			SplitDir:        splitDir,
+			Cwd:             cwd,
+			CwdExplicit:     cwdExplicit,
+			NervctlBin:      resolveSelfNervctlPath(),
+			ForwardArgs:     fwdArgs,
+			ForwardEnv:      fwdEnv,
+			HomeDir:         g.HomeDir,
+			WarnOut:         a.IO.Err,
+			Runner:          a.TermRunner,
+			HerdrSocketCall: a.HerdrSocketCall,
+			Probe:           probe,
+		})
+		if launchErr != nil {
+			return launchErr
+		}
+		if ResolveFormat(*g, a.IO) == FormatJSON {
+			return WriteJSON(a.IO.Out, res)
+		}
+		pairs := [][2]string{
+			{"终端宿主", string(res.Host)},
+			{"拉起方式", res.ActualAction},
+		}
+		if res.Direction != "" {
+			pairs = append(pairs, [2]string{"分屏方向", res.Direction})
+		}
+		if res.PaneID != "" {
+			pairs = append(pairs, [2]string{"面板 ID", res.PaneID})
+		}
+		if res.Notice != "" {
+			pairs = append(pairs, [2]string{"提示", res.Notice})
+		}
+		return WriteKV(a.IO.Out, pairs)
+	}
+
+	// 2. 前景运行：统一挂接 SIGINT/SIGTERM 信号上下文，保证 Ctrl-C 干净退出
+	sigCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
+	clients, err := a.clients(*g)
+	if err != nil {
+		return err
+	}
+
+	fetchFn := func(fCtx context.Context, activeSwarm string) (BoardSnapshot, error) {
+		return a.fetchBoardSnapshot(fCtx, clients, *g, activeSwarm, cwd)
+	}
+
+	// 3. 结构化 JSON / NDJSON 流模式（显式 --json 或非 TTY 管道模式）
+	if g.JSON || (!g.Table && !a.IO.IsTTY()) {
+		if !watch {
+			snap, fetchErr := fetchFn(sigCtx, swarmID)
+			if fetchErr != nil {
+				return ErrorFromRPC(fetchErr, g.Endpoint)
+			}
+			return WriteJSON(a.IO.Out, snap)
+		}
+		return a.runBoardJSONWatch(sigCtx, fetchFn, swarmID, interval, g.Endpoint)
+	}
+
+	// 4. 交互式全屏纯 Go TUI（默认前景模式，支持在 herdr popup / tmux popup / herdr-app 分屏内直接渲染）
+	var prevPending uint32
+	hasPrevPending := false
+	onSnapshot := func(snap BoardSnapshot) {
+		if hostInfo.Kind != TermHostHerdr {
+			return
+		}
+		summary := formatHerdrTokenSummary(snap)
+		pending := snap.Summary.PendingCards
+		shouldNotify := hasPrevPending && pending > prevPending
+		prevPending = pending
+		hasPrevPending = true
+
+		runner := a.TermRunner
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			defer cancel()
+			_ = ReportHerdrWorkspaceToken(bgCtx, runner, hostInfo, summary)
+			if shouldNotify {
+				detail := ""
+				if len(snap.InboxCards) > 0 {
+					detail = firstNonEmpty(snap.InboxCards[0].ShortCode, snap.InboxCards[0].ActionType)
+				}
+				_ = NotifyHerdrPendingCards(bgCtx, runner, hostInfo, pending, detail)
+			}
+		}()
+	}
+
+	return runBoardTUI(sigCtx, a.IO, hostInfo, swarmID, interval, fetchFn, onSnapshot)
+}
+
+// runBoardJSONWatch 以紧凑 NDJSON 行流式推送看板快照，支持 Ctrl-C / context 取消干净退出。
+func (a *App) runBoardJSONWatch(
+	ctx context.Context,
+	fetchFn func(context.Context, string) (BoardSnapshot, error),
+	swarmID string,
+	interval time.Duration,
+	endpoint string,
+) error {
+	emitLine := func(v any) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(a.IO.Out, "%s\n", b)
+		return err
+	}
+
+	first, err := fetchFn(ctx, swarmID)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
+		return ErrorFromRPC(err, endpoint)
+	}
+	if err := emitLine(first); err != nil {
+		return err
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			snap, fErr := fetchFn(ctx, swarmID)
+			if fErr != nil {
+				if ctx.Err() != nil || errors.Is(fErr, context.Canceled) {
+					return nil
+				}
+				_ = emitLine(map[string]any{
+					"error":      fErr.Error(),
+					"updated_at": a.nowTime().UTC().Format(time.RFC3339),
+				})
+				continue
+			}
+			if err := emitLine(snap); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// normalizeBoardSplitFlag 支持 `--split` 不带值默认展开为 `--split=auto`，同时兼容 `--split right|down` 与 `--split=right|down`。
+func normalizeBoardSplitFlag(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if arg == "--split" || arg == "-split" {
+			if i+1 < len(args) {
+				next := strings.ToLower(strings.TrimSpace(args[i+1]))
+				if next == "auto" || next == "right" || next == "down" {
+					out = append(out, "--split="+next)
+					i++
+					continue
+				}
+			}
+			out = append(out, "--split=auto")
+			continue
+		}
+		out = append(out, arg)
+	}
+	return out
+}
+
+func buildBoardForwardParams(g GlobalConfig, swarmID, cwd string, cwdExplicit bool, intervalRaw string) ([]string, map[string]string) {
+	var args []string
+	env := make(map[string]string)
+
+	if g.endpointExplicit && g.Endpoint != "" {
+		args = append(args, "--endpoint", g.Endpoint)
+		env["NERV_ENDPOINT"] = g.Endpoint
+	}
+	if g.Socks5 != "" {
+		args = append(args, "--socks5", g.Socks5)
+		env["NERV_SOCKS5_PROXY"] = g.Socks5
+	}
+	if g.issuerExplicit && g.Issuer != "" {
+		args = append(args, "--issuer", g.Issuer)
+		env["NERV_ISSUER"] = g.Issuer
+	}
+	if g.subjectExplicit && g.Subject != "" {
+		args = append(args, "--subject", g.Subject)
+		env["NERV_SUBJECT"] = g.Subject
+	}
+	if g.ownerExplicit && g.Owner != "" {
+		args = append(args, "--owner", g.Owner)
+		env["NERV_OWNER"] = g.Owner
+	}
+	if g.Token != "" {
+		// 令牌优先经环境变量传递，不暴露在命令行参数中
+		env["NERV_TOKEN"] = g.Token
+	}
+	if swarmID != "" {
+		args = append(args, "--swarm", swarmID)
+		env["NERV_BOARD_SWARM"] = swarmID
+	}
+	if cwdExplicit && cwd != "" {
+		args = append(args, "--cwd", cwd)
+		env["NERV_BOARD_CWD"] = cwd
+	}
+	if intervalRaw != "" && intervalRaw != "2s" {
+		args = append(args, "--interval", intervalRaw)
+	}
+	return args, env
+}
+
+func (a *App) nowTime() time.Time {
+	if a.NowUnix != nil {
+		return time.Unix(a.NowUnix(), 0)
+	}
+	return time.Now()
+}
+
+// fetchBoardSnapshot 通过北向 ConnectRPC 聚合 Swarms、Agents、Messages、Rooms、Tasks 与 InboxCards。
+func (a *App) fetchBoardSnapshot(
+	ctx context.Context,
+	c *Clients,
+	g GlobalConfig,
+	requestedSwarmID string,
+	cwd string,
+) (BoardSnapshot, error) {
+	now := a.nowTime()
+	snap := BoardSnapshot{
+		Swarms:     []BoardSwarmItem{},
+		Agents:     []BoardAgentItem{},
+		Messages:   []BoardMessageItem{},
+		Rooms:      []BoardRoomItem{},
+		Tasks:      []BoardTaskItem{},
+		InboxCards: []BoardInboxCard{},
+		WebURL:     deriveWebURL(g.Endpoint),
+		UpdatedAt:  now.UTC().Format(time.RFC3339),
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	// 1. 核心拉取：Swarm 列表（必需，失败直接报错）
+	swarmsResp, err := c.Swarm.ListSwarms(reqCtx, connect.NewRequest(&nervv1.ListSwarmsRequest{}))
+	if err != nil {
+		return snap, err
+	}
+
+	// 2. 并行/轻量补充拉取：MeshOverview、Projects、Agents、Inbox、Capabilities
+	var (
+		overviewBySwarm = make(map[string]*nervv1.SwarmSummary)
+		projectsByID    = make(map[string]*nervv1.Project)
+		allAgents       []*nervv1.Agent
+		inboxItems      []*nervv1.InboxItem
+		pendingTotal    uint32
+	)
+
+	if ovResp, ovErr := c.Swarm.GetMeshOverview(reqCtx, connect.NewRequest(&nervv1.GetMeshOverviewRequest{})); ovErr == nil {
+		pendingTotal = ovResp.Msg.GetPendingCardsTotal()
+		for _, s := range ovResp.Msg.GetSwarms() {
+			overviewBySwarm[s.GetSwarmId()] = s
+		}
+	} else if !isOptionalRPCErr(ovErr) {
+		return snap, ovErr
+	}
+
+	if projResp, pErr := c.Swarm.ListProjects(reqCtx, connect.NewRequest(&nervv1.ListProjectsRequest{})); pErr == nil {
+		for _, p := range projResp.Msg.GetProjects() {
+			projectsByID[p.GetProjectId()] = p
+		}
+	} else if !isOptionalRPCErr(pErr) {
+		return snap, pErr
+	}
+
+	if agResp, agErr := c.Swarm.ListAgents(reqCtx, connect.NewRequest(&nervv1.ListAgentsRequest{})); agErr == nil {
+		allAgents = agResp.Msg.GetAgents()
+	} else if !isOptionalRPCErr(agErr) {
+		return snap, agErr
+	}
+
+	if inbResp, inbErr := c.Inbox.ListInbox(reqCtx, connect.NewRequest(&nervv1.ListInboxRequest{
+		ClientId: g.ClientID,
+	})); inbErr == nil {
+		inboxItems = inbResp.Msg.GetItems()
+		if inbResp.Msg.GetPendingCardsTotal() > pendingTotal {
+			pendingTotal = inbResp.Msg.GetPendingCardsTotal()
+		}
+	} else if !isOptionalRPCErr(inbErr) {
+		return snap, inbErr
+	}
+
+	if capResp, capErr := c.Diagnostic.GetCapabilities(reqCtx, connect.NewRequest(&nervv1.GetCapabilitiesRequest{})); capErr == nil {
+		snap.TCBURL = deriveTCBURL(capResp.Msg)
+	}
+
+	// 统计每 Agent / 每 Swarm 的待签审批卡数，并构造 InboxCards 列表
+	pendingByAgent := make(map[string]uint32)
+	pendingBySwarm := make(map[string]uint32)
+	openInboxCount := uint32(0)
+	for _, it := range inboxItems {
+		card := it.GetCard()
+		isPending := false
+		if card != nil {
+			if card.GetState() == nervv1.CardState_CARD_STATE_OPEN || card.GetState() == nervv1.CardState_CARD_STATE_UNSPECIFIED {
+				isPending = true
+			}
+		} else if it.GetKind() == nervv1.BlockedKind_BLOCKED_KIND_RUNTIME_BLOCKED {
+			isPending = true
+		}
+		if isPending {
+			openInboxCount++
+			if it.GetAgentId() != "" {
+				pendingByAgent[it.GetAgentId()]++
+			}
+			if it.GetSwarmId() != "" {
+				pendingBySwarm[it.GetSwarmId()]++
+			}
+		}
+		snap.InboxCards = append(snap.InboxCards, buildBoardInboxCard(it, now, snap.TCBURL))
+	}
+	if openInboxCount > pendingTotal {
+		pendingTotal = openInboxCount
+	}
+
+	// 归集每 Swarm 的 Agent 实时统计与路径匹配线索
+	type agentAgg struct {
+		working uint32
+		waiting uint32
+		blocked uint32
+		dead    uint32
+		paths   []string
+	}
+	aggBySwarm := make(map[string]*agentAgg)
+	for _, ag := range allAgents {
+		sid := ag.GetSwarmId()
+		agg := aggBySwarm[sid]
+		if agg == nil {
+			agg = &agentAgg{}
+			aggBySwarm[sid] = agg
+		}
+		st := normalizeAgentBoardState(ag.GetRuntimeState())
+		switch st {
+		case "RUNNING":
+			agg.working++
+			snap.Summary.WorkingAgents++
+			snap.Summary.LiveAgents++
+		case "WAITING":
+			agg.waiting++
+			snap.Summary.WaitingAgents++
+			snap.Summary.LiveAgents++
+		case "BLOCKED":
+			agg.blocked++
+			snap.Summary.BlockedAgents++
+			snap.Summary.LiveAgents++
+		case "DEAD":
+			agg.dead++
+			snap.Summary.DeadAgents++
+		default:
+			snap.Summary.LiveAgents++
+		}
+		if wb := ag.GetWorkspaceBinding(); wb != nil {
+			if rp := strings.TrimSpace(wb.GetRepoId()); rp != "" {
+				agg.paths = append(agg.paths, rp)
+			}
+			if wt := strings.TrimSpace(wb.GetWorktreeId()); wt != "" && filepath.IsAbs(wt) {
+				agg.paths = append(agg.paths, wt)
+			}
+		}
+	}
+
+	normCWD := normalizeMatchPath(cwd)
+	swarmByID := make(map[string]*nervv1.Swarm, len(swarmsResp.Msg.GetSwarms()))
+	for _, sw := range swarmsResp.Msg.GetSwarms() {
+		sid := sw.GetSwarmId()
+		swarmByID[sid] = sw
+		item := BoardSwarmItem{
+			SwarmID:     sid,
+			ProjectID:   sw.GetProjectId(),
+			AuthorityID: sw.GetAuthorityId(),
+			HomeEpoch:   sw.GetHomeStream().GetHomeEpoch(),
+			Title:       sw.GetBrief().GetTitle(),
+			TrustMode:   shortEnumName(sw.GetTrustMode().String(), "TRUST_MODE_"),
+		}
+		if proj := projectsByID[sw.GetProjectId()]; proj != nil {
+			item.ProjectName = proj.GetName()
+			item.RepoPaths = append(item.RepoPaths, proj.GetRepoIds()...)
+		}
+		if ov := overviewBySwarm[sid]; ov != nil {
+			item.StatusBadge = ov.GetStatusBadge()
+			item.WorkingAgents = ov.GetWorkingAgents()
+			item.WaitingAgents = ov.GetWaitingAgents()
+			item.BlockedAgents = ov.GetBlockedAgents()
+			item.PendingCards = ov.GetPendingSovereignCards()
+		}
+		if agg := aggBySwarm[sid]; agg != nil {
+			item.WorkingAgents = agg.working
+			item.WaitingAgents = agg.waiting
+			item.BlockedAgents = agg.blocked
+			for _, p := range agg.paths {
+				if !slices.Contains(item.RepoPaths, p) {
+					item.RepoPaths = append(item.RepoPaths, p)
+				}
+			}
+		}
+		if pendingBySwarm[sid] > item.PendingCards {
+			item.PendingCards = pendingBySwarm[sid]
+		}
+		if normCWD != "" {
+			for _, rp := range item.RepoPaths {
+				if pathMatchesCWD(normCWD, rp) {
+					item.CWDMatched = true
+					break
+				}
+			}
+		}
+		snap.Swarms = append(snap.Swarms, item)
+	}
+
+	// 按 --cwd 命中置顶，其次按 SwarmID 字典序稳定排列
+	slices.SortStableFunc(snap.Swarms, func(a, b BoardSwarmItem) int {
+		if a.CWDMatched != b.CWDMatched {
+			if a.CWDMatched {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.SwarmID, b.SwarmID)
+	})
+
+	snap.Summary.SwarmsTotal = len(snap.Swarms)
+	snap.Summary.PendingCards = pendingTotal
+
+	// 若未从 ListAgents 得到 Agent 计数，则从 MeshOverview 汇总回补
+	if len(allAgents) == 0 {
+		for _, sw := range snap.Swarms {
+			snap.Summary.WorkingAgents += int(sw.WorkingAgents)
+			snap.Summary.WaitingAgents += int(sw.WaitingAgents)
+			snap.Summary.BlockedAgents += int(sw.BlockedAgents)
+			snap.Summary.LiveAgents += int(sw.WorkingAgents + sw.WaitingAgents + sw.BlockedAgents)
+		}
+	}
+
+	// 决定当前选中的 Swarm
+	selectedID := strings.TrimSpace(requestedSwarmID)
+	if selectedID == "" && len(snap.Swarms) > 0 {
+		selectedID = snap.Swarms[0].SwarmID
+	}
+	snap.SelectedSwarmID = selectedID
+
+	// 构造全部 Agent 列表（选中 Swarm 的 Agent 排在前面）
+	for _, ag := range allAgents {
+		wb := ag.GetWorkspaceBinding()
+		worktree := ""
+		repoID := ""
+		if wb != nil {
+			worktree = wb.GetWorktreeId()
+			repoID = wb.GetRepoId()
+		}
+		snap.Agents = append(snap.Agents, BoardAgentItem{
+			AgentID:       ag.GetAgentId(),
+			SwarmID:       ag.GetSwarmId(),
+			Name:          firstNonEmpty(ag.GetName(), ag.GetAgentId()),
+			Role:          ag.GetRole(),
+			Harness:       ag.GetHarness(),
+			Model:         ag.GetModel(),
+			NodeID:        ag.GetNodeId(),
+			State:         normalizeAgentBoardState(ag.GetRuntimeState()),
+			RuntimeState:  ag.GetRuntimeState().String(),
+			BlockedKind:   shortEnumName(ag.GetBlockedKind().String(), "BLOCKED_KIND_"),
+			BlockedReason: ag.GetBlockedReason(),
+			Worktree:      worktree,
+			RepoID:        repoID,
+			PendingCards:  pendingByAgent[ag.GetAgentId()],
+		})
+	}
+	slices.SortStableFunc(snap.Agents, func(a, b BoardAgentItem) int {
+		aSel := a.SwarmID == selectedID
+		bSel := b.SwarmID == selectedID
+		if aSel != bSel {
+			if aSel {
+				return -1
+			}
+			return 1
+		}
+		if a.SwarmID != b.SwarmID {
+			return strings.Compare(a.SwarmID, b.SwarmID)
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+
+	// 3. 拉取当前选中 Swarm 的最新消息流、关联会议室与任务看板
+	if selectedID != "" {
+		selectedSwarm := swarmByID[selectedID]
+		scopeRef := boardScopeForSwarm(selectedSwarm, selectedID, g.Issuer)
+		if msgResp, mErr := c.Collab.ReadMessages(reqCtx, connect.NewRequest(&nervv1.ReadMessagesRequest{
+			ScopeRef: scopeRef,
+			Latest:   true,
+			Limit:    50,
+		})); mErr == nil {
+			for _, m := range msgResp.Msg.GetMessages() {
+				mentions := m.GetResolvedMentions()
+				if len(mentions) == 0 {
+					mentions = m.GetExplicitMentions()
+				}
+				created := ""
+				if ts := m.GetCreatedAt(); ts != nil && ts.IsValid() {
+					created = ts.AsTime().UTC().Format(time.RFC3339)
+				}
+				snap.Messages = append(snap.Messages, BoardMessageItem{
+					Seq:       m.GetRef().GetSeq(),
+					EventURI:  m.GetEventUri(),
+					Channel:   m.GetChannel(),
+					From:      m.GetFrom(),
+					Intent:    shortEnumName(m.GetIntent().String(), "INTENT_KIND_"),
+					Done:      m.GetIntent() == nervv1.IntentKind_INTENT_KIND_DONE,
+					Title:     m.GetTitle(),
+					Body:      m.GetBody(),
+					Mentions:  mentions,
+					CreatedAt: created,
+				})
+			}
+		} else if !isOptionalRPCErr(mErr) && connect.CodeOf(mErr) != connect.CodeNotFound {
+			return snap, mErr
+		}
+
+		projID := ""
+		if selectedSwarm != nil {
+			projID = selectedSwarm.GetProjectId()
+		}
+		if roomResp, rErr := c.Collab.ListRooms(reqCtx, connect.NewRequest(&nervv1.ListRoomsRequest{
+			ProjectId: projID,
+			SwarmId:   selectedID,
+		})); rErr == nil {
+			for _, rm := range roomResp.Msg.GetRooms() {
+				snap.Rooms = append(snap.Rooms, BoardRoomItem{
+					RoomScopeRef:   rm.GetRoomScopeRef(),
+					ProjectID:      rm.GetProjectId(),
+					Topic:          rm.GetConfig().GetTopic(),
+					Rhythm:         shortEnumName(rm.GetConfig().GetRhythm().String(), "ROOM_RHYTHM_"),
+					Phase:          shortEnumName(rm.GetState().GetPhase().String(), "BLIND_ROUND_PHASE_"),
+					Round:          rm.GetState().GetRound(),
+					CommittedCount: rm.GetState().GetCommittedCount(),
+					VoterCount:     rm.GetState().GetVoterCount(),
+					Closed:         rm.GetClosed(),
+				})
+			}
+		}
+
+		if taskResp, tErr := c.TaskBoard.ListTasks(reqCtx, connect.NewRequest(&nervv1alpha1.ListTasksRequest{
+			SwarmId: selectedID,
+		})); tErr == nil {
+			for _, tk := range taskResp.Msg.GetTasks() {
+				st := shortEnumName(tk.GetStatus().String(), "SWARM_TASK_STATUS_")
+				switch tk.GetStatus() {
+				case nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_OPEN:
+					snap.Summary.TasksOpen++
+				case nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_IN_PROGRESS:
+					snap.Summary.TasksInProg++
+				case nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_BLOCKED:
+					snap.Summary.TasksBlocked++
+				case nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE:
+					snap.Summary.TasksDone++
+				}
+				snap.Summary.TasksTotal++
+				snap.Tasks = append(snap.Tasks, BoardTaskItem{
+					TaskID:          tk.GetTaskId(),
+					SwarmID:         tk.GetSwarmId(),
+					Title:           tk.GetTitle(),
+					Status:          st,
+					Priority:        shortEnumName(tk.GetPriority().String(), "SWARM_TASK_PRIORITY_"),
+					Workstream:      tk.GetWorkstream(),
+					AssigneeAgentID: tk.GetAssigneeAgentId(),
+					Channel:         tk.GetChannel(),
+					BlockedReason:   tk.GetBlockedReason(),
+				})
+			}
+		}
+	}
+
+	return snap, nil
+}
+
+func buildBoardInboxCard(it *nervv1.InboxItem, now time.Time, tcbURL string) BoardInboxCard {
+	card := it.GetCard()
+	res := BoardInboxCard{
+		ItemID:  it.GetItemId(),
+		Kind:    shortEnumName(it.GetKind().String(), "BLOCKED_KIND_"),
+		SwarmID: it.GetSwarmId(),
+		AgentID: it.GetAgentId(),
+		Summary: strings.TrimSpace(it.GetRuntimeBlockedReason()),
+	}
+	if card != nil {
+		res.CardID = card.GetCardId()
+		res.ShortCode = card.GetShortCode()
+		res.State = shortEnumName(card.GetState().String(), "CARD_STATE_")
+		res.ActionType = card.GetActionType()
+		res.AuthorityName = card.GetAuthorityName()
+		if len(card.GetRenderedParams()) > 0 {
+			var parts []string
+			for _, rp := range card.GetRenderedParams() {
+				if rp.GetOldValue() != "" {
+					parts = append(parts, fmt.Sprintf("%s:%s->%s", rp.GetLabel(), rp.GetOldValue(), rp.GetNewValue()))
+				} else {
+					parts = append(parts, fmt.Sprintf("%s=%s", rp.GetLabel(), rp.GetNewValue()))
+				}
+			}
+			res.Summary = strings.Join(parts, " ")
+		}
+		if res.Summary == "" {
+			res.Summary = firstNonEmpty(card.GetActionType(), it.GetRuntimeBlockedReason(), res.Kind)
+		}
+		if exp := card.GetExpiresAt(); exp != nil && exp.IsValid() {
+			expTime := exp.AsTime()
+			res.ExpiresAt = expTime.UTC().Format(time.RFC3339)
+			rem := int64(expTime.Sub(now).Seconds())
+			res.ExpiresInSec = rem
+			if rem <= 0 {
+				res.Expired = true
+				res.ExpiresInSec = 0
+			}
+		}
+		var hints []string
+		if card.GetCardId() != "" {
+			hints = append(hints, "nervctl inbox show "+card.GetCardId())
+		} else if card.GetShortCode() != "" {
+			hints = append(hints, "nervctl inbox show --short-code "+card.GetShortCode())
+		}
+		if tcbURL != "" && (card.GetKind() == nervv1.BlockedKind_BLOCKED_KIND_SOVEREIGN_SIGNOFF || card.GetRequiredPresence() != nervv1.PresenceTier_PRESENCE_TIER_UNSPECIFIED) {
+			hints = append(hints, "TCB: "+tcbURL)
+		}
+		res.DirectHint = strings.Join(hints, " | ")
+	} else {
+		if res.Summary == "" {
+			res.Summary = res.Kind
+		}
+		if it.GetAgentId() != "" {
+			res.DirectHint = "nervctl agent explain " + it.GetAgentId()
+		}
+	}
+	return res
+}
+
+func boardScopeForSwarm(sw *nervv1.Swarm, swarmID, issuer string) string {
+	if sw != nil {
+		if hs := sw.GetHomeStream(); hs != nil && hs.GetAuthorityId() != "" && hs.GetScopeId() != "" {
+			epoch := hs.GetHomeEpoch()
+			if epoch == 0 {
+				epoch = 1
+			}
+			return fmt.Sprintf("board://%s/%s/%d", hs.GetAuthorityId(), hs.GetScopeId(), epoch)
+		}
+		if sw.GetAuthorityId() != "" {
+			return fmt.Sprintf("board://%s/%s/1", sw.GetAuthorityId(), sw.GetSwarmId())
+		}
+	}
+	if scope, err := normalizeBoardScope(swarmID, issuer); err == nil {
+		return scope
+	}
+	return fmt.Sprintf("board://local/%s/1", swarmID)
+}
+
+func normalizeAgentBoardState(st nervv1.RuntimeState) string {
+	switch st {
+	case nervv1.RuntimeState_RUNTIME_STATE_WORKING,
+		nervv1.RuntimeState_RUNTIME_STATE_SUBMITTING,
+		nervv1.RuntimeState_RUNTIME_STATE_ARMED,
+		nervv1.RuntimeState_RUNTIME_STATE_RECONCILING:
+		return "RUNNING"
+	case nervv1.RuntimeState_RUNTIME_STATE_WAITING:
+		return "WAITING"
+	case nervv1.RuntimeState_RUNTIME_STATE_BLOCKED:
+		return "BLOCKED"
+	case nervv1.RuntimeState_RUNTIME_STATE_DEAD:
+		return "DEAD"
+	case nervv1.RuntimeState_RUNTIME_STATE_SUSPENDED:
+		return "SUSPENDED"
+	default:
+		return "UNKNOWN"
+	}
+}
+
+func shortEnumName(raw, prefix string) string {
+	s := strings.TrimPrefix(raw, prefix)
+	if s == "UNSPECIFIED" || s == raw && strings.HasSuffix(s, "_UNSPECIFIED") {
+		return ""
+	}
+	return s
+}
+
+func isOptionalRPCErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return connect.CodeOf(err) == connect.CodeUnimplemented
+}
+
+func normalizeMatchPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if s == "~" || strings.HasPrefix(s, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if s == "~" {
+				s = home
+			} else {
+				s = filepath.Join(home, s[2:])
+			}
+		}
+	}
+	if abs, err := filepath.Abs(s); err == nil {
+		s = abs
+	}
+	return filepath.Clean(s)
+}
+
+func pathMatchesCWD(normCWD, rawCandidate string) bool {
+	cand := normalizeMatchPath(rawCandidate)
+	if normCWD == "" || cand == "" {
+		return false
+	}
+	if normCWD == cand {
+		return true
+	}
+	sep := string(filepath.Separator)
+	return strings.HasPrefix(normCWD, cand+sep) || strings.HasPrefix(cand, normCWD+sep)
+}
+
+func formatHerdrTokenSummary(snap BoardSnapshot) string {
+	s := fmt.Sprintf("sw:%d ag:%d", snap.Summary.SwarmsTotal, snap.Summary.LiveAgents)
+	if snap.Summary.PendingCards > 0 {
+		s += fmt.Sprintf(" !%d", snap.Summary.PendingCards)
+	}
+	if snap.Summary.BlockedAgents > 0 {
+		s += fmt.Sprintf(" blk:%d", snap.Summary.BlockedAgents)
+	}
+	return s
+}

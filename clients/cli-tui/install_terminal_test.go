@@ -1,0 +1,382 @@
+package clitui_test
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/BurntSushi/toml"
+	clitui "github.com/nerv-project/nerv/clients/cli-tui"
+)
+
+func createFakeNervctl(t *testing.T, dir string) string {
+	t.Helper()
+	p := filepath.Join(dir, "nervctl")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("创建测试用 fake nervctl 失败: %v", err)
+	}
+	return p
+}
+
+// verifyRealHerdrConfigCheck 若宿主机安装了 herdr，则以隔离 HERDR_CONFIG_PATH 实测强校验，绝不触碰宿主机真实配置。
+func verifyRealHerdrConfigCheck(t *testing.T, cfgPath string) {
+	t.Helper()
+	herdrBin, err := exec.LookPath("herdr")
+	if err != nil {
+		return
+	}
+	cmd := exec.Command(herdrBin, "config", "check")
+	cmd.Env = append(os.Environ(), "HERDR_CONFIG_PATH="+cfgPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		raw, _ := os.ReadFile(cfgPath)
+		t.Fatalf("真实 herdr config check 失败: %v\n输出: %s\n文件内容:\n%s", err, string(out), string(raw))
+	}
+}
+
+func TestInstallHerdrLosslessPreserveIdempotentAndUninstall(t *testing.T) {
+	binDir := t.TempDir()
+	nervctlPath := createFakeNervctl(t, binDir)
+	nervctlPath2 := createFakeNervctl(t, t.TempDir())
+	app := newTestApp(nil, false)
+
+	cases := []struct {
+		name           string
+		origTOML       string
+		wantKeepSubstr []string
+		wantExactBack  bool
+	}{
+		{
+			name:          "新建空白配置",
+			origTOML:      "",
+			wantExactBack: true,
+		},
+		{
+			name: "已有[ui]无tab_bar_right与用户注释及快捷键",
+			origTOML: `# 用户个人 herdr 配置
+[terminal]
+new_cwd = "follow"
+
+[ui]
+# 保留用户侧栏宽度设置
+sidebar_width = 28
+
+[[keys.command]]
+key = "prefix+alt+g"
+type = "popup"
+command = "lazygit"
+width = "80%"
+height = "80%"
+`,
+			wantKeepSubstr: []string{"# 用户个人 herdr 配置", "# 保留用户侧栏宽度设置", "sidebar_width = 28", `command = "lazygit"`},
+			wantExactBack:  true,
+		},
+		{
+			name: "已有[ui].tab_bar_right多行数组且末元素无逗号",
+			origTOML: `# 用户状态栏配置
+[ui]
+tab_bar_right = [
+  { type = "command", command = "date +%H:%M", interval_seconds = 60, timeout_seconds = 2 } # 用户时钟
+]
+`,
+			wantKeepSubstr: []string{"# 用户状态栏配置", `date +%H:%M`, "# 用户时钟"},
+		},
+		{
+			name: "已有[ui].tab_bar_right单行数组",
+			origTOML: `[ui]
+tab_bar_right = [{ type = "command", command = "hostname", interval_seconds = 60, timeout_seconds = 2 }]
+`,
+			wantKeepSubstr: []string{"hostname"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			cfgPath := filepath.Join(home, ".config", "herdr", "config.toml")
+			if tc.origTOML != "" {
+				if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(cfgPath, []byte(tc.origTOML), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// 1. 首次安装
+			code, _, errOut := runCLI(app, "install", "herdr", "--home", home, "--nervctl", nervctlPath)
+			if code != clitui.ExitOK {
+				t.Fatalf("install herdr 失败 code=%d err=%s", code, errOut)
+			}
+			installedRaw, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatalf("读取安装后 config.toml 失败: %v", err)
+			}
+			installedStr := string(installedRaw)
+			var parsed map[string]any
+			if _, err := toml.Decode(installedStr, &parsed); err != nil {
+				t.Fatalf("安装后 config.toml 非法 TOML: %v\n%s", err, installedStr)
+			}
+			for _, sub := range tc.wantKeepSubstr {
+				if !strings.Contains(installedStr, sub) {
+					t.Fatalf("安装破坏了用户原有配置片段 %q:\n%s", sub, installedStr)
+				}
+			}
+			if !strings.Contains(installedStr, nervctlPath+" status --oneline") ||
+				!strings.Contains(installedStr, `key = "prefix+alt+n"`) ||
+				!strings.Contains(installedStr, `key = "prefix+shift+b"`) ||
+				!strings.Contains(installedStr, "# nerv:managed") {
+				t.Fatalf("安装缺少预期 NERV 配置段:\n%s", installedStr)
+			}
+
+			// 验证生成文件通过宿主机真实 `herdr config check`
+			verifyRealHerdrConfigCheck(t, cfgPath)
+
+			// 验证用户家目录轻插件清单已生成且语法合法
+			pluginPath := filepath.Join(home, ".config", "nerv", "herdr-plugin", "herdr-plugin.toml")
+			pluginRaw, err := os.ReadFile(pluginPath)
+			if err != nil {
+				t.Fatalf("缺少用户目录 herdr-plugin.toml: %v", err)
+			}
+			var pluginDoc map[string]any
+			if _, err := toml.Decode(string(pluginRaw), &pluginDoc); err != nil {
+				t.Fatalf("herdr-plugin.toml 语法非法: %v\n%s", err, string(pluginRaw))
+			}
+			if pluginDoc["id"] != "nerv" {
+				t.Fatalf("herdr-plugin.toml id 不符: %+v", pluginDoc)
+			}
+
+			// 2. 二次安装严格幂等（全部 unchanged）
+			code, out, errOut := runCLI(app, "install", "herdr", "--home", home, "--nervctl", nervctlPath)
+			if code != clitui.ExitOK {
+				t.Fatalf("二次 install herdr 失败 code=%d err=%s", code, errOut)
+			}
+			var rep struct {
+				Changes []struct {
+					Action string `json:"action"`
+				} `json:"changes"`
+			}
+			if err := json.Unmarshal([]byte(out), &rep); err != nil {
+				t.Fatalf("解析 install JSON 失败: %v\n%s", err, out)
+			}
+			for _, ch := range rep.Changes {
+				if ch.Action != "unchanged" {
+					t.Fatalf("重复安装应全部 unchanged，实际: %+v", rep.Changes)
+				}
+			}
+
+			// 3. 切换 nervctl 路径更新不产生重复块
+			code, _, errOut = runCLI(app, "install", "herdr", "--home", home, "--nervctl", nervctlPath2)
+			if code != clitui.ExitOK {
+				t.Fatalf("更新 nervctl 路径失败 code=%d err=%s", code, errOut)
+			}
+			updatedRaw, _ := os.ReadFile(cfgPath)
+			if strings.Count(string(updatedRaw), `key = "prefix+alt+n"`) != 1 || !strings.Contains(string(updatedRaw), nervctlPath2) {
+				t.Fatalf("更新路径后出现重复或未替换:\n%s", string(updatedRaw))
+			}
+			verifyRealHerdrConfigCheck(t, cfgPath)
+
+			// 4. 卸载精确清除 NERV 条目与轻插件清单，保留全部用户内容
+			code, _, errOut = runCLI(app, "install", "herdr", "--uninstall", "--home", home)
+			if code != clitui.ExitOK {
+				t.Fatalf("uninstall herdr 失败 code=%d err=%s", code, errOut)
+			}
+			afterUninstall, _ := os.ReadFile(cfgPath)
+			if strings.Contains(string(afterUninstall), "# nerv:managed") || strings.Contains(string(afterUninstall), "prefix+alt+n") {
+				t.Fatalf("卸载后仍残留 NERV 托管条目:\n%s", string(afterUninstall))
+			}
+			if _, err := os.Stat(pluginPath); !os.IsNotExist(err) {
+				t.Fatalf("卸载后仍残留 herdr-plugin.toml: %s", pluginPath)
+			}
+			for _, sub := range tc.wantKeepSubstr {
+				if !strings.Contains(string(afterUninstall), sub) {
+					t.Fatalf("卸载误删用户原有内容 %q:\n%s", sub, string(afterUninstall))
+				}
+			}
+			if tc.wantExactBack && string(afterUninstall) != tc.origTOML {
+				t.Fatalf("卸载后未精确还原基线:\n--- want ---\n%q\n--- got ---\n%q", tc.origTOML, string(afterUninstall))
+			}
+			verifyRealHerdrConfigCheck(t, cfgPath)
+		})
+	}
+}
+
+func TestInstallTmuxFencedBlockPreserveAndUninstall(t *testing.T) {
+	home := t.TempDir()
+	nervctlPath := createFakeNervctl(t, t.TempDir())
+	app := newTestApp(nil, false)
+
+	tmuxConf := filepath.Join(home, ".tmux.conf")
+	orig := `# 用户个人 tmux 配置
+set -g mouse on
+set -g status-right "Powerline %H:%M"
+`
+	if err := os.WriteFile(tmuxConf, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 首次安装
+	code, _, errOut := runCLI(app, "install", "tmux", "--home", home, "--nervctl", nervctlPath)
+	if code != clitui.ExitOK {
+		t.Fatalf("install tmux 失败 code=%d err=%s", code, errOut)
+	}
+	raw, err := os.ReadFile(tmuxConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(raw)
+	for _, want := range []string{
+		"# 用户个人 tmux 配置",
+		`set -g status-right "Powerline %H:%M"`,
+		"# >>> nerv managed >>>",
+		`bind-key N display-popup -E -w 85% -h 85% -d "#{pane_current_path}" -T " NERV Board " "` + nervctlPath + ` board"`,
+		`bind-key -n M-n display-popup -E -w 85% -h 85% -d "#{pane_current_path}" -T " NERV Board " "` + nervctlPath + ` board"`,
+		`set -ag status-right " #(` + nervctlPath + ` status --oneline) "`,
+		"# <<< nerv managed <<<",
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("~/.tmux.conf 缺少预期行 %q:\n%s", want, content)
+		}
+	}
+	// 权限保持 0600
+	if info, err := os.Stat(tmuxConf); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("tmux.conf 权限未保留 0600: %v", info.Mode().Perm())
+	}
+
+	// 2. 二次安装幂等
+	code, out, errOut := runCLI(app, "install", "tmux", "--home", home, "--nervctl", nervctlPath)
+	if code != clitui.ExitOK || !strings.Contains(out, `"unchanged"`) {
+		t.Fatalf("二次 install tmux 应为 unchanged: code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// 3. 卸载精确还原用户原有配置
+	code, _, errOut = runCLI(app, "install", "tmux", "--uninstall", "--home", home)
+	if code != clitui.ExitOK {
+		t.Fatalf("uninstall tmux 失败 code=%d err=%s", code, errOut)
+	}
+	restored, _ := os.ReadFile(tmuxConf)
+	if string(restored) != orig {
+		t.Fatalf("卸载后 ~/.tmux.conf 未精确还原:\n--- want ---\n%q\n--- got ---\n%q", orig, string(restored))
+	}
+}
+
+func TestInstallTerminalAutoDetectOrderAndLiveReloadHooks(t *testing.T) {
+	home := t.TempDir()
+	nervctlPath := createFakeNervctl(t, t.TempDir())
+
+	// 1. terminal 自动探测顺序：herdr 优先 -> tmux 次优先
+	app := newTestApp(nil, false)
+	probeBoth := fakeProbe(nil, map[string]string{"herdr": "/bin/herdr", "tmux": "/usr/bin/tmux"}, home)
+	app.TermProbe = &probeBoth
+
+	code, out, errOut := runCLI(app, "install", "terminal", "--home", home, "--nervctl", nervctlPath)
+	if code != clitui.ExitOK {
+		t.Fatalf("install terminal 失败 code=%d err=%s", code, errOut)
+	}
+	var rep struct {
+		Target  string `json:"target"`
+		Changes []struct {
+			Target string `json:"target"`
+			Action string `json:"action"`
+		} `json:"changes"`
+	}
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("解析 terminal 安装报告失败: %v\n%s", err, out)
+	}
+	if rep.Target != "terminal" || len(rep.Changes) != 3 || rep.Changes[0].Target != "herdr" || rep.Changes[2].Target != "tmux" {
+		t.Fatalf("terminal 应按 herdr -> tmux 顺序安装，实际: %+v", rep)
+	}
+
+	// 2. 两者均未安装时报错 ExitPreconditionFailed
+	probeNone := fakeProbe(nil, map[string]string{}, home)
+	app.TermProbe = &probeNone
+	code, _, _ = runCLI(app, "install", "terminal", "--home", home, "--nervctl", nervctlPath)
+	if code != clitui.ExitPreconditionFailed {
+		t.Fatalf("无终端宿主时 install terminal 应返回 ExitPreconditionFailed，实际 %d", code)
+	}
+
+	// 3. --dry-run 绝不落盘
+	dryHome := t.TempDir()
+	app.TermProbe = &probeBoth
+	code, _, errOut = runCLI(app, "install", "terminal", "--dry-run", "--home", dryHome, "--nervctl", nervctlPath)
+	if code != clitui.ExitOK {
+		t.Fatalf("install terminal --dry-run 失败: code=%d err=%s", code, errOut)
+	}
+	entries, _ := os.ReadDir(dryHome)
+	if len(entries) != 0 {
+		t.Fatalf("--dry-run 不得写入任何文件，实际发现 %d 项", len(entries))
+	}
+
+	// 4. 真实 $HOME 模式（经 t.Setenv("HOME", tmp) + mock runner 隔离）验证 herdr config check / plugin link / reload-config 与 tmux source-file
+	fakeRealHome := t.TempDir()
+	t.Setenv("HOME", fakeRealHome)
+	runner := &mockTermRunner{}
+	probeLive := fakeProbe(
+		map[string]string{"TMUX": "/tmp/tmux-1000/default,1,0"},
+		map[string]string{"herdr": "/bin/herdr", "tmux": "/usr/bin/tmux"},
+		fakeRealHome,
+	)
+	app.TermRunner = runner
+	app.TermProbe = &probeLive
+
+	code, _, errOut = runCLI(app, "install", "terminal", "--nervctl", nervctlPath)
+	if code != clitui.ExitOK {
+		t.Fatalf("mock 真实 HOME install terminal 失败: code=%d err=%s", code, errOut)
+	}
+	var seenCheck, seenLink, seenReload, seenTmuxSource bool
+	for _, c := range runner.snapshotCalls() {
+		joined := c.Name + " " + strings.Join(c.Args, " ")
+		switch {
+		case strings.Contains(joined, "/bin/herdr config check"):
+			seenCheck = true
+		case strings.Contains(joined, "/bin/herdr plugin link"):
+			seenLink = true
+		case strings.Contains(joined, "/bin/herdr server reload-config"):
+			seenReload = true
+		case strings.Contains(joined, "/usr/bin/tmux source-file"):
+			seenTmuxSource = true
+		}
+	}
+	if !seenCheck || !seenLink || !seenReload || !seenTmuxSource {
+		t.Fatalf("缺少预期的校验/热重载调用: check=%v link=%v reload=%v tmux=%v calls=%+v", seenCheck, seenLink, seenReload, seenTmuxSource, runner.snapshotCalls())
+	}
+
+	// 5. install --help 完整列出新选项与提示
+	code, helpOut, errOut := runCLI(app, "install", "--help")
+	if code != clitui.ExitOK || errOut != "" || !strings.Contains(helpOut, "--nervctl") || !strings.Contains(helpOut, "--uninstall") {
+		t.Fatalf("install --help 不符预期: code=%d out=%s err=%s", code, helpOut, errOut)
+	}
+
+	// 6. HERDR_CONFIG_PATH 优先级高于默认路径，且损坏 TOML 必须拒绝覆盖
+	customHome := t.TempDir()
+	customCfg := filepath.Join(customHome, "custom-herdr.toml")
+	probeCustom := fakeProbe(
+		map[string]string{"HERDR_CONFIG_PATH": customCfg},
+		map[string]string{},
+		customHome,
+	)
+	appCustom := newTestApp(nil, false)
+	appCustom.TermProbe = &probeCustom
+	code, _, errOut = runCLI(appCustom, "install", "herdr", "--home", customHome, "--nervctl", nervctlPath)
+	if code != clitui.ExitOK {
+		t.Fatalf("HERDR_CONFIG_PATH 安装失败: code=%d err=%s", code, errOut)
+	}
+	if _, err := os.Stat(customCfg); err != nil {
+		t.Fatalf("未写入 HERDR_CONFIG_PATH 指定路径 %s: %v", customCfg, err)
+	}
+	verifyRealHerdrConfigCheck(t, customCfg)
+
+	badCfg := filepath.Join(customHome, "bad-herdr.toml")
+	if err := os.WriteFile(badCfg, []byte("[ui\nbroken = "), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	probeBad := fakeProbe(map[string]string{"HERDR_CONFIG_PATH": badCfg}, map[string]string{}, customHome)
+	appCustom.TermProbe = &probeBad
+	code, _, _ = runCLI(appCustom, "install", "herdr", "--home", customHome, "--nervctl", nervctlPath)
+	if code != clitui.ExitPreconditionFailed {
+		t.Fatalf("损坏 herdr config.toml 应返回 ExitPreconditionFailed，实际 %d", code)
+	}
+}
