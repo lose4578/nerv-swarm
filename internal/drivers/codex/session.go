@@ -79,10 +79,10 @@ type codexSession struct {
 }
 
 func newCodexSession(ownerID, nodeID, instanceID string, runEpoch uint64, udsPath string, srv *holder.Server, cli *holder.Client) *codexSession {
-	return newCodexSessionFrom(ownerID, nodeID, instanceID, runEpoch, udsPath, srv, cli, 0)
+	return newCodexSessionFrom(ownerID, nodeID, instanceID, runEpoch, udsPath, srv, cli, 0, "")
 }
 
-func newCodexSessionFrom(ownerID, nodeID, instanceID string, runEpoch uint64, udsPath string, srv *holder.Server, cli *holder.Client, lastOffset spi.EventOffset) *codexSession {
+func newCodexSessionFrom(ownerID, nodeID, instanceID string, runEpoch uint64, udsPath string, srv *holder.Server, cli *holder.Client, lastOffset spi.EventOffset, threadID string) *codexSession {
 	s := &codexSession{
 		ownerID:         ownerID,
 		nodeID:          nodeID,
@@ -91,6 +91,7 @@ func newCodexSessionFrom(ownerID, nodeID, instanceID string, runEpoch uint64, ud
 		connEpoch:       cli.ConnEpoch(),
 		controlRev:      cli.ControlRev(),
 		udsPath:         udsPath,
+		threadID:        threadID,
 		server:          srv,
 		client:          cli,
 		rpcWaiters:      make(map[string]chan rpcEnvelope),
@@ -185,6 +186,29 @@ func (s *codexSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFram
 	}
 
 	// 3. 服务端推送的通知（无 id，有 method）
+	if env.Method == "serverRequest/resolved" {
+		var params struct {
+			RequestID json.RawMessage `json:"requestId"`
+		}
+		if json.Unmarshal(env.Params, &params) == nil && len(params.RequestID) > 0 {
+			reqID := canonicalJSONID(params.RequestID)
+			s.stateMu.Lock()
+			delete(s.pending, reqID)
+			if ch, ok := s.resolvedWaiters[reqID]; ok {
+				close(ch)
+				delete(s.resolvedWaiters, reqID)
+			}
+			s.stateMu.Unlock()
+		}
+		return
+	}
+
+	// 隔离 Codex 内部子代理线程通知：当通知携带非空 threadId/thread_id 且与主线程不一致时直接忽略，
+	// 防止子代理输出污染正文或提前关闭主线程回合（兼容未填 threadId 的旧 mock 帧）。
+	if !s.matchesMainThread(env.Params) {
+		return
+	}
+
 	switch env.Method {
 	case "turn/started":
 		var params struct {
@@ -236,21 +260,6 @@ func (s *codexSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFram
 			ObservedAt:  time.Now(),
 		})
 
-	case "serverRequest/resolved":
-		var params struct {
-			RequestID json.RawMessage `json:"requestId"`
-		}
-		if json.Unmarshal(env.Params, &params) == nil && len(params.RequestID) > 0 {
-			reqID := canonicalJSONID(params.RequestID)
-			s.stateMu.Lock()
-			delete(s.pending, reqID)
-			if ch, ok := s.resolvedWaiters[reqID]; ok {
-				close(ch)
-				delete(s.resolvedWaiters, reqID)
-			}
-			s.stateMu.Unlock()
-		}
-
 	case "item/agentMessage/delta":
 		if delta := extractCodexDeltaPayload(env.Params); len(delta) > 0 {
 			s.stateMu.Lock()
@@ -288,6 +297,49 @@ func (s *codexSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFram
 	case "item/commandExecution/outputDelta", "item/commandExecution/terminalInteraction":
 		s.emitSurfaceChunk(frame.GetOffset(), "pty_viewport", env.Params)
 	}
+}
+
+func (s *codexSession) setThreadID(id string) {
+	s.stateMu.Lock()
+	s.threadID = id
+	s.stateMu.Unlock()
+}
+
+func (s *codexSession) currentThreadID() string {
+	s.stateMu.Lock()
+	id := s.threadID
+	s.stateMu.Unlock()
+	return id
+}
+
+func (s *codexSession) matchesMainThread(params json.RawMessage) bool {
+	mainThreadID := s.currentThreadID()
+	if mainThreadID == "" {
+		return true
+	}
+	notifThreadID := extractCodexNotificationThreadID(params)
+	if notifThreadID == "" {
+		return true
+	}
+	return notifThreadID == mainThreadID
+}
+
+// extractCodexNotificationThreadID 提取通知参数中的线程标识（兼容 threadId 与 thread_id）。
+func extractCodexNotificationThreadID(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var p struct {
+		ThreadID      string `json:"threadId"`
+		ThreadIDSnake string `json:"thread_id"`
+	}
+	if json.Unmarshal(raw, &p) != nil {
+		return ""
+	}
+	if id := strings.TrimSpace(p.ThreadID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(p.ThreadIDSnake)
 }
 
 func (s *codexSession) emitSurfaceChunk(frameOffset uint64, chunkKind string, raw []byte) {

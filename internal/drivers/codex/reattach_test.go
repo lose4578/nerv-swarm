@@ -19,7 +19,7 @@ func TestCodexDriver_ReattachLiveAndDeadHolder(t *testing.T) {
 	defer cancel()
 
 	stateDir := t.TempDir()
-	drv1 := codex.New(codex.WithStateRootDir(stateDir), codex.WithOwnerNode("owner-r", "node-r"))
+	drv1 := codex.New(codex.WithStateRootDir(stateDir), codex.WithOwnerNode("owner-r", "node-r"), codex.WithAddressSpaceChecker(nil))
 	h, res, err := drv1.Spawn(ctx, makeOpKey("op-codex-reattach-spawn"), helperSpawnSpec("codex-reattach-1", nil))
 	if err != nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
 		t.Fatalf("Spawn 失败: res=%+v err=%v", res, err)
@@ -42,7 +42,7 @@ func TestCodexDriver_ReattachLiveAndDeadHolder(t *testing.T) {
 	}
 
 	// 2. 使用全新空内存 Driver 实例（共享 stateDir）重附着活 holder.sock。
-	drv2 := codex.New(codex.WithStateRootDir(stateDir), codex.WithOwnerNode("owner-r", "node-r"))
+	drv2 := codex.New(codex.WithStateRootDir(stateDir), codex.WithOwnerNode("owner-r", "node-r"), codex.WithAddressSpaceChecker(nil))
 	if err := drv2.Reattach(ctx, h, closed1.Offset); err != nil {
 		t.Fatalf("Reattach 活 codex holder 失败: %v", err)
 	}
@@ -68,7 +68,7 @@ func TestCodexDriver_ReattachLiveAndDeadHolder(t *testing.T) {
 	}
 
 	// 4. 负例：socket 已失效或不存在时 Reattach 必须真实报错并标记 holder_gone_after_restart，严禁假成功。
-	drv3 := codex.New(codex.WithStateRootDir(stateDir), codex.WithOwnerNode("owner-r", "node-r"))
+	drv3 := codex.New(codex.WithStateRootDir(stateDir), codex.WithOwnerNode("owner-r", "node-r"), codex.WithAddressSpaceChecker(nil))
 	deadHandle := h
 	deadHandle.HolderUDS = filepath.Join(t.TempDir(), "missing-holder.sock")
 	if err := drv3.Reattach(ctx, deadHandle, closed1.Offset); !errors.Is(err, spi.ErrHolderGoneAfterRestart) {
@@ -81,7 +81,7 @@ func TestCodexDriver_ReattachMetaMissingTerminatesOwnedHolder(t *testing.T) {
 	defer cancel()
 
 	stateDir := t.TempDir()
-	drv1 := codex.New(codex.WithStateRootDir(stateDir), codex.WithOwnerNode("owner-r", "node-r"))
+	drv1 := codex.New(codex.WithStateRootDir(stateDir), codex.WithOwnerNode("owner-r", "node-r"), codex.WithAddressSpaceChecker(nil))
 	h, res, err := drv1.Spawn(ctx, makeOpKey("op-codex-meta-miss-spawn"), helperSpawnSpec("codex-meta-miss-1", nil))
 	if err != nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
 		t.Fatalf("Spawn 失败: res=%+v err=%v", res, err)
@@ -106,7 +106,7 @@ func TestCodexDriver_ReattachMetaMissingTerminatesOwnedHolder(t *testing.T) {
 		t.Fatalf("删除 codex reattach-meta 失败: %v", err)
 	}
 
-	drv2 := codex.New(codex.WithStateRootDir(stateDir), codex.WithOwnerNode("owner-r", "node-r"))
+	drv2 := codex.New(codex.WithStateRootDir(stateDir), codex.WithOwnerNode("owner-r", "node-r"), codex.WithAddressSpaceChecker(nil))
 	err = drv2.Reattach(ctx, h, 0)
 	if !errors.Is(err, spi.ErrReattachMetaMissing) {
 		t.Fatalf("缺少 reattach-meta 时应返回 ErrReattachMetaMissing，实际: %v", err)

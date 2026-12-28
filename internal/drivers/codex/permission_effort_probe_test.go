@@ -79,7 +79,7 @@ for line in sys.stdin:
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	drv := New(WithStateRootDir(t.TempDir()), WithBinary(fakeBin))
+	drv := New(WithStateRootDir(t.TempDir()), WithBinary(fakeBin), WithAddressSpaceChecker(nil))
 	opKey := func(id string) *nervv1.OpKey {
 		return &nervv1.OpKey{Issuer: "hub", SubjectId: "run", TargetScope: "sw/ag", OpId: id}
 	}

@@ -309,3 +309,87 @@ func TestDaemonInitResumeAndHarnessNormalization(t *testing.T) {
 		t.Fatalf("harness acp 透传失败: code=%d req=%+v err=%s", code, stub.lastStartAgentReq, errOut)
 	}
 }
+
+func TestDoctorAddressSpaceLimitCheck(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	stub := &daemonOpsStub{tcbOrigin: "http://127.0.0.1:7421"}
+	ts := httptest.NewServer(stub.handler())
+	defer ts.Close()
+
+	fakeBin := filepath.Join(home, "fake-nervd")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	type doctorResp struct {
+		Healthy bool `json:"healthy"`
+		Checks  []struct {
+			Name   string `json:"name"`
+			Status string `json:"status"`
+			Detail string `json:"detail"`
+			Hint   string `json:"hint"`
+		} `json:"checks"`
+	}
+	findRlimit := func(t *testing.T, raw string) (healthy bool, status, detail, hint string) {
+		t.Helper()
+		var resp doctorResp
+		if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+			t.Fatalf("解析 doctor JSON 失败: %v\nraw=%s", err, raw)
+		}
+		for _, c := range resp.Checks {
+			if c.Name == "rlimit_as" {
+				return resp.Healthy, c.Status, c.Detail, c.Hint
+			}
+		}
+		t.Fatalf("doctor 输出缺少 rlimit_as 诊断项: %s", raw)
+		return false, "", "", ""
+	}
+
+	// 1. RLIMIT_AS 受限（cs8000d 1050000000 KiB ≈ 1.001 TiB < 1600 GiB）必须发出明确 warn 告警与修复建议
+	appWarn := newTestApp(ts, false)
+	appWarn.AddressSpaceLimitReader = func() (clitui.AddressSpaceLimit, error) {
+		return clitui.AddressSpaceLimit{Supported: true, Unlimited: false, CurBytes: uint64(1050000000) * 1024}, nil
+	}
+	code, out, errOut := runCLI(appWarn, "--endpoint", ts.URL, "doctor", "--nervd-bin", fakeBin)
+	if code != clitui.ExitOK {
+		t.Fatalf("受限告警不应触发 doctor fail 退出码: code=%d err=%s out=%s", code, errOut, out)
+	}
+	healthy, status, detail, hint := findRlimit(t, out)
+	if !healthy || status != "warn" {
+		t.Fatalf("RLIMIT_AS 受限时应输出 healthy=true 且 status=warn，实际 healthy=%v status=%q", healthy, status)
+	}
+	if !strings.Contains(detail, "1.5 TiB") || !strings.Contains(detail, "h2 BrokenPipe") ||
+		!strings.Contains(hint, "ulimit -v") || !strings.Contains(hint, "/etc/security/limits.conf") {
+		t.Fatalf("RLIMIT_AS 告警缺少关键诊断/修复信息: detail=%q hint=%q", detail, hint)
+	}
+
+	// 2. RLIMIT_AS unlimited 时返回 ok 且无冗余 hint
+	appOK := newTestApp(ts, false)
+	appOK.AddressSpaceLimitReader = func() (clitui.AddressSpaceLimit, error) {
+		return clitui.AddressSpaceLimit{Supported: true, Unlimited: true}, nil
+	}
+	code, out, errOut = runCLI(appOK, "--endpoint", ts.URL, "doctor", "--nervd-bin", fakeBin)
+	if code != clitui.ExitOK {
+		t.Fatalf("unlimited 场景 doctor 失败: code=%d err=%s", code, errOut)
+	}
+	healthy, status, detail, hint = findRlimit(t, out)
+	if !healthy || status != "ok" || detail != "unlimited" || hint != "" {
+		t.Fatalf("unlimited 场景结果不符预期: healthy=%v status=%q detail=%q hint=%q", healthy, status, detail, hint)
+	}
+
+	// 3. RLIMIT_AS >= 1600 GiB（例如 2 TiB）时返回 ok
+	appLarge := newTestApp(ts, false)
+	appLarge.AddressSpaceLimitReader = func() (clitui.AddressSpaceLimit, error) {
+		return clitui.AddressSpaceLimit{Supported: true, Unlimited: false, CurBytes: 2048 << 30}, nil
+	}
+	code, out, errOut = runCLI(appLarge, "--endpoint", ts.URL, "doctor", "--nervd-bin", fakeBin)
+	if code != clitui.ExitOK {
+		t.Fatalf("2 TiB 场景 doctor 失败: code=%d err=%s", code, errOut)
+	}
+	_, status, _, hint = findRlimit(t, out)
+	if status != "ok" || hint != "" {
+		t.Fatalf("2 TiB 场景应返回 ok 且无 hint，实际 status=%q hint=%q", status, hint)
+	}
+}

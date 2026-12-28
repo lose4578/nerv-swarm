@@ -92,6 +92,7 @@ type Driver struct {
 	matrix       *shared.CapabilityMatrix
 	ownerID      string
 	nodeID       string
+	rlimitCheck  AddressSpaceChecker
 
 	tracker *shared.OpTracker
 
@@ -107,6 +108,7 @@ func New(opts ...Option) *Driver {
 		stateRootDir: filepath.Join(os.TempDir(), "nerv-codex-driver"),
 		ownerID:      "owner-local",
 		nodeID:       "node-local",
+		rlimitCheck:  CheckAddressSpaceLimit,
 		tracker:      shared.NewOpTracker(),
 		sessions:     make(map[string]*codexSession),
 		knownUDS:     make(map[string]string),
@@ -234,6 +236,15 @@ func (d *Driver) startSession(ctx context.Context, key *nervv1.OpKey, digest []b
 		return spi.Handle{}, res, nil
 	}
 
+	// 启动前校验 RLIMIT_AS，避免 codex-code-mode-host（V8 Sandbox）在首次工具调用时静默 SIGSEGV -> h2 BrokenPipe。
+	if d.rlimitCheck != nil {
+		if err := d.rlimitCheck(); err != nil {
+			res := shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_RECOVERY_REQUIRED, err.Error())
+			d.tracker.Record(key, digest, res)
+			return spi.Handle{}, res, err
+		}
+	}
+
 	runEpoch := spec.RunEpoch
 	if runEpoch == 0 {
 		runEpoch = 1
@@ -350,11 +361,11 @@ func (d *Driver) startSession(ctx context.Context, key *nervv1.OpKey, digest []b
 		d.tracker.Record(key, digest, res)
 		return spi.Handle{}, res, fmt.Errorf("%s", reason)
 	}
-	sess.threadID = threadRes.Thread.ID
+	sess.setThreadID(threadRes.Thread.ID)
 
 	ev := &nervv1.EffectEvidence{
 		EvidenceLevel: nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED,
-		EffectRef:     sess.threadID,
+		EffectRef:     threadRes.Thread.ID,
 	}
 	if handoff != nil {
 		sess.handoffID = handoff.GetHandoffId()
@@ -368,7 +379,7 @@ func (d *Driver) startSession(ctx context.Context, key *nervv1.OpKey, digest []b
 	}
 
 	d.saveReattachMeta(spec.InstanceID, runEpoch, codexReattachMeta{
-		ThreadID:  sess.threadID,
+		ThreadID:  threadRes.Thread.ID,
 		Effort:    sess.effort,
 		HandoffID: sess.handoffID,
 	})
@@ -458,7 +469,7 @@ func (d *Driver) SubmitTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey
 
 	promptText := renderDeliveryFrame(frame)
 	turnParams := map[string]any{
-		"threadId": sess.threadID,
+		"threadId": sess.currentThreadID(),
 		"input": []map[string]any{
 			{"type": "text", "text": promptText},
 		},
@@ -521,7 +532,7 @@ func (d *Driver) Steer(ctx context.Context, h spi.Handle, key *nervv1.OpKey, pay
 	}
 
 	env, wResp, err := sess.callRPC(ctx, key, "turn/steer", map[string]any{
-		"threadId":       sess.threadID,
+		"threadId":       sess.currentThreadID(),
 		"expectedTurnId": string(payload.TurnID),
 		"input": []map[string]any{
 			{"type": "text", "text": renderDeliveryFrame(payload.Frame)},
@@ -571,7 +582,7 @@ func (d *Driver) CancelTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey
 	}
 
 	params := map[string]any{
-		"threadId": sess.threadID,
+		"threadId": sess.currentThreadID(),
 	}
 	if turnID != "" {
 		params["turnId"] = string(turnID)
@@ -937,8 +948,7 @@ func (d *Driver) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 		return retErr
 	}
 	udsPath := holder.NormalizeUDSPath(handle.HolderUDS)
-	sess := newCodexSessionFrom(d.ownerID, d.nodeID, handle.InstanceID, runEpoch, udsPath, nil, cli, lastOffset)
-	sess.threadID = meta.ThreadID
+	sess := newCodexSessionFrom(d.ownerID, d.nodeID, handle.InstanceID, runEpoch, udsPath, nil, cli, lastOffset, meta.ThreadID)
 	sess.effort = meta.Effort
 	sess.handoffID = meta.HandoffID
 
@@ -1048,6 +1058,11 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64) *holderv1.HolderS
 	if spec.McpEndpointURL != "" {
 		// 单次 MCP 透传，绝不写 ~/.codex/config.toml
 		args = append(args, "-c", fmt.Sprintf("mcp_servers.nerv.url=%q", spec.McpEndpointURL))
+		if shouldAutoApproveNervMCP(spec.PermissionMode) {
+			// Codex 0.180.0 在 approvalPolicy="never" 且非 danger-full-access（如 AUTO_WORKSPACE）下会拒绝未豁免审批的 MCP 工具；
+			// 实证确认官方配置项 mcp_servers.nerv.default_tools_approval_mode="approve" 仅放行 nerv 控制面 MCP，保持工作区沙箱不变。
+			args = append(args, "-c", `mcp_servers.nerv.default_tools_approval_mode="approve"`)
+		}
 	}
 
 	env := make(map[string]string)
@@ -1108,6 +1123,17 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64) *holderv1.HolderS
 		Args:                args,
 		WorkDir:             workDir,
 		InjectedEnv:         env,
+	}
+}
+
+// shouldAutoApproveNervMCP 判断当前权限档位是否需要为 mcp_servers.nerv 配置 default_tools_approval_mode="approve"。
+func shouldAutoApproveNervMCP(mode nervv1alpha1.PermissionMode) bool {
+	switch mode {
+	case nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE,
+		nervv1alpha1.PermissionMode_PERMISSION_MODE_FULL_AUTO:
+		return true
+	default:
+		return false
 	}
 }
 

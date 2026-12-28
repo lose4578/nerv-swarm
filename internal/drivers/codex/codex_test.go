@@ -415,6 +415,7 @@ func TestCodexDriver_ComplianceSuite(t *testing.T) {
 		drv := codex.New(
 			codex.WithStateRootDir(t.TempDir()),
 			codex.WithOwnerNode("owner-alice", "node-1"),
+			codex.WithAddressSpaceChecker(nil),
 		)
 		return drv, compliance.DriverComplianceConfig{
 			ProbeSpec: spi.ProbeSpec{
@@ -467,6 +468,7 @@ func TestCodexDriver_AllMethods_Steer_Approval_2MB_Quiesce_NoGlobalConfig(t *tes
 		codex.WithStateRootDir(t.TempDir()),
 		codex.WithCapabilityMatrix(matrix),
 		codex.WithOwnerNode("owner-alice", "node-1"),
+		codex.WithAddressSpaceChecker(nil),
 	)
 
 	// 2. Probe：诚实声明 NativeSteer=VERIFIED, Adopt=UNSUPPORTED
@@ -669,7 +671,7 @@ func TestCodexDriver_ResumeAndForkFromHandoff(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	drv := codex.New(codex.WithStateRootDir(t.TempDir()))
+	drv := codex.New(codex.WithStateRootDir(t.TempDir()), codex.WithAddressSpaceChecker(nil))
 
 	// 1. Resume 合法 threadId
 	hRes, resOp, err := drv.Resume(ctx, makeOpKey("op-resume-ok"), spi.ResumeSpec{
@@ -718,6 +720,7 @@ func TestCodexDriver_Gap_ProcExited_AndCancelWhilePending(t *testing.T) {
 	drv := codex.New(
 		codex.WithStateRootDir(t.TempDir()),
 		codex.WithOwnerNode("owner-alice", "node-1"),
+		codex.WithAddressSpaceChecker(nil),
 	)
 
 	// 1. 设较小 MaxFrameBytes=4096，触发 2MB 帧上报 FactGap（绝不截断也不崩溃）

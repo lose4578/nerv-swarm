@@ -12,12 +12,13 @@ import (
 // DaemonLauncher 用于 nervctl up 在本机 standalone 守护进程未运行时拉起 nervd。
 type DaemonLauncher func(ctx context.Context, bin, endpoint string) error
 
-// App 封装 nervctl 命令行执行器，支持单测注入 HTTP 客户端、IO 流与守护进程启动器。
+// App 封装 nervctl 命令行执行器，支持单测注入 HTTP 客户端、IO 流、守护进程启动器与 RLIMIT_AS 探测函数。
 type App struct {
-	IO         IOStreams
-	HTTPClient *http.Client
-	Launcher   DaemonLauncher
-	NowUnix    func() int64
+	IO                      IOStreams
+	HTTPClient              *http.Client
+	Launcher                DaemonLauncher
+	NowUnix                 func() int64
+	AddressSpaceLimitReader func() (AddressSpaceLimit, error)
 }
 
 // NewApp 创建默认配置的 App 实例。

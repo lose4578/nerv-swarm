@@ -476,7 +476,16 @@ func (a *App) runDoctor(ctx context.Context, g *GlobalConfig, args []string) err
 		add("harnesses", "warn", "未在 PATH 中检测到外部 Agent CLI（仅内置 sdk 可用）", "可按需安装 claude / codex / opencode / pi / agy 等工具")
 	}
 
-	// 6. 日志与 PID 状态检查
+	// 6. 虚拟地址空间上限（RLIMIT_AS）检查（与 codex 驱动同口径：低于 1600 GiB 时明确告警）
+	readLimit := a.AddressSpaceLimitReader
+	if readLimit == nil {
+		readLimit = queryAddressSpaceLimit
+	}
+	rlim, rlimErr := readLimit()
+	rlimStatus, rlimDetail, rlimHint := evaluateAddressSpaceLimit(rlim, rlimErr)
+	add("rlimit_as", rlimStatus, rlimDetail, rlimHint)
+
+	// 7. 日志与 PID 状态检查
 	logPath := defaultDaemonLogPath()
 	if info, err := os.Stat(logPath); err == nil {
 		add("daemon_log", "ok", fmt.Sprintf("%s (%d bytes)", logPath, info.Size()), "")
