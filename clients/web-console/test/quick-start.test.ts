@@ -858,11 +858,11 @@ test("一键开干自动创建流程、必填项目名与目录自动预填、Cr
 test("侧栏导航分组、单 Agent 自动 @mention、worker-fold 修复与 DM 守卫", async () => {
   installFakeEnv("/overview");
 
-  // 1. 侧栏分组校验：工作台（4 项）+ 集群与治理（4 项）= 8 条路由完整保留
+  // 1. 侧栏分组校验：工作台（5 项，含蜂群图谱）+ 集群与治理（4 项）= 9 条路由完整保留
   assert.deepEqual(
     NAV_GROUPS.map((g) => ({ title: g.title, sections: g.items.map((i) => i.section) })),
     [
-      { title: "工作台", sections: ["overview", "chat", "agents", "inbox"] },
+      { title: "工作台", sections: ["overview", "map", "chat", "agents", "inbox"] },
       { title: "集群与治理", sections: ["nodes", "rooms", "forums", "governance"] },
     ],
   );
@@ -904,7 +904,7 @@ test("侧栏导航分组、单 Agent 自动 @mention、worker-fold 修复与 DM 
   assert.ok(app);
   assert.equal(root.findAll((n) => n.attrs["data-rail-group"] === "workspace").length, 1);
   assert.equal(root.findAll((n) => n.attrs["data-rail-group"] === "cluster").length, 1);
-  assert.equal(root.findAll((n) => n.attrs["data-rail-section"] !== undefined).length, 8);
+  assert.equal(root.findAll((n) => n.attrs["data-rail-section"] !== undefined).length, 9);
   assert.equal(root.findAll((n) => n.attrs["data-topbar-action"] === "quick-start").length, 1);
   app.destroy();
 

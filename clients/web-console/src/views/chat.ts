@@ -24,6 +24,7 @@ import {
   type StreamKey,
 } from "@nerv/sdk-ts";
 import {
+  buildSwarmAgentGraph,
   clearConsoleStop,
   cliAgentAction,
   cliAgentSpawn,
@@ -42,6 +43,10 @@ import {
   resolveSwarmSubtitle,
   stableScopeFromURI,
   STOP_PHASE_SEMANTICS,
+  type SwarmAgentEdge,
+  type SwarmAgentGraph,
+  type SwarmAgentLayoutMode,
+  type SwarmAgentNode,
 } from "@nerv/ui-core";
 import { icon } from "../components/icons";
 import { openFormModal } from "../components/modal";
@@ -54,19 +59,27 @@ import {
   renderStatusCode,
   renderTcbSignLink,
 } from "../components/primitives";
+import {
+  mountSwarmGraph,
+  type AnyGraphEdge,
+  type AnyGraphNode,
+  type SwarmGraphHandle,
+} from "../components/swarm-graph";
 import type { AppContext } from "../context";
 import { clearChildren, el } from "../dom";
-import { openSpawnAgentDrawer } from "./agents";
+import { openAgentDetailDrawer, openSpawnAgentDrawer } from "./agents";
 import { openCreateSwarmDrawer } from "./overview";
+import { renderSwarmEdgeInspector } from "./swarm-map";
 
-type ChatViewMode = "main" | "board" | "channel" | "dm";
+type ChatViewMode = "main" | "board" | "channel" | "dm" | "graph";
 
 interface ChatMountOptions {
   readonly swarmId?: string;
   readonly dmPeer?: string;
+  readonly initialTab?: string;
   readonly compactDrawer?: boolean;
-  /** P1-02：非抽屉主对话视图切换当前活跃 Swarm/DM 时同步回告外壳，保持顶栏 STOP、面包屑与 URL 单源一致。 */
-  readonly onContextChange?: (swarmId: string, dmPeer?: string) => void;
+  /** P1-02：非抽屉主对话视图切换当前活跃 Swarm/DM/图谱标签时同步回告外壳，保持顶栏 STOP、面包屑与 URL 单源一致。 */
+  readonly onContextChange?: (swarmId: string, dmPeer?: string, tab?: string) => void;
 }
 
 const DRAFT_HARD_CAP_MS = 60_000;
@@ -109,7 +122,7 @@ export function resolveChatTarget(params: {
   return {
     blocked: false,
     tailChannel:
-      params.mode === "board"
+      params.mode === "board" || params.mode === "graph"
         ? ""
         : params.mode === "main"
           ? "main"
@@ -128,7 +141,7 @@ export function resolveDefaultTargetAgent(
   members: readonly Agent[],
   mode: ChatViewMode,
 ): Agent | undefined {
-  if (mode === "dm") return undefined;
+  if (mode === "dm" || mode === "graph") return undefined;
   const alive = members.filter((a) => a.runtimeState !== RuntimeState.DEAD);
   if (alive.length === 0) return undefined;
   if (alive.length === 1) return alive[0];
@@ -146,8 +159,15 @@ export function mountChatView(
 ): ChatViewHandle {
   const st0 = ctx.store.get();
   let activeSwarmId = opts.swarmId || st0.swarms[0]?.swarmId || st0.dashboard.swarms[0]?.swarmId || "";
-  let mode: ChatViewMode = opts.dmPeer ? "dm" : "main";
+  let mode: ChatViewMode = opts.dmPeer ? "dm" : opts.initialTab === "graph" ? "graph" : "main";
   let dmPeer = opts.dmPeer || "";
+  let graphLayoutMode: SwarmAgentLayoutMode = "hierarchy";
+  let graphIncludeDead = true;
+  let graphSelectedEdgeId: string | null = null;
+  let chatGraphHandle: SwarmGraphHandle | null = null;
+  let chatGraphData: SwarmAgentGraph | null = null;
+  let loadedStreamSwarmId = "";
+  let loadedStreamWasDm = false;
 
   /** S2-P1-09：构造与后端 pkg/spi/collab.go 逐字节一致的 dm.v2.<hex(min)>_<hex(max)> 频道名。 */
   const formatDmChannel = (peerId: string): string => {
@@ -213,7 +233,11 @@ export function mountChatView(
 
   const notifyContextChange = () => {
     if (opts.compactDrawer || !activeSwarmId) return;
-    opts.onContextChange?.(activeSwarmId, mode === "dm" ? dmPeer.trim() : "");
+    opts.onContextChange?.(
+      activeSwarmId,
+      mode === "dm" ? dmPeer.trim() : "",
+      mode === "graph" ? "graph" : "",
+    );
   };
   notifyContextChange();
 
@@ -229,6 +253,11 @@ export function mountChatView(
   const headerSlot = el("div", { class: "chat-header" });
   const topBannerSlot = el("div", { "data-chat-top-banner": "true" });
   const msgSlot = el("div", { class: "chat-messages", "aria-live": "polite" });
+  const graphSlot = el("div", { class: "chat-graph-panel hidden", "data-chat-graph-panel": "true" });
+  const graphControlsBar = el("div", { class: "chat-graph-controls" });
+  const graphCanvasHost = el("div", { class: "chat-graph-canvas" });
+  const graphEdgeBar = el("div", { class: "chat-graph-edge-bar hidden", "data-chat-graph-edge": "true" });
+  graphSlot.append(graphControlsBar, graphCanvasHost, graphEdgeBar);
   const draftSlot = el("div");
   const composerBannerSlot = el("div", { "data-chat-composer-banner": "true" });
   const contextSlot = el("aside", { class: "chat-context" });
@@ -304,6 +333,7 @@ export function mountChatView(
     headerSlot,
     topBannerSlot,
     msgSlot,
+    graphSlot,
     draftSlot,
     composerBannerSlot,
     composerWrap,
@@ -314,6 +344,7 @@ export function mountChatView(
       headerSlot,
       topBannerSlot,
       msgSlot,
+      graphSlot,
       draftSlot,
       composerBannerSlot,
       composerWrap,
@@ -859,6 +890,135 @@ export function mountChatView(
     }
   };
 
+  const renderChatGraph = () => {
+    const isGraph = mode === "graph";
+    graphSlot.classList.toggle("hidden", !isGraph);
+    msgSlot.classList.toggle("hidden", isGraph);
+    draftSlot.classList.toggle("hidden", isGraph);
+    composerBannerSlot.classList.toggle("hidden", isGraph);
+    composerWrap.classList.toggle("hidden", isGraph);
+    if (!isGraph) return;
+
+    clearChildren(graphControlsBar);
+    const hierBtn = el(
+      "button",
+      {
+        type: "button",
+        class: graphLayoutMode === "hierarchy" ? "tab-btn active" : "tab-btn",
+        "data-chat-graph-layout": "hierarchy",
+      },
+      "按角色层级",
+    );
+    hierBtn.addEventListener("click", () => {
+      graphLayoutMode = "hierarchy";
+      renderChatGraph();
+    });
+    const byNodeBtn = el(
+      "button",
+      {
+        type: "button",
+        class: graphLayoutMode === "by_node" ? "tab-btn active" : "tab-btn",
+        "data-chat-graph-layout": "by_node",
+      },
+      "按物理节点分组",
+    );
+    byNodeBtn.addEventListener("click", () => {
+      graphLayoutMode = "by_node";
+      renderChatGraph();
+    });
+    const deadCheck = el("input", {
+      type: "checkbox",
+      checked: graphIncludeDead,
+      "data-chat-graph-toggle": "dead",
+    }) as HTMLInputElement;
+    deadCheck.checked = graphIncludeDead;
+    deadCheck.addEventListener("change", () => {
+      graphIncludeDead = deadCheck.checked;
+      renderChatGraph();
+    });
+    const fullBtn = activeSwarmId
+      ? (() => {
+          const b = el(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-ghost btn-sm",
+              "data-chat-graph-action": "fullscreen",
+            },
+            "全屏图谱 →",
+          );
+          b.addEventListener("click", () => ctx.navigate(`/map/${encodeURIComponent(activeSwarmId)}`));
+          return b;
+        })()
+      : null;
+
+    graphControlsBar.append(
+      el("div", { class: "tabs" }, hierBtn, byNodeBtn),
+      el(
+        "div",
+        { class: "inline-bar" },
+        el("label", { class: "swarm-map-toggle" }, deadCheck, "显示已停用"),
+        fullBtn,
+      ),
+    );
+
+    if (!activeSwarmId) {
+      chatGraphHandle?.destroy();
+      chatGraphHandle = null;
+      chatGraphData = null;
+      clearChildren(graphCanvasHost);
+      graphCanvasHost.appendChild(renderEmptyState("请先选择一个 Swarm 查看 Agent 协作图谱。"));
+      graphEdgeBar.classList.add("hidden");
+      return;
+    }
+
+    const nextGraph = buildSwarmAgentGraph(ctx.store.get(), activeSwarmId, messages, {
+      layoutMode: graphLayoutMode,
+      includeDead: graphIncludeDead,
+      agents: getSwarmMembers(),
+    });
+    chatGraphData = nextGraph;
+
+    const syncEdgeBar = () => {
+      const hit = graphSelectedEdgeId
+        ? chatGraphData?.edges.find((e) => e.id === graphSelectedEdgeId)
+        : undefined;
+      if (!hit || !chatGraphData) {
+        graphEdgeBar.classList.add("hidden");
+        clearChildren(graphEdgeBar);
+        return;
+      }
+      graphEdgeBar.classList.remove("hidden");
+      renderSwarmEdgeInspector(graphEdgeBar, hit, chatGraphData);
+    };
+
+    if (!chatGraphHandle) {
+      chatGraphHandle = mountSwarmGraph(graphCanvasHost, nextGraph, {
+        compact: true,
+        selectedEdgeId: graphSelectedEdgeId,
+        emptyMessage: "该 Swarm 暂无可见成员。",
+        onSelectNode: (node: AnyGraphNode | null) => {
+          graphSelectedEdgeId = null;
+          syncEdgeBar();
+          if (node && node.nodeType === "agent") {
+            const agNode = node as SwarmAgentNode;
+            const realAgent =
+              getSwarmMembers().find((a) => a.agentId === agNode.agentId) ??
+              ctx.store.get().agents.find((a) => a.agentId === agNode.agentId);
+            if (realAgent) openAgentDetailDrawer(ctx, realAgent);
+          }
+        },
+        onSelectEdge: (edge: AnyGraphEdge | null) => {
+          graphSelectedEdgeId = (edge as SwarmAgentEdge | null)?.id ?? null;
+          syncEdgeBar();
+        },
+      });
+    } else {
+      chatGraphHandle.update(nextGraph, { selectedEdgeId: graphSelectedEdgeId });
+    }
+    syncEdgeBar();
+  };
+
   const renderHeader = () => {
     clearChildren(headerSlot);
     const tabs = el(
@@ -870,11 +1030,21 @@ export function mountChatView(
           ["board", "看板 Board"],
           ["channel", "频道"],
           ["dm", "私信"],
+          ["graph", "Agent 图谱"],
         ] as Array<[ChatViewMode, string]>
       ).map(([m, label]) => {
-        const b = el("button", { type: "button", class: mode === m ? "tab-btn active" : "tab-btn" }, label);
+        const b = el(
+          "button",
+          {
+            type: "button",
+            class: mode === m ? "tab-btn active" : "tab-btn",
+            "data-chat-tab": m,
+          },
+          label,
+        );
         b.addEventListener("click", () => {
           userNavEpoch += 1;
+          const prevMode = mode;
           mode = m;
           if (m === "main") activeChannel = "main";
           if (m === "board") activeChannel = "";
@@ -885,7 +1055,21 @@ export function mountChatView(
             activeChannel = dmPeer ? formatDmChannel(dmPeer) : "";
             if (!dmPeer.trim() && draftSentActive) void reportDraft(false);
           }
+          if (m === "graph") {
+            if (draftSentActive) void reportDraft(false);
+            notifyContextChange();
+            renderHeader();
+            renderChatGraph();
+            // 复用当前对话已加载并实时订阅的成员与消息，避免重复拉流；仅当尚未加载当前群或刚从 DM 切来时才补拉全群消息
+            if (loadedStreamSwarmId === activeSwarmId && !loadedStreamWasDm && prevMode !== "dm") {
+              return;
+            }
+            activeChannel = "";
+            void loadScope();
+            return;
+          }
           notifyContextChange();
+          renderChatGraph();
           renderTokens();
           void loadScope();
         });
@@ -1284,6 +1468,19 @@ export function mountChatView(
     spawnCtxBtn.disabled = isStopLocked;
     spawnCtxBtn.addEventListener("click", () => openSpawnAgentDrawer(ctx, activeSwarmId));
 
+    const fullMapCtxBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "btn btn-ghost btn-sm",
+        "data-chat-context-action": "open-swarm-map",
+      },
+      "全屏图谱",
+    );
+    fullMapCtxBtn.addEventListener("click", () =>
+      ctx.navigate(`/map/${encodeURIComponent(activeSwarmId)}`),
+    );
+
     const memberList = el("div", { class: "form-stack mt-6" });
     for (const ag of members) {
       const btn = el(
@@ -1307,7 +1504,7 @@ export function mountChatView(
             { class: "caps" },
             deadCount > 0 ? `MEMBERS · ${members.length} (${deadCount} DEAD)` : `MEMBERS · ${members.length}`,
           ),
-          activeSwarmId ? spawnCtxBtn : null,
+          activeSwarmId ? el("div", { class: "inline-bar" }, fullMapCtxBtn, spawnCtxBtn) : null,
         ),
         memberList,
       ),
@@ -1358,6 +1555,7 @@ export function mountChatView(
               messages = mergeBoardMessages(messages, [frame.frame.value]);
               renderMessages();
               renderContextPanel();
+              if (mode === "graph") renderChatGraph();
             }
           } else if (frame.frame.case === "agentPresence") {
             const p = frame.frame.value;
@@ -1370,6 +1568,7 @@ export function mountChatView(
             renderContextPanel();
             renderGuardBanners();
             renderTokens();
+            if (mode === "graph") renderChatGraph();
           } else if (frame.frame.case === "draftState") {
             draftState = frame.frame.value;
             draftRemainingMs = frame.frame.value.hardCapRemainingMs;
@@ -1438,6 +1637,7 @@ export function mountChatView(
     renderHeader();
     renderSidebar();
     renderGuardBanners();
+    renderChatGraph();
     // S2-P0-02：在任何异步请求之前同步更新输入框/发送按钮禁用态
     renderTokens();
     if (!reqSwarmId) {
@@ -1496,6 +1696,7 @@ export function mountChatView(
         messages = mergeBoardMessages(messages, [msg]);
         renderMessages();
         renderContextPanel();
+        if (mode === "graph") renderChatGraph();
       }
     });
 
@@ -1545,10 +1746,13 @@ export function mountChatView(
     const initialMsgs = msgRes?.messages ?? [];
     hasOlder = initialMsgs.length >= 50;
     messages = mergeBoardMessages(initialMsgs, buffered);
+    loadedStreamSwarmId = reqSwarmId;
+    loadedStreamWasDm = reqMode === "dm";
     renderSidebar();
     renderHeader();
     renderGuardBanners();
     renderMessages();
+    renderChatGraph();
     renderContextPanel();
     renderTokens();
   };
@@ -1947,11 +2151,14 @@ export function mountChatView(
       renderHeader();
       renderGuardBanners();
       renderContextPanel();
+      renderChatGraph();
       renderTokens();
     },
     destroy: () => {
       disposed = true;
       streamAbort?.abort();
+      chatGraphHandle?.destroy();
+      chatGraphHandle = null;
       window.clearInterval(draftTick);
       window.clearTimeout(draftIdleTimer);
       if (draftSentActive) void reportDraft(false);

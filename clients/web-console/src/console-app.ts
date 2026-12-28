@@ -46,6 +46,7 @@ import { mountNodesView } from "./views/nodes";
 import { renderOverviewView } from "./views/overview";
 import { openQuickStartDrawer } from "./views/quick-start";
 import { mountRoomsView } from "./views/rooms";
+import { mountSwarmMapView } from "./views/swarm-map";
 
 export interface NavItemDef {
   readonly section: NavSection;
@@ -60,13 +61,14 @@ export interface NavGroupDef {
   readonly items: readonly NavItemDef[];
 }
 
-/** 侧栏视觉分组：工作台（高频协作）+ 集群与治理（基础设施与主权治理），完整保留全部 8 条路由与快捷键。 */
+/** 侧栏视觉分组：工作台（高频协作）+ 集群与治理（基础设施与主权治理），完整保留全部 9 条路由与快捷键。 */
 export const NAV_GROUPS: readonly NavGroupDef[] = [
   {
     id: "workspace",
     title: "工作台",
     items: [
       { section: "overview", path: "/overview", label: "总览", icon: "overview" },
+      { section: "map", path: "/map", label: "蜂群图谱", icon: "map" },
       { section: "chat", path: "/chat", label: "对话", icon: "chat" },
       { section: "agents", path: "/agents", label: "Agents", icon: "agents" },
       { section: "inbox", path: "/inbox", label: "收件箱", icon: "inbox" },
@@ -86,13 +88,16 @@ export const NAV_GROUPS: readonly NavGroupDef[] = [
 
 const NAV_ITEMS: readonly NavItemDef[] = NAV_GROUPS.flatMap((g) => g.items);
 
-/** 构造对话视图规范路径，确保侧栏切群后 URL、面包屑与顶栏 STOP 单源同步。 */
-export function buildChatRoutePath(swarmId: string, dmPeer = ""): string {
+/** 构造对话视图规范路径，确保侧栏切群/切图谱标签后 URL、面包屑与顶栏 STOP 单源同步。 */
+export function buildChatRoutePath(swarmId: string, dmPeer = "", tab = ""): string {
   const sid = swarmId.trim();
   if (!sid) return "/chat";
   const peer = dmPeer.trim();
-  return peer
-    ? `/chat/${encodeURIComponent(sid)}/dm/${encodeURIComponent(peer)}`
+  if (peer) {
+    return `/chat/${encodeURIComponent(sid)}/dm/${encodeURIComponent(peer)}`;
+  }
+  return tab === "graph"
+    ? `/chat/${encodeURIComponent(sid)}?tab=graph`
     : `/chat/${encodeURIComponent(sid)}`;
 }
 
@@ -104,6 +109,9 @@ export function resolveTopbarStopScope(route: RouteMatch, activeChatSwarmId = ""
   if (route.section === "chat") {
     const sid = (activeChatSwarmId || route.param || "").trim();
     return sid ? { kind: "swarm", targetId: sid } : { kind: "global" };
+  }
+  if (route.section === "map" && route.param) {
+    return { kind: "swarm", targetId: route.param };
   }
   if (route.section === "nodes" && route.param) {
     return { kind: "node", targetId: route.param };
@@ -251,16 +259,19 @@ export function mountConsoleApp(
     mountActiveRoute();
   };
 
-  const syncChatContext = (swarmId: string, dmPeer = "") => {
+  const syncChatContext = (swarmId: string, dmPeer = "", tab = "") => {
     if (currentRoute.section !== "chat") return;
     const nextSwarmId = swarmId.trim();
     if (!nextSwarmId) return;
     activeChatSwarmId = nextSwarmId;
-    const nextPath = buildChatRoutePath(nextSwarmId, dmPeer);
+    const nextPath = buildChatRoutePath(nextSwarmId, dmPeer, tab);
     if (!opts.useMemoryRouter && window.location.pathname + window.location.search !== nextPath) {
       window.history.replaceState({}, "", nextPath);
     }
-    currentRoute = parseRoute(nextPath, opts.useMemoryRouter ? "" : window.location.search);
+    const qIdx = nextPath.indexOf("?");
+    const pathnameOnly = qIdx >= 0 ? nextPath.slice(0, qIdx) : nextPath;
+    const searchOnly = qIdx >= 0 ? nextPath.slice(qIdx) : "";
+    currentRoute = parseRoute(pathnameOnly, searchOnly);
     renderTopbar();
   };
 
@@ -431,6 +442,9 @@ export function mountConsoleApp(
       const sid = (activeChatSwarmId || currentRoute.param || "").trim();
       return sid ? resolveSwarmDisplayName(sid, st) : "";
     }
+    if (currentRoute.section === "map" && currentRoute.param) {
+      return resolveSwarmDisplayName(currentRoute.param, st);
+    }
     if (currentRoute.section === "agents" && currentRoute.param) {
       const hit = st.agents.find(
         (a) => a.agentId === currentRoute.param || a.name === currentRoute.param,
@@ -456,7 +470,10 @@ export function mountConsoleApp(
         ? el(
             "span",
             {
-              class: currentRoute.section === "chat" ? "fg2" : "mono fg2",
+              class:
+                currentRoute.section === "chat" || currentRoute.section === "map"
+                  ? "fg2"
+                  : "mono fg2",
               "data-topbar-crumb-param": "true",
             },
             crumbParam,
@@ -629,15 +646,23 @@ export function mountConsoleApp(
     cleanupView?.();
     cleanupView = undefined;
     updateView = undefined;
-    workspace.classList.toggle("workspace-flush", currentRoute.section === "chat");
+    workspace.classList.toggle(
+      "workspace-flush",
+      currentRoute.section === "chat" || currentRoute.section === "map",
+    );
 
     if (currentRoute.section === "overview") {
       renderOverviewView(workspaceInner, ctx);
       updateView = () => renderOverviewView(workspaceInner, ctx);
+    } else if (currentRoute.section === "map") {
+      const handle = mountSwarmMapView(workspaceInner, ctx, currentRoute.param);
+      cleanupView = handle.destroy;
+      updateView = handle.update;
     } else if (currentRoute.section === "chat") {
       const handle = mountChatView(workspaceInner, ctx, {
         swarmId: currentRoute.param,
         dmPeer: currentRoute.subParam,
+        initialTab: currentRoute.query.get("tab") || undefined,
         onContextChange: syncChatContext,
       });
       cleanupView = handle.destroy;
@@ -736,6 +761,7 @@ export function mountConsoleApp(
       pendingG = false;
       const map: Record<string, string> = {
         o: "/overview",
+        m: "/map",
         c: "/chat",
         a: "/agents",
         r: "/rooms",

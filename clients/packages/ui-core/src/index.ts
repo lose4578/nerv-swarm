@@ -163,3 +163,27 @@ export {
   type Store,
   type ThemeMode,
 } from "./store";
+
+export {
+  buildInterSwarmGraph,
+  buildSwarmAgentGraph,
+  type AgentStatusCategory,
+  type GraphCluster,
+  type GraphViewBox,
+  type InterSwarmEdge,
+  type InterSwarmEdgeKind,
+  type InterSwarmGraph,
+  type InterSwarmGraphOptions,
+  type InterSwarmGraphStats,
+  type InterSwarmNode,
+  type InterSwarmNodeType,
+  type InterSwarmStatus,
+  type SwarmAgentEdge,
+  type SwarmAgentEdgeKind,
+  type SwarmAgentGraph,
+  type SwarmAgentGraphOptions,
+  type SwarmAgentGraphStats,
+  type SwarmAgentLayoutMode,
+  type SwarmAgentNode,
+  type SwarmMicroDot,
+} from "./topology-graph";
