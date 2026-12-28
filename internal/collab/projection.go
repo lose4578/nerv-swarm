@@ -48,11 +48,16 @@ func (e *Engine) projectEnvelope(ctx context.Context, ev *nervv1.CanonicalEnvelo
 			if err := tx.IndexDocument(ctx, skID, ev.GetRef().GetSeq(), msg.GetTitle(), msg.GetBody()); err != nil {
 				return err
 			}
+			rec := swarmMessageFromEnvelope(skID, sk.GetScopeId(), scopeRef, eventURI, ev, msg, msgTs)
 			if sk.GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_SWARM {
-				if err := applySwarmMessageToTasksTx(ctx, tx, swarmMessageFromEnvelope(skID, sk.GetScopeId(), scopeRef, eventURI, ev, msg, msgTs), false); err != nil {
+				if err := e.applySwarmMessageToTasksTx(ctx, tx, rec, false); err != nil {
 					return err
 				}
 				if err := markTaskBackfillProgressTx(ctx, tx, skID, ev.GetRef().GetSeq()); err != nil {
+					return err
+				}
+			} else if isDoneMessage(rec.intent, rec.body) {
+				if err := applyCrossScopeDoneToTasksTx(ctx, tx, rec, "", false); err != nil {
 					return err
 				}
 			}
@@ -325,6 +330,33 @@ func (e *Engine) AppliedThrough(ctx context.Context, stream *nervv1.StreamKey) (
 	}, nil
 }
 
+// visibleAppliedThrough 仅基于指定流在 collab_messages 中公开可见的消息计算最新水位与摘要，
+// 严禁读取包含群内私信（collab_dm_messages）或未揭晓盲稿的全局 _projection_checkpoints。
+func (e *Engine) visibleAppliedThrough(ctx context.Context, stream *nervv1.StreamKey) (*nervv1.EventRef, error) {
+	if err := spi.ValidateStreamKey(stream); err != nil {
+		return nil, err
+	}
+	var seq uint64
+	var digest []byte
+	err := e.cfg.Projection.QueryRow(ctx, `
+SELECT seq, event_digest
+FROM collab_messages
+WHERE stream_key = ?
+ORDER BY seq DESC
+LIMIT 1`, streamKeyID(stream)).Scan(&seq, &digest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return &nervv1.EventRef{StreamKey: proto.Clone(stream).(*nervv1.StreamKey), Seq: 0}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &nervv1.EventRef{
+		StreamKey:   proto.Clone(stream).(*nervv1.StreamKey),
+		Seq:         seq,
+		EventDigest: digest,
+	}, nil
+}
+
 func (e *Engine) checkMinBarrier(ctx context.Context, minRef *nervv1.EventRef) error {
 	if minRef == nil || minRef.GetSeq() == 0 {
 		return nil
@@ -439,7 +471,7 @@ LIMIT ?`, strings.Join(conds, " AND "), orderDir)
 		slices.Reverse(msgs)
 	}
 
-	at, err := e.AppliedThrough(ctx, parsed.StreamKey)
+	at, err := e.visibleAppliedThrough(ctx, parsed.StreamKey)
 	if err != nil {
 		return nil, err
 	}

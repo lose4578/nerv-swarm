@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nerv-project/nerv/internal/platform/localstore"
@@ -54,6 +55,12 @@ func swarmMessageFromEnvelope(
 	if sender == "" && ev.GetPrincipal() != nil {
 		sender = strings.TrimSpace(ev.GetPrincipal().GetSubjectId())
 	}
+	resolvedMentions := ev.GetResolvedMentions()
+	if len(resolvedMentions) == 0 && msg.GetFanoutDecision() != nil {
+		// 当 Swarm 扇出预算耗尽导致 env.ResolvedMentions（获准唤醒集）为空时，
+		// 仍优先采用定序器已规范化解析的 FanoutDecision.ResolvedMentions，避免回退至未解析的原始 @name。
+		resolvedMentions = msg.GetFanoutDecision().GetResolvedMentions()
+	}
 	return swarmMessageRecord{
 		streamKey:        skID,
 		swarmID:          strings.TrimSpace(swarmID),
@@ -69,7 +76,7 @@ func swarmMessageFromEnvelope(
 		title:            msg.GetTitle(),
 		body:             msg.GetBody(),
 		explicitMentions: ev.GetExplicitMentions(),
-		resolvedMentions: ev.GetResolvedMentions(),
+		resolvedMentions: resolvedMentions,
 		parentURIs:       parentURIs,
 		tsNs:             tsNs,
 	}
@@ -98,10 +105,15 @@ func cleanTaskTitleLine(line string) string {
 	for {
 		prev := s
 		s = strings.TrimSpace(s)
-		// 剥离 Markdown 标题前缀（# / ## / ...）与闭合 #
+		// 仅剥离标准 Markdown ATX 标题前缀（若干 '#' 后紧跟空白或整行皆 '#'），
+		// 严禁误削 "#1" / "#34" / "#36" 等消息序号引用。
 		if strings.HasPrefix(s, "#") {
-			s = strings.TrimLeft(s, "#")
-			s = strings.TrimSpace(s)
+			rest := strings.TrimLeft(s, "#")
+			if rest == "" {
+				s = ""
+			} else if r, _ := utf8.DecodeRuneInString(rest); unicode.IsSpace(r) {
+				s = strings.TrimSpace(rest)
+			}
 		}
 		if strings.HasSuffix(s, "#") {
 			trimmed := strings.TrimRight(s, "#")
@@ -225,30 +237,112 @@ func isAgentTarget(target, ownerID string) bool {
 	return true
 }
 
-func collectMentionTargets(rec swarmMessageRecord) []string {
-	seen := make(map[string]struct{})
+func normalizeMentionTargets(list []string) []string {
+	seen := make(map[string]struct{}, len(list))
 	var out []string
-	appendFrom := func(list []string) {
-		for _, raw := range list {
-			t := strings.TrimPrefix(strings.TrimSpace(raw), "@")
-			if t == "" {
+	for _, raw := range list {
+		t := strings.TrimPrefix(strings.TrimSpace(raw), "@")
+		if t == "" {
+			continue
+		}
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	return out
+}
+
+// collectMentionTargets 优先消费定序器规范化后的 resolvedMentions，仅当其为空时才回退 explicitMentions，
+// 严禁两表合并叠加导致规范化后同时派生名字卡与 ID 卡。
+func collectMentionTargets(rec swarmMessageRecord) []string {
+	if resolved := normalizeMentionTargets(rec.resolvedMentions); len(resolved) > 0 {
+		return resolved
+	}
+	return normalizeMentionTargets(rec.explicitMentions)
+}
+
+// resolveTaskMentionTargets 在任务同步中提取目标成员：
+// 优先直接消费定序器规范化后的 resolvedMentions；仅当其为空（历史存量行或扇出预算耗尽回填）时，
+// 回退 explicitMentions，并在已配置 MentionResolver 时将其规范解析为 agent_id，绝不两表叠加。
+func (e *Engine) resolveTaskMentionTargets(ctx context.Context, rec swarmMessageRecord) []string {
+	if resolved := normalizeMentionTargets(rec.resolvedMentions); len(resolved) > 0 {
+		return resolved
+	}
+	fallback := normalizeMentionTargets(rec.explicitMentions)
+	if len(fallback) == 0 {
+		return nil
+	}
+	resolver := e.mentionResolverFunc()
+	if resolver == nil {
+		return fallback
+	}
+	var sk *nervv1.StreamKey
+	if parsed, err := spi.ParseScopeRef(rec.scopeRef); err == nil {
+		sk = parsed.StreamKey
+	}
+	resolveScope := MentionResolveContext{
+		Stream:   sk,
+		ScopeRef: rec.scopeRef,
+		OwnerID:  strings.TrimSpace(rec.ownerID),
+	}
+	mapped := make([]string, 0, len(fallback))
+	for _, raw := range fallback {
+		if id, ok := resolver(ctx, resolveScope, raw); ok {
+			if norm := strings.TrimPrefix(strings.TrimSpace(id), "@"); norm != "" {
+				mapped = append(mapped, norm)
 				continue
 			}
-			if _, ok := seen[t]; ok {
-				continue
-			}
-			seen[t] = struct{}{}
-			out = append(out, t)
+		}
+		mapped = append(mapped, raw)
+	}
+	return normalizeMentionTargets(mapped)
+}
+
+func isCoordinatorRole(role string) bool {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "coordinator", "operator":
+		return true
+	default:
+		return false
+	}
+}
+
+func isMentionTargetParentTaskCreatorTx(
+	ctx context.Context,
+	tx *localstore.ProjectionTx,
+	streamKey string,
+	parentURIs []string,
+	targetAgentID string,
+) (bool, error) {
+	if targetAgentID == "" || len(parentURIs) == 0 {
+		return false, nil
+	}
+	for _, uri := range parentURIs {
+		if uri == "" {
+			continue
+		}
+		var exists int
+		err := tx.QueryRow(ctx, `
+SELECT 1 FROM collab_tasks
+WHERE stream_key = ? AND source_event_uri = ? AND created_by = ?
+LIMIT 1`,
+			streamKey, uri, targetAgentID,
+		).Scan(&exists)
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
 		}
 	}
-	appendFrom(rec.explicitMentions)
-	appendFrom(rec.resolvedMentions)
-	return out
+	return false, nil
 }
 
 // applySwarmMessageToTasksTx 统一落地规则 2（@worker 派单自动派生任务卡）与规则 3（DONE 自动推进或派生交付卡）。
 // backfillMode=true 用于存量历史消息回填，额外保护更新时间晚于历史消息的权威任务不被回退。
-func applySwarmMessageToTasksTx(
+func (e *Engine) applySwarmMessageToTasksTx(
 	ctx context.Context,
 	tx *localstore.ProjectionTx,
 	rec swarmMessageRecord,
@@ -271,7 +365,7 @@ func applySwarmMessageToTasksTx(
 		if rec.eventURI == "" {
 			return nil
 		}
-		for _, target := range collectMentionTargets(rec) {
+		for _, target := range e.resolveTaskMentionTargets(ctx, rec) {
 			if _, err := tx.Exec(ctx, `
 UPDATE collab_tasks
 SET source_event_uri = ?
@@ -292,10 +386,10 @@ WHERE stream_key = ? AND task_id = (
 	if isDoneMessage(rec.intent, rec.body) {
 		return applyDoneToTasksTx(ctx, tx, rec, channel, sender, backfillMode)
 	}
-	return applyMentionDispatchToTasksTx(ctx, tx, rec, channel, sender)
+	return e.applyMentionDispatchToTasksTx(ctx, tx, rec, channel, sender)
 }
 
-func applyMentionDispatchToTasksTx(
+func (e *Engine) applyMentionDispatchToTasksTx(
 	ctx context.Context,
 	tx *localstore.ProjectionTx,
 	rec swarmMessageRecord,
@@ -309,10 +403,28 @@ func applyMentionDispatchToTasksTx(
 		return nil
 	}
 
-	targets := collectMentionTargets(rec)
+	targets := e.resolveTaskMentionTargets(ctx, rec)
+	roleFn := e.agentRoleResolverFunc()
+	var senderIsCoord bool
+	if roleFn != nil && sender != "" {
+		senderIsCoord = isCoordinatorRole(roleFn(ctx, rec.swarmID, sender))
+	}
+
 	var agentTargets []string
 	for _, target := range targets {
 		if target == sender || !isAgentTarget(target, rec.ownerID) {
+			continue
+		}
+		// 非协调员 Worker 向协调员汇报待命/进展/异常时，绝不为协调员误建永久 IN_PROGRESS 任务卡。
+		if roleFn != nil && !senderIsCoord && isCoordinatorRole(roleFn(ctx, rec.swarmID, target)) {
+			continue
+		}
+		// 消息通过 parents 回复已有任务且 mention 目标正是该父任务的创建者/派发者时，属于确认/汇报而非新派单。
+		replyToCreator, err := isMentionTargetParentTaskCreatorTx(ctx, tx, rec.streamKey, rec.parentURIs, target)
+		if err != nil {
+			return err
+		}
+		if replyToCreator {
 			continue
 		}
 		agentTargets = append(agentTargets, target)
@@ -364,6 +476,125 @@ INSERT OR IGNORE INTO collab_tasks (
 	return nil
 }
 
+// closeTasksBySourceEventURITx 按 (stream_key, source_event_uri) 推进对应任务卡至 DONE：
+// 若同源消息存在明确分配给 sender 的专属卡（多人同源派单场景），仅推进 sender 自己的任务卡以免误关他人任务；
+// 否则（如人类代结单、无负责人或历史名称卡）按 source_event_uri 兜底推进该源下未终态任务。
+func closeTasksBySourceEventURITx(
+	ctx context.Context,
+	tx *localstore.ProjectionTx,
+	targetStreamKey, sourceURI, sender, resultEventURI string,
+	tsNs int64,
+	doneInt, cancelledInt int32,
+	backfillMode bool,
+) (bool, error) {
+	if sender != "" {
+		var hasOwn int
+		err := tx.QueryRow(ctx, `
+SELECT 1 FROM collab_tasks
+WHERE stream_key = ? AND source_event_uri = ? AND assignee_agent_id = ?
+LIMIT 1`,
+			targetStreamKey, sourceURI, sender,
+		).Scan(&hasOwn)
+		if err == nil {
+			if backfillMode {
+				_, err = tx.Exec(ctx, `
+UPDATE collab_tasks
+SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
+WHERE stream_key = ? AND source_event_uri = ? AND assignee_agent_id = ? AND status NOT IN (?, ?) AND updated_at_unix_ns <= ?`,
+					doneInt, resultEventURI, tsNs, targetStreamKey, sourceURI, sender, doneInt, cancelledInt, tsNs,
+				)
+			} else {
+				_, err = tx.Exec(ctx, `
+UPDATE collab_tasks
+SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
+WHERE stream_key = ? AND source_event_uri = ? AND assignee_agent_id = ? AND status NOT IN (?, ?)`,
+					doneInt, resultEventURI, tsNs, targetStreamKey, sourceURI, sender, doneInt, cancelledInt,
+				)
+			}
+			return true, err
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+	}
+
+	var res sql.Result
+	var err error
+	if backfillMode {
+		res, err = tx.Exec(ctx, `
+UPDATE collab_tasks
+SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
+WHERE stream_key = ? AND source_event_uri = ? AND status NOT IN (?, ?) AND updated_at_unix_ns <= ?`,
+			doneInt, resultEventURI, tsNs, targetStreamKey, sourceURI, doneInt, cancelledInt, tsNs,
+		)
+	} else {
+		res, err = tx.Exec(ctx, `
+UPDATE collab_tasks
+SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
+WHERE stream_key = ? AND source_event_uri = ? AND status NOT IN (?, ?)`,
+			doneInt, resultEventURI, tsNs, targetStreamKey, sourceURI, doneInt, cancelledInt,
+		)
+	}
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// applyCrossScopeDoneToTasksTx 处理会议室或论坛中发布的 DONE 消息：
+// 当其 parents 指向 board:// 看板任务的 source_event_uri，或正文/标题显式携带 [task:<id>] 时，
+// 跨作用域闭环结单对应看板任务并记录 result_event_uri，绝不在 Swarm 看板派生新卡。
+func applyCrossScopeDoneToTasksTx(
+	ctx context.Context,
+	tx *localstore.ProjectionTx,
+	rec swarmMessageRecord,
+	onlyTargetStreamKey string,
+	backfillMode bool,
+) error {
+	if !isDoneMessage(rec.intent, rec.body) {
+		return nil
+	}
+	doneInt := int32(nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE)
+	cancelledInt := int32(nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_CANCELLED)
+	sender := strings.TrimSpace(rec.sender)
+
+	for _, uri := range rec.parentURIs {
+		parsed, err := spi.ParseEventRefURI(uri)
+		if err != nil || parsed.StreamKey == nil || parsed.StreamKey.GetScopeKind() != nervv1.ScopeKind_SCOPE_KIND_SWARM {
+			continue
+		}
+		boardSKID := streamKeyID(parsed.StreamKey)
+		if onlyTargetStreamKey != "" && boardSKID != onlyTargetStreamKey {
+			continue
+		}
+		if _, err := closeTasksBySourceEventURITx(ctx, tx, boardSKID, uri, sender, rec.eventURI, rec.tsNs, doneInt, cancelledInt, backfillMode); err != nil {
+			return err
+		}
+	}
+
+	for _, tid := range extractTaskMarkerIDs(rec.title, rec.body) {
+		conds := []string{"task_id = ?", "status NOT IN (?, ?)"}
+		args := []any{doneInt, rec.eventURI, rec.tsNs, tid, doneInt, cancelledInt}
+		if onlyTargetStreamKey != "" {
+			conds = append(conds, "stream_key = ?")
+			args = append(args, onlyTargetStreamKey)
+		}
+		if backfillMode {
+			conds = append(conds, "updated_at_unix_ns <= ?")
+			args = append(args, rec.tsNs)
+		}
+		query := fmt.Sprintf(`
+UPDATE collab_tasks
+SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
+WHERE %s`, strings.Join(conds, " AND "))
+		if _, err := tx.Exec(ctx, query, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func applyDoneToTasksTx(
 	ctx context.Context,
 	tx *localstore.ProjectionTx,
@@ -379,27 +610,11 @@ func applyDoneToTasksTx(
 	explicitMatched := false
 	explicitMarkerExisted := false
 	for _, uri := range rec.parentURIs {
-		var res sql.Result
-		var err error
-		if backfillMode {
-			res, err = tx.Exec(ctx, `
-UPDATE collab_tasks
-SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
-WHERE stream_key = ? AND source_event_uri = ? AND status NOT IN (?, ?) AND updated_at_unix_ns <= ?`,
-				doneInt, rec.eventURI, rec.tsNs, rec.streamKey, uri, doneInt, cancelledInt, rec.tsNs,
-			)
-		} else {
-			res, err = tx.Exec(ctx, `
-UPDATE collab_tasks
-SET status = ?, result_event_uri = ?, blocked_reason = '', updated_at_unix_ns = ?
-WHERE stream_key = ? AND source_event_uri = ? AND status NOT IN (?, ?)`,
-				doneInt, rec.eventURI, rec.tsNs, rec.streamKey, uri, doneInt, cancelledInt,
-			)
-		}
+		matched, err := closeTasksBySourceEventURITx(ctx, tx, rec.streamKey, uri, sender, rec.eventURI, rec.tsNs, doneInt, cancelledInt, backfillMode)
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
+		if matched {
 			explicitMatched = true
 		}
 	}
@@ -562,22 +777,88 @@ func (e *Engine) syncLegacySwarmTasksLocked(ctx context.Context, skID string, ev
 				return err
 			}
 		}
-		if err := ensureDerivedTasksInTx(ctx, tx, skID); err != nil {
+		if err := e.ensureDerivedTasksInTx(ctx, tx, skID); err != nil {
 			return err
 		}
 		return markTaskBackfillProgressTx(ctx, tx, skID, projectedSeq)
 	})
 }
 
+// CancelActiveAutoTasksBySwarm 将指定 Swarm 下所有未终态的自动派生任务（origin='auto_msg'）推进至 CANCELLED，
+// 供急停（Emergency Stop）或蜂群停机时收口孤儿 IN_PROGRESS 自动任务，返回实际收口的任务数量。
+func (e *Engine) CancelActiveAutoTasksBySwarm(ctx context.Context, swarmID, reason string) (int64, error) {
+	swarmID = strings.TrimSpace(swarmID)
+	if swarmID == "" {
+		return 0, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "CancelActiveAutoTasksBySwarm 必须指定 swarm_id")
+	}
+	cancelledInt := int32(nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_CANCELLED)
+	doneInt := int32(nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE)
+	nowNs := e.now().UnixNano()
+	reason = strings.TrimSpace(reason)
+
+	var affected int64
+	err := e.cfg.Projection.ApplyBatch(ctx, func(tx *localstore.ProjectionTx) error {
+		res, err := tx.Exec(ctx, `
+UPDATE collab_tasks
+SET status = ?, blocked_reason = ?, updated_at_unix_ns = ?
+WHERE swarm_id = ? AND origin = 'auto_msg' AND status NOT IN (?, ?)`,
+			cancelledInt, reason, nowNs, swarmID, doneInt, cancelledInt,
+		)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		affected = n
+		return nil
+	})
+	return affected, err
+}
+
+// CancelActiveAutoTasksByAssignee 将分配给指定 Agent 的所有未终态自动派生任务（origin='auto_msg'）推进至 CANCELLED，
+// 供 Worker 终止（Kill/DEAD）时收口孤儿 IN_PROGRESS 自动任务，返回实际收口的任务数量。
+func (e *Engine) CancelActiveAutoTasksByAssignee(ctx context.Context, agentID, reason string) (int64, error) {
+	agentID = strings.TrimSpace(agentID)
+	if agentID == "" {
+		return 0, spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "CancelActiveAutoTasksByAssignee 必须指定 agent_id")
+	}
+	cancelledInt := int32(nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_CANCELLED)
+	doneInt := int32(nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE)
+	nowNs := e.now().UnixNano()
+	reason = strings.TrimSpace(reason)
+
+	var affected int64
+	err := e.cfg.Projection.ApplyBatch(ctx, func(tx *localstore.ProjectionTx) error {
+		res, err := tx.Exec(ctx, `
+UPDATE collab_tasks
+SET status = ?, blocked_reason = ?, updated_at_unix_ns = ?
+WHERE assignee_agent_id = ? AND origin = 'auto_msg' AND status NOT IN (?, ?)`,
+			cancelledInt, reason, nowNs, agentID, doneInt, cancelledInt,
+		)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		affected = n
+		return nil
+	})
+	return affected, err
+}
+
 // EnsureDerivedTasks 幂等扫描 projection.db 中现有 board:// 公开消息并按 seq ASC 回放规则 2 与规则 3，
 // 使存量蜂群（如升级前已产生交付消息的蜂群）升级重启后立即在任务看板可见，且绝不覆盖既有权威卡。
 func (e *Engine) EnsureDerivedTasks(ctx context.Context) error {
 	return e.cfg.Projection.ApplyBatch(ctx, func(tx *localstore.ProjectionTx) error {
-		return ensureDerivedTasksInTx(ctx, tx, "")
+		return e.ensureDerivedTasksInTx(ctx, tx, "")
 	})
 }
 
-func ensureDerivedTasksInTx(ctx context.Context, tx *localstore.ProjectionTx, onlyStreamKey string) error {
+func (e *Engine) ensureDerivedTasksInTx(ctx context.Context, tx *localstore.ProjectionTx, onlyStreamKey string) error {
 	query := `
 SELECT stream_key, seq, scope_ref, event_uri, channel, subpath, sender, owner_id,
        principal_kind, intent, title, body, explicit_mentions_json, resolved_mentions_json,
@@ -655,10 +936,74 @@ WHERE scope_ref LIKE 'board://%'`
 	}
 
 	for _, rec := range records {
-		if err := applySwarmMessageToTasksTx(ctx, tx, rec, true); err != nil {
+		if err := e.applySwarmMessageToTasksTx(ctx, tx, rec, true); err != nil {
 			return err
 		}
 	}
+
+	// 回放会议室/论坛中带 parents 或 [task:<id>] 的跨作用域 DONE 消息，确保回填路径同样闭环。
+	crossRows, err := tx.Query(ctx, `
+SELECT stream_key, seq, scope_ref, event_uri, channel, subpath, sender, owner_id,
+       principal_kind, intent, title, body, parents_json, created_at_ns
+FROM collab_messages
+WHERE scope_ref NOT LIKE 'board://%'
+  AND (parents_json != '[]' OR body LIKE '%[task:%' OR title LIKE '%[task:%')
+ORDER BY created_at_ns ASC, stream_key ASC, seq ASC`)
+	if err != nil {
+		return err
+	}
+	var crossRecords []swarmMessageRecord
+	for crossRows.Next() {
+		var skID, scopeRef, eventURI, channel, subpath, sender, ownerID, title, body, parJSON string
+		var seq uint64
+		var pKind, intent int
+		var tsNs int64
+		if err := crossRows.Scan(
+			&skID, &seq, &scopeRef, &eventURI, &channel, &subpath, &sender, &ownerID,
+			&pKind, &intent, &title, &body, &parJSON, &tsNs,
+		); err != nil {
+			_ = crossRows.Close()
+			return err
+		}
+		if !isDoneMessage(nervv1.IntentKind(intent), body) {
+			continue
+		}
+		var parentURIs []string
+		for _, pref := range unmarshalEventRefs(parJSON) {
+			if u, uErr := spi.FormatEventRefURI(pref); uErr == nil && u != "" {
+				parentURIs = append(parentURIs, u)
+			}
+		}
+		crossRecords = append(crossRecords, swarmMessageRecord{
+			streamKey:     skID,
+			seq:           seq,
+			scopeRef:      scopeRef,
+			eventURI:      eventURI,
+			channel:       channel,
+			subpath:       subpath,
+			sender:        sender,
+			ownerID:       ownerID,
+			principalKind: nervv1.PrincipalKind(pKind),
+			intent:        nervv1.IntentKind(intent),
+			title:         title,
+			body:          body,
+			parentURIs:    parentURIs,
+			tsNs:          tsNs,
+		})
+	}
+	if err := crossRows.Err(); err != nil {
+		_ = crossRows.Close()
+		return err
+	}
+	if err := crossRows.Close(); err != nil {
+		return err
+	}
+	for _, rec := range crossRecords {
+		if err := applyCrossScopeDoneToTasksTx(ctx, tx, rec, onlyStreamKey, true); err != nil {
+			return err
+		}
+	}
+
 	for skID, maxSeq := range maxSeqByStream {
 		if err := markTaskBackfillProgressTx(ctx, tx, skID, maxSeq); err != nil {
 			return err

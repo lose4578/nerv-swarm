@@ -4,6 +4,7 @@
 package collab
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -45,6 +46,27 @@ const (
 	PayloadRoomRevealReq    = "nerv.v1.ControlRoomRequest"
 )
 
+// MentionResolveContext 描述定序阶段解析成员 @mention 所需的作用域上下文。
+type MentionResolveContext struct {
+	Stream         *nervv1.StreamKey
+	ScopeRef       string
+	OwnerID        string
+	ParticipantIDs []string // 会议室场景下由 M3 权威参会者名单提供，用于精确消歧同名成员
+}
+
+// MentionResolver 在定序阶段将单条原始 mention（已去除前导 "@" 与首尾空白）解析为规范成员 ID（如 agent_id）；
+// 未命中时返回 ("", false)，定序器保留原始 mention 以保持向后兼容。
+type MentionResolver func(ctx context.Context, scope MentionResolveContext, rawMention string) (string, bool)
+
+// AgentRoleResolver 查询指定 Swarm 内成员 ID 对应的角色（如 "coordinator" / "worker"）；未知时返回空串。
+type AgentRoleResolver func(ctx context.Context, swarmID, agentID string) string
+
+// AgentDirectory 统一聚合定序阶段成员名称解析与自动任务同步的角色查询能力（供组合根 internal/app 注入）。
+type AgentDirectory interface {
+	ResolveMention(ctx context.Context, scope MentionResolveContext, rawMention string) (string, bool)
+	AgentRole(ctx context.Context, swarmID, agentID string) string
+}
+
 // Config 配置 M3 协作引擎的依赖注入项（由 internal/app 组合根装配）。
 type Config struct {
 	AuthorityID       string
@@ -60,6 +82,9 @@ type Config struct {
 	SupportedFeatures []string
 	FanoutBudget      uint32
 	Now               func() time.Time
+	AgentDirectory    AgentDirectory    // 可选；统一提供 Mention 解析与角色查询
+	MentionResolver   MentionResolver   // 可选；覆盖 AgentDirectory.ResolveMention
+	AgentRoleResolver AgentRoleResolver // 可选；覆盖 AgentDirectory.AgentRole
 }
 
 // Engine 为 M3 单写定序、4 宫格空间、投影、制品/仓库与触发器的统一实现。
@@ -69,6 +94,11 @@ type Engine struct {
 	supportedFeatures map[string]bool
 	recoveryRequired  atomic.Bool
 	recoveryReason    string
+
+	dirMu             sync.RWMutex
+	agentDir          AgentDirectory
+	mentionResolver   MentionResolver
+	agentRoleResolver AgentRoleResolver
 
 	seqMu         sync.Mutex
 	policySnap    *spi.PolicyStateSnapshot
@@ -315,6 +345,9 @@ func NewEngine(cfg Config) (*Engine, error) {
 		cfg:               cfg,
 		now:               cfg.Now,
 		supportedFeatures: feats,
+		agentDir:          cfg.AgentDirectory,
+		mentionResolver:   cfg.MentionResolver,
+		agentRoleResolver: cfg.AgentRoleResolver,
 		policySnap: &spi.PolicyStateSnapshot{
 			AuthorityID:    cfg.AuthorityID,
 			PeerAuthEpochs: make(map[string]uint64),
@@ -339,6 +372,55 @@ func NewEngine(cfg Config) (*Engine, error) {
 		triggerWindowHits: make(map[string][]time.Time),
 	}
 	return e, nil
+}
+
+// SetAgentDirectory 注入统一的成员目录实现（同时提供定序期 @name -> agent_id 解析与任务同步角色查询）。
+func (e *Engine) SetAgentDirectory(dir AgentDirectory) {
+	e.dirMu.Lock()
+	defer e.dirMu.Unlock()
+	e.agentDir = dir
+}
+
+// SetMentionResolver 注入或替换定序阶段的 @name -> agent_id 解析回调（传 nil 时回退至 AgentDirectory 或透传原值）。
+func (e *Engine) SetMentionResolver(fn MentionResolver) {
+	e.dirMu.Lock()
+	defer e.dirMu.Unlock()
+	e.mentionResolver = fn
+}
+
+// SetAgentRoleResolver 注入或替换自动任务同步使用的成员角色查询回调（传 nil 时回退至 AgentDirectory）。
+func (e *Engine) SetAgentRoleResolver(fn AgentRoleResolver) {
+	e.dirMu.Lock()
+	defer e.dirMu.Unlock()
+	e.agentRoleResolver = fn
+}
+
+func (e *Engine) mentionResolverFunc() MentionResolver {
+	e.dirMu.RLock()
+	fn := e.mentionResolver
+	dir := e.agentDir
+	e.dirMu.RUnlock()
+	if fn != nil {
+		return fn
+	}
+	if dir != nil {
+		return dir.ResolveMention
+	}
+	return nil
+}
+
+func (e *Engine) agentRoleResolverFunc() AgentRoleResolver {
+	e.dirMu.RLock()
+	fn := e.agentRoleResolver
+	dir := e.agentDir
+	e.dirMu.RUnlock()
+	if fn != nil {
+		return fn
+	}
+	if dir != nil {
+		return dir.AgentRole
+	}
+	return nil
 }
 
 // RegisterRepo 注册受管本地 Git 仓库路径（供 PublishRef 执行 git update-ref CAS）。

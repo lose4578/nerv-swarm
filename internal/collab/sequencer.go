@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/nerv-project/nerv/internal/platform/localstore"
@@ -644,6 +645,7 @@ func (e *Engine) decideCollabLocked(ctx context.Context, env *nervv1.CanonicalEn
 			return nil, nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "公共论坛已永久删除 blind_commit，请使用 blind_round Room 毕业回帖", nil
 		}
 
+		var roomRT *roomRuntime
 		if env.GetTargetStream().GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_ROOM {
 			rr, ok := e.rooms[scopeRef]
 			if !ok {
@@ -668,33 +670,45 @@ func (e *Engine) decideCollabLocked(ctx context.Context, env *nervv1.CanonicalEn
 			if rr.config.GetRhythm() == nervv1.RoomRhythm_ROOM_RHYTHM_BLIND_ROUND && msg.GetIntent() == nervv1.IntentKind_INTENT_KIND_ROUND_ENTRY {
 				return e.decideBlindRoundCommitLocked(ctx, rr, env, msg)
 			}
+			roomRT = rr
 		}
 
-		// Swarm 级 Layer 1 扇出预算展开：直接复用 spi.AllocateFanoutBudget（与 intent_digest 排序去重集合一致），
-		// 并将 FanoutDecision 内嵌至单条 MessagePostedEvent 原子同提交（预算扣减推迟到落盘折叠阶段，避免失败写扣额度）。
-		if env.GetTargetStream().GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_SWARM && len(env.GetExplicitMentions()) > 0 {
-			rem, exists := e.fanoutBudgets[scopeRef]
-			if !exists {
-				rem = e.cfg.FanoutBudget
-			}
-			granted, suppressed, nextRem := spi.AllocateFanoutBudget(env.GetExplicitMentions(), rem)
-			env.ResolvedMentions = granted
-			env.MembershipRev = e.policySnap.MembershipRev
-			if len(suppressed) > 0 {
-				msg.FanoutDecision = &nervv1.FanoutDecisionEvent{
-					ResolvedMentions: append(append([]string(nil), granted...), suppressed...),
-					WakeGranted:      granted,
-					Suppressed:       suppressed,
-					RemainingBudget:  nextRem,
+		// 定序期统一解析 ExplicitMentions 中的成员名称为规范 agent_id 写入 env.ResolvedMentions（同时覆盖 SWARM 与 ROOM）：
+		// - SWARM 额外执行 Layer 1 扇出预算分配，并将超额抑制结果写入 FanoutDecision（预算扣减推迟到落盘折叠阶段）；
+		// - ROOM 按规范排序去重写入 ResolvedMentions，不消耗 Swarm 扇出预算。
+		if len(env.GetExplicitMentions()) > 0 {
+			switch env.GetTargetStream().GetScopeKind() {
+			case nervv1.ScopeKind_SCOPE_KIND_SWARM:
+				resolvedInputs := e.resolveExplicitMentionsLocked(ctx, env, scopeRef, nil)
+				rem, exists := e.fanoutBudgets[scopeRef]
+				if !exists {
+					rem = e.cfg.FanoutBudget
 				}
-				if updatedPayload, merr := proto.Marshal(msg); merr == nil {
-					env.Payload = updatedPayload
+				granted, suppressed, nextRem := spi.AllocateFanoutBudget(resolvedInputs, rem)
+				env.ResolvedMentions = granted
+				env.MembershipRev = e.policySnap.MembershipRev
+				if len(suppressed) > 0 {
+					msg.FanoutDecision = &nervv1.FanoutDecisionEvent{
+						ResolvedMentions: append(append([]string(nil), granted...), suppressed...),
+						WakeGranted:      granted,
+						Suppressed:       suppressed,
+						RemainingBudget:  nextRem,
+					}
+					if updatedPayload, merr := proto.Marshal(msg); merr == nil {
+						env.Payload = updatedPayload
+					}
+				}
+			case nervv1.ScopeKind_SCOPE_KIND_ROOM:
+				resolvedInputs := e.resolveExplicitMentionsLocked(ctx, env, scopeRef, roomRT)
+				if len(resolvedInputs) > 0 {
+					slices.Sort(resolvedInputs)
+					resolvedInputs = slices.Compact(resolvedInputs)
+					env.ResolvedMentions = resolvedInputs
+					env.MembershipRev = e.policySnap.MembershipRev
 				}
 			}
 		}
-		if env.GetTargetStream().GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_SWARM {
-			stampCommittedAtMeta(env, e.now().UnixNano())
-		}
+		stampCommittedAtMeta(env, e.now().UnixNano())
 		return []*nervv1.CanonicalEnvelope{env}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
 
 	case PayloadTaskPublished:
@@ -714,12 +728,7 @@ func (e *Engine) decideCollabLocked(ctx context.Context, env *nervv1.CanonicalEn
 		return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "禁止直接提交 RoomRoundVoidedEvent 绕过主持人校验，请经 ControlRoom(VOID_ROUND) 执行", nil
 
 	case PayloadRoomArchived:
-		if rr, ok := e.rooms[scopeRef]; ok {
-			if _, _, allowed := rr.resolveViewerRole(env.GetPrincipal()); !allowed {
-				return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "无权关闭或归档该会议室", nil
-			}
-		}
-		return []*nervv1.CanonicalEnvelope{env}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
+		return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "禁止直接提交 RoomArchivedEvent 绕过主持人校验，请经 ControlRoom(CLOSE) 执行", nil
 
 	case PayloadDirectMessage, PayloadChannelChanged, PayloadRoomGraduated:
 		return []*nervv1.CanonicalEnvelope{env}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
@@ -727,6 +736,62 @@ func (e *Engine) decideCollabLocked(ctx context.Context, env *nervv1.CanonicalEn
 	default:
 		return []*nervv1.CanonicalEnvelope{env}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
 	}
+}
+
+// resolveExplicitMentionsLocked 在定序阶段将 ExplicitMentions 中的成员名称解析为规范 agent_id；
+// 未配置解析器或未命中时保留原始值（会议室中已匹配的 participant_id 会去除前导 "@" 规范化）。
+func (e *Engine) resolveExplicitMentionsLocked(ctx context.Context, env *nervv1.CanonicalEnvelope, scopeRef string, rr *roomRuntime) []string {
+	rawList := env.GetExplicitMentions()
+	if len(rawList) == 0 {
+		return nil
+	}
+	resolver := e.mentionResolverFunc()
+	var resolveScope MentionResolveContext
+	if resolver != nil {
+		ownerID := strings.TrimSpace(env.GetPrincipal().GetOwnerId())
+		if ownerID == "" && rr != nil {
+			ownerID = rr.createdByOwnerID
+		}
+		var participantIDs []string
+		if rr != nil && len(rr.participants) > 0 {
+			participantIDs = make([]string, 0, len(rr.participants))
+			for pid := range rr.participants {
+				participantIDs = append(participantIDs, pid)
+			}
+			slices.Sort(participantIDs)
+		}
+		resolveScope = MentionResolveContext{
+			Stream:         proto.Clone(env.GetTargetStream()).(*nervv1.StreamKey),
+			ScopeRef:       scopeRef,
+			OwnerID:        ownerID,
+			ParticipantIDs: participantIDs,
+		}
+	}
+
+	out := make([]string, 0, len(rawList))
+	for _, raw := range rawList {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		clean := strings.TrimPrefix(trimmed, "@")
+		if resolver != nil && clean != "" {
+			if resolved, ok := resolver(ctx, resolveScope, clean); ok {
+				if norm := strings.TrimPrefix(strings.TrimSpace(resolved), "@"); norm != "" {
+					out = append(out, norm)
+					continue
+				}
+			}
+		}
+		if rr != nil && clean != "" {
+			if _, exists := rr.participants[clean]; exists {
+				out = append(out, clean)
+				continue
+			}
+		}
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 func (e *Engine) decideBlindRoundCommitLocked(ctx context.Context, rr *roomRuntime, env *nervv1.CanonicalEnvelope, msg *nervv1.MessagePostedEvent) ([]*nervv1.CanonicalEnvelope, nervv1.ErrorCode, string, error) {
@@ -1092,8 +1157,9 @@ func (e *Engine) decideControlRoomLocked(ctx context.Context, scopeRef string, e
 		return []*nervv1.CanonicalEnvelope{inviteEnv}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
 
 	case nervv1.RoomControlAction_ROOM_CONTROL_ACTION_CLOSE:
-		if _, _, allowed := rr.resolveViewerRole(env.GetPrincipal()); !allowed {
-			return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "无权关闭该会议室", nil
+		_, role, allowed := rr.resolveViewerRole(env.GetPrincipal())
+		if !allowed || role != nervv1.RoomRole_ROOM_ROLE_MODERATOR {
+			return nil, nervv1.ErrorCode_ERROR_CODE_AUTH_DENIED, "仅主持人（MODERATOR）可关闭该会议室", nil
 		}
 		archBytes, _ := proto.Marshal(&nervv1.RoomArchivedEvent{Reason: "closed_by_control"})
 		archEnv := proto.Clone(env).(*nervv1.CanonicalEnvelope)
