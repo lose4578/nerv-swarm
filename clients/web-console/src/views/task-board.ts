@@ -83,6 +83,81 @@ function describePriority(p: SwarmTaskPriority): { code: string; tone: SemanticT
   }
 }
 
+const GOAL_BODY_COLLAPSE_THRESHOLD = 140;
+
+/** 判断 Swarm 目标正文是否较长或含多行，默认折叠为 2 行预览。 */
+export function isGoalBodyCollapsible(body: string): boolean {
+  const normalized = body.trim();
+  if (!normalized) return false;
+  return normalized.length > GOAL_BODY_COLLAPSE_THRESHOLD || normalized.includes("\n");
+}
+
+/** 渲染任务卡头部精简优先级与阻塞标签（URGENT/HIGH/BLOCKED 醒目，普通/低优极简弱化不挤占标题宽度）。 */
+function renderTaskPriorityBadges(task: SwarmTask): HTMLSpanElement {
+  const isBlocked = task.status === SwarmTaskStatus.BLOCKED || Boolean(task.blockedReason.trim());
+  const isUrgent = task.priority === SwarmTaskPriority.URGENT;
+  const isHigh = task.priority === SwarmTaskPriority.HIGH;
+  const prio = describePriority(task.priority);
+  const badges = el("span", { class: "task-card-badges" });
+
+  if (isUrgent) {
+    badges.appendChild(el("span", { class: "task-prio-tag task-prio-urgent", title: prio.label }, prio.code));
+  } else if (isHigh) {
+    badges.appendChild(el("span", { class: "task-prio-tag task-prio-high", title: prio.label }, prio.code));
+  }
+  if (isBlocked) {
+    badges.appendChild(
+      el("span", { class: "task-prio-tag task-prio-blocked", title: "任务处于阻塞状态" }, "BLOCKED"),
+    );
+  }
+  if (!isUrgent && !isHigh && !isBlocked) {
+    badges.appendChild(
+      el("span", {
+        class: "task-prio-dot",
+        title: `${prio.code} · ${prio.label}`,
+        "aria-label": prio.label,
+      }),
+    );
+  }
+  return badges;
+}
+
+/** 渲染紧凑负责人短徽章（点击阻断冒泡，直接打开 Agent 活动抽屉，不误触卡片折叠）。 */
+function renderCompactAssignee(
+  task: SwarmTask,
+  assignee: Agent | undefined,
+  onOpenAgent: (ag: Agent) => void,
+): HTMLElement {
+  if (!assignee) {
+    return el(
+      "span",
+      { class: "mono muted text-11 task-unassigned-chip", "data-task-unassigned": "true" },
+      task.assigneeAgentId ? `@${formatId(task.assigneeAgentId)}` : "待分配",
+    );
+  }
+  const stateBadge = describeAgentState(assignee.runtimeState, assignee.blockedKind);
+  const dotCls = ["task-assignee-dot", `tone-${stateBadge.tone}`, stateBadge.live ? "live" : ""]
+    .filter(Boolean)
+    .join(" ");
+  const displayName = assignee.name || formatId(assignee.agentId);
+  const btn = el(
+    "button",
+    {
+      type: "button",
+      class: "task-assignee-btn",
+      title: `查看 ${displayName} 活动时间线 · ${stateBadge.label}`,
+      "data-task-assignee-btn": assignee.agentId,
+    },
+    el("span", { class: dotCls, "aria-hidden": "true" }),
+    el("span", { class: "mono task-assignee-name" }, `@${displayName}`),
+  );
+  btn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    onOpenAgent(assignee);
+  });
+  return btn;
+}
+
 function collectPublicChannels(channels: readonly ChannelInfo[], fallback = "main"): string[] {
   const names = new Set<string>(["main"]);
   if (fallback && !fallback.startsWith("dm.")) names.add(fallback);
@@ -387,6 +462,11 @@ export function mountTaskBoardPanel(
   let lastGoalSig = "";
   let lastColumnsSig = "";
   let lastMembersSig = "";
+  // 默认全部卡片折叠、4 列展开、长目标正文折叠；后台刷新/心跳绝不重置这些集合与状态
+  const expandedTaskIds = new Set<string>();
+  const collapsedColumns = new Set<string>();
+  let goalBodyExpanded = false;
+  let expandAllBtn: HTMLButtonElement | null = null;
 
   const root = el("div", { class: "task-board-shell", "data-task-board-root": "true" });
   const goalSlot = el("div");
@@ -408,12 +488,22 @@ export function mountTaskBoardPanel(
     );
   };
 
+  const computeGoalSig = (): string => {
+    const sw = ctx.store.get().swarms.find((s) => s.swarmId === opts.swarmId);
+    return `${sw?.brief?.rev?.toString() ?? "0"}|${sw?.brief?.title ?? ""}|${sw?.brief?.body ?? ""}|${opts.isStopLocked() ? "1" : "0"}|${publishPanelOpen ? "1" : "0"}|${goalBodyExpanded ? "1" : "0"}`;
+  };
+
   const renderGoalCard = () => {
     clearChildren(goalSlot);
     const st = ctx.store.get();
     const sw = st.swarms.find((s) => s.swarmId === opts.swarmId);
     const rev = sw?.brief?.rev?.toString() ?? "0";
     const stopLocked = opts.isStopLocked();
+    const rawBody = sw?.brief?.body || "";
+    const displayBody =
+      rawBody || "尚未填写项目目标说明，点击右上角「编辑目标」即可可视化发起目标更新。";
+    const collapsible = isGoalBodyCollapsible(rawBody);
+    const isBodyCollapsed = collapsible && !goalBodyExpanded;
 
     const editBriefBtn = el(
       "button",
@@ -439,9 +529,31 @@ export function mountTaskBoardPanel(
     publishBtn.disabled = stopLocked;
     publishBtn.addEventListener("click", () => {
       publishPanelOpen = !publishPanelOpen;
+      lastGoalSig = computeGoalSig();
       renderGoalCard();
       renderPublishPanel();
     });
+
+    const goalToggleBtn = collapsible
+      ? (() => {
+          const btn = el(
+            "button",
+            {
+              type: "button",
+              class: "btn btn-ghost btn-sm task-goal-toggle-btn",
+              "data-task-action": "toggle-goal-body",
+              "aria-expanded": goalBodyExpanded ? "true" : "false",
+            },
+            goalBodyExpanded ? "收起目标" : "展开目标",
+          );
+          btn.addEventListener("click", () => {
+            goalBodyExpanded = !goalBodyExpanded;
+            lastGoalSig = computeGoalSig();
+            renderGoalCard();
+          });
+          return btn;
+        })()
+      : null;
 
     goalSlot.appendChild(
       el(
@@ -460,8 +572,21 @@ export function mountTaskBoardPanel(
         ),
         el(
           "div",
-          { class: "panel-body text-13 fg2" },
-          sw?.brief?.body || "尚未填写项目目标说明，点击右上角「编辑目标」即可可视化发起目标更新。",
+          { class: "panel-body task-goal-body-wrap" },
+          el(
+            "div",
+            {
+              class: isBodyCollapsed
+                ? "task-goal-body is-clamped text-13 fg2"
+                : collapsible
+                  ? "task-goal-body is-expanded text-13 fg2"
+                  : "task-goal-body text-13 fg2",
+              "data-task-goal-body": "true",
+              "data-task-goal-collapsed": isBodyCollapsed ? "true" : "false",
+            },
+            displayBody,
+          ),
+          goalToggleBtn,
         ),
       ),
     );
@@ -477,6 +602,7 @@ export function mountTaskBoardPanel(
       isStopLocked: opts.isStopLocked(),
       onCancel: () => {
         publishPanelOpen = false;
+        lastGoalSig = computeGoalSig();
         renderGoalCard();
         renderPublishPanel();
       },
@@ -488,6 +614,7 @@ export function mountTaskBoardPanel(
           eventUri: res.task?.sourceEventUri || "",
           boardSeq: res.boardSeq ?? 0n,
         };
+        lastGoalSig = computeGoalSig();
         renderGoalCard();
         renderPublishPanel();
         renderNotice();
@@ -534,6 +661,28 @@ export function mountTaskBoardPanel(
     );
   };
 
+  const getFilteredTasks = (): SwarmTask[] =>
+    tasks.filter((t) => {
+      if (t.status === SwarmTaskStatus.CANCELLED) return false;
+      if (statusFilter !== "ALL" && t.status !== statusFilter) return false;
+      if (workstreamFilter && t.workstream.trim() !== workstreamFilter) return false;
+      if (assigneeFilter === "__UNASSIGNED__" && t.assigneeAgentId.trim() !== "") return false;
+      if (assigneeFilter && assigneeFilter !== "__UNASSIGNED__" && t.assigneeAgentId !== assigneeFilter) {
+        return false;
+      }
+      return true;
+    });
+
+  const syncExpandAllButton = () => {
+    if (!expandAllBtn) return;
+    const visible = getFilteredTasks();
+    const allExpanded = visible.length > 0 && visible.every((t) => expandedTaskIds.has(t.taskId));
+    expandAllBtn.disabled = visible.length === 0;
+    expandAllBtn.textContent = allExpanded ? "全部折叠" : "全部展开";
+    expandAllBtn.setAttribute("aria-pressed", allExpanded ? "true" : "false");
+    expandAllBtn.setAttribute("data-task-expand-state", allExpanded ? "expanded" : "collapsed");
+  };
+
   const renderFilters = () => {
     clearChildren(filterSlot);
     const workstreams = Array.from(new Set(tasks.map((t) => t.workstream.trim()).filter(Boolean))).sort();
@@ -554,7 +703,7 @@ export function mountTaskBoardPanel(
     statusSel.value = statusFilter === "ALL" ? "ALL" : String(statusFilter);
     statusSel.addEventListener("change", () => {
       statusFilter = statusSel.value === "ALL" ? "ALL" : (Number(statusSel.value) as SwarmTaskStatus);
-      renderColumns();
+      syncColumnsAndExpandAll();
     });
 
     const wsSel = el(
@@ -568,7 +717,7 @@ export function mountTaskBoardPanel(
     wsSel.value = workstreamFilter;
     wsSel.addEventListener("change", () => {
       workstreamFilter = wsSel.value;
-      renderColumns();
+      syncColumnsAndExpandAll();
     });
 
     const assigneeSel = el(
@@ -587,8 +736,20 @@ export function mountTaskBoardPanel(
     assigneeSel.value = assigneeFilter;
     assigneeSel.addEventListener("change", () => {
       assigneeFilter = assigneeSel.value;
-      renderColumns();
+      syncColumnsAndExpandAll();
     });
+
+    expandAllBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "btn btn-sm",
+        "data-task-action": "toggle-expand-all",
+      },
+      "全部展开",
+    ) as HTMLButtonElement;
+    expandAllBtn.addEventListener("click", () => toggleExpandAll());
+    syncExpandAllButton();
 
     const refreshBtn = el(
       "button",
@@ -612,6 +773,7 @@ export function mountTaskBoardPanel(
           "div",
           { class: "inline-bar" },
           loadError ? el("span", { class: "text-12 fg2" }, `加载失败：${loadError}`) : null,
+          expandAllBtn,
           refreshBtn,
         ),
       ),
@@ -648,38 +810,15 @@ export function mountTaskBoardPanel(
     if (res?.task && !disposed) {
       tasks = tasks.map((t) => (t.taskId === res.task!.taskId ? res.task! : t));
       renderFilters();
-      renderColumns();
+      syncColumnsAndExpandAll();
     } else if (!disposed) {
       void refresh();
     }
   };
 
-  const renderTaskCard = (task: SwarmTask): HTMLElement => {
-    const prio = describePriority(task.priority);
-    const assignee = findMember(task.assigneeAgentId);
+  /** 渲染任务卡展开态详情区（有界滚动正文、阻塞原因、关联跳转、流转按钮与负责人改派）。 */
+  const renderTaskCardDetails = (task: SwarmTask): HTMLElement => {
     const members = opts.getMembers();
-
-    const assigneeChip = assignee
-      ? (() => {
-          const btn = el(
-            "button",
-            {
-              type: "button",
-              class: "task-assignee-btn",
-              title: `查看 ${assignee.name || assignee.agentId} 活动时间线`,
-              "data-task-assignee-btn": assignee.agentId,
-            },
-            el("span", { class: "mono" }, `@${assignee.name || formatId(assignee.agentId)}`),
-            renderStatusCode(describeAgentState(assignee.runtimeState, assignee.blockedKind)),
-          );
-          btn.addEventListener("click", () => opts.onOpenAgent(assignee));
-          return btn;
-        })()
-      : el(
-          "span",
-          { class: "mono muted text-11", "data-task-unassigned": "true" },
-          task.assigneeAgentId ? `@${formatId(task.assigneeAgentId)}` : "待分配 · Coordinator",
-        );
 
     const refBar = el("div", { class: "inline-bar" });
     if (task.sourceEventUri) {
@@ -793,30 +932,32 @@ export function mountTaskBoardPanel(
       );
     });
 
+    const prio = describePriority(task.priority);
+
     return el(
-      "article",
-      {
-        class: "task-card",
-        "data-task-card": task.taskId,
-        "data-task-status": SwarmTaskStatus[task.status] ?? String(task.status),
-      },
+      "div",
+      { class: "task-card-details", "data-task-details": task.taskId },
+      task.body
+        ? el("div", { class: "task-card-body", "data-task-body": task.taskId }, task.body)
+        : null,
+      task.blockedReason
+        ? el(
+            "div",
+            { class: "task-blocked-box text-12", "data-task-blocked-reason": task.taskId },
+            `阻塞原因：${task.blockedReason}`,
+          )
+        : null,
       el(
         "div",
-        { class: "inline-bar row-between" },
+        { class: "task-card-meta" },
         el(
           "div",
           { class: "inline-bar" },
-          renderStatusCode({ code: prio.code, label: prio.label, tone: prio.tone, needsHuman: false }),
-          task.workstream ? el("span", { class: "task-ws-chip mono" }, `#${task.workstream}`) : null,
+          el("span", { class: "mono muted text-11", title: prio.label }, prio.code),
+          el("span", { class: "mono muted text-11" }, `#${task.channel || "main"}`),
         ),
-        el("span", { class: "mono muted text-11" }, `#${task.channel || "main"}`),
+        refBar,
       ),
-      el("div", { class: "task-card-title" }, task.title || "(未命名任务)"),
-      task.body ? el("div", { class: "task-card-body fg2 text-12" }, task.body) : null,
-      task.blockedReason
-        ? el("div", { class: "task-blocked-box text-12" }, `阻塞原因：${task.blockedReason}`)
-        : null,
-      el("div", { class: "task-card-meta" }, assigneeChip, refBar),
       el(
         "div",
         { class: "task-card-actions inline-bar row-between" },
@@ -826,38 +967,96 @@ export function mountTaskBoardPanel(
     );
   };
 
+  const renderTaskCard = (task: SwarmTask): HTMLElement => {
+    const isExpanded = expandedTaskIds.has(task.taskId);
+    const assignee = findMember(task.assigneeAgentId);
+
+    const toggleBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "task-card-head",
+        "data-task-toggle": task.taskId,
+        "aria-expanded": isExpanded ? "true" : "false",
+        title: isExpanded ? "收起任务详情" : "展开任务详情",
+      },
+      el("span", { class: "task-card-caret mono", "aria-hidden": "true" }, isExpanded ? "▾" : "▸"),
+      el("span", { class: "task-card-title" }, task.title || "(未命名任务)"),
+      renderTaskPriorityBadges(task),
+    );
+    toggleBtn.addEventListener("click", () => toggleTaskExpanded(task.taskId));
+
+    const summaryRow = el(
+      "div",
+      { class: "task-card-summary" },
+      renderCompactAssignee(task, assignee, opts.onOpenAgent),
+      task.workstream
+        ? el("span", { class: "task-ws-chip mono", title: `#${task.workstream}` }, `#${task.workstream}`)
+        : null,
+    );
+    summaryRow.addEventListener("click", () => toggleTaskExpanded(task.taskId));
+
+    return el(
+      "article",
+      {
+        class: isExpanded ? "task-card is-expanded" : "task-card",
+        "data-task-card": task.taskId,
+        "data-task-status": SwarmTaskStatus[task.status] ?? String(task.status),
+        "data-task-expanded": isExpanded ? "true" : "false",
+      },
+      toggleBtn,
+      summaryRow,
+      isExpanded ? renderTaskCardDetails(task) : null,
+    );
+  };
+
   const renderColumns = () => {
     clearChildren(columnsSlot);
-    const filtered = tasks.filter((t) => {
-      if (t.status === SwarmTaskStatus.CANCELLED) return false;
-      if (statusFilter !== "ALL" && t.status !== statusFilter) return false;
-      if (workstreamFilter && t.workstream.trim() !== workstreamFilter) return false;
-      if (assigneeFilter === "__UNASSIGNED__" && t.assigneeAgentId.trim() !== "") return false;
-      if (assigneeFilter && assigneeFilter !== "__UNASSIGNED__" && t.assigneeAgentId !== assigneeFilter) {
-        return false;
-      }
-      return true;
-    });
+    const filtered = getFilteredTasks();
 
     for (const col of STATUS_COLUMNS) {
       if (statusFilter !== "ALL" && statusFilter !== col.status) continue;
       const colTasks = filtered.filter((t) => t.status === col.status);
-      const list = el("div", { class: "task-col-list form-stack" });
-      if (colTasks.length === 0) {
-        list.appendChild(el("div", { class: "muted text-12 task-col-empty" }, "暂无任务"));
-      } else {
-        for (const t of colTasks) list.appendChild(renderTaskCard(t));
+      const isColCollapsed = collapsedColumns.has(col.key);
+
+      const colHeadBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "task-column-head",
+          "data-task-col-toggle": col.key,
+          "aria-expanded": isColCollapsed ? "false" : "true",
+          title: isColCollapsed ? "展开此列" : "折叠此列",
+        },
+        el(
+          "span",
+          { class: "inline-bar" },
+          el("span", { class: "task-col-caret mono", "aria-hidden": "true" }, isColCollapsed ? "▸" : "▾"),
+          renderStatusCode({ code: col.label, label: col.label, tone: col.tone, needsHuman: false }),
+        ),
+        el("span", { class: "mono muted text-11" }, String(colTasks.length)),
+      );
+      colHeadBtn.addEventListener("click", () => toggleColumnCollapsed(col.key));
+
+      let list: HTMLElement | null = null;
+      if (!isColCollapsed) {
+        list = el("div", { class: "task-col-list form-stack", "data-task-col-list": col.key });
+        if (colTasks.length === 0) {
+          list.appendChild(el("div", { class: "muted text-12 task-col-empty" }, "暂无任务"));
+        } else {
+          for (const t of colTasks) list.appendChild(renderTaskCard(t));
+        }
       }
+
       columnsSlot.appendChild(
         el(
           "section",
-          { class: "task-column", "data-task-column": col.key },
-          el(
-            "div",
-            { class: "task-column-head" },
-            renderStatusCode({ code: col.label, label: col.label, tone: col.tone, needsHuman: false }),
-            el("span", { class: "mono muted text-11" }, String(colTasks.length)),
-          ),
+          {
+            class: isColCollapsed ? "task-column is-collapsed" : "task-column",
+            "data-task-column": col.key,
+            "data-task-col-collapsed": isColCollapsed ? "true" : "false",
+          },
+          colHeadBtn,
           list,
         ),
       );
@@ -913,19 +1112,59 @@ export function mountTaskBoardPanel(
       .map((a) => `${a.agentId}:${a.name}:${a.role}:${a.runtimeState}:${a.blockedKind}:${a.nodeId}`)
       .join("|");
 
-  const renderAll = (fromBackgroundUpdate = false) => {
-    if (disposed) return;
-    const st = ctx.store.get();
-    const sw = st.swarms.find((s) => s.swarmId === opts.swarmId);
-    const goalSig = `${sw?.brief?.rev?.toString() ?? "0"}|${sw?.brief?.title ?? ""}|${sw?.brief?.body ?? ""}|${opts.isStopLocked() ? "1" : "0"}|${publishPanelOpen ? "1" : "0"}`;
-    const membersSig = computeMembersSig();
+  const computeColumnsSig = (membersSig: string): string => {
     const tasksSig = tasks
       .map(
         (t) =>
           `${t.taskId}:${t.status}:${t.priority}:${t.workstream}:${t.assigneeAgentId}:${t.title}:${t.body}:${t.blockedReason}:${t.sourceEventUri}:${t.resultEventUri}`,
       )
       .join("|");
-    const columnsSig = `${tasksSig}#${membersSig}#${statusFilter}#${workstreamFilter}#${assigneeFilter}`;
+    const expandedSig = Array.from(expandedTaskIds).sort().join(",");
+    const collapsedColsSig = Array.from(collapsedColumns).sort().join(",");
+    return `${tasksSig}#${membersSig}#${statusFilter}#${workstreamFilter}#${assigneeFilter}#${expandedSig}#${collapsedColsSig}`;
+  };
+
+  const syncColumnsAndExpandAll = () => {
+    lastColumnsSig = computeColumnsSig(computeMembersSig());
+    renderColumns();
+    syncExpandAllButton();
+  };
+
+  const toggleTaskExpanded = (taskId: string) => {
+    if (expandedTaskIds.has(taskId)) {
+      expandedTaskIds.delete(taskId);
+    } else {
+      expandedTaskIds.add(taskId);
+    }
+    syncColumnsAndExpandAll();
+  };
+
+  const toggleExpandAll = () => {
+    const visible = getFilteredTasks();
+    if (visible.length === 0) return;
+    const allExpanded = visible.every((t) => expandedTaskIds.has(t.taskId));
+    if (allExpanded) {
+      for (const t of visible) expandedTaskIds.delete(t.taskId);
+    } else {
+      for (const t of visible) expandedTaskIds.add(t.taskId);
+    }
+    syncColumnsAndExpandAll();
+  };
+
+  const toggleColumnCollapsed = (colKey: string) => {
+    if (collapsedColumns.has(colKey)) {
+      collapsedColumns.delete(colKey);
+    } else {
+      collapsedColumns.add(colKey);
+    }
+    syncColumnsAndExpandAll();
+  };
+
+  const renderAll = (fromBackgroundUpdate = false) => {
+    if (disposed) return;
+    const goalSig = computeGoalSig();
+    const membersSig = computeMembersSig();
+    const columnsSig = computeColumnsSig(membersSig);
 
     if (!fromBackgroundUpdate || goalSig !== lastGoalSig) {
       lastGoalSig = goalSig;
@@ -940,6 +1179,7 @@ export function mountTaskBoardPanel(
     if (!fromBackgroundUpdate || columnsSig !== lastColumnsSig) {
       lastColumnsSig = columnsSig;
       renderColumns();
+      syncExpandAllButton();
     }
     if (!fromBackgroundUpdate || membersSig !== lastMembersSig) {
       lastMembersSig = membersSig;
@@ -984,7 +1224,7 @@ export function mountTaskBoardPanel(
     update: () => renderAll(true),
     openPublishInline: () => {
       publishPanelOpen = true;
-      lastGoalSig = "";
+      lastGoalSig = computeGoalSig();
       renderGoalCard();
       renderPublishPanel();
     },

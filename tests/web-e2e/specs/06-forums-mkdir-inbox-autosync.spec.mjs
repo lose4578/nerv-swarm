@@ -130,6 +130,7 @@ test.describe("场景 6：目录新建文件夹、任务看板全自动同步、
         initialTaskCard,
         "一键开干携带初始任务后无需手动发任务，看板必须自动出现 IN_PROGRESS 初始任务卡",
       ).toBeVisible({ timeout: 15_000 });
+      await expect(initialTaskCard).toHaveAttribute("data-task-expanded", "false");
 
       // 在该蜂群下拉起子 Worker（worker-sub）
       await page.locator('[data-chat-action="spawn-agent"]').click();
@@ -175,6 +176,7 @@ test.describe("场景 6：目录新建文件夹、任务看板全自动同步、
         derivedInProgressCard,
         "Coordinator @worker-sub 派活后看板必须自动派生 IN_PROGRESS 任务卡",
       ).toBeVisible({ timeout: 20_000 });
+      await expect(derivedInProgressCard).toHaveAttribute("data-task-expanded", "false");
       await expect(derivedInProgressCard).toContainText("@worker-sub");
       await expect(derivedInProgressCard).toContainText("#auto");
       const derivedTaskId = await derivedInProgressCard.getAttribute("data-task-card");
@@ -197,7 +199,7 @@ test.describe("场景 6：目录新建文件夹、任务看板全自动同步、
       await expect(workerFold).toBeVisible({ timeout: 20_000 });
       await expect(workerFold).toContainText("DONE ✓");
 
-      // 切换「任务看板」：断言 worker-sub 的派生任务卡已自动推进至 DONE 并带可点击「交付消息 ↗」
+      // 切换「任务看板」：断言 worker-sub 的派生任务卡已自动推进至 DONE 且默认折叠，展开后可见「交付消息 ↗」
       await page.locator('[data-chat-tab="tasks"]').click();
       const doneCol = page.locator('[data-task-column="DONE"]');
       const autoDoneCard = doneCol.locator(`[data-task-card="${derivedTaskId}"]`);
@@ -205,15 +207,18 @@ test.describe("场景 6：目录新建文件夹、任务看板全自动同步、
         autoDoneCard,
         "Worker 回传 intent=done 后对应任务卡必须自动推进至 DONE",
       ).toBeVisible({ timeout: 20_000 });
+      await expect(autoDoneCard).toHaveAttribute("data-task-expanded", "false");
       await expect(autoDoneCard).toContainText("@worker-sub");
-      const jumpResultBtn = autoDoneCard.locator(`[data-task-jump-result="${derivedTaskId}"]`);
-      await expect(jumpResultBtn).toContainText("交付消息 ↗");
       await assertNoHorizontalOverflow(page, "1440x900 task-board autosync");
 
-      // 截图 2：全自动同步的任务看板（同时呈现自动入板的 IN_PROGRESS 初始卡与自动推进的 DONE 交付卡）
+      // 截图 2：全自动同步的默认折叠任务看板（同时呈现自动入板的 IN_PROGRESS 初始卡与自动推进的 DONE 交付卡）
       await saveCoreScreenshot(page, "batch2-02-task-board-autosync.png");
 
-      // 点击「交付消息 ↗」验证跳回对话并定位交付内容
+      // 点击展开卡片后验证「交付消息 ↗」并跳回对话定位交付内容
+      await autoDoneCard.locator(`[data-task-toggle="${derivedTaskId}"]`).click();
+      await expect(autoDoneCard).toHaveAttribute("data-task-expanded", "true");
+      const jumpResultBtn = autoDoneCard.locator(`[data-task-jump-result="${derivedTaskId}"]`);
+      await expect(jumpResultBtn).toContainText("交付消息 ↗");
       await jumpResultBtn.click();
       await expect(msgList).toBeVisible();
       await page.locator('[data-chat-view-mode-btn="all"]').click();

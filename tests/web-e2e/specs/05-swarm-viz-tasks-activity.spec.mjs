@@ -383,17 +383,20 @@ test.describe("场景 A–E：蜂群双层图谱、4 正交标签、任务看板
       await expect(publishForm.locator('[data-task-field="wakeAssignee"]')).toBeChecked();
       await publishForm.locator('[data-task-action="submit-publish"]').click();
 
-      // 验证新任务卡片出现在 IN_PROGRESS 列，含优先级、workstream 与负责人徽章
+      // 验证新任务卡片出现在 IN_PROGRESS 列且默认折叠清爽，含优先级、workstream 与负责人短徽章
       const inProgressCol = page.locator('[data-task-column="IN_PROGRESS"]');
       const taskCard = inProgressCol.locator("[data-task-card]", { hasText: taskTitle });
       await expect(taskCard).toBeVisible({ timeout: 15_000 });
+      await expect(taskCard).toHaveAttribute("data-task-expanded", "false");
       await expect(taskCard).toContainText("HIGH");
       await expect(taskCard).toContainText("#e2e-verify");
       await expect(taskCard).toContainText("@worker-sub");
+      await expect(taskCard.locator("[data-task-body]")).toHaveCount(0);
+      await expect(taskCard.getByRole("button", { name: "标记阻塞" })).toHaveCount(0);
       const taskId = await taskCard.getAttribute("data-task-card");
       expect(taskId).toBeTruthy();
 
-      // 再发布 1 个带 [USE_DONE_POST] 的自动交付任务，验证 worker-sub 回传 intent=done 后看板自动归档到 DONE 并关联「交付消息 ↗」
+      // 再发布 1 个带 [USE_DONE_POST] 的自动交付任务，验证 worker-sub 回传 intent=done 后看板自动归档到 DONE
       await goalCard.locator('[data-task-action="toggle-publish"]').click();
       await expect(publishForm).toBeVisible();
       const autoDoneTitle = "基线检查自动回传验证";
@@ -409,12 +412,38 @@ test.describe("场景 A–E：蜂群双层图谱、4 正交标签、任务看板
         hasText: autoDoneTitle,
       });
       await expect(autoDoneCard).toBeVisible({ timeout: 20_000 });
-      await expect(autoDoneCard).toContainText("交付消息 ↗");
+      await expect(autoDoneCard).toHaveAttribute("data-task-expanded", "false");
+      await expect(autoDoneCard.locator("[data-task-jump-result]")).toHaveCount(0);
+      await assertNoHorizontalOverflow(page, "1440x900 task-board collapsed");
 
-      // 截图 3：任务看板与已发布任务（1440×900 亮色主题，同时展示 IN_PROGRESS 与自动完成 DONE 卡片）
+      // 截图 3：默认折叠态任务看板（1440×900 亮色主题，清爽展示 IN_PROGRESS 与自动完成 DONE 折叠卡片）
       await saveCoreScreenshot(page, "03-task-board-publish.png");
 
-      // 状态流转：IN_PROGRESS → BLOCKED → DONE，刷新页面验证持久化不丢
+      // 校验列头折叠与顶部一键「全部展开 / 全部折叠」
+      const doneColToggle = page.locator('[data-task-col-toggle="DONE"]');
+      await expect(doneColToggle).toHaveAttribute("aria-expanded", "true");
+      await doneColToggle.click();
+      await expect(doneColToggle).toHaveAttribute("aria-expanded", "false");
+      await expect(autoDoneCard).toHaveCount(0);
+      await doneColToggle.click();
+      await expect(doneColToggle).toHaveAttribute("aria-expanded", "true");
+      await expect(autoDoneCard).toBeVisible();
+
+      const expandAllBtn = page.locator('[data-task-action="toggle-expand-all"]');
+      await expect(expandAllBtn).toHaveText("全部展开");
+      await expandAllBtn.click();
+      await expect(expandAllBtn).toHaveText("全部折叠");
+      await expect(taskCard).toHaveAttribute("data-task-expanded", "true");
+      await expect(autoDoneCard).toHaveAttribute("data-task-expanded", "true");
+      await expect(autoDoneCard).toContainText("交付消息 ↗");
+      await expandAllBtn.click();
+      await expect(expandAllBtn).toHaveText("全部展开");
+      await expect(taskCard).toHaveAttribute("data-task-expanded", "false");
+
+      // 点击卡片头部展开后再执行状态流转：IN_PROGRESS → BLOCKED → DONE，刷新页面验证持久化不丢
+      await taskCard.locator(`[data-task-toggle="${taskId}"]`).click();
+      await expect(taskCard).toHaveAttribute("data-task-expanded", "true");
+      await expect(taskCard.locator(`[data-task-body="${taskId}"]`)).toBeVisible();
       await taskCard.getByRole("button", { name: "标记阻塞" }).click();
       const blockModal = page.locator('[data-nerv-modal="true"]');
       await expect(blockModal).toBeVisible();
@@ -426,29 +455,34 @@ test.describe("场景 A–E：蜂群双层图谱、4 正交标签、任务看板
         `[data-task-column="BLOCKED"] [data-task-card="${taskId}"]`,
       );
       await expect(blockedCard).toBeVisible();
+      await expect(blockedCard).toHaveAttribute("data-task-expanded", "true");
       await expect(blockedCard).toContainText("等待子代理回传基线报告");
 
       await blockedCard.getByRole("button", { name: "标记完成" }).click();
       const doneCard = page.locator(`[data-task-column="DONE"] [data-task-card="${taskId}"]`);
       await expect(doneCard).toBeVisible();
 
-      // 整页刷新后验证任务与 DONE 状态持久化不丢
+      // 整页刷新后验证任务与 DONE 状态持久化不丢且默认回归折叠态
       await page.reload({ waitUntil: "domcontentloaded" });
       await expect(page.locator('[data-task-board-root="true"]')).toBeVisible();
       const persistedCard = page.locator(`[data-task-column="DONE"] [data-task-card="${taskId}"]`);
       await expect(persistedCard).toBeVisible();
+      await expect(persistedCard).toHaveAttribute("data-task-expanded", "false");
       await expect(persistedCard).toContainText(taskTitle);
       await expect(persistedCard).toContainText("#e2e-verify");
 
-      // 点击任务卡上的负责人徽章：直接就地弹出该 Agent 活动抽屉（不跳离任务看板）
+      // 点击折叠卡上的负责人徽章：直接就地弹出该 Agent 活动抽屉且绝不误触卡片展开
       await persistedCard.locator(`[data-task-assignee-btn="${workerSub.agentId}"]`).click();
       await expect(drawer).toBeVisible();
       await expect(drawer).toContainText("worker-sub");
       expect(new URL(page.url()).pathname).toBe(`/chat/${swarmAId}`);
+      await expect(persistedCard).toHaveAttribute("data-task-expanded", "false");
       await drawer.locator('button[title="关闭 (Esc)"]').click();
       await expect(drawer).toBeHidden();
 
-      // 点击关联来源消息跳转回对话，验证任务派发消息与 worker-sub 唤醒执行留痕均在 #main 且绝不混入 #arch 消息
+      // 展开已持久化的卡片后点击关联来源消息跳转回对话，验证任务派发消息与 worker-sub 唤醒执行留痕均在 #main 且绝不混入 #arch 消息
+      await persistedCard.locator(`[data-task-toggle="${taskId}"]`).click();
+      await expect(persistedCard).toHaveAttribute("data-task-expanded", "true");
       await persistedCard.locator(`[data-task-jump-source="${taskId}"]`).click();
       await expect(msgList).toBeVisible();
       await expect(msgList).toContainText(`[任务发布] ${taskTitle}`);

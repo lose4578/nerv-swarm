@@ -61,6 +61,7 @@ import {
   resolveInitialChatViewState,
   shouldFoldWorkerMessage,
 } from "../src/views/chat";
+import { isGoalBodyCollapsible, mountTaskBoardPanel } from "../src/views/task-board";
 
 class FakeNode {
   tagName: string;
@@ -685,29 +686,61 @@ test("AGY 风格任务看板：编辑目标、发布结构化任务、状态流�
     assert.equal(host.findAll((n) => n.attrs["data-task-card"] === "task-2").length, 1);
     assert.equal(host.findAll((n) => n.attrs["data-task-jump-latest"] === "true").length, 1);
 
-    // 3. 状态流转：OPEN -> IN_PROGRESS，以及清空负责人 clearAssignee=true
+    // 2.5 默认渲染全部卡片均为折叠态（正文、链接与流转按钮隐藏），点击 @assignee 阻断冒泡且不触发展开
+    const card1Collapsed = host.findAll((n) => n.attrs["data-task-card"] === "task-1")[0];
+    const card2Collapsed = host.findAll((n) => n.attrs["data-task-card"] === "task-2")[0];
+    assert.equal(card1Collapsed.attrs["data-task-expanded"], "false");
+    assert.equal(card2Collapsed.attrs["data-task-expanded"], "false");
+    assert.equal(card1Collapsed.findAll((n) => n.attrs["data-task-body"] !== undefined).length, 0);
+    assert.equal(card1Collapsed.findAll((n) => n.attrs["data-task-transition"] !== undefined).length, 0);
+    assert.equal(card1Collapsed.findAll((n) => n.attrs["data-task-jump-source"] !== undefined).length, 0);
+
+    let assigneeStopped = false;
+    card1Collapsed
+      .findAll((n) => n.attrs["data-task-assignee-btn"] === "ag-w")[0]
+      .trigger("click", {
+        preventDefault() {},
+        stopPropagation() {
+          assigneeStopped = true;
+        },
+      });
+    assert.equal(assigneeStopped, true, "点击负责人徽章必须 stopPropagation 避免误触折叠");
+    assert.equal(drawers.length, 1);
+    assert.equal(navigated.length, 0);
+    assert.equal(
+      host.findAll((n) => n.attrs["data-task-card"] === "task-1")[0].attrs["data-task-expanded"],
+      "false",
+      "点击负责人徽章打开抽屉后卡片必须保持折叠态",
+    );
+
+    // 3. 点击卡片头部展开后可见正文、关联消息链接与状态流转按钮，完成 OPEN -> IN_PROGRESS 以及清空负责人
+    host.findAll((n) => n.attrs["data-task-toggle"] === "task-1")[0].trigger("click");
+    const card1Expanded = host.findAll((n) => n.attrs["data-task-card"] === "task-1")[0];
+    assert.equal(card1Expanded.attrs["data-task-expanded"], "true");
+    assert.equal(card1Expanded.findAll((n) => n.attrs["data-task-body"] === "task-1").length, 1);
+    assert.equal(card1Expanded.findAll((n) => n.attrs["data-task-jump-source"] === "task-1").length, 1);
+
     host.findAll((n) => n.attrs["data-task-transition"] === "task-1:IN_PROGRESS")[0].trigger("click");
     await tick(20);
     assert.equal(updatedReqs[0]?.status, SwarmTaskStatus.IN_PROGRESS);
     const inProgCol = host.findAll((n) => n.attrs["data-task-column"] === "IN_PROGRESS")[0];
-    assert.equal(inProgCol.findAll((n) => n.attrs["data-task-card"] === "task-1").length, 1);
+    const movedCard1 = inProgCol.findAll((n) => n.attrs["data-task-card"] === "task-1")[0];
+    assert.ok(movedCard1);
+    assert.equal(movedCard1.attrs["data-task-expanded"], "true", "状态流转后卡片应保留展开态");
 
+    host.findAll((n) => n.attrs["data-task-toggle"] === "task-2")[0].trigger("click");
     const reassignSel = host.findAll((n) => n.attrs["data-task-reassign"] === "task-2")[0];
     reassignSel.value = "";
     reassignSel.trigger("change");
     await tick(20);
     assert.equal(updatedReqs[1]?.clearAssignee, true);
 
-    // 4. 点击任务卡负责人徽章与实时成员条，均就地打开 Agent 抽屉（不跳转路由）
-    host.findAll((n) => n.attrs["data-task-assignee-btn"] === "ag-w")[0].trigger("click");
-    assert.equal(drawers.length, 1);
-    assert.equal(navigated.length, 0);
-
+    // 4. 点击实时成员条就地打开 Agent 抽屉（不跳转路由）
     host.findAll((n) => n.attrs["data-task-member-card"] === "ag-c")[0].trigger("click");
     assert.equal(drawers.length, 2);
     assert.equal(navigated.length, 0);
 
-    // 5. 点击「来源消息 ↗」切回「对话」全部消息模式并高亮关联消息
+    // 5. 点击展开态卡片上的「来源消息 ↗」切回「对话」全部消息模式并高亮关联消息
     host.findAll((n) => n.attrs["data-task-jump-source"] === "task-1")[0].trigger("click");
     await tick(20);
     const highlighted = host.findAll((n) => (n.attrs.class || "").includes("msg-row-highlight"));
@@ -716,6 +749,223 @@ test("AGY 风格任务看板：编辑目标、发布结构化任务、状态流�
   } finally {
     handle.destroy();
     for (const d of drawers) d.cleanup?.();
+  }
+});
+
+test("任务看板默认折叠、一键全部展开/折叠、列头折叠、长目标正文折叠与后台刷新不丢展开态", async () => {
+  installFakeDom();
+
+  // 纯函数校验 SWARM GOAL 正文折叠判定（>140 字或含换行即折叠）
+  assert.equal(isGoalBodyCollapsible("简短单行目标说明"), false);
+  assert.equal(isGoalBodyCollapsible("第一行目标\n第二行补充说明"), true);
+  assert.equal(isGoalBodyCollapsible("一".repeat(141)), true);
+
+  const longGoalBody = "核心目标：改造任务看板默认折叠交互。\n第二行：避免几十行任务正文挤爆四栏。\n第三行：保障后台心跳刷新绝不丢失展开态。";
+  const swarm = create(SwarmSchema, {
+    swarmId: "sw-collapse",
+    brief: create(SwarmBriefSchema, { title: "默认折叠验收", body: longGoalBody, rev: 3n }),
+  });
+  let members = [
+    create(AgentSchema, {
+      agentId: "ag-w1",
+      swarmId: "sw-collapse",
+      name: "worker-alpha",
+      role: "worker",
+      ownerId: "owner-alice",
+      runtimeState: RuntimeState.WORKING,
+    }),
+  ];
+  let currentTasks: SwarmTask[] = [
+    create(SwarmTaskSchema, {
+      taskId: "t-open",
+      swarmId: "sw-collapse",
+      title: "排查前端渲染卡顿",
+      body: "第1行详细排查记录\n第2行详细排查记录\n第3行详细排查记录",
+      status: SwarmTaskStatus.OPEN,
+      priority: SwarmTaskPriority.URGENT,
+      workstream: "perf",
+      assigneeAgentId: "ag-w1",
+      channel: "main",
+      sourceEventUri: "board://hub-alpha/sw-collapse/1#1",
+    }),
+    create(SwarmTaskSchema, {
+      taskId: "t-prog",
+      swarmId: "sw-collapse",
+      title: "补齐默认折叠单测与 E2E",
+      body: "需要验证全部展开/折叠与列头折叠",
+      status: SwarmTaskStatus.IN_PROGRESS,
+      priority: SwarmTaskPriority.NORMAL,
+      workstream: "qa",
+      assigneeAgentId: "ag-w1",
+      channel: "main",
+    }),
+    create(SwarmTaskSchema, {
+      taskId: "t-done",
+      swarmId: "sw-collapse",
+      title: "历史已完成交付任务",
+      body: "已完成交付报告正文内容",
+      status: SwarmTaskStatus.DONE,
+      priority: SwarmTaskPriority.LOW,
+      workstream: "docs",
+      assigneeAgentId: "ag-w1",
+      channel: "main",
+      resultEventUri: "board://hub-alpha/sw-collapse/1#9",
+    }),
+  ];
+
+  const openedAgents: string[] = [];
+  const { ctx } = makeTestContext({
+    statePatch: { swarms: [swarm], agents: members },
+    v1alpha1: {
+      taskBoard: {
+        listTasks: async () => ({ tasks: currentTasks }),
+      },
+    },
+  });
+
+  const host = new FakeNode("div");
+  const handle = mountTaskBoardPanel(host as unknown as HTMLElement, ctx, {
+    swarmId: "sw-collapse",
+    getMembers: () => members,
+    getChannels: () => [create(ChannelInfoSchema, { channel: "main", kind: ChannelKind.MAIN })],
+    isStopLocked: () => false,
+    onJumpToMessage: () => {},
+    onOpenAgent: (ag) => openedAgents.push(ag.agentId),
+  });
+  try {
+    await tick(25);
+
+    // 1. 顶部 SWARM GOAL 长正文默认折叠为 2 行预览，点击「展开目标 / 收起目标」可切换
+    const goalBody = host.findAll((n) => n.attrs["data-task-goal-body"] === "true")[0];
+    assert.equal(goalBody.attrs["data-task-goal-collapsed"], "true");
+    const goalToggle = host.findAll((n) => n.attrs["data-task-action"] === "toggle-goal-body")[0];
+    assert.equal(goalToggle.attrs["aria-expanded"], "false");
+    assert.equal(goalToggle.textAll(), "展开目标");
+
+    goalToggle.trigger("click");
+    assert.equal(
+      host.findAll((n) => n.attrs["data-task-goal-body"] === "true")[0].attrs["data-task-goal-collapsed"],
+      "false",
+    );
+    assert.equal(
+      host.findAll((n) => n.attrs["data-task-action"] === "toggle-goal-body")[0].textAll(),
+      "收起目标",
+    );
+
+    // 2. 默认 4 列全部展开，且全部 3 张任务卡均为折叠态（正文/跳转链接/流转按钮均隐藏）
+    for (const colKey of ["OPEN", "IN_PROGRESS", "BLOCKED", "DONE"]) {
+      const colToggle = host.findAll((n) => n.attrs["data-task-col-toggle"] === colKey)[0];
+      assert.equal(colToggle.attrs["aria-expanded"], "true");
+    }
+    const allCards = host.findAll((n) => n.attrs["data-task-card"] !== undefined);
+    assert.equal(allCards.length, 3);
+    for (const card of allCards) {
+      assert.equal(card.attrs["data-task-expanded"], "false");
+      assert.equal(card.findAll((n) => n.attrs["data-task-body"] !== undefined).length, 0);
+      assert.equal(card.findAll((n) => n.attrs["data-task-transition"] !== undefined).length, 0);
+    }
+
+    // 3. 单卡点击头部展开，且仅该卡展开，其他卡仍折叠
+    const openToggle = host.findAll((n) => n.attrs["data-task-toggle"] === "t-open")[0];
+    assert.equal(openToggle.attrs["aria-expanded"], "false");
+    assert.ok(openToggle.textAll().includes("▸"));
+    openToggle.trigger("click");
+
+    const openCardAfter = host.findAll((n) => n.attrs["data-task-card"] === "t-open")[0];
+    const progCardAfter = host.findAll((n) => n.attrs["data-task-card"] === "t-prog")[0];
+    assert.equal(openCardAfter.attrs["data-task-expanded"], "true");
+    assert.ok(openCardAfter.findAll((n) => n.attrs["data-task-toggle"] === "t-open")[0].textAll().includes("▾"));
+    assert.equal(openCardAfter.findAll((n) => n.attrs["data-task-body"] === "t-open").length, 1);
+    assert.equal(openCardAfter.findAll((n) => n.attrs["data-task-jump-source"] === "t-open").length, 1);
+    assert.equal(openCardAfter.findAll((n) => n.attrs["data-task-transition"] !== undefined).length, 2);
+    assert.equal(progCardAfter.attrs["data-task-expanded"], "false");
+
+    // 4. 点击折叠卡上的 @assignee 直接开抽屉且不触发展开
+    let stopped = false;
+    progCardAfter
+      .findAll((n) => n.attrs["data-task-assignee-btn"] === "ag-w1")[0]
+      .trigger("click", {
+        preventDefault() {},
+        stopPropagation() {
+          stopped = true;
+        },
+      });
+    assert.equal(stopped, true);
+    assert.deepEqual(openedAgents, ["ag-w1"]);
+    assert.equal(
+      host.findAll((n) => n.attrs["data-task-card"] === "t-prog")[0].attrs["data-task-expanded"],
+      "false",
+    );
+
+    // 5. 后台状态变更心跳（handle.update）与异步刷新（handle.refresh）绝不重置已展开集合与目标展开态
+    members = [
+      create(AgentSchema, {
+        ...members[0],
+        runtimeState: RuntimeState.WAITING,
+      }),
+    ];
+    handle.update();
+    assert.equal(
+      host.findAll((n) => n.attrs["data-task-card"] === "t-open")[0].attrs["data-task-expanded"],
+      "true",
+      "后台 update 后已展开任务卡不得被重置折叠",
+    );
+    assert.equal(
+      host.findAll((n) => n.attrs["data-task-card"] === "t-prog")[0].attrs["data-task-expanded"],
+      "false",
+    );
+    assert.equal(
+      host.findAll((n) => n.attrs["data-task-goal-body"] === "true")[0].attrs["data-task-goal-collapsed"],
+      "false",
+      "后台 update 后已展开的目标正文不得被重置折叠",
+    );
+
+    currentTasks = currentTasks.map((t) =>
+      t.taskId === "t-open" ? create(SwarmTaskSchema, { ...t, body: `${t.body}\n新增后台刷新行` }) : t,
+    );
+    await handle.refresh();
+    const openCardRefreshed = host.findAll((n) => n.attrs["data-task-card"] === "t-open")[0];
+    assert.equal(openCardRefreshed.attrs["data-task-expanded"], "true", "后台 refresh 不得丢失已展开态");
+    assert.ok(openCardRefreshed.textAll().includes("新增后台刷新行"));
+
+    // 6. 顶部「全部展开 / 全部折叠」一键切换
+    const expandAllBtn = host.findAll((n) => n.attrs["data-task-action"] === "toggle-expand-all")[0];
+    assert.equal(expandAllBtn.textAll(), "全部展开");
+    expandAllBtn.trigger("click");
+    assert.equal(expandAllBtn.textAll(), "全部折叠");
+    for (const card of host.findAll((n) => n.attrs["data-task-card"] !== undefined)) {
+      assert.equal(card.attrs["data-task-expanded"], "true");
+    }
+    expandAllBtn.trigger("click");
+    assert.equal(expandAllBtn.textAll(), "全部展开");
+    for (const card of host.findAll((n) => n.attrs["data-task-card"] !== undefined)) {
+      assert.equal(card.attrs["data-task-expanded"], "false");
+    }
+
+    // 7. 点击列头折叠「已完成 DONE」整列，且后台刷新保持该列折叠，再次点击可恢复展开
+    const doneColToggle = host.findAll((n) => n.attrs["data-task-col-toggle"] === "DONE")[0];
+    doneColToggle.trigger("click");
+    const doneColCollapsed = host.findAll((n) => n.attrs["data-task-column"] === "DONE")[0];
+    assert.equal(doneColCollapsed.attrs["data-task-col-collapsed"], "true");
+    assert.equal(
+      doneColCollapsed.findAll((n) => n.attrs["data-task-col-toggle"] === "DONE")[0].attrs["aria-expanded"],
+      "false",
+    );
+    assert.equal(doneColCollapsed.findAll((n) => n.attrs["data-task-card"] !== undefined).length, 0);
+
+    await handle.refresh();
+    assert.equal(
+      host.findAll((n) => n.attrs["data-task-column"] === "DONE")[0].attrs["data-task-col-collapsed"],
+      "true",
+      "后台 refresh 不得重置已折叠的列",
+    );
+
+    host.findAll((n) => n.attrs["data-task-col-toggle"] === "DONE")[0].trigger("click");
+    const doneColRestored = host.findAll((n) => n.attrs["data-task-column"] === "DONE")[0];
+    assert.equal(doneColRestored.attrs["data-task-col-collapsed"], "false");
+    assert.equal(doneColRestored.findAll((n) => n.attrs["data-task-card"] === "t-done").length, 1);
+  } finally {
+    handle.destroy();
   }
 });
 
