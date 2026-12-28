@@ -1895,6 +1895,82 @@ textarea {
   height: 34px;
 }
 
+.qs-required-mark {
+  color: var(--danger);
+  margin-left: 2px;
+}
+
+/* ===== 项目名主展示与对话区急停/无存活 Agent 阻断横幅 ===== */
+.chat-conv-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.swarm-name-btn {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--fg-1);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.swarm-name-btn:hover {
+  text-decoration: underline;
+}
+
+.chat-guard-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 10px var(--sp-4);
+  border-bottom: var(--hairline) solid var(--line-2);
+  font-size: var(--fs-12);
+  flex-wrap: wrap;
+}
+
+.chat-guard-banner-composer {
+  border-bottom: none;
+  border-top: var(--hairline) solid var(--line-2);
+}
+
+.chat-guard-banner.tone-danger {
+  background: var(--danger-soft);
+  border-left: 3px solid var(--danger);
+  color: var(--fg-1);
+}
+
+.chat-guard-banner.tone-warn {
+  background: var(--warn-soft);
+  border-left: 3px solid var(--warn);
+  color: var(--fg-1);
+}
+
+.chat-guard-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.chat-guard-title {
+  font-weight: 600;
+  color: var(--fg-1);
+}
+
+.chat-guard-banner.tone-danger .chat-guard-title {
+  color: var(--danger);
+}
+
+.chat-guard-banner.tone-warn .chat-guard-title {
+  color: var(--warn);
+}
+
 @media (max-width: 600px) {
   .launch-two-col,
   .perm-grid {

@@ -8,6 +8,8 @@ import {
   formatId,
   isOwnedByPrincipal,
   NERVCTL_NAV_COMMANDS,
+  resolveSwarmDisplayName,
+  resolveSwarmSubtitle,
 } from "@nerv/ui-core";
 import type { AppContext } from "../context";
 import { clearChildren, el } from "../dom";
@@ -161,11 +163,13 @@ export function createCommandPalette(ctx: AppContext): {
       },
     );
 
-    // 实体直达
+    // 实体直达（优先按人类可读项目名展示）
     for (const sw of st.swarms) {
+      const displayName = resolveSwarmDisplayName(sw.swarmId, st);
+      const subtitle = resolveSwarmSubtitle(sw.swarmId, st);
       out.push({
         group: "导航",
-        title: `Swarm · ${sw.swarmId} ${sw.brief?.title ? `(${sw.brief.title})` : ""}`,
+        title: `项目 · ${displayName}${subtitle ? ` (${subtitle})` : ""}`,
         cliHint: cliChatCommand(sw.swarmId, "read"),
         run: () => {
           close();
@@ -174,9 +178,10 @@ export function createCommandPalette(ctx: AppContext): {
       });
     }
     for (const ag of st.agents) {
+      const swarmLabel = ag.swarmId ? resolveSwarmDisplayName(ag.swarmId, st) : "—";
       out.push({
         group: "导航",
-        title: `Agent · ${ag.name || formatId(ag.agentId)} (${ag.swarmId})`,
+        title: `Agent · ${ag.name || formatId(ag.agentId)} (${swarmLabel})`,
         cliHint: cliAgentAction("explain", ag.agentId),
         run: () => {
           close();

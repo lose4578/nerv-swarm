@@ -14,6 +14,7 @@ import {
   isStopStateSyncCompleteBadge,
   parseStopStateSummaryBadge,
   pushPulseSample,
+  resolveSwarmDisplayName,
 } from "@nerv/ui-core";
 import { icon, type IconName } from "./components/icons";
 import { hasOpenModal } from "./components/modal";
@@ -422,9 +423,25 @@ export function mountConsoleApp(
     rail.append(nav, el("div", { class: "rail-footer" }, themeBtn, expandBtn));
   };
 
+  const resolveBreadcrumbParam = (): string => {
+    const st = ctx.store.get();
+    if (currentRoute.section === "chat") {
+      const sid = (activeChatSwarmId || currentRoute.param || "").trim();
+      return sid ? resolveSwarmDisplayName(sid, st) : "";
+    }
+    if (currentRoute.section === "agents" && currentRoute.param) {
+      const hit = st.agents.find(
+        (a) => a.agentId === currentRoute.param || a.name === currentRoute.param,
+      );
+      return hit?.name || currentRoute.param;
+    }
+    return currentRoute.param || "";
+  };
+
   const renderTopbar = () => {
     const st = ctx.store.get();
     clearChildren(topbar);
+    const crumbParam = resolveBreadcrumbParam();
 
     const crumb = el(
       "div",
@@ -432,8 +449,17 @@ export function mountConsoleApp(
       el("span", { class: "mono fg2" }, "nerv"),
       el("span", { class: "breadcrumb-sep" }, "▸"),
       el("span", undefined, SECTION_TITLES[currentRoute.section]),
-      currentRoute.param ? el("span", { class: "breadcrumb-sep" }, "▸") : null,
-      currentRoute.param ? el("span", { class: "mono fg2" }, currentRoute.param) : null,
+      crumbParam ? el("span", { class: "breadcrumb-sep" }, "▸") : null,
+      crumbParam
+        ? el(
+            "span",
+            {
+              class: currentRoute.section === "chat" ? "fg2" : "mono fg2",
+              "data-topbar-crumb-param": "true",
+            },
+            crumbParam,
+          )
+        : null,
     );
 
     const tone = computePulseTone(st);

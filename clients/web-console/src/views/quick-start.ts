@@ -10,7 +10,7 @@ import {
   WorkspaceBindingSchema,
 } from "@nerv/sdk-ts";
 import { PermissionMode } from "@nerv/sdk-ts/v1alpha1";
-import { formatId } from "@nerv/ui-core";
+import { formatId, resolveSwarmDisplayName } from "@nerv/ui-core";
 import { createAgentLaunchFields } from "../components/agent-launch-fields";
 import { icon } from "../components/icons";
 import { renderTcbSignLink } from "../components/primitives";
@@ -24,16 +24,20 @@ export interface QuickStartOptions {
 
 const NEW_SWARM_VALUE = "__new__";
 
-/** 根据工作目录末段名称推导默认 Project / Swarm 名称，无有效目录段时回退 quick-start。 */
-export function deriveProjectNameFromWorkDir(workDir: string): string {
+/** 提取工作目录末段作为默认项目名（无有效目录段时返回空串，供目录选择自动预填）。 */
+function extractDirBasename(workDir: string): string {
   const cleaned = workDir.trim().replace(/[\\/]+$/, "");
   if (!cleaned || cleaned === "~" || cleaned === "." || /^[A-Za-z]:$/.test(cleaned)) {
-    return "quick-start";
+    return "";
   }
   const parts = cleaned.split(/[\\/]+/).filter(Boolean);
   const last = parts[parts.length - 1] ?? "";
-  const sanitized = last.replace(/[^a-zA-Z0-9._\u4e00-\u9fa5-]+/g, "-").replace(/^-+|-+$/g, "");
-  return sanitized || "quick-start";
+  return last.replace(/[^a-zA-Z0-9._\u4e00-\u9fa5-]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** 根据工作目录末段名称推导默认 Project / Swarm 名称，无有效目录段时回退 quick-start。 */
+export function deriveProjectNameFromWorkDir(workDir: string): string {
+  return extractDirBasename(workDir) || "quick-start";
 }
 
 /** 打开「一键开干（Agent-First 领路启动）」右侧抽屉。 */
@@ -43,11 +47,6 @@ export function openQuickStartDrawer(ctx: AppContext, opts: QuickStartOptions = 
     badge: "AGENT-FIRST",
     render: (body) => {
       const st = ctx.store.get();
-      const launchFields = createAgentLaunchFields(ctx, {
-        idPrefix: "qs",
-        initialWorkDir: opts.initialWorkDir,
-        initialPermissionMode: PermissionMode.AUTO_WORKSPACE,
-      });
 
       const guideBanner = el(
         "div",
@@ -56,19 +55,11 @@ export function openQuickStartDrawer(ctx: AppContext, opts: QuickStartOptions = 
         el(
           "div",
           { class: "fg2 text-12 mt-2" },
-          "首次只需启动一个领路 Agent，进入对话后直接告诉它目标，由它代劳跨节点拉起和管理子 Worker；你也可随时在对话页或 Agents 页手动管理。",
+          "首次只需填写项目名称并启动一个领路 Agent，进入对话后直接告诉它目标，由它代劳跨节点拉起和管理子 Worker；你也可随时在对话页或 Agents 页手动管理。",
         ),
       );
 
-      // 主任务输入框
-      const taskInput = el("textarea", {
-        class: "textarea",
-        rows: "3",
-        placeholder: "例如：先阅读仓库结构并制定改造计划，再拉起后端与前端 Worker 并行实现并跑通测试…",
-        "data-qs-field": "initialTask",
-      }) as HTMLTextAreaElement;
-
-      // 高级设置（折叠于 <details>）
+      // 高级设置中的目标 Swarm 下拉（提前初始化，便于联动控制项目名称必填状态）
       const swarmIds = Array.from(
         new Set([...st.swarms.map((s) => s.swarmId), ...st.dashboard.swarms.map((s) => s.swarmId)]),
       );
@@ -86,29 +77,79 @@ export function openQuickStartDrawer(ctx: AppContext, opts: QuickStartOptions = 
           "+ 自动新建 Project 与 Swarm（推荐）",
         ),
         ...swarmIds.map((sid) =>
-          el("option", { value: sid, selected: sid === initialSwarmValue }, `加入已有 Swarm · ${sid}`),
+          el(
+            "option",
+            { value: sid, selected: sid === initialSwarmValue },
+            `加入已有项目 · ${resolveSwarmDisplayName(sid, st)}`,
+          ),
         ),
       ) as HTMLSelectElement;
       targetSwarmSel.value = initialSwarmValue;
 
+      // 显式必填「项目名称」（置于表单最前面；选好远端目录且未手动改过时自动按目录名预填）
+      let projectNameManuallyEdited = false;
+      const initialProjectName = opts.initialWorkDir ? extractDirBasename(opts.initialWorkDir) : "";
       const projectNameInput = el("input", {
-        class: "input mono",
+        id: "qs-project-name",
+        class: "input",
         type: "text",
-        placeholder: "留空自动按工作目录名生成（默认 quick-start）",
+        value: initialProjectName,
+        placeholder: "例如 nerv、billing-api（必填，全站将以此名称展示）",
+        required: "true",
         "data-qs-field": "projectName",
       }) as HTMLInputElement;
+      projectNameInput.value = initialProjectName;
+      projectNameInput.addEventListener("input", () => {
+        projectNameManuallyEdited = projectNameInput.value.trim().length > 0;
+      });
+
       const projectNameWrap = el(
         "div",
         { class: "field", "data-qs-project-name-wrap": "true" },
-        el("label", undefined, "新建项目 / Swarm 名称"),
+        el(
+          "label",
+          { for: "qs-project-name" },
+          "项目名称",
+          el("span", { class: "qs-required-mark", "aria-hidden": "true" }, "*"),
+        ),
         projectNameInput,
+        el(
+          "div",
+          { class: "muted text-11", "data-qs-project-name-hint": "true" },
+          "必填 · 后续总览、侧栏、对话与下拉列表均以此名称展示；选择远端目录后将自动按目录名预填。",
+        ),
       );
 
       const syncNewSwarmFields = () => {
-        projectNameWrap.classList.toggle("hidden", targetSwarmSel.value !== NEW_SWARM_VALUE);
+        const isNewSwarm = targetSwarmSel.value === NEW_SWARM_VALUE;
+        projectNameWrap.classList.toggle("hidden", !isNewSwarm);
+        projectNameInput.required = isNewSwarm;
+        if (isNewSwarm) projectNameInput.setAttribute("required", "true");
+        else projectNameInput.removeAttribute("required");
       };
       targetSwarmSel.addEventListener("change", syncNewSwarmFields);
       syncNewSwarmFields();
+
+      const launchFields = createAgentLaunchFields(ctx, {
+        idPrefix: "qs",
+        initialWorkDir: opts.initialWorkDir,
+        initialPermissionMode: PermissionMode.AUTO_WORKSPACE,
+        onChange: (vals) => {
+          if (targetSwarmSel.value !== NEW_SWARM_VALUE || projectNameManuallyEdited) return;
+          const dirName = extractDirBasename(vals.workDir);
+          if (dirName) {
+            projectNameInput.value = dirName;
+          }
+        },
+      });
+
+      // 主任务输入框
+      const taskInput = el("textarea", {
+        class: "textarea",
+        rows: "3",
+        placeholder: "例如：先阅读仓库结构并制定改造计划，再拉起后端与前端 Worker 并行实现并跑通测试…",
+        "data-qs-field": "initialTask",
+      }) as HTMLTextAreaElement;
 
       const roleSel = el(
         "select",
@@ -174,7 +215,6 @@ export function openQuickStartDrawer(ctx: AppContext, opts: QuickStartOptions = 
           "div",
           { class: "form-stack qs-advanced-body" },
           el("div", { class: "field" }, el("label", undefined, "目标 Swarm"), targetSwarmSel),
-          projectNameWrap,
           el("div", { class: "field" }, el("label", undefined, "Agent 角色"), roleSel),
           el("div", { class: "field" }, el("label", undefined, "Launch Profile"), profileSel),
           el("div", { class: "field" }, el("label", undefined, "Agent 名称"), agentNameInput),
@@ -214,6 +254,7 @@ export function openQuickStartDrawer(ctx: AppContext, opts: QuickStartOptions = 
         "form",
         { class: "form-stack", "data-qs-form": "true" },
         guideBanner,
+        projectNameWrap,
         launchFields.element,
         el(
           "div",
@@ -254,8 +295,12 @@ export function openQuickStartDrawer(ctx: AppContext, opts: QuickStartOptions = 
             let swarmId = targetSwarmSel.value;
 
             if (swarmId === NEW_SWARM_VALUE || !swarmId) {
-              const projName =
-                projectNameInput.value.trim() || deriveProjectNameFromWorkDir(launch.workDir);
+              const projName = projectNameInput.value.trim();
+              if (!projName) {
+                showError("请填写项目名称（必填，后续全站将以此名称展示当前项目）。");
+                if (typeof projectNameInput.focus === "function") projectNameInput.focus();
+                return;
+              }
 
               // 第 1 步：创建 Project（严守 S2-P1-12，必须明确获得 ACCEPTED + projectId，否则中止）
               setProgress("1/3 正在创建 Project…");

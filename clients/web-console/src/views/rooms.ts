@@ -30,6 +30,8 @@ import {
   cliRoomStart,
   formatClockTime,
   formatRelativeTime,
+  resolveSwarmDisplayName,
+  resolveSwarmSubtitle,
   ROOM_RHYTHM_CODES,
   stableScopeFromURI,
 } from "@nerv/ui-core";
@@ -156,9 +158,11 @@ export function buildBoardGraduationOptions(ctx: AppContext): Array<{ value: str
         // 退回默认 home_epoch=1
       }
     }
+    const displayName = resolveSwarmDisplayName(sw.swarmId, st);
+    const subtitle = resolveSwarmSubtitle(sw.swarmId, st);
     out.push({
       value: uri,
-      label: sw.brief?.title ? `${sw.swarmId} · ${sw.brief.title}` : sw.swarmId,
+      label: subtitle ? `${displayName} · ${subtitle}` : displayName,
     });
   }
   for (const sw of st.dashboard.swarms) {
@@ -166,7 +170,7 @@ export function buildBoardGraduationOptions(ctx: AppContext): Array<{ value: str
     seen.add(sw.swarmId);
     out.push({
       value: `board://${auth}/${sw.swarmId}/1`,
-      label: sw.projectId ? `${sw.swarmId} (${sw.projectId})` : sw.swarmId,
+      label: resolveSwarmDisplayName(sw.swarmId, st),
     });
   }
   return out;
@@ -178,7 +182,7 @@ export function buildForumGraduationOptions(ctx: AppContext): Array<{ value: str
   const auth = st.authorityId || "local";
   const out: Array<{ value: string; label: string }> = st.projects.map((p) => ({
     value: `forum://${auth}/project.${p.projectId}/1`,
-    label: `Project: ${p.name} (${p.projectId})`,
+    label: `Project: ${p.name || p.projectId}`,
   }));
   out.push({
     value: `forum://${auth}/global/1`,
@@ -225,7 +229,7 @@ export function openCreateRoomDrawer(ctx: AppContext): void {
         "select",
         { class: "select" },
         el("option", { value: "" }, "默认 Project"),
-        ...st.projects.map((p) => el("option", { value: p.projectId }, `${p.name} (${p.projectId})`)),
+        ...st.projects.map((p) => el("option", { value: p.projectId }, p.name || p.projectId)),
       ) as HTMLSelectElement;
 
       const cliLine = el("div", { class: "cli-preview" });

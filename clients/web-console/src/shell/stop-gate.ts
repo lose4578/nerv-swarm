@@ -12,11 +12,19 @@ import {
   type StopTargetOutcome,
 } from "@nerv/sdk-ts";
 import {
+  applyConsoleStopSignal,
+  applyStopStateSignal,
+  clearActiveStop,
   cliStopCommand,
   cliStopCommandsForNodes,
   generateOpId,
+  isActiveStopPhase,
   isOwnedByPrincipal,
+  normalizeStopScopeKey,
+  replaceActiveStops,
+  resolveSwarmDisplayName,
   STOP_PHASE_SEMANTICS,
+  type ActiveStopRecord,
   type StopStateSignal,
 } from "@nerv/ui-core";
 import { renderStatusCode, renderTcbSignLink } from "../components/primitives";
@@ -53,13 +61,6 @@ export interface StopGateHandle {
   onStreamDisconnected(): void;
 }
 
-interface ActiveStopEntry {
-  readonly scopeKind: "global" | "node" | "swarm" | "agent";
-  readonly targetId: string;
-  readonly stopEpoch: bigint;
-  readonly phase: StopPhase;
-}
-
 function isInProgressStopPhase(phase: StopPhase): boolean {
   return (
     phase === StopPhase.STOP_REQUESTED ||
@@ -69,7 +70,7 @@ function isInProgressStopPhase(phase: StopPhase): boolean {
 }
 
 function isStoppedLikePhase(phase: StopPhase): boolean {
-  return phase === StopPhase.STOPPED || phase === StopPhase.PARTIAL || isInProgressStopPhase(phase);
+  return isActiveStopPhase(phase);
 }
 
 function parseTargetKind(
@@ -202,12 +203,13 @@ export function createStopGateModal(ctx: AppContext): StopGateHandle {
   let activeResultSlot: HTMLElement | null = null;
   let activeOpIdLine: HTMLElement | null = null;
 
-  // 以服务端权威回执与 L1 stop_state:* 流为单源真相的活跃停机目标表
-  let activeStops = new Map<string, ActiveStopEntry>();
-  let replayBuffer: Map<string, ActiveStopEntry> | null = null;
+  // 活跃停机目标以 ctx.store.activeStops 为唯一单源真相，仅在 L1 建流回放期间暂存 replayBuffer
+  let replayBuffer: Record<string, ActiveStopRecord> | null = null;
 
-  const stopEntryKey = (kind: string, targetId: string) =>
-    kind === "global" ? "global" : `${kind}:${targetId}`;
+  const currentActiveStops = (): Readonly<Record<string, ActiveStopRecord>> => {
+    const st = ctx.store.get();
+    return Object.keys(st.activeStops).length > 0 ? st.activeStops : st.dashboard.activeStops;
+  };
 
   const ownedActiveNodeIds = (): string[] => {
     const cur = ctx.store.get();
@@ -247,7 +249,7 @@ export function createStopGateModal(ctx: AppContext): StopGateHandle {
 
   const matchingResumeTargets = (scope: StopGateScope): ConcreteResumeTarget[] => {
     const out: ConcreteResumeTarget[] = [];
-    for (const entry of activeStops.values()) {
+    for (const entry of Object.values(currentActiveStops())) {
       if (entry.scopeKind === "global" || !entry.targetId || entry.stopEpoch <= 0n) continue;
       if (scope.kind === "global" || (scope.targetId && entry.scopeKind === scope.kind && entry.targetId === scope.targetId)) {
         out.push({ kind: entry.scopeKind, targetId: entry.targetId, stopEpoch: entry.stopEpoch });
@@ -256,50 +258,21 @@ export function createStopGateModal(ctx: AppContext): StopGateHandle {
     return out;
   };
 
-  const syncStoreFromActiveStops = (notice?: string) => {
-    let maxEpoch = 0n;
-    let anyPartial = false;
-    let anyInProgress = false;
-    let anyStopped = false;
-
-    for (const entry of activeStops.values()) {
-      if (entry.stopEpoch > maxEpoch) maxEpoch = entry.stopEpoch;
-      if (entry.phase === StopPhase.PARTIAL) anyPartial = true;
-      else if (entry.phase === StopPhase.STOPPED) anyStopped = true;
-      else if (isInProgressStopPhase(entry.phase)) anyInProgress = true;
-    }
-
-    const nextPhase =
-      activeStops.size === 0
-        ? StopPhase.RUNNING
-        : anyPartial
-          ? StopPhase.PARTIAL
-          : anyInProgress
-            ? StopPhase.STOP_REQUESTED
-            : anyStopped
-              ? StopPhase.STOPPED
-              : StopPhase.STOP_REQUESTED;
-
-    ctx.store.update((prev) => ({
-      ...prev,
-      stopPhase: nextPhase,
-      stopEpoch: nextPhase === StopPhase.RUNNING ? 0n : maxEpoch,
-    }));
-
-    if (isOpen && activeResultSlot && notice) {
-      clearChildren(activeResultSlot);
-      activeResultSlot.appendChild(
-        el(
-          "div",
-          { class: "inline-bar mt-6" },
-          renderStatusCode(STOP_PHASE_SEMANTICS[nextPhase]),
-          el("span", { class: "mono muted" }, notice),
-        ),
-      );
-      const targets = matchingResumeTargets(activeScope);
-      if (nextPhase !== StopPhase.RUNNING && targets.length > 0) {
-        renderResumeBar(activeResultSlot, targets);
-      }
+  const renderOpenModalNotice = (notice?: string) => {
+    if (!isOpen || !activeResultSlot || !notice) return;
+    const nextPhase = ctx.store.get().stopPhase;
+    clearChildren(activeResultSlot);
+    activeResultSlot.appendChild(
+      el(
+        "div",
+        { class: "inline-bar mt-6" },
+        renderStatusCode(STOP_PHASE_SEMANTICS[nextPhase]),
+        el("span", { class: "mono muted" }, notice),
+      ),
+    );
+    const targets = matchingResumeTargets(activeScope);
+    if (nextPhase !== StopPhase.RUNNING && targets.length > 0) {
+      renderResumeBar(activeResultSlot, targets);
     }
   };
 
@@ -311,9 +284,14 @@ export function createStopGateModal(ctx: AppContext): StopGateHandle {
       return;
     }
 
+    const firstTarget = targets[0];
+    const firstLabel =
+      firstTarget.kind === "swarm"
+        ? resolveSwarmDisplayName(firstTarget.targetId, ctx.store.get())
+        : `${firstTarget.kind}:${firstTarget.targetId}`;
     const summaryLabel =
       targets.length === 1
-        ? `${targets[0].kind}:${targets[0].targetId} · epoch ${targets[0].stopEpoch.toString()}`
+        ? `${firstLabel} · epoch ${firstTarget.stopEpoch.toString()}`
         : `${targets.length} 个具体目标`;
     const resumeBtn = el(
       "button",
@@ -332,6 +310,7 @@ export function createStopGateModal(ctx: AppContext): StopGateHandle {
         try {
           const pendingCards: Array<{ targetId: string; cardId: string }> = [];
           const failures: string[] = [];
+          let nextStops: Record<string, ActiveStopRecord> = { ...currentActiveStops() };
 
           for (const t of targets) {
             const opKey = ctx.makeOpKey(`resume:${t.kind}:${t.targetId}`);
@@ -349,7 +328,7 @@ export function createStopGateModal(ctx: AppContext): StopGateHandle {
             if (res?.pendingCardId) {
               pendingCards.push({ targetId: t.targetId, cardId: res.pendingCardId });
             } else if (res?.overallPhase === StopPhase.RUNNING) {
-              activeStops.delete(stopEntryKey(t.kind, t.targetId));
+              nextStops = clearActiveStop(nextStops, t.kind, t.targetId);
             } else {
               failures.push(`${t.targetId}: ${rec?.errorMessage || res?.result?.reason || "恢复未确认，请重试"}`);
             }
@@ -372,8 +351,11 @@ export function createStopGateModal(ctx: AppContext): StopGateHandle {
             return;
           }
           if (pendingCards.length === 0) {
-            if (activeStops.size === 1 && activeStops.has("global")) activeStops.clear();
-            syncStoreFromActiveStops("目标已显式恢复运行 (RUNNING)");
+            if (Object.keys(nextStops).length === 1 && Object.prototype.hasOwnProperty.call(nextStops, "global")) {
+              nextStops = {};
+            }
+            ctx.store.update((prev) => replaceActiveStops(prev, nextStops));
+            renderOpenModalNotice("目标已显式恢复运行 (RUNNING)");
           }
         } catch (err) {
           clearChildren(statusSlot);
@@ -578,6 +560,7 @@ export function createStopGateModal(ctx: AppContext): StopGateHandle {
 
         const summary = summarizeStopResponses(requestedCount, responses);
         const concreteTargets = extractConcreteResumeTargets(k, tid, responses);
+        const mergedStops: Record<string, ActiveStopRecord> = { ...currentActiveStops() };
         for (const t of concreteTargets) {
           const matched = summary.targets.find((x) => x.targetId.trim() === t.targetId);
           const phase =
@@ -586,15 +569,26 @@ export function createStopGateModal(ctx: AppContext): StopGateHandle {
               : isStoppedLikePhase(summary.overallPhase)
                 ? summary.overallPhase
                 : StopPhase.STOPPED;
-          activeStops.set(stopEntryKey(t.kind, t.targetId), {
+          const key = normalizeStopScopeKey(t.kind, t.targetId);
+          mergedStops[key] = {
+            scopeKey: key,
             scopeKind: t.kind,
             targetId: t.targetId,
             stopEpoch: t.stopEpoch,
             phase,
-          });
+          };
         }
 
-        ctx.store.update((prev) => ({ ...prev, stopPhase: summary.overallPhase, stopEpoch: summary.maxEpoch }));
+        ctx.store.update((prev) => ({
+          ...prev,
+          stopPhase: summary.overallPhase,
+          stopEpoch: summary.maxEpoch,
+          activeStops: mergedStops,
+          dashboard: {
+            ...prev.dashboard,
+            activeStops: mergedStops,
+          },
+        }));
         if (isOpen && activeResultSlot === resultSlot) {
           renderResults(resultSlot, summary, k, tid, concreteTargets);
         }
@@ -699,7 +693,7 @@ export function createStopGateModal(ctx: AppContext): StopGateHandle {
     close,
     destroy: cancelHold,
     onStreamConnected: () => {
-      replayBuffer = new Map();
+      replayBuffer = {};
     },
     onStreamDisconnected: () => {
       replayBuffer = null;
@@ -713,45 +707,33 @@ export function createStopGateModal(ctx: AppContext): StopGateHandle {
       }
     },
     onAuthoritativeStopSignal: (signal) => {
-      const key = stopEntryKey(signal.scopeKind, signal.targetId);
       if (replayBuffer) {
-        if (isStoppedLikePhase(signal.phase)) {
-          replayBuffer.set(key, {
-            scopeKind: signal.scopeKind,
-            targetId: signal.targetId,
-            stopEpoch: signal.stopEpoch,
-            phase: signal.phase,
-          });
-        }
+        replayBuffer = applyStopStateSignal(replayBuffer, signal);
         return;
       }
 
       if (signal.phase === StopPhase.RUNNING) {
-        if (signal.scopeKind === "global") activeStops.clear();
-        else activeStops.delete(key);
-        syncStoreFromActiveStops(`权威控制流已确认恢复运行 (${signal.rawScopeKey} · e#${signal.stopEpoch.toString()})`);
+        ctx.store.update((prev) => applyConsoleStopSignal(prev, signal));
+        renderOpenModalNotice(`权威控制流已确认恢复运行 (${signal.rawScopeKey} · e#${signal.stopEpoch.toString()})`);
         return;
       }
 
       if (isStoppedLikePhase(signal.phase)) {
-        activeStops.set(key, {
-          scopeKind: signal.scopeKind,
-          targetId: signal.targetId,
-          stopEpoch: signal.stopEpoch,
-          phase: signal.phase,
-        });
-        syncStoreFromActiveStops(
+        ctx.store.update((prev) => applyConsoleStopSignal(prev, signal));
+        renderOpenModalNotice(
           `权威控制流更新：${signal.rawScopeKey} · ${STOP_PHASE_SEMANTICS[signal.phase].code} · e#${signal.stopEpoch.toString()}`,
         );
       }
     },
     onStopStateSyncComplete: () => {
       if (!replayBuffer) return;
-      activeStops = replayBuffer;
+      const committed = replayBuffer;
       replayBuffer = null;
-      syncStoreFromActiveStops(
-        activeStops.size > 0
-          ? `重连已同步服务端停机状态（${activeStops.size} 个活跃停机目标）`
+      const count = Object.keys(committed).length;
+      ctx.store.update((prev) => replaceActiveStops(prev, committed));
+      renderOpenModalNotice(
+        count > 0
+          ? `重连已同步服务端停机状态（${count} 个活跃停机目标）`
           : "重连已同步服务端状态：当前处于正常运行 (RUNNING)",
       );
     },

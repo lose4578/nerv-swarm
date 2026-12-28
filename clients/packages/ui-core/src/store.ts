@@ -30,9 +30,14 @@ import {
   applyMarkSeen,
   applyMeshOverview,
   applyMissedEvents,
+  applyStopStateSignal,
   applySummaryEvent,
+  clearActiveStop,
   createInitialDashboardState,
+  findActiveStopForSwarm,
+  type ActiveStopRecord,
   type DashboardState,
+  type StopStateSignal,
 } from "./dashboard";
 import { isHumanActionBlocked } from "./semantics";
 
@@ -60,6 +65,8 @@ export interface ConsoleState {
   readonly connection: ConnectionHealth;
   readonly stopPhase: StopPhase;
   readonly stopEpoch: bigint;
+  /** 按规范作用域键维护的活跃急停锁表（与 dashboard.activeStops 单源同步）。 */
+  readonly activeStops: Readonly<Record<string, ActiveStopRecord>>;
 
   // UI 布局偏好（仅主控台；TCB 永不触碰）
   readonly theme: ThemeMode;
@@ -105,6 +112,7 @@ export function createInitialConsoleState(theme: ThemeMode = "dark"): ConsoleSta
     connection: "connecting",
     stopPhase: StopPhaseEnum.RUNNING,
     stopEpoch: 0n,
+    activeStops: {},
     theme,
     railExpanded: false,
     drawerWidth: 440,
@@ -267,6 +275,91 @@ export function createStore<T>(initial: T): Store<T> {
       };
     },
   };
+}
+
+/** 由 activeStops 聚合推导全局顶栏 stopPhase 与 max stopEpoch。 */
+export function deriveGlobalStopState(
+  activeStops: Readonly<Record<string, ActiveStopRecord>>,
+): { readonly stopPhase: StopPhase; readonly stopEpoch: bigint } {
+  const entries = Object.values(activeStops);
+  if (entries.length === 0) {
+    return { stopPhase: StopPhaseEnum.RUNNING, stopEpoch: 0n };
+  }
+  let maxEpoch = 0n;
+  let anyPartial = false;
+  let anyInProgress = false;
+  let anyStopped = false;
+  for (const entry of entries) {
+    if (entry.stopEpoch > maxEpoch) maxEpoch = entry.stopEpoch;
+    if (entry.phase === StopPhaseEnum.PARTIAL) anyPartial = true;
+    else if (entry.phase === StopPhaseEnum.STOPPED) anyStopped = true;
+    else if (
+      entry.phase === StopPhaseEnum.STOP_REQUESTED ||
+      entry.phase === StopPhaseEnum.LOCAL_ADMISSION_CLOSED ||
+      entry.phase === StopPhaseEnum.STOPPING
+    ) {
+      anyInProgress = true;
+    }
+  }
+  const stopPhase = anyPartial
+    ? StopPhaseEnum.PARTIAL
+    : anyInProgress
+      ? StopPhaseEnum.STOP_REQUESTED
+      : anyStopped
+        ? StopPhaseEnum.STOPPED
+        : StopPhaseEnum.STOP_REQUESTED;
+  return { stopPhase, stopEpoch: maxEpoch };
+}
+
+/** 原子替换活跃急停锁表，同步更新 state.activeStops、dashboard.activeStops 与顶栏聚合态。 */
+export function replaceActiveStops(
+  state: ConsoleState,
+  nextStops: Readonly<Record<string, ActiveStopRecord>>,
+): ConsoleState {
+  const copy: Record<string, ActiveStopRecord> = { ...nextStops };
+  const derived = deriveGlobalStopState(copy);
+  return {
+    ...state,
+    stopPhase: derived.stopPhase,
+    stopEpoch: derived.stopEpoch,
+    activeStops: copy,
+    dashboard: {
+      ...state.dashboard,
+      activeStops: copy,
+    },
+  };
+}
+
+/** 将一条 L1 权威 stop_state:* 信号应用到 ConsoleState（含 RUNNING 清除）。 */
+export function applyConsoleStopSignal(
+  state: ConsoleState,
+  signal: StopStateSignal,
+): ConsoleState {
+  return replaceActiveStops(state, applyStopStateSignal(state.activeStops, signal));
+}
+
+/** 显式清除指定作用域急停锁并同步重算全局急停状态。 */
+export function clearConsoleStop(
+  state: ConsoleState,
+  scopeKind: "global" | "node" | "swarm" | "agent",
+  targetId = "",
+): ConsoleState {
+  const nextStops = clearActiveStop(state.activeStops, scopeKind, targetId);
+  if (Object.keys(nextStops).length === 1 && Object.prototype.hasOwnProperty.call(nextStops, "global")) {
+    return replaceActiveStops(state, {});
+  }
+  return replaceActiveStops(state, nextStops);
+}
+
+/** 查询指定 Swarm 在控制台状态中的活跃急停锁（同时兼容单测直接更新 activeStops 或 dashboard.activeStops）。 */
+export function resolveSwarmStopLock(
+  swarmId: string,
+  state: Pick<ConsoleState, "activeStops" | "dashboard">,
+): ActiveStopRecord | undefined {
+  return (
+    findActiveStopForSwarm(swarmId, state.activeStops) ??
+    findActiveStopForSwarm(swarmId, state.dashboard.activeStops)
+  );
 }
 
 export function formatBarrierSummary(barriers: Readonly<Record<string, EventRef>>): string {

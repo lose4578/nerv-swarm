@@ -9,6 +9,7 @@ import {
   cliInboxShow,
   formatPresenceTier,
   formatRelativeTime,
+  resolveSwarmDisplayName,
 } from "@nerv/ui-core";
 import {
   renderEmptyState,
@@ -231,7 +232,11 @@ export function mountInboxView(container: HTMLElement, ctx: AppContext): { updat
           el("div", { class: "mono" }, it.card?.actionType || it.runtimeBlockedReason || it.itemId),
           it.aggregatedCount > 1 ? el("span", { class: "mono muted" }, `聚合 ×${it.aggregatedCount}`) : null,
         ),
-        el("td", { class: "mono fg2" }, `${it.swarmId || "—"} / ${it.agentId || "—"}`),
+        el(
+          "td",
+          { class: "fg2" },
+          `${it.swarmId ? resolveSwarmDisplayName(it.swarmId, cur) : "—"} / ${it.agentId || "—"}`,
+        ),
         el("td", { class: "mono muted" }, formatRelativeTime(it.updatedAt)),
         el("td", undefined, actions),
       );

@@ -16,6 +16,7 @@ import {
   MissedEventsSchema,
   PendingConfirmationCardSchema,
   PresenceTier,
+  ProjectSchema,
   QuiesceState,
   RenderedParamLineSchema,
   RoomRhythm,
@@ -25,9 +26,12 @@ import {
   SovereignActionClass,
   StopPhase,
   StreamKeySchema,
+  SwarmBriefSchema,
+  SwarmSchema,
   SwarmSummarySchema,
 } from "@nerv/sdk-ts";
 import {
+  applyConsoleStopSignal,
   applyInboxList,
   applyInboxUpdate,
   applyMarkSeen,
@@ -39,8 +43,11 @@ import {
   buildSessionOnlyPresenceProof,
   buildTcbCardView,
   canOfferSessionOnly,
+  clearConsoleStop,
+  createInitialConsoleState,
   createInitialDashboardState,
   detectLocalTrustOnly,
+  findActiveStopForSwarm,
   formatBlockedKindLabel,
   formatStopPhase,
   isCrossOwnerSovereignAction,
@@ -48,7 +55,12 @@ import {
   isStopStateSyncCompleteBadge,
   parseStopStateSummaryBadge,
   parseStopStateSyncCompleteSeq,
+  replaceActiveStops,
   requestWebAuthnPresenceProof,
+  resolveProjectNameForSwarm,
+  resolveSwarmDisplayName,
+  resolveSwarmStopLock,
+  resolveSwarmSubtitle,
   sortInboxItems,
   verifyCardActionDigest,
 } from "../src/index";
@@ -631,4 +643,116 @@ test("RFC-0003 format / op 三态账本 / markdown XSS 阻断 / DM v2 / console 
     buildDeviceBoundSignCommand({ cardId: "card-1", authorityName: "Alice Hub", authorityId: "hub-1" }),
     'nervctl device sign --authority "Alice Hub" --card card-1',
   );
+});
+
+test("项目名优先解析（resolveSwarmDisplayName / resolveProjectNameForSwarm）与 activeStops 按作用域状态机", () => {
+  const lookupState = {
+    projects: [
+      create(ProjectSchema, { projectId: "proj_3ed28aea", name: "GDM-R" }),
+      create(ProjectSchema, { projectId: "proj_empty", name: "   " }),
+    ],
+    swarms: [
+      create(SwarmSchema, {
+        swarmId: "swarm_ebef8c6a",
+        projectId: "proj_3ed28aea",
+        brief: create(SwarmBriefSchema, { title: "端到端排查" }),
+      }),
+      create(SwarmSchema, {
+        swarmId: "swarm_brief_only",
+        projectId: "proj_empty",
+        brief: create(SwarmBriefSchema, { title: "仅 Brief 标题" }),
+      }),
+      create(SwarmSchema, {
+        swarmId: "swarm_bare",
+        projectId: "proj_empty",
+      }),
+    ],
+    dashboard: {
+      swarms: [
+        create(SwarmSummarySchema, {
+          swarmId: "swarm_from_summary_only",
+          projectId: "proj_3ed28aea",
+        }),
+      ],
+    },
+  };
+
+  // 查找顺序：project.name > brief.title > swarmId
+  assert.equal(resolveProjectNameForSwarm("swarm_ebef8c6a", lookupState), "GDM-R");
+  assert.equal(resolveSwarmDisplayName("swarm_ebef8c6a", lookupState), "GDM-R");
+  assert.equal(resolveSwarmSubtitle("swarm_ebef8c6a", lookupState), "端到端排查");
+
+  // 即使尚未拉回 ListSwarms，也能通过 dashboard.swarms 的 projectId 匹配到项目名
+  assert.equal(resolveProjectNameForSwarm("swarm_from_summary_only", lookupState), "GDM-R");
+  assert.equal(resolveSwarmDisplayName("swarm_from_summary_only", lookupState), "GDM-R");
+
+  // project.name 为空时次选 brief.title，副标题不重复显示
+  assert.equal(resolveProjectNameForSwarm("swarm_brief_only", lookupState), "");
+  assert.equal(resolveSwarmDisplayName("swarm_brief_only", lookupState), "仅 Brief 标题");
+  assert.equal(resolveSwarmSubtitle("swarm_brief_only", lookupState), "");
+
+  // 两者皆无时才回退 swarmId
+  assert.equal(resolveSwarmDisplayName("swarm_bare", lookupState), "swarm_bare");
+  assert.equal(resolveSwarmDisplayName("swarm_unknown", lookupState), "swarm_unknown");
+
+  // DashboardState.activeStops：解析 stop_state:* 而不污染 Swarm 常规徽标，并在 RUNNING 时清除
+  let dash = createInitialDashboardState();
+  dash = applyMeshOverview(
+    dash,
+    create(GetMeshOverviewResponseSchema, {
+      swarms: [
+        create(SwarmSummarySchema, {
+          swarmId: "swarm_ebef8c6a",
+          projectId: "proj_3ed28aea",
+          statusBadge: "idle",
+          pendingSovereignCards: 1,
+        }),
+      ],
+    }),
+  );
+  dash = applySummaryEvent(
+    dash,
+    create(MeshSummaryEventSchema, {
+      swarmId: "swarm_ebef8c6a",
+      statusBadge: "stop_state:STOPPED:swarm:swarm_ebef8c6a:3",
+      inboxCounts: { sovereign_signoff: 99 },
+    }),
+  );
+  assert.equal(dash.swarms[0]?.statusBadge, "idle");
+  assert.equal(dash.swarms[0]?.pendingSovereignCards, 1);
+  const swarmLock = findActiveStopForSwarm("swarm_ebef8c6a", dash.activeStops);
+  assert.ok(swarmLock);
+  assert.equal(swarmLock.phase, StopPhase.STOPPED);
+  assert.equal(swarmLock.stopEpoch, 3n);
+
+  // 收到 RUNNING 信号后立即清除对应作用域锁
+  dash = applySummaryEvent(
+    dash,
+    create(MeshSummaryEventSchema, {
+      swarmId: "swarm_ebef8c6a",
+      statusBadge: "stop_state:RUNNING:swarm:swarm_ebef8c6a:3",
+    }),
+  );
+  assert.equal(findActiveStopForSwarm("swarm_ebef8c6a", dash.activeStops), undefined);
+
+  // ConsoleState activeStops 与聚合 stopPhase/stopEpoch 单源同步
+  let cs = createInitialConsoleState("dark");
+  cs = applyConsoleStopSignal(cs, parseStopStateSummaryBadge("stop_state:STOPPED:swarm:swarm_ebef8c6a:3")!);
+  cs = applyConsoleStopSignal(cs, parseStopStateSummaryBadge("stop_state:STOPPED:node:cs8000d:2")!);
+  assert.equal(cs.stopPhase, StopPhase.STOPPED);
+  assert.equal(cs.stopEpoch, 3n);
+  assert.equal(resolveSwarmStopLock("swarm_ebef8c6a", cs)?.stopEpoch, 3n);
+
+  cs = clearConsoleStop(cs, "swarm", "swarm_ebef8c6a");
+  assert.equal(resolveSwarmStopLock("swarm_ebef8c6a", cs), undefined);
+  assert.equal(cs.stopPhase, StopPhase.STOPPED);
+  assert.equal(cs.stopEpoch, 2n);
+
+  cs = clearConsoleStop(cs, "node", "cs8000d");
+  assert.equal(cs.stopPhase, StopPhase.RUNNING);
+  assert.equal(cs.stopEpoch, 0n);
+
+  cs = replaceActiveStops(cs, {});
+  assert.deepEqual(cs.activeStops, {});
+  assert.deepEqual(cs.dashboard.activeStops, {});
 });

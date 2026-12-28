@@ -21,6 +21,7 @@ import {
   formatId,
   formatUsd,
   isOwnedByPrincipal,
+  resolveSwarmDisplayName,
 } from "@nerv/ui-core";
 import { createAgentLaunchFields, type AgentLaunchValues } from "../components/agent-launch-fields";
 import { icon } from "../components/icons";
@@ -50,7 +51,9 @@ export function openSpawnAgentDrawer(ctx: AppContext, defaultSwarmId = ""): void
       const swarmSel = el(
         "select",
         { class: "select", "data-spawn-field": "swarmId" },
-        ...swarmIds.map((sid) => el("option", { value: sid, selected: sid === initialSwarm }, sid)),
+        ...swarmIds.map((sid) =>
+          el("option", { value: sid, selected: sid === initialSwarm }, resolveSwarmDisplayName(sid, st)),
+        ),
       ) as HTMLSelectElement;
       swarmSel.value = initialSwarm;
 
@@ -411,14 +414,22 @@ export function openAgentDetailDrawer(ctx: AppContext, agent: Agent): void {
         }
       }
 
-      // 概要信息
+      // 概要信息（点开详情后同时展示项目名与可复制技术 Swarm ID）
+      const stDetail = ctx.store.get();
       const summary = el(
         "dl",
         { class: "kv-grid" },
         el("dt", undefined, "Agent ID"),
         el("dd", undefined, renderIdChip(agent.agentId)),
+        el("dt", undefined, "所属项目"),
+        el("dd", undefined, agent.swarmId ? resolveSwarmDisplayName(agent.swarmId, stDetail) : "—"),
         el("dt", undefined, "Swarm / Node"),
-        el("dd", { class: "mono" }, `${agent.swarmId} · ${agent.nodeId}`),
+        el(
+          "dd",
+          { class: "inline-bar" },
+          agent.swarmId ? renderIdChip(agent.swarmId) : el("span", { class: "muted" }, "—"),
+          el("span", { class: "mono fg2" }, `· ${agent.nodeId || "—"}`),
+        ),
         el("dt", undefined, "Harness / Model"),
         el("dd", { class: "mono" }, `${agent.harness || "—"} / ${agent.model || "default"}`),
         el("dt", undefined, "所有权 / 代次"),
@@ -745,6 +756,7 @@ export function mountAgentsView(
         a.agentId.toLowerCase().includes(q) ||
         a.name.toLowerCase().includes(q) ||
         a.swarmId.toLowerCase().includes(q) ||
+        resolveSwarmDisplayName(a.swarmId, st).toLowerCase().includes(q) ||
         a.harness.toLowerCase().includes(q),
     );
 
@@ -787,7 +799,11 @@ export function mountAgentsView(
                 }),
           ),
           el("td", { class: "mono" }, ag.name || formatId(ag.agentId)),
-          el("td", { class: "mono fg2" }, ag.swarmId || "—"),
+          el(
+            "td",
+            { class: "fg2", "data-agent-swarm-label": ag.swarmId || "" },
+            ag.swarmId ? resolveSwarmDisplayName(ag.swarmId, st) : "—",
+          ),
           el("td", { class: "mono fg2" }, `${ag.harness || "—"}/${ag.model || "default"}`),
           el("td", { class: "mono" }, ag.turnOpen ? "turn●" : "—"),
           el("td", { class: "mono fg2" }, `r#${ag.runEpoch.toString()}`),
@@ -810,11 +826,22 @@ export function mountAgentsView(
         tbody.appendChild(row);
       }
 
+      const groupTitle =
+        groupBy === "swarm"
+          ? groupKey === "unassigned"
+            ? "未归属项目"
+            : resolveSwarmDisplayName(groupKey, st)
+          : groupKey;
+
       listSlot.appendChild(
         el(
           "section",
           { class: "panel" },
-          el("div", { class: "panel-head" }, el("span", { class: "caps" }, `${groupKey} · ${list.length} AGENTS`)),
+          el(
+            "div",
+            { class: "panel-head" },
+            el("span", { class: "caps", "data-agent-group-title": groupKey }, `${groupTitle} · ${list.length} AGENTS`),
+          ),
           el(
             "table",
             { class: "data-table" },
@@ -826,7 +853,7 @@ export function mountAgentsView(
                 undefined,
                 el("th", undefined, "STATE"),
                 el("th", undefined, "AGENT"),
-                el("th", undefined, "SWARM"),
+                el("th", undefined, "项目"),
                 el("th", undefined, "HARNESS / MODEL"),
                 el("th", undefined, "TURN"),
                 el("th", undefined, "EPOCH"),

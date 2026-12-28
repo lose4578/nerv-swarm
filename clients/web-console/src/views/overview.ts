@@ -1,6 +1,6 @@
 // 模块 ①：总览指挥台（Overview）— RFC-0003 §4.1。
 
-import { NodeLifecycleState, OutcomeStatus, PromptMode } from "@nerv/sdk-ts";
+import { NodeLifecycleState, OutcomeStatus, PromptMode, RuntimeState } from "@nerv/sdk-ts";
 import {
   cliSwarmStart,
   countPendingMyProposals,
@@ -9,11 +9,14 @@ import {
   formatUsd,
   isHumanActionBlocked,
   NODE_STATE_SEMANTICS,
+  resolveSwarmDisplayName,
+  resolveSwarmStopLock,
+  resolveSwarmSubtitle,
+  STOP_PHASE_SEMANTICS,
 } from "@nerv/ui-core";
 import { icon } from "../components/icons";
 import {
   renderEmptyState,
-  renderIdChip,
   renderSparkline,
   renderStatusCode,
   renderTcbSignLink,
@@ -32,7 +35,7 @@ export function openCreateSwarmDrawer(ctx: AppContext): void {
       const projectSelect = el(
         "select",
         { class: "select" },
-        ...st.projects.map((p) => el("option", { value: p.projectId }, `${p.name} (${p.projectId})`)),
+        ...st.projects.map((p) => el("option", { value: p.projectId }, p.name || p.projectId)),
         el("option", { value: "__new__" }, "+ 新建 Project…"),
       ) as HTMLSelectElement;
 
@@ -308,37 +311,83 @@ export function renderOverviewView(container: HTMLElement, ctx: AppContext): voi
   } else {
     const tbody = el("tbody");
     for (const sw of st.dashboard.swarms) {
+      const displayName = resolveSwarmDisplayName(sw.swarmId, st);
+      const subtitle = resolveSwarmSubtitle(sw.swarmId, st);
+      const stopLock = resolveSwarmStopLock(sw.swarmId, st);
+      const deadAgents = st.agents.filter(
+        (a) => a.swarmId === sw.swarmId && a.runtimeState === RuntimeState.DEAD,
+      ).length;
+
+      const nameBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "swarm-name-btn",
+          "data-swarm-display-name": sw.swarmId,
+        },
+        displayName,
+      );
+      nameBtn.addEventListener("click", () => ctx.navigate(`/chat/${encodeURIComponent(sw.swarmId)}`));
+
       const chatBtn = el("button", { type: "button", class: "btn btn-sm" }, "对话");
       chatBtn.addEventListener("click", () => ctx.navigate(`/chat/${encodeURIComponent(sw.swarmId)}`));
 
-      const stopBtn = el("button", { type: "button", class: "btn btn-danger btn-sm" }, "STOP");
+      const stopBtn = el(
+        "button",
+        { type: "button", class: stopLock ? "btn btn-signal btn-sm" : "btn btn-danger btn-sm" },
+        stopLock ? "恢复运行" : "STOP",
+      );
       stopBtn.addEventListener("click", () =>
         ctx.openStopGate({ kind: "swarm", targetId: sw.swarmId }),
+      );
+
+      const statusCellContent = stopLock
+        ? el(
+            "span",
+            { "data-swarm-stop-badge": sw.swarmId },
+            renderStatusCode({
+              ...STOP_PHASE_SEMANTICS[stopLock.phase],
+              code: `${STOP_PHASE_SEMANTICS[stopLock.phase].code} · e#${stopLock.stopEpoch.toString()}`,
+            }),
+          )
+        : renderStatusCode({
+            code: (sw.statusBadge || "IDLE").toUpperCase(),
+            label: sw.statusBadge || "idle",
+            tone:
+              sw.pendingSovereignCards > 0
+                ? "signal"
+                : sw.blockedAgents > 0
+                  ? "warn"
+                  : "neutral",
+            needsHuman: sw.pendingSovereignCards > 0,
+            live: sw.workingAgents > 0,
+          });
+
+      const agentsCellContent = el(
+        "div",
+        { class: "inline-bar mono" },
+        el("span", undefined, `${sw.workingAgents}W · ${sw.waitingAgents}◷ · ${sw.blockedAgents}■`),
+        deadAgents > 0
+          ? el(
+              "span",
+              { class: "status-code tone-danger", "data-swarm-dead-badge": sw.swarmId },
+              `${deadAgents} DEAD`,
+            )
+          : null,
       );
 
       tbody.appendChild(
         el(
           "tr",
-          undefined,
-          el("td", undefined, renderIdChip(sw.swarmId, () => ctx.pushToast({ title: "已复制 Swarm ID", tone: "neutral" }), 10, 6)),
-          el("td", { class: "mono fg2" }, sw.projectId || "—"),
+          { "data-swarm-row": sw.swarmId },
           el(
             "td",
             undefined,
-            renderStatusCode({
-              code: (sw.statusBadge || "IDLE").toUpperCase(),
-              label: sw.statusBadge || "idle",
-              tone:
-                sw.pendingSovereignCards > 0
-                  ? "signal"
-                  : sw.blockedAgents > 0
-                    ? "warn"
-                    : "neutral",
-              needsHuman: sw.pendingSovereignCards > 0,
-              live: sw.workingAgents > 0,
-            }),
+            el("div", undefined, nameBtn),
+            subtitle ? el("div", { class: "muted text-11 mt-2" }, subtitle) : null,
           ),
-          el("td", { class: "mono" }, `${sw.workingAgents}W · ${sw.waitingAgents}◷ · ${sw.blockedAgents}■`),
+          el("td", undefined, statusCellContent),
+          el("td", undefined, agentsCellContent),
           el("td", { class: "num-right" }, sw.unreadInboxCount > 0 ? String(sw.unreadInboxCount) : "0"),
           el("td", { class: "num-right" }, sw.pendingSovereignCards > 0 ? `◔ ${sw.pendingSovereignCards}` : "0"),
           el("td", { class: "num-right" }, formatUsd(sw.estimatedUsdMicros)),
@@ -356,8 +405,7 @@ export function renderOverviewView(container: HTMLElement, ctx: AppContext): voi
           el(
             "tr",
             undefined,
-            el("th", undefined, "SWARM"),
-            el("th", undefined, "PROJECT"),
+            el("th", undefined, "项目"),
             el("th", undefined, "STATUS"),
             el("th", undefined, "AGENTS"),
             el("th", { class: "num-right" }, "INBOX"),

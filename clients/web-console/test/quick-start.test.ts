@@ -653,8 +653,8 @@ test("复用级联选择器：节点筛选、驱动/模型/Effort 联动、自�
   handle.destroy();
 });
 
-test("一键开干自动创建流程、CreateProject 非 ACCEPTED 拦截与手动拉起复用级联字段", async () => {
-  installFakeEnv();
+test("一键开干自动创建流程、必填项目名与目录自动预填、CreateProject 非 ACCEPTED 拦截与手动拉起复用级联字段", async () => {
+  const { body } = installFakeEnv();
   assert.equal(deriveProjectNameFromWorkDir("/home/alice/dev/my-repo/"), "my-repo");
   assert.equal(deriveProjectNameFromWorkDir("~"), "quick-start");
 
@@ -666,6 +666,8 @@ test("一键开干自动创建流程、CreateProject 非 ACCEPTED 拦截与手�
   });
 
   const capturedStartAgents: Array<Record<string, unknown>> = [];
+  const capturedCreateProjects: Array<{ name: string }> = [];
+  const capturedStartSwarms: Array<{ projectId: string; initialBriefTitle: string; initialBriefBody: string }> = [];
   let createProjectCalls = 0;
   let startSwarmCalls = 0;
   let projectStatusToReturn = OutcomeStatus.ACCEPTED;
@@ -673,12 +675,14 @@ test("一键开干自动创建流程、CreateProject 非 ACCEPTED 拦截与手�
   const { ctx, drawerBody, navigatedPaths, drawerClosedCount, cleanupDrawer } = makeStubCtx({
     statePatch: {
       nodes: [activeNode],
-      swarms: [create(SwarmSchema, { swarmId: "sw-existing" })],
+      projects: [create(ProjectSchema, { projectId: "proj-existing", name: "Existing Alpha" })],
+      swarms: [create(SwarmSchema, { swarmId: "sw-existing", projectId: "proj-existing" })],
     },
     clients: {
       swarm: {
         createProject: async (req: { name: string }) => {
           createProjectCalls += 1;
+          capturedCreateProjects.push({ name: req.name });
           return {
             result: create(OpResultSchema, { status: projectStatusToReturn }),
             project:
@@ -687,8 +691,17 @@ test("一键开干自动创建流程、CreateProject 非 ACCEPTED 拦截与手�
                 : undefined,
           };
         },
-        startSwarm: async (req: { projectId: string; initialBriefBody: string }) => {
+        startSwarm: async (req: {
+          projectId: string;
+          initialBriefTitle: string;
+          initialBriefBody: string;
+        }) => {
           startSwarmCalls += 1;
+          capturedStartSwarms.push({
+            projectId: req.projectId,
+            initialBriefTitle: req.initialBriefTitle,
+            initialBriefBody: req.initialBriefBody,
+          });
           return {
             result: create(OpResultSchema, { status: OutcomeStatus.ACCEPTED }),
             swarm: create(SwarmSchema, { swarmId: "sw-auto-1", projectId: req.projectId }),
@@ -698,6 +711,12 @@ test("一键开干自动创建流程、CreateProject 非 ACCEPTED 拦截与手�
     },
     v1alpha1: {
       agentLifecycle: {
+        browseNodeDirectories: async (req: { nodeId: string }) =>
+          create(BrowseNodeDirectoriesResponseSchema, {
+            nodeId: req.nodeId,
+            resolvedPath: "/home/ccwang/code/nerv",
+            parentPath: "/home/ccwang/code",
+          }),
         listNodeHarnessModels: async () =>
           create(ListNodeHarnessModelsResponseSchema, {
             nodeId: "cs8000d",
@@ -738,22 +757,55 @@ test("一键开干自动创建流程、CreateProject 非 ACCEPTED 拦截与手�
   assert.ok(ovHost.findAll((n) => n.tagName === "button" && n.textAll().includes("新建 Swarm")).length >= 1);
   assert.equal(ovHost.findAll((n) => n.attrs["data-vital-tile"] === "spend").length, 1);
 
-  // 2. 一键开干完整自动创建闭环：createProject(ACCEPTED) → startSwarm → startAgent → /chat/sw-auto-1
+  // 2. 项目名称置于表单最前面作为显式必填项，空提交必须阻断；远端目录浏览器选定目录后自动预填且可被手动覆盖
   openQuickStartDrawer(ctx);
   await tick();
-  assert.equal(drawerBody.findAll((n) => n.tagName === "details" && n.attrs["data-qs-advanced"] === "true").length, 1);
-  drawerBody.findAll((n) => n.attrs["data-launch-field"] === "workDir")[0].value = "/home/alice/dev/nerv";
+  const qsForm = drawerBody.findAll((n) => n.attrs["data-qs-form"] === "true")[0];
+  const advancedDetails = drawerBody.findAll((n) => n.tagName === "details" && n.attrs["data-qs-advanced"] === "true")[0];
+  assert.ok(advancedDetails, "高级设置折叠块必须存在");
+  const projectNameWrap = drawerBody.findAll((n) => n.attrs["data-qs-project-name-wrap"] === "true")[0];
+  const launchFieldsNode = drawerBody.findAll((n) => n.attrs["data-agent-launch-fields"] === "true")[0];
+  assert.ok(
+    qsForm.children.indexOf(projectNameWrap) < qsForm.children.indexOf(launchFieldsNode),
+    "项目名称必须置于一键开干表单最前面（在节点/目录字段之前）",
+  );
+  assert.equal(
+    advancedDetails.findAll((n) => n.attrs["data-qs-field"] === "projectName").length,
+    0,
+    "项目名称不得藏在高级设置折叠区内",
+  );
+  // 已有 Swarm 下拉显示人类可读项目名而非裸 ID
+  const targetSwarmSel = drawerBody.findAll((n) => n.attrs["data-qs-field"] === "targetSwarm")[0];
+  assert.ok(targetSwarmSel.textAll().includes("Existing Alpha"));
+  assert.equal(targetSwarmSel.textAll().includes("sw-existing"), false);
+
+  // 2a. 项目名称留空提交必须被阻断
+  qsForm.trigger("submit");
+  await tick(15);
+  assert.equal(createProjectCalls, 0, "未填项目名称时严禁发起 createProject");
+  assert.ok(drawerBody.findAll((n) => n.attrs["data-qs-error"] === "true")[0].textAll().includes("项目名称"));
+
+  // 2b. 通过远端目录浏览器选定 /home/ccwang/code/nerv，未手动改过项目名时自动预填 nerv
+  drawerBody.findAll((n) => n.attrs["data-launch-action"] === "browse-dir")[0].trigger("click");
+  await tick();
+  body.findAll((n) => n.attrs["data-dir-action"] === "confirm")[0].trigger("click");
+  await tick();
+  const projectNameInput = drawerBody.findAll((n) => n.attrs["data-qs-field"] === "projectName")[0];
+  assert.equal(projectNameInput.value, "nerv", "选择 /home/ccwang/code/nerv 后应自动用目录名 nerv 预填项目名");
+
   drawerBody.findAll((n) => n.attrs["data-qs-field"] === "initialTask")[0].value = "梳理并实现新需求";
   drawerBody.findAll((n) => n.attrs["data-permission-mode"] === "ASK")[0].trigger("click");
-  drawerBody.findAll((n) => n.attrs["data-qs-form"] === "true")[0].trigger("submit");
+  qsForm.trigger("submit");
   await tick(25);
 
   assert.equal(createProjectCalls, 1);
+  assert.equal(capturedCreateProjects[0]?.name, "nerv");
   assert.equal(startSwarmCalls, 1);
+  assert.equal(capturedStartSwarms[0]?.initialBriefTitle, "nerv");
   assert.equal(capturedStartAgents.length, 1);
   assert.equal(capturedStartAgents[0].swarmId, "sw-auto-1");
   assert.equal(capturedStartAgents[0].nodeId, "cs8000d");
-  assert.equal(capturedStartAgents[0].workDir, "/home/alice/dev/nerv");
+  assert.equal(capturedStartAgents[0].workDir, "/home/ccwang/code/nerv");
   assert.equal(capturedStartAgents[0].harness, "codex");
   assert.equal(capturedStartAgents[0].model, "gpt-6.3-astra");
   assert.equal(capturedStartAgents[0].effort, "high");
@@ -763,20 +815,32 @@ test("一键开干自动创建流程、CreateProject 非 ACCEPTED 拦截与手�
   assert.equal(drawerClosedCount(), 1);
   assert.deepEqual(navigatedPaths, ["/chat/sw-auto-1"]);
 
-  // 3. CreateProject 非 ACCEPTED 严格中止下游 startSwarm 与 startAgent
+  // 2c. 手动输入项目名后再浏览目录不得覆盖用户自定义项目名，且 CreateProject 非 ACCEPTED 严格中止下游 startSwarm 与 startAgent
   projectStatusToReturn = OutcomeStatus.REJECTED;
   openQuickStartDrawer(ctx);
   await tick();
+  const projInput2 = drawerBody.findAll((n) => n.attrs["data-qs-field"] === "projectName")[0];
+  projInput2.value = "GDM-R";
+  projInput2.trigger("input");
+  drawerBody.findAll((n) => n.attrs["data-launch-action"] === "browse-dir")[0].trigger("click");
+  await tick();
+  body.findAll((n) => n.attrs["data-dir-action"] === "confirm")[0].trigger("click");
+  await tick();
+  assert.equal(projInput2.value, "GDM-R", "用户手动改过项目名后选目录不得覆盖项目名");
   drawerBody.findAll((n) => n.attrs["data-qs-form"] === "true")[0].trigger("submit");
   await tick(25);
   assert.equal(createProjectCalls, 2);
+  assert.equal(capturedCreateProjects[1]?.name, "GDM-R");
   assert.equal(startSwarmCalls, 1, "CreateProject 被拒后严禁调用 startSwarm");
   assert.equal(capturedStartAgents.length, 1, "CreateProject 被拒后严禁调用 startAgent");
   assert.ok(drawerBody.textAll().includes("ACCEPTED"));
 
-  // 4. 手动拉起 Agent 抽屉（views/agents.ts）复用级联字段并完整透传 workDir / permissionMode / effort
+  // 4. 手动拉起 Agent 抽屉（views/agents.ts）复用级联字段并完整透传 workDir / permissionMode / effort，Swarm 下拉显示项目名
   openSpawnAgentDrawer(ctx, "sw-existing");
   await tick();
+  const spawnSwarmSel = drawerBody.findAll((n) => n.attrs["data-spawn-field"] === "swarmId")[0];
+  assert.ok(spawnSwarmSel.textAll().includes("Existing Alpha"));
+  assert.equal(spawnSwarmSel.textAll().includes("sw-existing"), false);
   drawerBody.findAll((n) => n.attrs["data-launch-field"] === "workDir")[0].value = "/srv/repo";
   drawerBody.findAll((n) => n.attrs["data-permission-mode"] === "READ_ONLY")[0].trigger("click");
   drawerBody.findAll((n) => n.attrs["data-spawn-form"] === "true")[0].trigger("submit");

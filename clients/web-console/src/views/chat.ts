@@ -15,6 +15,7 @@ import {
   OutcomeStatus,
   RuntimeState,
   ScopeKind,
+  StopPhase,
   StreamKeySchema,
   type Agent,
   type BoardMessage,
@@ -23,6 +24,7 @@ import {
   type StreamKey,
 } from "@nerv/sdk-ts";
 import {
+  clearConsoleStop,
   cliAgentAction,
   cliAgentSpawn,
   cliFederationPropose,
@@ -35,13 +37,18 @@ import {
   formatId,
   mergeBoardMessages,
   peerFromDmChannel,
+  resolveSwarmDisplayName,
+  resolveSwarmStopLock,
+  resolveSwarmSubtitle,
   stableScopeFromURI,
+  STOP_PHASE_SEMANTICS,
 } from "@nerv/ui-core";
 import { icon } from "../components/icons";
 import { openFormModal } from "../components/modal";
 import {
   renderEmptyState,
   renderEvidenceTicks,
+  renderIdChip,
   renderMarkdown,
   renderRefChip,
   renderStatusCode,
@@ -156,7 +163,11 @@ export function mountChatView(
   let hasOlder = false;
   let loadingOlder = false;
   let members: Agent[] = [];
+  let membersLoaded = false;
   let channels: ChannelInfo[] = [];
+  let resumingStop = false;
+  let resumeStatusMessage = "";
+  let resumePendingCardId = "";
   let operatorHint = "";
   let draftState: DraftState | undefined;
   let draftRemainingMs = 0;
@@ -216,8 +227,10 @@ export function mountChatView(
   const wrapper = el("div", { class: shellCls });
   const sidebarList = el("div", { class: "chat-sidebar-scroll" });
   const headerSlot = el("div", { class: "chat-header" });
+  const topBannerSlot = el("div", { "data-chat-top-banner": "true" });
   const msgSlot = el("div", { class: "chat-messages", "aria-live": "polite" });
   const draftSlot = el("div");
+  const composerBannerSlot = el("div", { "data-chat-composer-banner": "true" });
   const contextSlot = el("aside", { class: "chat-context" });
 
   // Composer 元素（零内联 style 属性）
@@ -285,10 +298,26 @@ export function mountChatView(
     ),
   );
 
-  const mainCol = el("div", { class: "chat-main" }, headerSlot, msgSlot, draftSlot, composerWrap);
+  const mainCol = el(
+    "div",
+    { class: "chat-main" },
+    headerSlot,
+    topBannerSlot,
+    msgSlot,
+    draftSlot,
+    composerBannerSlot,
+    composerWrap,
+  );
 
   if (opts.compactDrawer) {
-    wrapper.append(headerSlot, msgSlot, draftSlot, composerWrap);
+    wrapper.append(
+      headerSlot,
+      topBannerSlot,
+      msgSlot,
+      draftSlot,
+      composerBannerSlot,
+      composerWrap,
+    );
   } else {
     const newSwBtn = el("button", { type: "button", class: "btn btn-sm" }, "+ Swarm");
     newSwBtn.addEventListener("click", () => openCreateSwarmDrawer(ctx));
@@ -372,6 +401,178 @@ export function mountChatView(
     return from.includes("human") || from.includes("owner") || from === "you" || from === "@you";
   };
 
+  const getSwarmMembers = (): readonly Agent[] => {
+    if (membersLoaded) return members;
+    if (!activeSwarmId) return [];
+    return ctx.store.get().agents.filter((a) => a.swarmId === activeSwarmId);
+  };
+
+  /** 统一判定当前 Swarm 的急停锁状态与存活 Agent 阻断态（驱动横幅、输入禁用与发送守卫）。 */
+  const getStopAndAliveGuard = () => {
+    const st = ctx.store.get();
+    const stopLock = activeSwarmId ? resolveSwarmStopLock(activeSwarmId, st) : undefined;
+    const isStopLocked = Boolean(stopLock && stopLock.stopEpoch > 0n);
+    const list = getSwarmMembers();
+    const aliveCount = list.filter((a) => a.runtimeState !== RuntimeState.DEAD).length;
+    const deadCount = list.filter((a) => a.runtimeState === RuntimeState.DEAD).length;
+    const noAliveBlocked =
+      !isStopLocked &&
+      mode !== "dm" &&
+      Boolean(activeSwarmId) &&
+      aliveCount === 0 &&
+      (membersLoaded || deadCount > 0);
+    return { stopLock, isStopLocked, aliveCount, deadCount, noAliveBlocked };
+  };
+
+  const handleResumeSwarmStop = () => {
+    const st = ctx.store.get();
+    const lock = activeSwarmId ? resolveSwarmStopLock(activeSwarmId, st) : undefined;
+    if (!lock || lock.stopEpoch <= 0n || resumingStop || !activeSwarmId) return;
+
+    const targetSwarmId = activeSwarmId;
+    const expectedEpoch = lock.stopEpoch;
+    resumingStop = true;
+    resumeStatusMessage = "";
+    resumePendingCardId = "";
+    renderGuardBanners();
+
+    void (async () => {
+      try {
+        const opKey = ctx.makeOpKey(`resume:swarm:${targetSwarmId}`);
+        const displayName = resolveSwarmDisplayName(targetSwarmId, ctx.store.get());
+        const res = await ctx.executeOp(`申请恢复运行 ${displayName}`, opKey, () =>
+          ctx.clients.swarm.resumeAfterStop({
+            opKey,
+            nodeId: "",
+            swarmId: targetSwarmId,
+            agentId: "",
+            expectedStopEpoch: expectedEpoch,
+            reason: "human explicit resume from chat banner",
+          }),
+        );
+        if (disposed) return;
+        const rec = ctx.ledger.get(opKey.opId);
+        if (res?.pendingCardId) {
+          resumePendingCardId = res.pendingCardId;
+          resumeStatusMessage = "需前往独立 TCB 确认页完成主权签字后生效。";
+        } else if (res?.overallPhase === StopPhase.RUNNING) {
+          resumePendingCardId = "";
+          resumeStatusMessage = "";
+          ctx.store.update((prev) => clearConsoleStop(prev, "swarm", targetSwarmId));
+          void ctx.refreshAll();
+        } else {
+          resumeStatusMessage = `恢复未确认（可重试）：${rec?.errorMessage || res?.result?.reason || "请检查节点连通性后重试"}`;
+        }
+      } catch (err) {
+        if (!disposed) {
+          resumeStatusMessage = `恢复请求失败（可重试）：${err instanceof Error ? err.message : String(err)}`;
+        }
+      } finally {
+        resumingStop = false;
+        if (!disposed) {
+          renderGuardBanners();
+          renderHeader();
+          renderContextPanel();
+          renderTokens();
+        }
+      }
+    })();
+  };
+
+  const buildStopBanner = (position: "top" | "composer", epoch: bigint): HTMLElement => {
+    const resumeBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "btn btn-signal btn-sm",
+        disabled: resumingStop,
+        "data-chat-action": position === "top" ? "resume-stop" : "resume-stop-composer",
+      },
+      resumingStop ? "正在申请恢复…" : "申请恢复运行",
+    ) as HTMLButtonElement;
+    resumeBtn.disabled = resumingStop;
+    resumeBtn.addEventListener("click", handleResumeSwarmStop);
+
+    const actions = el(
+      "div",
+      { class: "inline-bar" },
+      resumePendingCardId
+        ? renderTcbSignLink(resumePendingCardId, "前往签字恢复", ctx.store.get().tcbOrigin)
+        : null,
+      resumeBtn,
+    );
+
+    return el(
+      "div",
+      {
+        class:
+          position === "composer"
+            ? "chat-guard-banner chat-guard-banner-composer tone-danger"
+            : "chat-guard-banner tone-danger",
+        role: "alert",
+        "data-chat-stop-banner": position,
+      },
+      el(
+        "div",
+        { class: "chat-guard-text" },
+        el(
+          "div",
+          { class: "chat-guard-title" },
+          `当前项目已急停锁定（epoch #${epoch.toString()}），需先恢复运行才能发消息或拉起 Agent`,
+        ),
+        resumeStatusMessage ? el("div", { class: "fg2 text-11" }, resumeStatusMessage) : null,
+      ),
+      actions,
+    );
+  };
+
+  const renderGuardBanners = () => {
+    clearChildren(topBannerSlot);
+    clearChildren(composerBannerSlot);
+    const { stopLock, isStopLocked, deadCount, noAliveBlocked } = getStopAndAliveGuard();
+
+    if (isStopLocked && stopLock) {
+      topBannerSlot.appendChild(buildStopBanner("top", stopLock.stopEpoch));
+      composerBannerSlot.appendChild(buildStopBanner("composer", stopLock.stopEpoch));
+      return;
+    }
+
+    if (noAliveBlocked) {
+      const spawnActionBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "btn btn-primary btn-sm",
+          "data-chat-action": "banner-spawn-agent",
+        },
+        "+ 拉起 Agent",
+      );
+      spawnActionBtn.addEventListener("click", () => openSpawnAgentDrawer(ctx, activeSwarmId));
+
+      composerBannerSlot.appendChild(
+        el(
+          "div",
+          {
+            class: "chat-guard-banner chat-guard-banner-composer tone-warn",
+            role: "status",
+            "data-chat-no-alive-banner": "true",
+          },
+          el(
+            "div",
+            { class: "chat-guard-text" },
+            el("div", { class: "chat-guard-title" }, `当前项目暂无存活 Agent（已有 ${deadCount} 个已终止）`),
+            el(
+              "div",
+              { class: "fg2 text-11" },
+              "为避免向无存活成员的群静默发空消息，已阻断发送；请先拉起新 Agent 或前往 Agents 页重生。",
+            ),
+          ),
+          spawnActionBtn,
+        ),
+      );
+    }
+  };
+
   const renderTokens = () => {
     clearChildren(tokenBar);
     for (const m of selectedMentions) {
@@ -398,15 +599,25 @@ export function mountChatView(
       });
       tokenBar.appendChild(el("span", { class: "mention-pill" }, formatId(r, 12, 8), rm));
     }
+    const { stopLock, isStopLocked, deadCount, noAliveBlocked } = getStopAndAliveGuard();
     const dmBlocked = mode === "dm" && !dmPeer.trim();
-    textarea.disabled = dmBlocked;
-    sendBtn.disabled = dmBlocked;
-    textarea.placeholder = dmBlocked
-      ? "私信模式：请先在左侧选择收件人（未选收件人前禁止发送，绝不回落公开频道）"
-      : "输入消息… @ 提及成员（结构化门铃）· # 插入引用 · / 斜杠命令 · ⏎ 发送";
-    const defaultTarget = resolveDefaultTargetAgent(members, mode);
-    if (dmBlocked) {
+    textarea.disabled = isStopLocked || dmBlocked;
+    sendBtn.disabled = isStopLocked || dmBlocked || noAliveBlocked;
+    attachBtn.disabled = isStopLocked || dmBlocked;
+    textarea.placeholder = isStopLocked
+      ? `当前项目已急停锁定（epoch #${stopLock!.stopEpoch.toString()}），请先申请恢复运行`
+      : dmBlocked
+        ? "私信模式：请先在左侧选择收件人（未选收件人前禁止发送，绝不回落公开频道）"
+        : noAliveBlocked
+          ? `当前项目暂无存活 Agent（已有 ${deadCount} 个已终止），请先拉起 Agent`
+          : "输入消息… @ 提及成员（结构化门铃）· # 插入引用 · / 斜杠命令 · ⏎ 发送";
+    const defaultTarget = resolveDefaultTargetAgent(getSwarmMembers(), mode);
+    if (isStopLocked) {
+      wakeHint.textContent = `当前项目已急停锁定（epoch #${stopLock!.stopEpoch.toString()}），恢复运行后方可发送`;
+    } else if (dmBlocked) {
       wakeHint.textContent = "请先选择私信收件人";
+    } else if (noAliveBlocked) {
+      wakeHint.textContent = "当前项目暂无存活 Agent，已阻断发送";
     } else if (mode === "dm") {
       wakeHint.textContent = `当前私信将发给 @${memberDisplayLabel(dmPeer)}`;
     } else if (selectedMentions.length > 0) {
@@ -514,8 +725,11 @@ export function mountChatView(
             operatorHint = "ON";
             if (res.swarmId !== activeSwarmId) {
               members = [];
+              membersLoaded = false;
               channels = [];
               loadedSwarmHomeStream = undefined;
+              resumeStatusMessage = "";
+              resumePendingCardId = "";
             }
             activeSwarmId = res.swarmId;
             mode = "main";
@@ -541,22 +755,30 @@ export function mountChatView(
     });
     sidebarList.appendChild(opBtn);
 
-    sidebarList.appendChild(el("div", { class: "caps pad-section" }, "SWARMS"));
+    sidebarList.appendChild(el("div", { class: "caps pad-section" }, "项目 / SWARMS"));
     const swarmIds = Array.from(
       new Set([...st.swarms.map((s) => s.swarmId), ...st.dashboard.swarms.map((s) => s.swarmId)]),
     );
     for (const sid of swarmIds) {
       const sum = st.dashboard.swarms.find((s) => s.swarmId === sid);
+      const displayName = resolveSwarmDisplayName(sid, st);
+      const stopLock = resolveSwarmStopLock(sid, st);
       const btn = el(
         "button",
         {
           type: "button",
           class: sid === activeSwarmId && mode !== "dm" ? "chat-conv-item active" : "chat-conv-item",
+          "data-chat-swarm-item": sid,
         },
-        el("span", { class: "mono" }, formatId(sid, 10, 4)),
-        sum && sum.unreadInboxCount > 0
-          ? el("span", { class: "status-code tone-signal" }, String(sum.unreadInboxCount))
-          : null,
+        el("span", { class: "chat-conv-name" }, displayName),
+        el(
+          "span",
+          { class: "inline-bar" },
+          stopLock ? el("span", { class: "status-code tone-danger" }, "STOP") : null,
+          sum && sum.unreadInboxCount > 0
+            ? el("span", { class: "status-code tone-signal" }, String(sum.unreadInboxCount))
+            : null,
+        ),
       );
       btn.addEventListener("click", () => {
         userNavEpoch += 1;
@@ -567,8 +789,11 @@ export function mountChatView(
         dmPeer = "";
         if (switchedSwarm) {
           members = [];
+          membersLoaded = false;
           channels = [];
           loadedSwarmHomeStream = undefined;
+          resumeStatusMessage = "";
+          resumePendingCardId = "";
         }
         notifyContextChange();
         void loadScope();
@@ -760,15 +985,23 @@ export function mountChatView(
       chanControls.append(sel, newChanBtn);
     }
 
+    const stHeader = ctx.store.get();
+    const { isStopLocked } = getStopAndAliveGuard();
+    const headerTitle = activeSwarmId
+      ? resolveSwarmDisplayName(activeSwarmId, stHeader)
+      : "未选择项目";
+
     const spawnHeaderBtn = el(
       "button",
       {
         type: "button",
         class: "btn btn-sm",
+        disabled: isStopLocked,
         "data-chat-action": "spawn-agent",
       },
       "+ 手动拉起 Agent",
-    );
+    ) as HTMLButtonElement;
+    spawnHeaderBtn.disabled = isStopLocked;
     spawnHeaderBtn.addEventListener("click", () => openSpawnAgentDrawer(ctx, activeSwarmId));
 
     const stopBtn = el("button", { type: "button", class: "btn btn-danger btn-sm" }, "STOP");
@@ -778,7 +1011,19 @@ export function mountChatView(
       el(
         "div",
         { class: "inline-bar" },
-        el("strong", { class: "mono" }, activeSwarmId || "未选择 Swarm"),
+        el("strong", { "data-chat-header-title": "true" }, headerTitle),
+        activeSwarmId
+          ? el(
+              "span",
+              { "data-chat-swarm-id-chip": activeSwarmId },
+              renderIdChip(
+                activeSwarmId,
+                () => ctx.pushToast({ title: "已复制 Swarm ID", detail: activeSwarmId, tone: "neutral" }),
+                12,
+                6,
+              ),
+            )
+          : null,
         mode === "dm" ? el("span", { class: "mono muted" }, `→ DM ${dmPeer ? memberDisplayLabel(dmPeer) : "未选择"}`) : null,
         tabs,
         chanControls,
@@ -979,6 +1224,42 @@ export function mountChatView(
     clearChildren(contextSlot);
     const st = ctx.store.get();
     const sw = st.swarms.find((s) => s.swarmId === activeSwarmId);
+    const { stopLock, isStopLocked, deadCount } = getStopAndAliveGuard();
+
+    if (activeSwarmId) {
+      const displayName = resolveSwarmDisplayName(activeSwarmId, st);
+      const subtitle = resolveSwarmSubtitle(activeSwarmId, st);
+      contextSlot.appendChild(
+        el(
+          "div",
+          { "data-chat-swarm-detail": "true" },
+          el("div", { class: "caps" }, "PROJECT DETAIL"),
+          el("div", { class: "mt-6 fw-600" }, displayName),
+          subtitle ? el("div", { class: "fg2 mt-2 text-12" }, subtitle) : null,
+          el(
+            "div",
+            { class: "inline-bar mt-6" },
+            el("span", { class: "muted text-11" }, "Swarm ID"),
+            renderIdChip(
+              activeSwarmId,
+              () => ctx.pushToast({ title: "已复制 Swarm ID", detail: activeSwarmId, tone: "neutral" }),
+              12,
+              6,
+            ),
+          ),
+          stopLock
+            ? el(
+                "div",
+                { class: "mt-6" },
+                renderStatusCode({
+                  ...STOP_PHASE_SEMANTICS[stopLock.phase],
+                  code: `${STOP_PHASE_SEMANTICS[stopLock.phase].code} · e#${stopLock.stopEpoch.toString()}`,
+                }),
+              )
+            : null,
+        ),
+      );
+    }
 
     contextSlot.appendChild(
       el(
@@ -995,10 +1276,12 @@ export function mountChatView(
       {
         type: "button",
         class: "btn btn-sm",
+        disabled: isStopLocked,
         "data-chat-context-action": "spawn-agent",
       },
       "+ 手动拉起 Agent",
-    );
+    ) as HTMLButtonElement;
+    spawnCtxBtn.disabled = isStopLocked;
     spawnCtxBtn.addEventListener("click", () => openSpawnAgentDrawer(ctx, activeSwarmId));
 
     const memberList = el("div", { class: "form-stack mt-6" });
@@ -1019,7 +1302,11 @@ export function mountChatView(
         el(
           "div",
           { class: "inline-bar row-between" },
-          el("div", { class: "caps" }, `MEMBERS · ${members.length}`),
+          el(
+            "div",
+            { class: "caps" },
+            deadCount > 0 ? `MEMBERS · ${members.length} (${deadCount} DEAD)` : `MEMBERS · ${members.length}`,
+          ),
           activeSwarmId ? spawnCtxBtn : null,
         ),
         memberList,
@@ -1081,6 +1368,8 @@ export function mountChatView(
             );
             renderMessages(false);
             renderContextPanel();
+            renderGuardBanners();
+            renderTokens();
           } else if (frame.frame.case === "draftState") {
             draftState = frame.frame.value;
             draftRemainingMs = frame.frame.value.hardCapRemainingMs;
@@ -1148,6 +1437,7 @@ export function mountChatView(
 
     renderHeader();
     renderSidebar();
+    renderGuardBanners();
     // S2-P0-02：在任何异步请求之前同步更新输入框/发送按钮禁用态
     renderTokens();
     if (!reqSwarmId) {
@@ -1182,11 +1472,13 @@ export function mountChatView(
       if (disposed || myEpoch !== loadEpoch) return;
       if (snapRes) {
         members = snapRes.agents;
+        membersLoaded = true;
         if (snapRes.swarm?.homeStream) loadedSwarmHomeStream = snapRes.swarm.homeStream;
       }
       if (chanRes) channels = chanRes.channels;
       renderSidebar();
       renderHeader();
+      renderGuardBanners();
       renderMessages();
       renderContextPanel();
       renderTokens();
@@ -1237,6 +1529,7 @@ export function mountChatView(
     snapshotDone = true;
     if (snapRes) {
       members = snapRes.agents;
+      membersLoaded = true;
       if (snapRes.swarm?.homeStream) {
         loadedSwarmHomeStream = snapRes.swarm.homeStream;
         // R7-P1-01：冷启动 GetCapabilities 未返回前若快照已携带真实权威 homeStream，立即以真实 scopeRef 重建 Read/Tail
@@ -1254,6 +1547,7 @@ export function mountChatView(
     messages = mergeBoardMessages(initialMsgs, buffered);
     renderSidebar();
     renderHeader();
+    renderGuardBanners();
     renderMessages();
     renderContextPanel();
     renderTokens();
@@ -1358,6 +1652,17 @@ export function mountChatView(
   const handleSend = async () => {
     const text = textarea.value.trim();
     if (!text) return;
+
+    // 急停锁硬守卫：Swarm 处于 STOP 锁定态时严禁发消息或执行发送类指令
+    const guard = getStopAndAliveGuard();
+    if (guard.isStopLocked && guard.stopLock) {
+      ctx.pushToast({
+        title: "当前项目已急停锁定，已阻断发送",
+        detail: `当前处于 epoch #${guard.stopLock.stopEpoch.toString()} 急停锁，请先申请恢复运行。`,
+        tone: "danger",
+      });
+      return;
+    }
 
     // R4-P0-01：在任何 await（含 reportDraft(false) 与 RPC）之前同步冻结全部发送上下文，严禁中途切群/切频道致正文误发至新目标
     const frozenEpoch = loadEpoch;
@@ -1519,6 +1824,15 @@ export function mountChatView(
     }
 
     if (!frozenScope || !frozenSwarmId) return;
+    // 无存活 Agent 硬守卫：非私信模式下绝不向空群或全 DEAD 群静默发空 mention 消息
+    if (guard.noAliveBlocked) {
+      ctx.pushToast({
+        title: "当前项目暂无存活 Agent，已阻断发送",
+        detail: `已有 ${guard.deadCount} 个已终止成员，请先点击「+ 拉起 Agent」启动或重生成员。`,
+        tone: "warn",
+      });
+      return;
+    }
     // P1-01：公开频道硬守卫——绝不允许向 dm.* 命名空间提交公开 PostMessage
     if (!frozenPostChannel || frozenPostChannel.startsWith("dm.")) {
       ctx.pushToast({
@@ -1620,7 +1934,10 @@ export function mountChatView(
         return;
       }
       renderSidebar();
+      renderHeader();
+      renderGuardBanners();
       renderContextPanel();
+      renderTokens();
     },
     destroy: () => {
       disposed = true;
