@@ -20,11 +20,15 @@ import (
 	"github.com/nerv-project/nerv/internal/drivers/shared/holder"
 	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 	"google.golang.org/protobuf/proto"
 )
 
-var _ spi.HarnessDriver = (*Driver)(nil)
+var (
+	_ spi.HarnessDriver   = (*Driver)(nil)
+	_ spi.HolderInspector = (*Driver)(nil)
+)
 
 // Option 配置 opencode.Driver 实例。
 type Option func(*Driver)
@@ -1548,11 +1552,20 @@ func (s *ocSession) handleSSEData(data []byte) {
 		var p struct {
 			SessionID string `json:"sessionID"`
 			Part      struct {
-				ID        string `json:"id"`
-				SessionID string `json:"sessionID"`
-				MessageID string `json:"messageID"`
-				Type      string `json:"type"`
-				Text      string `json:"text"`
+				ID        string   `json:"id"`
+				SessionID string   `json:"sessionID"`
+				MessageID string   `json:"messageID"`
+				Type      string   `json:"type"`
+				Text      string   `json:"text"`
+				Tool      string   `json:"tool"`
+				Files     []string `json:"files"`
+				State     struct {
+					Status string          `json:"status"`
+					Title  string          `json:"title"`
+					Error  string          `json:"error"`
+					Output string          `json:"output"`
+					Input  json.RawMessage `json:"input"`
+				} `json:"state"`
 			} `json:"part"`
 		}
 		_ = json.Unmarshal(props, &p)
@@ -1569,10 +1582,79 @@ func (s *ocSession) handleSSEData(data []byte) {
 		turnID := s.activeTurnID
 		var chunkKind string
 		var rawPayload []byte
+		var act *spi.ActivityEvent
 		switch p.Part.Type {
-		case "tool", "patch", "tool-invocation":
+		case "tool", "tool-invocation":
+			toolName := strings.TrimSpace(p.Part.Tool)
+			if toolName == "" {
+				toolName = strings.TrimSpace(p.Part.State.Title)
+			}
+			if toolName == "" {
+				toolName = "tool"
+			}
+			st := strings.ToLower(strings.TrimSpace(p.Part.State.Status))
+			lowerTool := strings.ToLower(toolName)
+			isCmd := lowerTool == "bash" || lowerTool == "shell" || lowerTool == "command"
+			switch st {
+			case "completed", "done", "error", "failed":
+				chunkKind = "tool_result"
+				actStatus := "ok"
+				if st == "error" || st == "failed" || p.Part.State.Error != "" {
+					actStatus = "error"
+				}
+				actKind := nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT
+				if isCmd {
+					actKind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND
+				}
+				detail := strings.TrimSpace(p.Part.State.Output)
+				if p.Part.State.Error != "" {
+					detail = p.Part.State.Error
+				}
+				summary := strings.TrimSpace(p.Part.State.Title)
+				if summary == "" {
+					summary = fmt.Sprintf("%s (%s)", toolName, actStatus)
+				}
+				rawPayload, _ = json.Marshal(map[string]any{"tool": toolName, "status": actStatus, "summary": summary})
+				act = &spi.ActivityEvent{
+					Kind:    actKind,
+					Title:   toolName,
+					Summary: summary,
+					Detail:  detail,
+					Status:  actStatus,
+				}
+			default:
+				chunkKind = "tool_call"
+				actKind := nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL
+				if isCmd {
+					actKind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND
+				}
+				summary := strings.TrimSpace(p.Part.State.Title)
+				if summary == "" {
+					summary = "调用 " + toolName
+				}
+				rawPayload, _ = json.Marshal(map[string]any{"tool": toolName, "status": "running", "summary": summary})
+				act = &spi.ActivityEvent{
+					Kind:    actKind,
+					Title:   toolName,
+					Summary: summary,
+					Detail:  strings.TrimSpace(string(p.Part.State.Input)),
+					Status:  "running",
+				}
+			}
+		case "patch":
 			chunkKind = "tool_diff"
 			rawPayload = props
+			title := "文件变更"
+			if len(p.Part.Files) > 0 {
+				title = strings.Join(p.Part.Files, ", ")
+			}
+			act = &spi.ActivityEvent{
+				Kind:    nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_FILE_CHANGE,
+				Title:   title,
+				Summary: "应用文件补丁: " + title,
+				Detail:  strings.TrimSpace(string(props)),
+				Status:  "ok",
+			}
 		case "reasoning":
 			chunkKind = "reasoning_delta"
 			if p.Part.Text != "" {
@@ -1598,7 +1680,7 @@ func (s *ocSession) handleSSEData(data []byte) {
 		if chunkKind == "" {
 			return
 		}
-		if payload := shared.BoundSurfacePayload(rawPayload); len(payload) > 0 {
+		if payload := shared.BoundSurfacePayload(rawPayload); len(payload) > 0 || act != nil {
 			s.emitFact(spi.DriverFact{
 				Kind:             spi.FactSurfaceChunk,
 				InstanceID:       s.handle.InstanceID,
@@ -1607,6 +1689,7 @@ func (s *ocSession) handleSSEData(data []byte) {
 				TurnID:           turnID,
 				SurfaceChunkKind: chunkKind,
 				SurfacePayload:   payload,
+				Activity:         act,
 				ObservedAt:       time.Now(),
 			})
 		}
@@ -1785,6 +1868,24 @@ func (d *Driver) sessionByInstance(instanceID string) (*ocSession, bool) {
 	sess, ok := d.sessions[instanceID]
 	d.mu.RUnlock()
 	return sess, ok
+}
+
+// InspectHolder 实现 spi.HolderInspector：返回 opencode 受管进程组 PGID 与活跃子进程列表。
+func (d *Driver) InspectHolder(_ context.Context, h spi.Handle) (spi.HolderRuntimeInfo, error) {
+	sess, ok := d.sessionByInstance(h.InstanceID)
+	if !ok || sess == nil {
+		return spi.HolderRuntimeInfo{}, nil
+	}
+	info := spi.HolderRuntimeInfo{
+		HolderVersion:  "opencode-serve",
+		ProcessGroupID: int32(sess.pgid),
+		ConnEpoch:      sess.handle.ConnEpoch,
+		ControlRev:     sess.handle.ControlRev,
+	}
+	if sess.pid > 0 {
+		info.LiveChildPIDs = []int32{int32(sess.pid)}
+	}
+	return info, nil
 }
 
 func (d *Driver) handleByInstance(instanceID string) (spi.Handle, bool) {

@@ -29,12 +29,17 @@ const (
 // probeLocalHarnesses 并发遍历已注册驱动执行 d.Probe(ctx, spi.ProbeSpec{})，
 // 返回本机实测可用 Harness 名称列表以及全部驱动的完整 *nervv1.CapabilityEvidence。
 func probeLocalHarnesses(ctx context.Context, drivers spi.DriverRegistry) ([]string, []*nervv1.CapabilityEvidence) {
+	harnesses, evidences, _ := probeLocalHarnessesByDriver(ctx, drivers)
+	return harnesses, evidences
+}
+
+func probeLocalHarnessesByDriver(ctx context.Context, drivers spi.DriverRegistry) ([]string, []*nervv1.CapabilityEvidence, map[string]*nervv1.CapabilityEvidence) {
 	if drivers == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	names := drivers.List()
 	if len(names) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	type probeOutcome struct {
@@ -76,10 +81,12 @@ func probeLocalHarnesses(ctx context.Context, drivers spi.DriverRegistry) ([]str
 
 	var harnesses []string
 	var evidences []*nervv1.CapabilityEvidence
+	byDriver := make(map[string]*nervv1.CapabilityEvidence, len(results))
 	for _, r := range results {
 		if r.evidence == nil {
 			continue
 		}
+		byDriver[r.name] = r.evidence
 		evidences = append(evidences, r.evidence)
 		if r.available {
 			harnesses = append(harnesses, r.name)
@@ -89,7 +96,7 @@ func probeLocalHarnesses(ctx context.Context, drivers spi.DriverRegistry) ([]str
 	slices.SortFunc(evidences, func(a, b *nervv1.CapabilityEvidence) int {
 		return strings.Compare(a.GetBinary(), b.GetBinary())
 	})
-	return harnesses, evidences
+	return harnesses, evidences, byDriver
 }
 
 func isHarnessAvailable(ev *nervv1.CapabilityEvidence) bool {
@@ -154,7 +161,12 @@ func runNodeBeaconLoop(ctx context.Context, cfg CommonFlags, tr *mesh.Transport,
 		tickCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 
-		harnesses, evidences := probeLocalHarnesses(tickCtx, drivers)
+		harnesses, evidences, byDriver := probeLocalHarnessesByDriver(tickCtx, drivers)
+		if backend.rt != nil && backend.rt.Runner != nil {
+			for drvName, ev := range byDriver {
+				backend.rt.Runner.CacheProbeEvidence(drvName, ev)
+			}
+		}
 		_ = persistNodeCapabilityEvidence(tickCtx, backend, cfg.NodeID, evidences)
 		_, _ = modelCache.ProbeAndPersist(tickCtx, backend, cfg.NodeID, drivers, false)
 

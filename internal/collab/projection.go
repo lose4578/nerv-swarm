@@ -47,6 +47,19 @@ func (e *Engine) projectEnvelope(ctx context.Context, ev *nervv1.CanonicalEnvelo
 			if err := tx.IndexDocument(ctx, skID, ev.GetRef().GetSeq(), msg.GetTitle(), msg.GetBody()); err != nil {
 				return err
 			}
+			if err := applyDoneMessageToTasksTx(ctx, tx, skID, eventURI, ev, msg, nowNs); err != nil {
+				return err
+			}
+
+		case PayloadTaskPublished:
+			if err := projectTaskPublishedTx(ctx, tx, skID, ev, nowNs); err != nil {
+				return err
+			}
+
+		case PayloadTaskUpdated:
+			if err := projectTaskUpdatedTx(ctx, tx, skID, ev, nowNs); err != nil {
+				return err
+			}
 
 		case PayloadDirectMessage:
 			// 群内 DM 物理隔离在独立表，严禁写入 collab_messages 或 FTS5，彻底杜绝泄露至外部 ref_get。

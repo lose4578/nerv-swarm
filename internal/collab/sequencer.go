@@ -676,7 +676,16 @@ func (e *Engine) decideCollabLocked(ctx context.Context, env *nervv1.CanonicalEn
 				}
 			}
 		}
+		if msg.GetIntent() == nervv1.IntentKind_INTENT_KIND_DONE {
+			stampCommittedAtMeta(env, e.now().UnixNano())
+		}
 		return []*nervv1.CanonicalEnvelope{env}, nervv1.ErrorCode_ERROR_CODE_UNSPECIFIED, "", nil
+
+	case PayloadTaskPublished:
+		return e.decideTaskPublishedLocked(env)
+
+	case PayloadTaskUpdated:
+		return e.decideTaskUpdatedLocked(env)
 
 	case PayloadRoomRevealReq:
 		req := &nervv1.ControlRoomRequest{}
@@ -1302,6 +1311,9 @@ func (e *Engine) foldMemoryLocked(ev *nervv1.CanonicalEnvelope) error {
 		if rr, ok := e.rooms[scopeRef]; ok {
 			rr.archived = true
 		}
+
+	case PayloadTaskPublished:
+		e.foldTaskMemoryLocked(ev)
 
 	case PayloadMessagePosted:
 		if rr, ok := e.rooms[scopeRef]; ok {

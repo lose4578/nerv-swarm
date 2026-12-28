@@ -41,12 +41,20 @@ type TurnContext struct {
 	SteerCh        <-chan string
 	requestPermFn  func(ctx context.Context, kind, reqID, summary, rawPayload string, opts []WirePermissionOption) (PermissionReply, error)
 	emitSurfaceFn  func(kind string, payload []byte)
+	emitActivityFn func(kind, title, summary, detail, status string)
 }
 
-// EmitSurfaceChunk 向上发射有界 L2 实时遥测块（token_delta | tool_diff | pty_viewport），仅用于展示绝不驱动状态机。
+// EmitSurfaceChunk 向上发射有界 L2 实时遥测块（token_delta | reasoning_delta | tool_call | tool_result | tool_diff | pty_viewport | error），仅用于展示绝不驱动状态机。
 func (tc *TurnContext) EmitSurfaceChunk(kind string, payload []byte) {
 	if tc.emitSurfaceFn != nil && kind != "" && len(payload) > 0 {
 		tc.emitSurfaceFn(kind, shared.BoundSurfacePayload(payload))
+	}
+}
+
+// EmitActivity 向上发射带结构化标题、摘要与状态的标准化活动块（供活动时间线持久化与 L2 实时推送）。
+func (tc *TurnContext) EmitActivity(kind, title, summary, detail, status string) {
+	if tc.emitActivityFn != nil && kind != "" {
+		tc.emitActivityFn(kind, title, summary, detail, status)
 	}
 }
 
@@ -185,6 +193,18 @@ func RunWorkerLoop(ctx context.Context, r io.Reader, w io.Writer, handler Worker
 							TurnID:       m.TurnID,
 							ChunkKind:    kind,
 							ChunkPayload: string(payload),
+						})
+					},
+					emitActivityFn: func(kind, title, summary, detail, status string) {
+						bounded := shared.BoundSurfacePayload([]byte(detail))
+						_ = send(UpMsg{
+							Type:            "surface_chunk",
+							TurnID:          m.TurnID,
+							ChunkKind:       kind,
+							ChunkPayload:    string(bounded),
+							ActivityTitle:   title,
+							ActivitySummary: summary,
+							ActivityStatus:  status,
 						})
 					},
 					requestPermFn: func(pctx context.Context, kind, reqID, summary, rawPayload string, opts []WirePermissionOption) (PermissionReply, error) {
@@ -355,6 +375,15 @@ func DefaultReferenceHandler() WorkerHandler {
 				tc.EmitSurfaceChunk(kind, []byte(body))
 			}
 			return "surface:" + kind, "completed"
+		}
+
+		// 1c. 显式发射结构化活动指令："emit_activity:<kind>:<title>:<detail>"
+		if strings.HasPrefix(p, "emit_activity:") {
+			parts := strings.SplitN(strings.TrimPrefix(p, "emit_activity:"), ":", 3)
+			if len(parts) == 3 && parts[0] != "" {
+				tc.EmitActivity(parts[0], parts[1], parts[1], parts[2], "ok")
+			}
+			return "activity:" + parts[0], "completed"
 		}
 
 		// 2. 等待转向或取消指令："wait_steer"

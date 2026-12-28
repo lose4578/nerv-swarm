@@ -176,6 +176,28 @@ ALTER TABLE runtime_agents ADD COLUMN permission_mode INTEGER NOT NULL DEFAULT 0
 ALTER TABLE runtime_agents ADD COLUMN effort TEXT NOT NULL DEFAULT '';
 `,
 		},
+		{
+			Scope:   runtimeStoreScope,
+			Version: 3,
+			SQL: `
+CREATE TABLE IF NOT EXISTS runtime_agent_activities (
+	agent_id TEXT NOT NULL,
+	activity_seq INTEGER NOT NULL,
+	turn_id TEXT NOT NULL DEFAULT '',
+	kind INTEGER NOT NULL,
+	title TEXT NOT NULL DEFAULT '',
+	summary TEXT NOT NULL DEFAULT '',
+	detail TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT '',
+	source_ref TEXT NOT NULL DEFAULT '',
+	created_at_unix_ns INTEGER NOT NULL,
+	PRIMARY KEY (agent_id, activity_seq)
+);
+
+CREATE INDEX IF NOT EXISTS runtime_idx_activities_agent_turn
+	ON runtime_agent_activities (agent_id, turn_id, activity_seq);
+`,
+		},
 	}
 }
 

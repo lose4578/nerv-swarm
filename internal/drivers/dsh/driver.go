@@ -486,6 +486,14 @@ func (d *Driver) CleanupHolderUDS(ctx context.Context, h spi.Handle) error {
 	return d.engine.CleanupHolderUDS(ctx, h)
 }
 
+// InspectHolder 实现 spi.HolderInspector：对非 Bridged 的 ACP 会话返回受管 holder 诊断元信息。
+func (d *Driver) InspectHolder(ctx context.Context, h spi.Handle) (spi.HolderRuntimeInfo, error) {
+	if d.isBridged(h) {
+		return spi.HolderRuntimeInfo{}, nil
+	}
+	return d.engine.InspectHolder(ctx, h)
+}
+
 func (d *Driver) isBridged(h spi.Handle) bool {
 	if h.Ownership == nervv1.OwnershipMode_OWNERSHIP_MODE_BRIDGED {
 		return true

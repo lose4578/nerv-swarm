@@ -17,6 +17,7 @@ import (
 	"github.com/nerv-project/nerv/internal/drivers/shared/holder"
 	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
 	"github.com/nerv-project/nerv/pkg/spi"
 )
 
@@ -24,10 +25,12 @@ var (
 	_ spi.HarnessDriver    = (*Driver)(nil)
 	_ spi.HolderReattacher = (*Driver)(nil)
 	_ spi.HolderCleaner    = (*Driver)(nil)
+	_ spi.HolderInspector  = (*Driver)(nil)
 )
 
 type sdkReattachMeta struct {
 	NativeSessionID string `json:"native_session_id"`
+	StateDir        string `json:"state_dir,omitempty"`
 }
 
 // Option 配置 sdk.Driver 实例。
@@ -374,6 +377,7 @@ func (d *Driver) spawnInternal(ctx context.Context, key *nervv1.OpKey, digest []
 	}
 	d.saveReattachMeta(spec.InstanceID, spec.RunEpoch, sdkReattachMeta{
 		NativeSessionID: sess.nativeSessionID,
+		StateDir:        stateDir,
 	})
 
 	d.mu.Lock()
@@ -982,9 +986,14 @@ func (d *Driver) Reattach(ctx context.Context, handle spi.Handle, lastOffset spi
 		Ownership:  nervv1.OwnershipMode_OWNERSHIP_MODE_SPAWNED,
 		HolderUDS:  udsPath,
 	}
+	stateDir := strings.TrimSpace(meta.StateDir)
+	if stateDir == "" {
+		stateDir = holder.FindLatestStateDir(d.stateRoot(), fmt.Sprintf("%s-%d-", handle.InstanceID, runEpoch))
+	}
 	sess := &sdkSession{
 		handle:          h,
 		nativeSessionID: strings.TrimSpace(meta.NativeSessionID),
+		stateDir:        stateDir,
 		client:          cli,
 		readyCh:         make(chan string, 1),
 		doneCh:          make(chan struct{}),
@@ -1022,6 +1031,21 @@ func (d *Driver) CleanupHolderUDS(_ context.Context, handle spi.Handle) error {
 		_ = os.Remove(d.reattachMetaPath(handle.InstanceID, handle.RunEpoch))
 	}
 	return nil
+}
+
+// InspectHolder 实现 spi.HolderInspector：返回 SDK 受管 holder 版本、进程组、活跃子进程与状态目录。
+func (d *Driver) InspectHolder(ctx context.Context, handle spi.Handle) (spi.HolderRuntimeInfo, error) {
+	sess, err := d.getSession(handle.InstanceID)
+	if err != nil {
+		runEpoch := handle.RunEpoch
+		if runEpoch == 0 {
+			runEpoch = 1
+		}
+		return spi.HolderRuntimeInfo{
+			StateDir: holder.FindLatestStateDir(d.stateRoot(), fmt.Sprintf("%s-%d-", handle.InstanceID, runEpoch)),
+		}, nil
+	}
+	return holder.InspectClient(ctx, sess.client, sess.stateDir), nil
 }
 
 func (d *Driver) stateRoot() string {
@@ -1217,7 +1241,12 @@ func (s *sdkSession) pumpEvents(ownerID, nodeID string) {
 				ObservedAt: time.Now(),
 			})
 		case "surface_chunk":
-			if msg.ChunkKind != "" && len(msg.ChunkPayload) > 0 {
+			if msg.ChunkKind != "" && (len(msg.ChunkPayload) > 0 || msg.ActivityTitle != "" || msg.ActivitySummary != "") {
+				payload := shared.BoundSurfacePayload([]byte(msg.ChunkPayload))
+				var act *spi.ActivityEvent
+				if msg.ActivityTitle != "" || msg.ActivitySummary != "" || msg.ActivityStatus != "" {
+					act = buildSDKActivityEvent(msg, string(payload))
+				}
 				s.emitFact(spi.DriverFact{
 					Offset:           spi.EventOffset(item.Event.GetOffset()),
 					Kind:             spi.FactSurfaceChunk,
@@ -1226,7 +1255,8 @@ func (s *sdkSession) pumpEvents(ownerID, nodeID string) {
 					ConnEpoch:        s.handle.ConnEpoch,
 					TurnID:           spi.TurnID(msg.TurnID),
 					SurfaceChunkKind: msg.ChunkKind,
-					SurfacePayload:   shared.BoundSurfacePayload([]byte(msg.ChunkPayload)),
+					SurfacePayload:   payload,
+					Activity:         act,
 					ObservedAt:       time.Now(),
 				})
 			}
@@ -1236,4 +1266,44 @@ func (s *sdkSession) pumpEvents(ownerID, nodeID string) {
 
 func (s *sdkSession) emitFact(fact spi.DriverFact) {
 	s.facts.Emit(fact)
+}
+
+func buildSDKActivityEvent(msg UpMsg, detail string) *spi.ActivityEvent {
+	kind := nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_OUTPUT
+	switch strings.TrimSpace(msg.ChunkKind) {
+	case "reasoning_delta":
+		kind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_REASONING
+	case "tool_call":
+		kind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL
+	case "tool_result":
+		kind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT
+	case "tool_diff":
+		kind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_FILE_CHANGE
+	case "pty_viewport":
+		kind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND
+	case "error":
+		kind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_ERROR
+	case "turn_event":
+		kind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TASK_RECEIVED
+	}
+	status := strings.TrimSpace(msg.ActivityStatus)
+	if status == "" {
+		if kind == nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_ERROR {
+			status = "error"
+		} else {
+			status = "ok"
+		}
+	}
+	title := strings.TrimSpace(msg.ActivityTitle)
+	summary := strings.TrimSpace(msg.ActivitySummary)
+	if summary == "" {
+		summary = title
+	}
+	return &spi.ActivityEvent{
+		Kind:    kind,
+		Title:   title,
+		Summary: summary,
+		Detail:  detail,
+		Status:  status,
+	}
 }

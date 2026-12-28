@@ -31,6 +31,18 @@ func submitTurnAutoReply(
 	nowFn func() time.Time,
 	reply delivery.TurnAutoReply,
 ) error {
+	return submitTurnAutoReplyWithRunner(ctx, authorityID, nodeID, collab, nil, nowFn, reply)
+}
+
+func submitTurnAutoReplyWithRunner(
+	ctx context.Context,
+	authorityID string,
+	nodeID string,
+	collab spi.CollabEngine,
+	runner *delivery.Runner,
+	nowFn func() time.Time,
+	reply delivery.TurnAutoReply,
+) error {
 	if collab == nil || reply.AgentID == "" || reply.ScopeRef == "" {
 		return nil
 	}
@@ -153,8 +165,18 @@ func submitTurnAutoReply(
 
 	submitCtx, cancel := context.WithTimeout(ctx, autoReplySubmitTimeout)
 	defer cancel()
-	_, err = collab.Submit(submitCtx, signed)
-	return err
+	res, err := collab.Submit(submitCtx, signed)
+	if err != nil {
+		return err
+	}
+	if runner != nil && !strings.HasPrefix(channel, "dm.") && res != nil && res.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		sourceRef := ""
+		if ref := res.GetReceipt().GetEventRef(); ref != nil {
+			sourceRef, _ = spi.FormatEventRefURI(ref)
+		}
+		runner.RecordBoardPostActivity(ctx, reply.AgentID, reply.TurnID, channel, body, sourceRef)
+	}
+	return nil
 }
 
 // deterministicAutoReplyOpID 基于 agentID + turnID + "auto_reply"（含实例代次防重生碰撞）生成确定性幂等 OpId。

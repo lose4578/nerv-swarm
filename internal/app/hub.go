@@ -264,6 +264,8 @@ func StartHub(ctx context.Context, cfg CommonFlags) (*HubInstance, error) {
 		DeviceAuth:       devRegistry,
 		AuthStore:        authStore,
 		NodeJoin:         backend,
+		AgentActivity:    backend,
+		TaskBoard:        backend,
 		ScopeReplayer:    backend,
 		DefaultPrincipal: defPrincipal,
 	})

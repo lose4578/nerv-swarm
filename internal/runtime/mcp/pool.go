@@ -427,6 +427,11 @@ func (p *Pool) toolBoardPost(ctx context.Context, attr CallAttribution, rawArgs 
 	res, err := p.submitEnvelope(ctx, principal, opID, parsed.StreamKey, channel, args.Mentions, parentRefs, nil, "nerv.v1.MessagePostedEvent", payloadBytes)
 	if err == nil && res != nil && res.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED && p.runner != nil && attr.AgentID != "" {
 		p.runner.MarkTurnPosted(attr.AgentID, attr.TurnID)
+		sourceRef := ""
+		if ref := res.GetReceipt().GetEventRef(); ref != nil {
+			sourceRef, _ = spi.FormatEventRefURI(ref)
+		}
+		p.runner.RecordBoardPostActivity(ctx, attr.AgentID, attr.TurnID, channel, args.Body, sourceRef)
 	}
 	return res, err
 }
