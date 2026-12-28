@@ -392,6 +392,8 @@ func (s *Supervisor) ReconcileOnStartup(ctx context.Context) error {
 	for _, rec := range agents {
 		state := rec.Agent.GetRuntimeState()
 		if state == nervv1.RuntimeState_RUNTIME_STATE_DEAD || state == nervv1.RuntimeState_RUNTIME_STATE_SUSPENDED {
+			// 已终止/挂起的旧实例仍可能残留崩溃前未收口的 runtime_pending_requests，启动对账同步清理并通知上层。
+			_, _ = s.runner.PurgePendingRequests(ctx, rec.Agent.GetAgentId(), false, nervv1.CardState_CARD_STATE_STALE, "reconcile startup: agent already dead or suspended")
 			continue
 		}
 
@@ -416,6 +418,9 @@ func (s *Supervisor) ReconcileOnStartup(ctx context.Context) error {
 			}
 			continue
 		}
+
+		// 清理存活 Agent 本地已超过 expires_at 的过期原生权限/提问请求并触发上层关闭通知。
+		_, _ = s.runner.PurgePendingRequests(ctx, rec.Agent.GetAgentId(), true, nervv1.CardState_CARD_STATE_EXPIRED, "reconcile startup: pending request expired")
 
 		// 对 WORKING / SUBMITTING / ARMED / RECONCILING 先切 RECONCILING 核查在途 OpKey 与原生状态。
 		switch state {
@@ -1037,6 +1042,7 @@ func (s *Supervisor) handleEmergencyStopWithOpKey(ctx context.Context, callerOpK
 
 	// 1 & 2. P0-05 + NEW-P0-01 + S1-P1-02 根治：与出站起发共享串行边界 + 同事务原子去重/晚到旧代次过滤/落盘 STOP 锁/压制 Agent/作废 WakeIntent！
 	var affected []*delivery.AgentRecord
+	var stopClosures []delivery.PendingRequestClosure
 	var stopSt localstore.StopState
 	var dupResult *nervv1.OpResult
 	var dupEpoch uint64
@@ -1075,7 +1081,7 @@ func (s *Supervisor) handleEmergencyStopWithOpKey(ctx context.Context, callerOpK
 		var txErr error
 		stopSt, applied, txErr = s.store.TriggerStopAtEpochAtomic(ctx, scopeKey, ev.GetReason(), ev.GetStopEpoch(), "runtime", func(tx *localstore.ScopedTx, st localstore.StopState) error {
 			var sErr error
-			affected, sErr = s.runner.StopScopeInTx(ctx, tx, scopeKey, st.StopEpoch, ev.GetReason())
+			affected, stopClosures, sErr = s.runner.StopScopeWithClosuresInTx(ctx, tx, scopeKey, st.StopEpoch, ev.GetReason())
 			if sErr != nil {
 				return sErr
 			}
@@ -1195,6 +1201,9 @@ func (s *Supervisor) handleEmergencyStopWithOpKey(ctx context.Context, callerOpK
 		s.persistStopOutcome(ctx, validCallerKey, eventDedupKey, updatedRes)
 		return updatedRec.toResponse(updatedRes), nil
 	}
+	if len(stopClosures) > 0 {
+		s.runner.NotifyPendingRequestClosed(ctx, stopClosures)
+	}
 	s.runner.EmitStoppedStates(affected)
 
 	opKey := validCallerKey
@@ -1211,22 +1220,31 @@ func (s *Supervisor) handleEmergencyStopWithOpKey(ctx context.Context, callerOpK
 		}
 	}
 
-	// 3. 逐个撤销在途回合，并按所有权三分法执行进程组清理或 Detach，同步绑定原 STOP 完整键、来源域、停止代与精确实例元组（P0-05）。
+	// 3. 并发撤销全部受影响 Agent 的在途回合，并按所有权三分法执行进程组清理或 Detach，
+	// 消除多 Agent 串行急停导致的 1 秒以上尾延迟，同时保持结果顺序确定与精确实例绑定（P0-05）。
 	overall := nervv1.StopPhase_STOP_PHASE_STOPPED
-	storedTargets := make([]storedStopTarget, 0, len(affected)+len(cancelledInflight))
+	storedTargets := make([]storedStopTarget, len(affected), len(affected)+len(cancelledInflight))
 
-	for _, rec := range affected {
-		targetOutcome := s.stopSingleAgent(ctx, opKey, scopeKey, stopSt.StopEpoch, rec, "")
-		overall = worseStopPhase(overall, targetOutcome.GetPhase())
-		storedTargets = append(storedTargets, storedStopTarget{
-			AgentID:            rec.Agent.GetAgentId(),
-			InstanceID:         rec.Agent.GetInstanceId(),
-			RunEpoch:           rec.Agent.GetRunEpoch(),
-			ControlRev:         rec.Handle.ControlRev,
-			Phase:              int32(targetOutcome.GetPhase()),
-			RemainingChildPids: append([]int32(nil), targetOutcome.GetRemainingChildPids()...),
-			Detail:             targetOutcome.GetDetail(),
-		})
+	var stopWG sync.WaitGroup
+	for i, rec := range affected {
+		stopWG.Add(1)
+		go func(idx int, agentRec *delivery.AgentRecord) {
+			defer stopWG.Done()
+			targetOutcome := s.stopSingleAgent(ctx, opKey, scopeKey, stopSt.StopEpoch, agentRec, "")
+			storedTargets[idx] = storedStopTarget{
+				AgentID:            agentRec.Agent.GetAgentId(),
+				InstanceID:         agentRec.Agent.GetInstanceId(),
+				RunEpoch:           agentRec.Agent.GetRunEpoch(),
+				ControlRev:         agentRec.Handle.ControlRev,
+				Phase:              int32(targetOutcome.GetPhase()),
+				RemainingChildPids: append([]int32(nil), targetOutcome.GetRemainingChildPids()...),
+				Detail:             targetOutcome.GetDetail(),
+			}
+		}(i, rec)
+	}
+	stopWG.Wait()
+	for _, t := range storedTargets {
+		overall = worseStopPhase(overall, nervv1.StopPhase(t.Phase))
 	}
 
 	// 3.5 (P0-05 + §8.3): 全部在途驱动起发共享同一个截止上下文等待收敛，杜绝 N 个起发重复等待超 1s；超时仍未收敛诚实标 PARTIAL！
@@ -1680,6 +1698,41 @@ func (s *Supervisor) HandleTriggerFire(ctx context.Context, ev *nervv1.TriggerFi
 		return nil, err
 	}
 	return res, nil
+}
+
+// ReportPendingRequestClosed 将节点运行时清理的挂起原生请求批量转换为 card.result 上报至 Hub，
+// 供 Wave 2（internal/app）接入 Runner.SetOnPendingRequestClosed 实现 OPEN -> CANCELLED/EXPIRED/STALE 收口。
+func (s *Supervisor) ReportPendingRequestClosed(ctx context.Context, closures []delivery.PendingRequestClosure) error {
+	var firstErr error
+	for _, c := range closures {
+		if c.CardID == "" || c.RequestKey == nil {
+			continue
+		}
+		cardRev := c.RequestKey.GetCardRev()
+		if cardRev == 0 {
+			cardRev = 1
+		}
+		finalState := c.FinalState
+		if finalState == nervv1.CardState_CARD_STATE_UNSPECIFIED {
+			finalState = nervv1.CardState_CARD_STATE_CANCELLED
+		}
+		closedAt := c.ClosedAt
+		if closedAt.IsZero() {
+			closedAt = s.now()
+		}
+		ev := &nervv1.CardResultReportedEvent{
+			CardId:     c.CardID,
+			CardRev:    cardRev,
+			NodeId:     s.nodeID,
+			FinalState: finalState,
+			Detail:     c.Reason,
+			ReportedAt: timestamppb.New(closedAt),
+		}
+		if err := s.publishCardResult(ctx, ev); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // ReportNativeRequestOpen 将节点侧原生弹窗事件通过 ControlBus 上报至 Hub（Node->Hub card.open）。

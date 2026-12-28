@@ -175,6 +175,16 @@ func IsControlFrame(frame *nervv1.DeliveryFrame) bool {
 	}
 }
 
+// IsBootstrapContextFrame 判断投递帧是否属于首轮附着上下文（角色卡 / 交接快照）。
+// 此类帧仅在有真实业务/控制帧唤醒时附着在批次前端投递，绝不可独立触发唤醒。
+func IsBootstrapContextFrame(frame *nervv1.DeliveryFrame) bool {
+	if frame == nil {
+		return false
+	}
+	ck := frame.GetContentKind()
+	return ck == "turn0_role_card" || ck == "handoff_snapshot"
+}
+
 // FrameScopeRef 提取帧所属作用域根 URI（不含 /<seq>）。
 func FrameScopeRef(frame *nervv1.DeliveryFrame) string {
 	if frame == nil {

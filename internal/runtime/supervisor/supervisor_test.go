@@ -25,6 +25,8 @@ type supMockDriver struct {
 	permStatus           nervv1.OutcomeStatus
 	permEvidenceLevel    nervv1.EvidenceLevel
 	permDelay            time.Duration
+	permEntered          chan struct{}
+	closeDelay           time.Duration
 	cancelCalls          int
 	closeModes           []spi.CloseMode
 	closeHandles         []spi.Handle
@@ -96,6 +98,12 @@ func (m *supMockDriver) Resume(_ context.Context, key *nervv1.OpKey, spec spi.Re
 
 func (m *supMockDriver) Close(_ context.Context, h spi.Handle, key *nervv1.OpKey, mode spi.CloseMode) (*nervv1.OpResult, error) {
 	m.mu.Lock()
+	delay := m.closeDelay
+	m.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.closeModes = append(m.closeModes, mode)
 	m.closeHandles = append(m.closeHandles, h)
@@ -164,6 +172,7 @@ func (m *supMockDriver) ListPending(context.Context, spi.Handle) ([]spi.PendingN
 func (m *supMockDriver) ForwardPermissionReply(_ context.Context, key *nervv1.OpKey, reqKey *nervv1.RequestKey, decision spi.PermissionDecision) (*nervv1.OpResult, error) {
 	m.mu.Lock()
 	delay := m.permDelay
+	entered := m.permEntered
 	status := m.permStatus
 	evLevel := m.permEvidenceLevel
 	m.permCalls++
@@ -171,6 +180,12 @@ func (m *supMockDriver) ForwardPermissionReply(_ context.Context, key *nervv1.Op
 	m.lastPermDecision = decision
 	m.mu.Unlock()
 
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
 	if delay > 0 {
 		time.Sleep(delay)
 	}
@@ -421,6 +436,7 @@ func TestCrossProcessCardDecidedToCardResultAndNonBlockingCancel(t *testing.T) {
 
 	// 2. 挂卡期间同时执行慢速权限回送与 CancelTurn，验证绝不死锁阻塞！
 	drv.permDelay = 40 * time.Millisecond
+	drv.permEntered = make(chan struct{}, 1)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -436,6 +452,8 @@ func TestCrossProcessCardDecidedToCardResultAndNonBlockingCancel(t *testing.T) {
 		})
 	}()
 
+	// 等待慢速权限回送进入驱动后立即并发调用 CancelTurn，确保真正覆盖在途非阻塞取消路径。
+	<-drv.permEntered
 	cancelStart := time.Now()
 	if _, err := runner.CancelTurn(ctx, &nervv1.OpKey{Issuer: "hub-alice", SubjectId: "alice", TargetScope: "agent:w1", OpId: "cancel-1"}, "w1", "turn-perm"); err != nil {
 		t.Fatalf("挂卡期间 CancelTurn 失败: %v", err)
@@ -3124,4 +3142,230 @@ func TestCardDecidedTransientFailClosedRetriesAndReducesVersionReads(t *testing.
 			t.Fatalf("恢复后应 APPLIED，实际 permCalls=%d results=%+v", drv.permCalls, bus.cardResults())
 		}
 	})
+}
+
+func TestConcurrentEmergencyStopMultiAgentsAndPendingCleanup(t *testing.T) {
+	ctx := context.Background()
+	drv := newSupMockDriver("codex")
+	drv.closeDelay = 120 * time.Millisecond
+	sup, runner, _, bus := setupSupervisorEnv(t, drv, nil, 10)
+
+	var mu sync.Mutex
+	var closedCards []delivery.PendingRequestClosure
+	runner.SetOnPendingRequestClosed(func(cbCtx context.Context, closures []delivery.PendingRequestClosure) {
+		mu.Lock()
+		closedCards = append(closedCards, closures...)
+		mu.Unlock()
+		_ = sup.ReportPendingRequestClosed(cbCtx, closures)
+	})
+
+	agentIDs := []string{"par-1", "par-2", "par-3", "par-4"}
+	for i, id := range agentIDs {
+		ag, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+			Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:sw-par", OpId: "start-" + id,
+		}, spi.AgentStartSpec{
+			Agent: &nervv1.Agent{
+				AgentId: id, SwarmId: "sw-par", OwnerId: "alice", NodeId: "node-1",
+				Harness: "codex", Role: "worker", PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE,
+			},
+		})
+		if err != nil {
+			t.Fatalf("StartAgent(%s) 失败: %v", id, err)
+		}
+		if i == 0 {
+			// 给第一个 Agent 挂载一条未决原生权限请求，验证急停时同步清理并上报 CARD_STATE_CANCELLED。
+			rk := makeValidRequestKey(ag.GetInstanceId(), ag.GetRunEpoch(), 1, 1)
+			if err := runner.HandleDriverFact(ctx, id, spi.DriverFact{
+				Offset: 1,
+				Kind:   spi.FactNativeRequestPending,
+				PendingRequest: &spi.PendingNativeRequest{
+					RequestKey: rk,
+					Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+					Summary:    "MCP Tool board_read",
+				},
+			}); err != nil {
+				t.Fatalf("FactNativeRequestPending 失败: %v", err)
+			}
+		}
+	}
+
+	start := time.Now()
+	resp, err := sup.HandleEmergencyStop(ctx, &nervv1.EmergencyStopIssuedEvent{
+		TargetSwarmId: "sw-par",
+		Reason:        "concurrent emergency stop test",
+	})
+	elapsed := time.Since(start)
+	if err != nil || resp.GetOverallPhase() != nervv1.StopPhase_STOP_PHASE_STOPPED {
+		t.Fatalf("并发急停应返回 STOPPED，实际 resp=%+v err=%v", resp, err)
+	}
+	if len(resp.GetTargets()) != len(agentIDs) {
+		t.Fatalf("期望 4 个急停目标，实际 %d", len(resp.GetTargets()))
+	}
+	// 4 个 Agent 各耗时 120ms，串行需 >=480ms；并发执行应远低于 380ms。
+	if elapsed >= 380*time.Millisecond {
+		t.Fatalf("多 Agent 急停未并发执行，总耗时 %v（4x120ms 串行阈值 380ms）", elapsed)
+	}
+	// 急停后 par-1 的 runtime_pending_requests 必须已清空，并已回调上报 CARD_STATE_CANCELLED。
+	if entries, _ := runner.ListPendingRequestEntries(ctx, "par-1"); len(entries) != 0 {
+		t.Fatalf("急停后不应残留 runtime_pending_requests，实际 %d 条", len(entries))
+	}
+	mu.Lock()
+	gotClosed := append([]delivery.PendingRequestClosure(nil), closedCards...)
+	mu.Unlock()
+	if len(gotClosed) != 1 || gotClosed[0].FinalState != nervv1.CardState_CARD_STATE_CANCELLED || gotClosed[0].CardID == "" {
+		t.Fatalf("急停应触发 OnPendingRequestClosed(CANCELLED)，实际 %+v", gotClosed)
+	}
+	results := bus.cardResults()
+	if len(results) != 1 || results[0].GetFinalState() != nervv1.CardState_CARD_STATE_CANCELLED || results[0].GetCardId() != gotClosed[0].CardID {
+		t.Fatalf("ReportPendingRequestClosed 应上报 CARD_STATE_CANCELLED，实际 %+v", results)
+	}
+}
+
+func TestReconcileOnStartupPurgesDeadAndExpiredPendingRequests(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	nowMu := sync.Mutex{}
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	dir := t.TempDir()
+	db, err := localstore.OpenLocalState(ctx, localstore.LocalStateConfig{
+		Path:       filepath.Join(dir, "local-state.db"),
+		Anchor:     localstore.NewFileAnchor(filepath.Join(dir, "anchor.json")),
+		Migrations: delivery.Migrations(),
+	})
+	if err != nil {
+		t.Fatalf("OpenLocalState 失败: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	drv := newSupMockDriver("codex")
+	runner, err := delivery.NewRunner(delivery.Config{
+		NodeID:      "node-1",
+		AuthorityID: "hub-alice",
+		Store:       db,
+		Drivers:     &supRegistry{drivers: map[string]spi.HarnessDriver{"codex": drv}},
+		Now:         nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner 失败: %v", err)
+	}
+	t.Cleanup(func() { _ = runner.Close() })
+
+	bus := &mockControlBus{}
+	sup, err := New(Config{
+		NodeID:      "node-1",
+		AuthorityID: "hub-alice",
+		Store:       db,
+		Runner:      runner,
+		Drivers:     &supRegistry{drivers: map[string]spi.HarnessDriver{"codex": drv}},
+		ControlBus:  bus,
+		Now:         nowFn,
+	})
+	if err != nil {
+		t.Fatalf("supervisor.New 失败: %v", err)
+	}
+
+	// 1. 启动两个 Agent：ag-dead 模拟历史遗留 DEAD 但表中仍有挂起请求；ag-alive 有一条即将过期 + 一条未过期请求。
+	agDead, _, err := runner.StartAgent(ctx, &nervv1.OpKey{Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:sw-rec", OpId: "s-dead"}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{AgentId: "ag-dead", SwarmId: "sw-rec", OwnerId: "alice", NodeId: "node-1", Harness: "codex", PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE},
+	})
+	if err != nil {
+		t.Fatalf("StartAgent(ag-dead) 失败: %v", err)
+	}
+	agAlive, _, err := runner.StartAgent(ctx, &nervv1.OpKey{Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:sw-rec", OpId: "s-alive"}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{AgentId: "ag-alive", SwarmId: "sw-rec", OwnerId: "alice", NodeId: "node-1", Harness: "codex", PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE},
+	})
+	if err != nil {
+		t.Fatalf("StartAgent(ag-alive) 失败: %v", err)
+	}
+
+	// 先置 ag-dead 为 DEAD，再用 AttachCardToPendingRequest 模拟升级前残留的孤儿 pending 行。
+	if err := runner.UpdateAgentBlockState(ctx, "ag-dead", nervv1.RuntimeState_RUNTIME_STATE_DEAD, nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED, ""); err != nil {
+		t.Fatalf("置 DEAD 失败: %v", err)
+	}
+	rkDead := makeValidRequestKey(agDead.GetInstanceId(), agDead.GetRunEpoch(), 1, 1)
+	if err := runner.AttachCardToPendingRequest(ctx, "ag-dead", "card-dead-stale", spi.PendingNativeRequest{
+		RequestKey: rkDead,
+		Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+		Summary:    "dead agent orphan card",
+		CreatedAt:  now,
+		ExpiresAt:  now.Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatalf("写入 ag-dead 孤儿请求失败: %v", err)
+	}
+
+	// ag-alive 挂两条：rkExp（2 分钟后过期）与 rkFresh（10 分钟后过期）。
+	rkExp := makeValidRequestKey(agAlive.GetInstanceId(), agAlive.GetRunEpoch(), 1, 1)
+	rkExp.NativeRequestId = "req-exp"
+	if err := runner.HandleDriverFact(ctx, "ag-alive", spi.DriverFact{
+		Offset: 1,
+		Kind:   spi.FactNativeRequestPending,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: rkExp,
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+			Summary:    "soon expired",
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(2 * time.Minute),
+		},
+	}); err != nil {
+		t.Fatalf("写入 rkExp 失败: %v", err)
+	}
+	rkFresh := makeValidRequestKey(agAlive.GetInstanceId(), agAlive.GetRunEpoch(), 1, 2)
+	rkFresh.NativeRequestId = "req-fresh"
+	if err := runner.HandleDriverFact(ctx, "ag-alive", spi.DriverFact{
+		Offset: 2,
+		Kind:   spi.FactNativeRequestPending,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: rkFresh,
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+			Summary:    "still valid",
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(10 * time.Minute),
+		},
+	}); err != nil {
+		t.Fatalf("写入 rkFresh 失败: %v", err)
+	}
+
+	// 推进时钟 3 分钟，使 rkExp 过期而 rkFresh 仍有效。
+	nowMu.Lock()
+	now = now.Add(3 * time.Minute)
+	nowMu.Unlock()
+
+	runner.SetOnPendingRequestClosed(func(cbCtx context.Context, closures []delivery.PendingRequestClosure) {
+		_ = sup.ReportPendingRequestClosed(cbCtx, closures)
+	})
+
+	if err := sup.ReconcileOnStartup(ctx); err != nil {
+		t.Fatalf("ReconcileOnStartup 失败: %v", err)
+	}
+
+	// 验证 ag-dead 挂起请求已清空，ag-alive 仅保留未过期的 rkFresh。
+	if ents, _ := runner.ListPendingRequestEntries(ctx, "ag-dead"); len(ents) != 0 {
+		t.Fatalf("ReconcileOnStartup 应清理 DEAD Agent 残留请求，实际剩余 %d", len(ents))
+	}
+	aliveEnts, _ := runner.ListPendingRequestEntries(ctx, "ag-alive")
+	if len(aliveEnts) != 1 || aliveEnts[0].RequestKey.GetNativeRequestId() != "req-fresh" {
+		t.Fatalf("ReconcileOnStartup 应仅保留未过期请求 req-fresh，实际 %+v", aliveEnts)
+	}
+
+	results := bus.cardResults()
+	if len(results) != 2 {
+		t.Fatalf("期望上报 2 条关闭卡片结果（1 STALE + 1 EXPIRED），实际 %d: %+v", len(results), results)
+	}
+	var sawStale, sawExpired bool
+	for _, r := range results {
+		if r.GetCardId() == "card-dead-stale" && r.GetFinalState() == nervv1.CardState_CARD_STATE_STALE {
+			sawStale = true
+		}
+		if r.GetCardId() == delivery.DeterministicNativeCardID(rkExp) && r.GetFinalState() == nervv1.CardState_CARD_STATE_EXPIRED {
+			sawExpired = true
+		}
+	}
+	if !sawStale || !sawExpired {
+		t.Fatalf("上报卡片终态不符: sawStale=%v sawExpired=%v results=%+v", sawStale, sawExpired, results)
+	}
 }

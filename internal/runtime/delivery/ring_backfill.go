@@ -481,7 +481,7 @@ func (p *ringActivityParser) consumeCodexItem(params json.RawMessage, completed 
 		}
 		if !completed {
 			args := strings.TrimSpace(string(it.Arguments))
-			p.appendItem(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL, name, "调用 "+name, args, "running", ts)
+			p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL, name, "调用 "+name, args, "running", formatCallSourceRef(it.ID), ts)
 			return
 		}
 		errTxt := extractRingError(it.Error)
@@ -497,7 +497,7 @@ func (p *ringActivityParser) consumeCodexItem(params json.RawMessage, completed 
 		if detail != "" {
 			summary = fmt.Sprintf("%s -> %s", name, truncateActivityUTF8(singleLineActivity(detail), 180))
 		}
-		p.appendItem(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT, name, summary, detail, st, ts)
+		p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT, name, summary, detail, st, formatCallSourceRef(it.ID), ts)
 
 	case "commandExecution":
 		cmd := extractRingCommand(it.Command)
@@ -507,7 +507,7 @@ func (p *ringActivityParser) consumeCodexItem(params json.RawMessage, completed 
 		}
 		if !completed {
 			p.flushAll()
-			p.appendItem(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND, title, "执行命令: "+truncateActivityUTF8(cmd, 180), cmd, "running", ts)
+			p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND, title, "执行命令: "+truncateActivityUTF8(cmd, 180), cmd, "running", formatCallSourceRef(it.ID), ts)
 			return
 		}
 		p.flushReasoning()
@@ -533,8 +533,17 @@ func (p *ringActivityParser) consumeCodexItem(params json.RawMessage, completed 
 				st = "error"
 			}
 		}
-		if strings.EqualFold(it.Status, "failed") {
+		switch strings.ToLower(strings.TrimSpace(it.Status)) {
+		case "failed", "error":
 			st = "error"
+			if it.ExitCode == nil {
+				exitLabel = "error"
+			}
+		case "declined", "cancelled", "canceled", "interrupted", "aborted":
+			st = "aborted"
+			if it.ExitCode == nil {
+				exitLabel = "aborted"
+			}
 		}
 		detail := out
 		if cmd != "" && out != "" {
@@ -542,7 +551,7 @@ func (p *ringActivityParser) consumeCodexItem(params json.RawMessage, completed 
 		} else if cmd != "" {
 			detail = "$ " + cmd
 		}
-		p.appendItem(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND, title, fmt.Sprintf("命令结束 (%s): %s", exitLabel, truncateActivityUTF8(cmd, 160)), detail, st, ts)
+		p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND, title, fmt.Sprintf("命令结束 (%s): %s", exitLabel, truncateActivityUTF8(cmd, 160)), detail, st, formatCallSourceRef(it.ID), ts)
 
 	case "fileChange":
 		if !completed && len(it.Changes) == 0 {
@@ -566,7 +575,7 @@ func (p *ringActivityParser) consumeCodexItem(params json.RawMessage, completed 
 		if !completed {
 			st = "running"
 		}
-		p.appendItem(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_FILE_CHANGE, title, "修改文件: "+title, strings.Join(diffs, "\n"), st, ts)
+		p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_FILE_CHANGE, title, "修改文件: "+title, strings.Join(diffs, "\n"), st, formatCallSourceRef(it.ID), ts)
 	}
 }
 
@@ -621,7 +630,7 @@ func (p *ringActivityParser) consumeACPUpdate(params json.RawMessage, ts int64) 
 			kind = nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT
 			st = "error"
 		}
-		p.appendItem(kind, title, title, string(params), st, ts)
+		p.appendItemWithRef(kind, title, title, string(params), st, formatCallSourceRef(ap.Update.ToolCallID), ts)
 	}
 }
 
@@ -743,6 +752,7 @@ func (p *ringActivityParser) consumeTypedFrame(typ string, raw []byte, ts int64)
 			Message struct {
 				Content []struct {
 					Type     string          `json:"type"`
+					ID       string          `json:"id"`
 					Name     string          `json:"name"`
 					Text     string          `json:"text"`
 					Thinking string          `json:"thinking"`
@@ -755,7 +765,7 @@ func (p *ringActivityParser) consumeTypedFrame(typ string, raw []byte, ts int64)
 				switch b.Type {
 				case "tool_use":
 					p.flushAll()
-					p.appendItem(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL, b.Name, "调用 "+b.Name, string(b.Input), "running", ts)
+					p.appendItemWithRef(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL, b.Name, "调用 "+b.Name, string(b.Input), "running", formatCallSourceRef(b.ID), ts)
 				case "thinking":
 					if b.Thinking != "" && p.reasoningBuf.Len() == 0 {
 						p.appendItem(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_REASONING, "思考推理", truncateActivityUTF8(singleLineActivity(b.Thinking), 240), b.Thinking, "ok", ts)
@@ -789,6 +799,10 @@ func (p *ringActivityParser) consumeTypedFrame(typ string, raw []byte, ts int64)
 }
 
 func (p *ringActivityParser) appendItem(kind nervv1alpha1.AgentActivityKind, title, summary, detail, status string, ts int64) {
+	p.appendItemWithRef(kind, title, summary, detail, status, "", ts)
+}
+
+func (p *ringActivityParser) appendItemWithRef(kind nervv1alpha1.AgentActivityKind, title, summary, detail, status, sourceRef string, ts int64) {
 	p.items = append(p.items, &nervv1alpha1.AgentActivityItem{
 		AgentId:         p.agentID,
 		TurnId:          p.activeTurnID,
@@ -797,6 +811,7 @@ func (p *ringActivityParser) appendItem(kind nervv1alpha1.AgentActivityKind, tit
 		Summary:         summary,
 		Detail:          detail,
 		Status:          status,
+		SourceRef:       sourceRef,
 		CreatedAtUnixNs: ts,
 	})
 }

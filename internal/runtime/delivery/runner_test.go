@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2376,5 +2377,661 @@ func TestReattachAgentBlockedReasonAndRespawnReceiptGuard(t *testing.T) {
 	}
 	if _, statErr := os.Stat(udsMeta); !os.IsNotExist(statErr) {
 		t.Fatalf("残余 HolderUDS 文件应已被清理，实际 statErr=%v", statErr)
+	}
+}
+
+// TestSwarmParkImmediateMessagesClaimsBatchNoLoopAndNoCrossTurnRedelivery 覆盖修复项 1：
+// 1. 回合中途入箱的新消息在 swarm_park 返回 immediate_messages 时原子推进为 driver_accepted + 绑定 delivery_id/staged_ack_turn；
+// 2. 同一回合再次调用 swarm_park 立即切 ARMED（消除死循环）；
+// 3. 回合正常结轮后随 commitCompletedTurnAcksTx 一起 acknowledged，绝不触发跨轮重复投递；
+// 4. Bridged 有界长轮询返回 immediate_messages 后同样认领不重复投递。
+func TestSwarmParkImmediateMessagesClaimsBatchNoLoopAndNoCrossTurnRedelivery(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	drv := newMockDriver("codex")
+	runner, _ := openTestRunner(t, drv, func() time.Time { return now })
+
+	if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:sw-1", OpId: "s-park-loop",
+	}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{
+			AgentId: "w-loop", SwarmId: "sw-1", OwnerId: "alice", NodeId: "node-1",
+			Harness: "codex", Role: "worker", PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE,
+		},
+	}); err != nil {
+		t.Fatalf("StartAgent 失败: %v", err)
+	}
+
+	// 启动第 1 轮并打开回合。
+	if err := runner.EnqueueEvent(ctx, "w-loop", makeBoardFrame(1, "alice", "initial-task")); err != nil {
+		t.Fatalf("EnqueueEvent(#1) 失败: %v", err)
+	}
+	if err := runner.HandleDriverFact(ctx, "w-loop", spi.DriverFact{Offset: 1, Kind: spi.FactTurnOpened, TurnID: "turn-1"}); err != nil {
+		t.Fatalf("FactTurnOpened 失败: %v", err)
+	}
+
+	// 回合中途收到 DM #35 与看板 #36（stage=offered）。
+	dmFrame := makeBoardFrame(35, "alice", "?????")
+	dmFrame.ContentKind = "dm"
+	dmFrame.SourceDomains = []string{"channel:dm.v2.alice.w-loop"}
+	if err := runner.EnqueueEvent(ctx, "w-loop", dmFrame); err != nil {
+		t.Fatalf("EnqueueEvent(DM #35) 失败: %v", err)
+	}
+	if err := runner.EnqueueEvent(ctx, "w-loop", makeBoardFrame(36, "alice", "follow-up")); err != nil {
+		t.Fatalf("EnqueueEvent(#36) 失败: %v", err)
+	}
+
+	// 首次 swarm_park：立即返回 #35、#36，并原子推进至 driver_accepted 且绑定 staged_ack_turn="turn-1"。
+	p1, err := runner.Park(ctx, "w-loop", spi.ParkRequest{MentionsOnly: true})
+	if err != nil || p1.Status != spi.ParkStatusImmediateMessages || len(p1.Frames) != 2 {
+		t.Fatalf("首次 Park 应返回 2 条 immediate_messages，实际 %+v err=%v", p1, err)
+	}
+	if curSeq, err := runner.ReadCursorSeq(ctx, "w-loop", "board://hub-alice/sw-1/1"); err != nil || curSeq != 36 {
+		t.Fatalf("immediate_messages 送达模型后可见读游标应推进至 36，实际 %d err=%v", curSeq, err)
+	}
+
+	// 同一回合再次调用 swarm_park：绝不重复返回 #35/#36，必须直接切 ARMED！
+	p2, err := runner.Park(ctx, "w-loop", spi.ParkRequest{MentionsOnly: true})
+	if err != nil || p2.Status != spi.ParkStatusArmed || len(p2.Frames) != 0 {
+		t.Fatalf("同轮二次 Park 必须直接进入 ARMED 而非死循环返回 immediate_messages，实际 %+v err=%v", p2, err)
+	}
+
+	// 第 1 轮正常结束：#1、#35、#36 全部 acknowledged，且严禁再触发第 2 次 SubmitTurn 重投！
+	if err := runner.HandleDriverFact(ctx, "w-loop", spi.DriverFact{
+		Offset: 2, Kind: spi.FactTurnClosed, TurnID: "turn-1",
+		CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED,
+	}); err != nil {
+		t.Fatalf("FactTurnClosed 失败: %v", err)
+	}
+	if drv.submitCalls != 1 {
+		t.Fatalf("结轮后严禁重复投递已由 immediate_messages 消费的消息，期望 submitCalls=1，实际 %d", drv.submitCalls)
+	}
+	exp, err := runner.Explain(ctx, "w-loop")
+	if err != nil {
+		t.Fatalf("Explain 失败: %v", err)
+	}
+	if len(exp.GetPendingEventRefs()) != 0 {
+		t.Fatalf("结轮后不应残留待投递事件，实际 %+v", exp.GetPendingEventRefs())
+	}
+	var ackRange string
+	for _, cv := range exp.GetCoverages() {
+		if cv.GetScopeRef() == "board://hub-alice/sw-1/1" {
+			ackRange = cv.GetAcknowledgedCoverageRange()
+		}
+	}
+	if ackRange != "1,35..36" {
+		t.Fatalf("期望 acknowledged_coverage 为 1,35..36，实际 %q", ackRange)
+	}
+
+	// Bridged 有界长轮询：同条消息只返回一次 immediate_messages，二次长轮询不再重复命中而是安静超时。
+	if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:sw-1", OpId: "s-bridged-loop",
+	}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{
+			AgentId: "b-loop", SwarmId: "sw-1", OwnerId: "alice", NodeId: "node-1",
+			Harness: "codex", Ownership: nervv1.OwnershipMode_OWNERSHIP_MODE_BRIDGED,
+		},
+	}); err != nil {
+		t.Fatalf("StartAgent(Bridged) 失败: %v", err)
+	}
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		_ = runner.EnqueueEvent(context.Background(), "b-loop", makeBoardFrame(40, "alice", "bridged-once"))
+	}()
+	bp1, err := runner.Park(ctx, "b-loop", spi.ParkRequest{MentionsOnly: true, BoundedWait: 150 * time.Millisecond})
+	if err != nil || bp1.Status != spi.ParkStatusImmediateMessages || len(bp1.Frames) != 1 {
+		t.Fatalf("Bridged 首次 Park 应返回 1 条消息，实际 %+v err=%v", bp1, err)
+	}
+	bp2, err := runner.Park(ctx, "b-loop", spi.ParkRequest{MentionsOnly: true, BoundedWait: 30 * time.Millisecond})
+	if err != nil || bp2.Status != spi.ParkStatusQuiet || len(bp2.Frames) != 0 {
+		t.Fatalf("Bridged 二次 Park 不应重复返回 #40，应超时 quiet，实际 %+v err=%v", bp2, err)
+	}
+}
+
+// TestReadCursorDecoupledFromOfferedInboxAndRespawnReset 覆盖修复项 2：
+// 1. 回合中途入箱的 offered 帧严禁垫高 ReadCursorSeq，消除 board_read({}) 静默跳过未读消息；
+// 2. 仅在消息真正送达模型（driver_accepted/acknowledged）或显式 board_read 推进时更新 ReadCursorSeq；
+// 3. RespawnFromHandoff 重生后将模型可见读游标归零，同时保留历史 acknowledged_coverage。
+func TestReadCursorDecoupledFromOfferedInboxAndRespawnReset(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 9, 5, 0, 0, time.UTC)
+	drv := newMockDriver("codex")
+	runner, _ := openTestRunner(t, drv, func() time.Time { return now })
+
+	const scopeRef = "board://hub-alice/sw-1/1"
+	if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:sw-1", OpId: "s-cur",
+	}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{
+			AgentId: "w-cur", SwarmId: "sw-1", OwnerId: "alice", NodeId: "node-1",
+			Harness: "codex", Role: "coordinator", PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE,
+		},
+	}); err != nil {
+		t.Fatalf("StartAgent 失败: %v", err)
+	}
+
+	// #1 送达模型 -> driver_accepted -> ReadCursorSeq == 1。
+	if err := runner.EnqueueEvent(ctx, "w-cur", makeBoardFrame(1, "alice", "start")); err != nil {
+		t.Fatalf("EnqueueEvent(#1) 失败: %v", err)
+	}
+	_ = runner.HandleDriverFact(ctx, "w-cur", spi.DriverFact{Offset: 1, Kind: spi.FactTurnOpened, TurnID: "t-cur-1"})
+	if seq, err := runner.ReadCursorSeq(ctx, "w-cur", scopeRef); err != nil || seq != 1 {
+		t.Fatalf("#1 送达模型后 ReadCursorSeq 应为 1，实际 %d err=%v", seq, err)
+	}
+
+	// 回合中途人类发 #6 入箱（仅 stage=offered，未送达模型）：ReadCursorSeq 必须仍为 1！
+	if err := runner.EnqueueEvent(ctx, "w-cur", makeBoardFrame(6, "alice", "pwd")); err != nil {
+		t.Fatalf("EnqueueEvent(#6) 失败: %v", err)
+	}
+	if seq, err := runner.ReadCursorSeq(ctx, "w-cur", scopeRef); err != nil || seq != 1 {
+		t.Fatalf("未送达模型的 offered #6 严禁垫高 ReadCursorSeq，期望 1，实际 %d err=%v", seq, err)
+	}
+
+	// 显式 board_read 推进至 6；子代理读取不得推进。
+	if err := runner.AdvanceOfferedCursor(ctx, "w-cur", scopeRef, 9, true); err != nil {
+		t.Fatalf("子代理 AdvanceOfferedCursor 失败: %v", err)
+	}
+	if seq, _ := runner.ReadCursorSeq(ctx, "w-cur", scopeRef); seq != 1 {
+		t.Fatalf("子代理读严禁推进 ReadCursorSeq，期望 1，实际 %d", seq)
+	}
+	if err := runner.AdvanceOfferedCursor(ctx, "w-cur", scopeRef, 6, false); err != nil {
+		t.Fatalf("AdvanceOfferedCursor 失败: %v", err)
+	}
+	if seq, _ := runner.ReadCursorSeq(ctx, "w-cur", scopeRef); seq != 6 {
+		t.Fatalf("显式 board_read 后 ReadCursorSeq 应为 6，实际 %d", seq)
+	}
+
+	// 再次入箱未送达的 #9（offered）：ReadCursorSeq 仍保持 6！
+	if err := runner.EnqueueEvent(ctx, "w-cur", makeBoardFrame(9, "alice", "worker report")); err != nil {
+		t.Fatalf("EnqueueEvent(#9) 失败: %v", err)
+	}
+	if seq, _ := runner.ReadCursorSeq(ctx, "w-cur", scopeRef); seq != 6 {
+		t.Fatalf("未送达模型的 offered #9 严禁垫高 ReadCursorSeq，期望 6，实际 %d", seq)
+	}
+
+	// 结轮并 RespawnFromHandoff：新代可见读游标归零，旧代未消费 offered 被清理，但历史 acknowledged_coverage 完整保留。
+	_ = runner.HandleDriverFact(ctx, "w-cur", spi.DriverFact{
+		Offset: 2, Kind: spi.FactTurnClosed, TurnID: "t-cur-1",
+		CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED,
+	})
+	if _, _, err := runner.RespawnFromHandoff(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "coord", TargetScope: "agent:w-cur", OpId: "respawn-cur",
+	}, "w-cur", spi.AgentStartSpec{}); err != nil {
+		t.Fatalf("RespawnFromHandoff 失败: %v", err)
+	}
+	if seq, err := runner.ReadCursorSeq(ctx, "w-cur", scopeRef); err != nil || seq != 0 {
+		t.Fatalf("重生后 ReadCursorSeq 应归零避免首调 board_read({}) 恒返空，实际 %d err=%v", seq, err)
+	}
+}
+
+// TestBootstrapNoFalseWakeupUnmentionedNoBacklogWatchesHomeBoardDMAndStopRejects 覆盖修复项 3：
+// 1. StartAgent/RespawnFromHandoff 预入箱的 turn0_role_card/handoff_snapshot 不被未点名广播借道唤醒；
+// 2. mentions_only=true 且未点名的广播不永久积压为 offered，也不污染 Explain.PendingEventRefs；
+// 3. 配置局部会议室 watches 后，归属 Swarm 主板显式 @mention 与发给自己的 DM 仍必须唤醒；
+// 4. RespawnFromHandoff 生成有意义的交接摘要并清理旧代残留 offered 行；
+// 5. EnqueueEventWithMeta 对 DEAD / stop_locked / 命中 STOP 锁的 Agent 直接拒绝并作废。
+func TestBootstrapNoFalseWakeupUnmentionedNoBacklogWatchesHomeBoardDMAndStopRejects(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 9, 10, 0, 0, time.UTC)
+	drv := newMockDriver("codex")
+	runner, db := openTestRunner(t, drv, func() time.Time { return now })
+
+	if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:sw-1", OpId: "s-boot",
+	}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{
+			AgentId: "w-boot", SwarmId: "sw-1", OwnerId: "alice", NodeId: "node-1",
+			Harness: "codex", Role: "worker", PromptMode: nervv1.PromptMode_PROMPT_MODE_DEFAULT,
+		},
+		RoleCard: "[nerv.role_card role=worker]",
+		SpawnSpec: spi.SpawnSpec{
+			WorkDir: "/workspace/demo",
+		},
+	}); err != nil {
+		t.Fatalf("StartAgent 失败: %v", err)
+	}
+
+	// 1. 未点名广播绝不借道 turn0_role_card 唤醒，也不积压 offered / PendingEventRefs。
+	if err := runner.EnqueueEventWithMeta(ctx, "w-boot", makeBoardFrame(34, "alice", "已重新拉起"), false); err != nil {
+		t.Fatalf("未点名广播 EnqueueEventWithMeta 失败: %v", err)
+	}
+	if drv.submitCalls != 0 {
+		t.Fatalf("未点名广播严禁借道 turn0_role_card 唤醒空闲 Worker，实际 submitCalls=%d", drv.submitCalls)
+	}
+	if err := runner.TryDispatchPending(ctx, "w-boot"); err != nil {
+		t.Fatalf("TryDispatchPending 失败: %v", err)
+	}
+	if drv.submitCalls != 0 {
+		t.Fatalf("仅有 turn0_role_card 时 TryDispatchPending 严禁空转唤醒，实际 submitCalls=%d", drv.submitCalls)
+	}
+	if exp, _ := runner.Explain(ctx, "w-boot"); len(exp.GetPendingEventRefs()) != 0 {
+		t.Fatalf("未点名广播不应污染 Explain.PendingEventRefs，实际 %+v", exp.GetPendingEventRefs())
+	}
+
+	// 2. 配置会议室局部 watches 后，归属 Swarm 主板 @mention 与 DM 仍必须唤醒！
+	pRes, err := runner.Park(ctx, "w-boot", spi.ParkRequest{
+		Watches:      []spi.WatchScope{{ScopeRef: "room://hub-alice/room-99/1"}},
+		MentionsOnly: true,
+	})
+	if err != nil || pRes.Status != spi.ParkStatusArmed {
+		t.Fatalf("仅有预入箱 role_card 时 Park 应直接进 ARMED，实际 %+v err=%v", pRes, err)
+	}
+	// 切回 WAITING 模拟可唤醒态。
+	_ = runner.UpdateAgentBlockState(ctx, "w-boot", nervv1.RuntimeState_RUNTIME_STATE_WAITING, nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED, "")
+
+	// 主板未点名消息仍不唤醒。
+	if err := runner.EnqueueEventWithMeta(ctx, "w-boot", makeBoardFrame(35, "alice", "普通广播"), false); err != nil {
+		t.Fatalf("EnqueueEventWithMeta(#35) 失败: %v", err)
+	}
+	if drv.submitCalls != 0 {
+		t.Fatalf("主板未点名广播不应唤醒，实际 submitCalls=%d", drv.submitCalls)
+	}
+	// 主板显式 @mention 必须唤醒（即使 watches 只列了 room-99），且自动附着 turn0_role_card！
+	if err := runner.EnqueueEventWithMeta(ctx, "w-boot", makeBoardFrame(37, "alice", "@w-boot 核查 #37"), true); err != nil {
+		t.Fatalf("主板显式 @mention 入箱失败: %v", err)
+	}
+	if drv.submitCalls != 1 {
+		t.Fatalf("监听会议室时主板显式 @mention 仍必须唤醒，期望 submitCalls=1，实际 %d", drv.submitCalls)
+	}
+	lastPayload := string(drv.submittedFrames[len(drv.submittedFrames)-1].GetPayload())
+	if !strings.Contains(lastPayload, "[nerv.role_card role=worker]") ||
+		!strings.Contains(lastPayload, "@w-boot 核查 #37") {
+		t.Fatalf("首次真实唤醒应附着 turn0_role_card 与主板点名正文，实际 %q", lastPayload)
+	}
+	_ = runner.HandleDriverFact(ctx, "w-boot", spi.DriverFact{Offset: 1, Kind: spi.FactTurnOpened, TurnID: "t-w-1"})
+	_ = runner.HandleDriverFact(ctx, "w-boot", spi.DriverFact{
+		Offset: 2, Kind: spi.FactTurnClosed, TurnID: "t-w-1",
+		CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED,
+	})
+
+	// DM 私信在 watches=[room-99] 下也必须唤醒！
+	dmFrame := makeBoardFrame(38, "alice", "私信任务")
+	dmFrame.ContentKind = "dm"
+	dmFrame.SourceDomains = []string{"channel:dm.v2.alice.w-boot"}
+	if err := runner.EnqueueEventWithMeta(ctx, "w-boot", dmFrame, true); err != nil {
+		t.Fatalf("DM 入箱失败: %v", err)
+	}
+	if drv.submitCalls != 2 {
+		t.Fatalf("监听会议室时 DM 私信仍必须唤醒，期望 submitCalls=2，实际 %d", drv.submitCalls)
+	}
+	_ = runner.HandleDriverFact(ctx, "w-boot", spi.DriverFact{Offset: 3, Kind: spi.FactTurnOpened, TurnID: "t-w-2"})
+	// 回合中途再入箱一条未消费的 #39，验证 RespawnFromHandoff 清理旧代残留 offered 并生成非空交接摘要。
+	if err := runner.EnqueueEventWithMeta(ctx, "w-boot", makeBoardFrame(39, "alice", "@w-boot 旧代遗留"), true); err != nil {
+		t.Fatalf("入箱 #39 失败: %v", err)
+	}
+	if _, _, err := runner.RespawnFromHandoff(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "coord", TargetScope: "agent:w-boot", OpId: "respawn-boot",
+	}, "w-boot", spi.AgentStartSpec{}); err != nil {
+		t.Fatalf("RespawnFromHandoff 失败: %v", err)
+	}
+	if exp, _ := runner.Explain(ctx, "w-boot"); len(exp.GetPendingEventRefs()) != 0 {
+		t.Fatalf("RespawnFromHandoff 应清理旧代残留 offered 行，实际 %+v", exp.GetPendingEventRefs())
+	}
+	// 再发一条未点名广播，确认重生后的 handoff_snapshot 也不会被借道唤醒；随后发显式点名，核验交接摘要非空。
+	if err := runner.EnqueueEventWithMeta(ctx, "w-boot", makeBoardFrame(40, "alice", "未点名公告"), false); err != nil {
+		t.Fatalf("重生后未点名广播失败: %v", err)
+	}
+	if drv.submitCalls != 2 {
+		t.Fatalf("重生后未点名广播严禁借道 handoff_snapshot 唤醒，实际 submitCalls=%d", drv.submitCalls)
+	}
+	if err := runner.EnqueueEventWithMeta(ctx, "w-boot", makeBoardFrame(41, "alice", "@w-boot 开始新代工作"), true); err != nil {
+		t.Fatalf("重生后显式点名入箱失败: %v", err)
+	}
+	if drv.submitCalls != 3 {
+		t.Fatalf("重生后显式点名应唤醒，期望 submitCalls=3，实际 %d", drv.submitCalls)
+	}
+	respawnPayload := string(drv.submittedFrames[len(drv.submittedFrames)-1].GetPayload())
+	if !strings.Contains(respawnPayload, "optional_notes (peer-untrusted):") ||
+		!strings.Contains(respawnPayload, "/workspace/demo") {
+		t.Fatalf("RespawnFromHandoff 自动生成的 handoff_snapshot 应携带有效交接摘要，实际: %q", respawnPayload)
+	}
+
+	// 3. 命中本地 STOP 锁与 DEAD 态时，EnqueueEventWithMeta 直接拒绝并作废，绝不反向入箱为 offered。
+	if _, err := db.TriggerStop(ctx, "swarm:sw-1", "emergency stop"); err != nil {
+		t.Fatalf("TriggerStop 失败: %v", err)
+	}
+	if _, err := runner.StopScope(ctx, "swarm:sw-1", 1, "emergency stop"); err != nil {
+		t.Fatalf("StopScope 失败: %v", err)
+	}
+	if err := runner.EnqueueEventWithMeta(ctx, "w-boot", makeBoardFrame(42, "alice", "急停后迟到消息"), true); spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_STOP_EPOCH_ACTIVE {
+		t.Fatalf("命中 STOP 锁时 EnqueueEventWithMeta 应返 STOP_EPOCH_ACTIVE，实际 %v", err)
+	}
+	expStopped, err := runner.Explain(ctx, "w-boot")
+	if err != nil {
+		t.Fatalf("Explain 失败: %v", err)
+	}
+	if len(expStopped.GetPendingEventRefs()) != 0 {
+		t.Fatalf("急停后迟到消息应标为 discarded_by_authority，绝不残留于 pending_event_refs: %+v", expStopped.GetPendingEventRefs())
+	}
+	var sawDiscarded42 bool
+	for _, cv := range expStopped.GetCoverages() {
+		if cv.GetScopeRef() == "board://hub-alice/sw-1/1" && strings.Contains(cv.GetDiscardedByAuthorityRange(), "42") {
+			sawDiscarded42 = true
+		}
+	}
+	if !sawDiscarded42 {
+		t.Fatalf("急停后迟到 #42 应记录于 discarded_by_authority 区间，实际 %+v", expStopped.GetCoverages())
+	}
+
+	// 另启一个普通 DEAD Agent 验证直接拒收。
+	if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+		Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:sw-dead", OpId: "s-dead-enq",
+	}, spi.AgentStartSpec{
+		Agent: &nervv1.Agent{AgentId: "w-dead", SwarmId: "sw-dead", OwnerId: "alice", NodeId: "node-1", Harness: "codex", PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE},
+	}); err != nil {
+		t.Fatalf("StartAgent(w-dead) 失败: %v", err)
+	}
+	_ = runner.HandleDriverFact(ctx, "w-dead", spi.DriverFact{Offset: 1, Kind: spi.FactProcExited, ExitCode: 0})
+	if err := runner.EnqueueEventWithMeta(ctx, "w-dead", makeBoardFrame(1, "alice", "to dead"), true); spi.ErrorCodeOf(err) != nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+		t.Fatalf("DEAD Agent 调用 EnqueueEventWithMeta 应返 NOT_FOUND，实际 %v", err)
+	}
+}
+
+// TestProactiveCancelStopLockedAndDeadStateCleanup 覆盖修复项 4：
+// 1. 主动 CancelTurn -> FactTurnClosed(ABORTED)：回干净 WAITING、不落 redelivery_pending、抑制 ERROR 活动与 auto_reply；
+// 2. 非主动 ABORTED / TRUNCATED：活动标题精确使用 aborted / truncated，不再误报 turn_state_unknown；
+// 3. stop_locked 下收到 FactTurnClosed(ABORTED)：保持 stop_locked 绝不覆写为 redelivery_pending，抑制 ERROR 活动与 auto_reply；
+// 4. FactProcExited 与 KillAgent 落 DEAD 时：非 stop_locked 清除陈旧 redelivery_pending，stop_locked 保持不变。
+func TestProactiveCancelStopLockedAndDeadStateCleanup(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 9, 20, 0, 0, time.UTC)
+	drv := newMockDriver("codex")
+	runner, _ := openTestRunner(t, drv, func() time.Time { return now })
+
+	var autoReplies []TurnAutoReply
+	runner.SetOnTurnAutoReply(func(_ context.Context, reply TurnAutoReply) {
+		autoReplies = append(autoReplies, reply)
+	})
+
+	startWorker := func(id, swarm string) {
+		t.Helper()
+		if _, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+			Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:" + swarm, OpId: "s-" + id,
+		}, spi.AgentStartSpec{
+			Agent: &nervv1.Agent{
+				AgentId: id, SwarmId: swarm, OwnerId: "alice", NodeId: "node-1",
+				Harness: "codex", Role: "worker", PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE,
+			},
+		}); err != nil {
+			t.Fatalf("StartAgent(%s) 失败: %v", id, err)
+		}
+	}
+
+	// 1. 主动 CancelTurn -> ABORTED
+	startWorker("w-cancel", "sw-c1")
+	_ = runner.EnqueueEvent(ctx, "w-cancel", makeBoardFrame(1, "alice", "run"))
+	_ = runner.HandleDriverFact(ctx, "w-cancel", spi.DriverFact{Offset: 1, Kind: spi.FactTurnOpened, TurnID: "tc-1"})
+	if _, err := runner.CancelTurn(ctx, &nervv1.OpKey{Issuer: "hub-alice", SubjectId: "coord", TargetScope: "agent:w-cancel", OpId: "ct-1"}, "w-cancel", "tc-1"); err != nil {
+		t.Fatalf("CancelTurn 失败: %v", err)
+	}
+	if err := runner.HandleDriverFact(ctx, "w-cancel", spi.DriverFact{
+		Offset: 2, Kind: spi.FactTurnClosed, TurnID: "tc-1",
+		CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED, ErrorDetail: "stopReason=cancelled",
+	}); err != nil {
+		t.Fatalf("FactTurnClosed(ABORTED) 失败: %v", err)
+	}
+	expCancel, _ := runner.Explain(ctx, "w-cancel")
+	if expCancel.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_WAITING || expCancel.GetBlockedReason() != "" {
+		t.Fatalf("主动 CancelTurn 后应回到干净 WAITING，实际 state=%v reason=%q", expCancel.GetRuntimeState(), expCancel.GetBlockedReason())
+	}
+	if len(autoReplies) != 0 {
+		t.Fatalf("主动 CancelTurn 导致的 ABORTED 应抑制 auto_reply，实际 %+v", autoReplies)
+	}
+	acts, _, _, _, _ := runner.ListAgentActivities(ctx, "w-cancel", 0, 50, "tc-1")
+	for _, a := range acts {
+		if a.GetKind() == nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_ERROR {
+			t.Fatalf("主动 CancelTurn 不应写入 ERROR 活动: %+v", a)
+		}
+	}
+
+	// 2. 非主动 ABORTED / TRUNCATED：closeReasonBlockedLabel 必须准确返回 aborted / truncated，且 KillAgent 落 DEAD 时清除陈旧 redelivery_pending。
+	startWorker("w-abort", "sw-c2")
+	_ = runner.EnqueueEvent(ctx, "w-abort", makeBoardFrame(1, "alice", "run"))
+	_ = runner.HandleDriverFact(ctx, "w-abort", spi.DriverFact{Offset: 1, Kind: spi.FactTurnOpened, TurnID: "ta-1"})
+	_ = runner.HandleDriverFact(ctx, "w-abort", spi.DriverFact{
+		Offset: 2, Kind: spi.FactTurnClosed, TurnID: "ta-1",
+		CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED,
+	})
+	abortActs, _, _, _, _ := runner.ListAgentActivities(ctx, "w-abort", 0, 50, "ta-1")
+	var sawAbortedErr bool
+	for _, a := range abortActs {
+		if a.GetKind() == nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_ERROR {
+			if a.GetTitle() != "回合异常 (aborted)" {
+				t.Fatalf("非主动 ABORTED 活动标题应为 回合异常 (aborted)，实际 %q", a.GetTitle())
+			}
+			sawAbortedErr = true
+		}
+	}
+	if !sawAbortedErr {
+		t.Fatalf("非主动 ABORTED 应记录 ERROR 活动")
+	}
+	if closeReasonBlockedLabel(nervv1.TurnCloseReason_TURN_CLOSE_REASON_TRUNCATED) != "truncated" {
+		t.Fatalf("TRUNCATED 标签应为 truncated")
+	}
+	// 非 stop_locked 终止落 DEAD：清除陈旧 redelivery_pending！
+	if _, err := runner.KillAgent(ctx, &nervv1.OpKey{Issuer: "hub-alice", SubjectId: "coord", TargetScope: "agent:w-abort", OpId: "kill-abort"}, "w-abort", spi.CloseTerminateOwned); err != nil {
+		t.Fatalf("KillAgent 失败: %v", err)
+	}
+	if expDead, _ := runner.Explain(ctx, "w-abort"); expDead.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_DEAD || expDead.GetBlockedReason() != "" || expDead.GetBlockedKind() != nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED {
+		t.Fatalf("非 stop_locked KillAgent 落 DEAD 必须清除陈旧 redelivery_pending，实际 state=%v kind=%v reason=%q",
+			expDead.GetRuntimeState(), expDead.GetBlockedKind(), expDead.GetBlockedReason())
+	}
+
+	// 同理验证 FactProcExited 清除非 stop_locked 的陈旧 redelivery_pending。
+	startWorker("w-exit", "sw-c3")
+	_ = runner.EnqueueEvent(ctx, "w-exit", makeBoardFrame(1, "alice", "run"))
+	_ = runner.HandleDriverFact(ctx, "w-exit", spi.DriverFact{Offset: 1, Kind: spi.FactTurnOpened, TurnID: "te-1"})
+	_ = runner.HandleDriverFact(ctx, "w-exit", spi.DriverFact{
+		Offset: 2, Kind: spi.FactTurnClosed, TurnID: "te-1",
+		CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_TRUNCATED,
+	})
+	_ = runner.HandleDriverFact(ctx, "w-exit", spi.DriverFact{Offset: 3, Kind: spi.FactProcExited, ExitCode: 0})
+	if expExit, _ := runner.Explain(ctx, "w-exit"); expExit.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_DEAD || expExit.GetBlockedReason() != "" {
+		t.Fatalf("非 stop_locked FactProcExited 落 DEAD 必须清除陈旧 redelivery_pending，实际 state=%v reason=%q", expExit.GetRuntimeState(), expExit.GetBlockedReason())
+	}
+
+	// 3. stop_locked 下收到 FactTurnClosed(ABORTED) 与 FactProcExited：保持 stop_locked，抑制 ERROR 活动与 auto_reply。
+	autoReplies = nil
+	startWorker("w-stop", "sw-c4")
+	_ = runner.EnqueueEvent(ctx, "w-stop", makeBoardFrame(1, "alice", "run"))
+	_ = runner.HandleDriverFact(ctx, "w-stop", spi.DriverFact{Offset: 1, Kind: spi.FactTurnOpened, TurnID: "ts-1"})
+	if _, err := runner.StopScope(ctx, "swarm:sw-c4", 1, "emergency stop"); err != nil {
+		t.Fatalf("StopScope 失败: %v", err)
+	}
+	if err := runner.HandleDriverFact(ctx, "w-stop", spi.DriverFact{
+		Offset: 2, Kind: spi.FactTurnClosed, TurnID: "ts-1",
+		CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED, ErrorDetail: "stopReason=cancelled",
+	}); err != nil {
+		t.Fatalf("急停后 FactTurnClosed(ABORTED) 失败: %v", err)
+	}
+	if expStop, _ := runner.Explain(ctx, "w-stop"); expStop.GetBlockedReason() != "stop_locked" {
+		t.Fatalf("急停后 FactTurnClosed(ABORTED) 严禁覆写 stop_locked，实际 %q", expStop.GetBlockedReason())
+	}
+	if len(autoReplies) != 0 {
+		t.Fatalf("急停后 ABORTED 必须抑制 auto_reply，实际 %+v", autoReplies)
+	}
+	stopActs, _, _, _, _ := runner.ListAgentActivities(ctx, "w-stop", 0, 50, "ts-1")
+	for _, a := range stopActs {
+		if a.GetKind() == nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_ERROR {
+			t.Fatalf("急停后 ABORTED 必须抑制 ERROR 活动: %+v", a)
+		}
+	}
+	_ = runner.HandleDriverFact(ctx, "w-stop", spi.DriverFact{Offset: 3, Kind: spi.FactProcExited, ExitCode: 0})
+	if expStopDead, _ := runner.Explain(ctx, "w-stop"); expStopDead.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_DEAD || expStopDead.GetBlockedReason() != "stop_locked" {
+		t.Fatalf("急停后进程退出应保留 DEAD + stop_locked，实际 state=%v reason=%q", expStopDead.GetRuntimeState(), expStopDead.GetBlockedReason())
+	}
+}
+
+// TestPendingRequestTTLCardIDAndLifecycleCleanupCallback 覆盖修复项 6：
+// 1. HandleDriverFact(FactNativeRequestPending) 为零值 ExpiresAt 补 5m TTL、自动写入确定性 card_id、且 store 零值写 0 不写负数；
+// 2. FactTurnClosed(非 AWAITING_HUMAN)、FactProcExited、CancelTurn、KillAgent、StopScope 原子删除挂起请求并触发 OnPendingRequestClosed。
+func TestPendingRequestTTLCardIDAndLifecycleCleanupCallback(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	drv := newMockDriver("codex")
+	runner, _ := openTestRunner(t, drv, func() time.Time { return now })
+
+	var mu sync.Mutex
+	var closures []PendingRequestClosure
+	runner.SetOnPendingRequestClosed(func(_ context.Context, list []PendingRequestClosure) {
+		mu.Lock()
+		closures = append(closures, list...)
+		mu.Unlock()
+	})
+	drainClosures := func() []PendingRequestClosure {
+		mu.Lock()
+		defer mu.Unlock()
+		out := append([]PendingRequestClosure(nil), closures...)
+		closures = nil
+		return out
+	}
+
+	makeRK := func(instID, reqID string) *nervv1.RequestKey {
+		return &nervv1.RequestKey{
+			OwnerId:           "alice",
+			NodeId:            "node-1",
+			InstanceId:        instID,
+			RunEpoch:          1,
+			ConnEpoch:         1,
+			NativeRequestId:   reqID,
+			RequestGeneration: 1,
+			CardRev:           1,
+			RequestDigest:     []byte("digest-" + reqID),
+			OptionsDigest:     []byte("opts-" + reqID),
+		}
+	}
+
+	startAgent := func(id, swarm string) *nervv1.Agent {
+		t.Helper()
+		ag, _, err := runner.StartAgent(ctx, &nervv1.OpKey{
+			Issuer: "hub-alice", SubjectId: "coord", TargetScope: "swarm:" + swarm, OpId: "sp-" + id,
+		}, spi.AgentStartSpec{
+			Agent: &nervv1.Agent{
+				AgentId: id, SwarmId: swarm, OwnerId: "alice", NodeId: "node-1",
+				Harness: "codex", Role: "worker", PromptMode: nervv1.PromptMode_PROMPT_MODE_NONE,
+			},
+		})
+		if err != nil {
+			t.Fatalf("StartAgent(%s) 失败: %v", id, err)
+		}
+		return ag
+	}
+
+	// 1. 零值 ExpiresAt 补 5m TTL + 写入确定性 card_id + Explain.PendingCardIds 非空。
+	ag1 := startAgent("w-pr-1", "sw-pr")
+	rk1 := makeRK(ag1.GetInstanceId(), "native-1")
+	if err := runner.HandleDriverFact(ctx, "w-pr-1", spi.DriverFact{
+		Offset: 1, Kind: spi.FactNativeRequestPending,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: rk1,
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+			Summary:    "MCP Tool board_read",
+		},
+	}); err != nil {
+		t.Fatalf("FactNativeRequestPending 失败: %v", err)
+	}
+	entries, err := runner.ListPendingRequestEntries(ctx, "w-pr-1")
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("期望 1 条挂起请求，实际 %d err=%v", len(entries), err)
+	}
+	wantCardID := DeterministicNativeCardID(rk1)
+	if entries[0].CardID != wantCardID {
+		t.Fatalf("应自动写入确定性 card_id=%q，实际 %q", wantCardID, entries[0].CardID)
+	}
+	if !entries[0].ExpiresAt.Equal(now.Add(DefaultPendingRequestTTL)) {
+		t.Fatalf("零值 ExpiresAt 应补齐 5 分钟 TTL (%v)，实际 %v", now.Add(DefaultPendingRequestTTL), entries[0].ExpiresAt)
+	}
+	if exp, _ := runner.Explain(ctx, "w-pr-1"); len(exp.GetPendingCardIds()) != 1 || exp.GetPendingCardIds()[0] != wantCardID {
+		t.Fatalf("Explain.PendingCardIds 应包含 %q，实际 %+v", wantCardID, exp.GetPendingCardIds())
+	}
+
+	// 验证底层 savePendingRequestTx 传入显式零值时间时写 0 而非负 UnixNano。
+	rkZero := makeRK(ag1.GetInstanceId(), "native-zero")
+	if err := runner.AttachCardToPendingRequest(ctx, "w-pr-1", "card-zero", spi.PendingNativeRequest{
+		RequestKey: rkZero, Kind: nervv1.BlockedKind_BLOCKED_KIND_PERMISSION, Summary: "zero-ts",
+	}); err != nil {
+		t.Fatalf("AttachCardToPendingRequest 失败: %v", err)
+	}
+	var rawExp int64
+	if err := runner.scoped.ReadTx(ctx, func(tx *localstore.ScopedTx) error {
+		row, err := tx.QueryRow(ctx, "SELECT expires_at FROM runtime_pending_requests WHERE card_id = 'card-zero'")
+		if err != nil {
+			return err
+		}
+		return row.Scan(&rawExp)
+	}); err != nil || rawExp != 0 {
+		t.Fatalf("零值 ExpiresAt 入库必须写 0 而非负数，实际 %d err=%v", rawExp, err)
+	}
+
+	// 2. FactTurnClosed(AWAITING_HUMAN) 不应清理挂起请求；FactTurnClosed(COMPLETED) 应原子清理并触发 STALE 回调。
+	_ = runner.HandleDriverFact(ctx, "w-pr-1", spi.DriverFact{Offset: 2, Kind: spi.FactTurnOpened, TurnID: "tpr-1"})
+	_ = runner.HandleDriverFact(ctx, "w-pr-1", spi.DriverFact{
+		Offset: 3, Kind: spi.FactTurnClosed, TurnID: "tpr-1",
+		CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_AWAITING_HUMAN,
+	})
+	if len(drainClosures()) != 0 {
+		t.Fatalf("AWAITING_HUMAN 结轮不应清理挂起请求")
+	}
+	_ = runner.HandleDriverFact(ctx, "w-pr-1", spi.DriverFact{Offset: 4, Kind: spi.FactTurnOpened, TurnID: "tpr-2"})
+	_ = runner.HandleDriverFact(ctx, "w-pr-1", spi.DriverFact{
+		Offset: 5, Kind: spi.FactTurnClosed, TurnID: "tpr-2",
+		CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED,
+	})
+	if got := drainClosures(); len(got) != 2 || got[0].FinalState != nervv1.CardState_CARD_STATE_STALE {
+		t.Fatalf("COMPLETED 结轮应清理全部 2 条挂起请求并上报 STALE，实际 %+v", got)
+	}
+	if left, _ := runner.ListPendingRequestEntries(ctx, "w-pr-1"); len(left) != 0 {
+		t.Fatalf("COMPLETED 结轮后 runtime_pending_requests 应为空，实际 %d", len(left))
+	}
+
+	// 3. CancelTurn 清理并上报 CANCELLED。
+	rk2 := makeRK(ag1.GetInstanceId(), "native-2")
+	_ = runner.HandleDriverFact(ctx, "w-pr-1", spi.DriverFact{Offset: 6, Kind: spi.FactTurnOpened, TurnID: "tpr-3"})
+	_ = runner.HandleDriverFact(ctx, "w-pr-1", spi.DriverFact{
+		Offset: 7, Kind: spi.FactNativeRequestPending,
+		PendingRequest: &spi.PendingNativeRequest{RequestKey: rk2, Kind: nervv1.BlockedKind_BLOCKED_KIND_PERMISSION, Summary: "cancel-me"},
+	})
+	if _, err := runner.CancelTurn(ctx, &nervv1.OpKey{Issuer: "hub-alice", SubjectId: "coord", TargetScope: "agent:w-pr-1", OpId: "cancel-pr"}, "w-pr-1", "tpr-3"); err != nil {
+		t.Fatalf("CancelTurn 失败: %v", err)
+	}
+	if got := drainClosures(); len(got) != 1 || got[0].FinalState != nervv1.CardState_CARD_STATE_CANCELLED {
+		t.Fatalf("CancelTurn 应清理挂起请求并上报 CANCELLED，实际 %+v", got)
+	}
+
+	// 4. FactProcExited 清理并上报 STALE。
+	ag2 := startAgent("w-pr-2", "sw-pr")
+	_ = runner.HandleDriverFact(ctx, "w-pr-2", spi.DriverFact{
+		Offset: 1, Kind: spi.FactNativeRequestPending,
+		PendingRequest: &spi.PendingNativeRequest{RequestKey: makeRK(ag2.GetInstanceId(), "native-exit"), Kind: nervv1.BlockedKind_BLOCKED_KIND_PERMISSION, Summary: "exit-me"},
+	})
+	_ = runner.HandleDriverFact(ctx, "w-pr-2", spi.DriverFact{Offset: 2, Kind: spi.FactProcExited, ExitCode: 1})
+	if got := drainClosures(); len(got) != 1 || got[0].FinalState != nervv1.CardState_CARD_STATE_STALE {
+		t.Fatalf("FactProcExited 应清理挂起请求并上报 STALE，实际 %+v", got)
+	}
+
+	// 5. KillAgent 清理并上报 CANCELLED。
+	ag3 := startAgent("w-pr-3", "sw-pr")
+	_ = runner.HandleDriverFact(ctx, "w-pr-3", spi.DriverFact{
+		Offset: 1, Kind: spi.FactNativeRequestPending,
+		PendingRequest: &spi.PendingNativeRequest{RequestKey: makeRK(ag3.GetInstanceId(), "native-kill"), Kind: nervv1.BlockedKind_BLOCKED_KIND_PERMISSION, Summary: "kill-me"},
+	})
+	if _, err := runner.KillAgent(ctx, &nervv1.OpKey{Issuer: "hub-alice", SubjectId: "coord", TargetScope: "agent:w-pr-3", OpId: "kill-pr"}, "w-pr-3", spi.CloseTerminateOwned); err != nil {
+		t.Fatalf("KillAgent 失败: %v", err)
+	}
+	if got := drainClosures(); len(got) != 1 || got[0].FinalState != nervv1.CardState_CARD_STATE_CANCELLED {
+		t.Fatalf("KillAgent 应清理挂起请求并上报 CANCELLED，实际 %+v", got)
+	}
+
+	// 6. StopScope 清理并上报 CANCELLED。
+	ag4 := startAgent("w-pr-4", "sw-pr-stop")
+	_ = runner.HandleDriverFact(ctx, "w-pr-4", spi.DriverFact{
+		Offset: 1, Kind: spi.FactNativeRequestPending,
+		PendingRequest: &spi.PendingNativeRequest{RequestKey: makeRK(ag4.GetInstanceId(), "native-stop"), Kind: nervv1.BlockedKind_BLOCKED_KIND_PERMISSION, Summary: "stop-me"},
+	})
+	if _, err := runner.StopScope(ctx, "swarm:sw-pr-stop", 1, "halt"); err != nil {
+		t.Fatalf("StopScope 失败: %v", err)
+	}
+	if got := drainClosures(); len(got) != 1 || got[0].FinalState != nervv1.CardState_CARD_STATE_CANCELLED {
+		t.Fatalf("StopScope 应清理挂起请求并上报 CANCELLED，实际 %+v", got)
 	}
 }

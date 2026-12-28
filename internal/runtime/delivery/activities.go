@@ -2,7 +2,9 @@ package delivery
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -17,7 +19,7 @@ import (
 
 const (
 	// MaxAgentActivities 单个 Agent 在 local-state.db 中有界保留的最近活动条数上限。
-	MaxAgentActivities = 500
+	MaxAgentActivities = 2000
 	// DefaultActivityListLimit ListAgentActivities 未传 limit 时的默认返回条数。
 	DefaultActivityListLimit = 100
 	// activityDeltaFlushThreshold 流式增量（token_delta / reasoning_delta / pty_viewport）单段聚合刷盘阈值。
@@ -25,6 +27,8 @@ const (
 	maxActivityTitleBytes       = 256
 	maxActivitySummaryBytes     = 1024
 	maxActivityDetailBytes      = 16 * 1024
+	// CallActivitySourceRefPrefix 为同一工具/命令调用在 running -> 终态间就地合并的统一 SourceRef 前缀。
+	CallActivitySourceRefPrefix = "call:"
 )
 
 type agentActivityAgg struct {
@@ -64,7 +68,8 @@ func SurfaceChunkKindFromString(s string) nervv1alpha1.SurfaceChunkKind {
 	}
 }
 
-// RecordActivity 向指定 Agent 的有界活动表追加单条或多条结构化活动记录（自动按 500 条上限淘汰最旧记录）。
+// RecordActivity 向指定 Agent 的有界活动表追加单条或多条结构化活动记录（自动按 MaxAgentActivities 上限淘汰最旧记录；
+// 携带 call:<id> 的同调用活动若已存在 running 记录则就地合并更新）。
 func (r *Runner) RecordActivity(ctx context.Context, agentID string, items ...*nervv1alpha1.AgentActivityItem) error {
 	if agentID == "" || len(items) == 0 {
 		return nil
@@ -229,11 +234,11 @@ func appendActivitiesTx(ctx context.Context, tx *localstore.ScopedTx, agentID st
 		if it == nil || it.GetKind() == nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_UNSPECIFIED {
 			continue
 		}
-		nextSeq++
 		ts := it.GetCreatedAtUnixNs()
 		if ts <= 0 {
 			ts = fallbackNowNs
 		}
+		turnID := strings.TrimSpace(it.GetTurnId())
 		title := truncateActivityUTF8(strings.TrimSpace(it.GetTitle()), maxActivityTitleBytes)
 		summary := truncateActivityUTF8(strings.TrimSpace(it.GetSummary()), maxActivitySummaryBytes)
 		detail := truncateActivityUTF8(strings.TrimSpace(it.GetDetail()), maxActivityDetailBytes)
@@ -241,12 +246,26 @@ func appendActivitiesTx(ctx context.Context, tx *localstore.ScopedTx, agentID st
 		if status == "" {
 			status = "ok"
 		}
+		sourceRef := strings.TrimSpace(it.GetSourceRef())
+
+		// 同一 call:<id> 已有 running 记录时，后续更新或终态记录就地合并更新而非追加重复行。
+		if isMergeableCallActivity(it.GetKind(), sourceRef) {
+			merged, mErr := mergeRunningCallActivityTx(ctx, tx, agentID, sourceRef, turnID, it.GetKind(), title, summary, detail, status)
+			if mErr != nil {
+				return mErr
+			}
+			if merged {
+				continue
+			}
+		}
+
+		nextSeq++
 		if _, err := tx.Exec(ctx, `
 INSERT INTO runtime_agent_activities (
 	agent_id, activity_seq, turn_id, kind, title, summary, detail, status, source_ref, created_at_unix_ns
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			agentID, nextSeq, strings.TrimSpace(it.GetTurnId()), int32(it.GetKind()),
-			title, summary, detail, status, strings.TrimSpace(it.GetSourceRef()), ts,
+			agentID, nextSeq, turnID, int32(it.GetKind()),
+			title, summary, detail, status, sourceRef, ts,
 		); err != nil {
 			return err
 		}
@@ -262,6 +281,86 @@ WHERE agent_id = ? AND activity_seq < (
 	LIMIT 1 OFFSET ?
 )`, agentID, agentID, MaxAgentActivities-1)
 	return err
+}
+
+func formatCallSourceRef(callID string) string {
+	id := strings.TrimSpace(callID)
+	if id == "" {
+		return ""
+	}
+	if strings.HasPrefix(id, CallActivitySourceRefPrefix) {
+		return id
+	}
+	return CallActivitySourceRefPrefix + id
+}
+
+func isMergeableCallActivity(kind nervv1alpha1.AgentActivityKind, sourceRef string) bool {
+	if !strings.HasPrefix(sourceRef, CallActivitySourceRefPrefix) || len(sourceRef) <= len(CallActivitySourceRefPrefix) {
+		return false
+	}
+	switch kind {
+	case nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL,
+		nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT,
+		nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND,
+		nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_FILE_CHANGE:
+		return true
+	default:
+		return false
+	}
+}
+
+func mergeRunningCallActivityTx(
+	ctx context.Context,
+	tx *localstore.ScopedTx,
+	agentID, sourceRef, turnID string,
+	kind nervv1alpha1.AgentActivityKind,
+	title, summary, detail, status string,
+) (bool, error) {
+	row, err := tx.QueryRow(ctx, `
+SELECT activity_seq, turn_id, title, summary, detail
+FROM runtime_agent_activities
+WHERE agent_id = ? AND source_ref = ? AND status = 'running'
+  AND kind IN (?, ?, ?, ?)
+ORDER BY activity_seq DESC
+LIMIT 1`,
+		agentID, sourceRef,
+		int32(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL),
+		int32(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT),
+		int32(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND),
+		int32(nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_FILE_CHANGE),
+	)
+	if err != nil {
+		return false, err
+	}
+	var seq uint64
+	var prevTurnID, prevTitle, prevSummary, prevDetail string
+	if err := row.Scan(&seq, &prevTurnID, &prevTitle, &prevSummary, &prevDetail); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if turnID == "" {
+		turnID = prevTurnID
+	}
+	if title == "" {
+		title = prevTitle
+	}
+	if summary == "" {
+		summary = prevSummary
+	}
+	if detail == "" {
+		detail = prevDetail
+	}
+	if _, err := tx.Exec(ctx, `
+UPDATE runtime_agent_activities
+SET turn_id = ?, kind = ?, title = ?, summary = ?, detail = ?, status = ?
+WHERE agent_id = ? AND activity_seq = ?`,
+		turnID, int32(kind), title, summary, detail, status, agentID, seq,
+	); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (r *Runner) ensureActivityAggLocked(agentID string) *agentActivityAgg {
@@ -560,14 +659,18 @@ func synthesizeActivityFromChunk(agentID, turnID, chunkKind string, payload []by
 	}
 
 	summary := truncateActivityUTF8(singleLineActivity(raw), 240)
-	// 若 payload 是规范 JSON 对象，尝试提取 tool / command / title / summary 以提高可读性。
+	sourceRef := ""
+	// 若 payload 是规范 JSON 对象，尝试提取 tool / command / title / summary / call_id 以提高可读性与合并能力。
 	if strings.HasPrefix(raw, "{") {
 		var obj struct {
-			Tool    string `json:"tool"`
-			Command string `json:"command"`
-			Title   string `json:"title"`
-			Summary string `json:"summary"`
-			Status  string `json:"status"`
+			Tool       string `json:"tool"`
+			Command    string `json:"command"`
+			Title      string `json:"title"`
+			Summary    string `json:"summary"`
+			Status     string `json:"status"`
+			CallID     string `json:"call_id"`
+			ToolCallID string `json:"tool_call_id"`
+			ToolUseID  string `json:"tool_use_id"`
 		}
 		if json.Unmarshal(payload, &obj) == nil {
 			if obj.Tool != "" {
@@ -583,6 +686,13 @@ func synthesizeActivityFromChunk(agentID, turnID, chunkKind string, payload []by
 			if obj.Status != "" {
 				status = obj.Status
 			}
+			if obj.CallID != "" {
+				sourceRef = formatCallSourceRef(obj.CallID)
+			} else if obj.ToolCallID != "" {
+				sourceRef = formatCallSourceRef(obj.ToolCallID)
+			} else if obj.ToolUseID != "" {
+				sourceRef = formatCallSourceRef(obj.ToolUseID)
+			}
 		}
 	}
 	return &nervv1alpha1.AgentActivityItem{
@@ -593,6 +703,7 @@ func synthesizeActivityFromChunk(agentID, turnID, chunkKind string, payload []by
 		Summary:         summary,
 		Detail:          raw,
 		Status:          status,
+		SourceRef:       sourceRef,
 		CreatedAtUnixNs: ts.UnixNano(),
 	}
 }

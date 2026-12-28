@@ -198,6 +198,17 @@ CREATE INDEX IF NOT EXISTS runtime_idx_activities_agent_turn
 	ON runtime_agent_activities (agent_id, turn_id, activity_seq);
 `,
 		},
+		{
+			Scope:   runtimeStoreScope,
+			Version: 4,
+			SQL: `
+ALTER TABLE runtime_cursors ADD COLUMN read_cursor_seq INTEGER NOT NULL DEFAULT 0;
+UPDATE runtime_cursors SET read_cursor_seq = CASE
+	WHEN last_driver_accepted_seq >= last_acked_seq THEN last_driver_accepted_seq
+	ELSE last_acked_seq
+END;
+`,
+		},
 	}
 }
 

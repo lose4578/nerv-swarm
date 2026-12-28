@@ -199,7 +199,7 @@ func TestTurnAutoReplyPlainTextContextHeaderAndIdempotency(t *testing.T) {
 	if delivered == nil {
 		t.Fatalf("期望驱动收到 SubmitTurn 帧")
 	}
-	wantPayload := "[nerv.message scope=board://hub-auto/sw-auto/1 seq=#1 from=owner-alice]\n你好，帮我查一下状态"
+	wantPayload := "[nerv.message scope=board://hub-auto/sw-auto/1 uri=board://hub-auto/sw-auto/1/1 seq=#1 from=owner-alice]\n你好，帮我查一下状态"
 	if string(delivered.GetPayload()) != wantPayload {
 		t.Fatalf("入模结构化上下文头不符:\ngot =%q\nwant=%q", string(delivered.GetPayload()), wantPayload)
 	}
@@ -229,6 +229,9 @@ func TestTurnAutoReplyPlainTextContextHeaderAndIdempotency(t *testing.T) {
 	}
 	if envs[0].GetChannel() != "main" {
 		t.Fatalf("Swarm 非 DM 自动回板在触发频道为空时应兜底归属 main，实际 %q", envs[0].GetChannel())
+	}
+	if envs[0].GetSubjectSubpath() != "board.post" {
+		t.Fatalf("Swarm 看板自动回板必须补齐 SubjectSubpath=board.post，实际 %q", envs[0].GetSubjectSubpath())
 	}
 	var posted nervv1.MessagePostedEvent
 	if err := proto.Unmarshal(envs[0].GetPayload(), &posted); err != nil {
@@ -480,4 +483,126 @@ func TestBoardPostInheritsActivePublicChannelAndNeverLeaksDMChannel(t *testing.T
 	if envs[1].GetChannel() != "main" {
 		t.Fatalf("DM 回合主动 board_post 无 selector 应兜底归属 main 而非 dm.*，实际 %q", envs[1].GetChannel())
 	}
+}
+
+func TestTurnAutoReplySuppressionOnParkMixedScopeCancelAndMultiSegmentNewline(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. 模型本回合已主动调用 swarm_park 切入静默（ARMED）：即使输出了过程文本，结轮也不得 auto_reply 刷屏。
+	t.Run("SuppressAfterSwarmPark", func(t *testing.T) {
+		rt, collab, _ := setupAutoReplyRuntime(t)
+		if err := rt.Runner.EnqueueEvent(ctx, "ag-auto", makeSwarmFrame(1, "owner-alice", "收到请待命", "")); err != nil {
+			t.Fatalf("EnqueueEvent 失败: %v", err)
+		}
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{Offset: 1, Kind: spi.FactTurnOpened, TurnID: "t-park-1"})
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{Kind: spi.FactSurfaceChunk, TurnID: "t-park-1", SurfaceChunkKind: "token_delta", SurfacePayload: []byte("已确认，保持待命。")})
+		pRes, err := rt.Runner.Park(ctx, "ag-auto", spi.ParkRequest{MentionsOnly: true})
+		if err != nil || pRes.Status != spi.ParkStatusArmed {
+			t.Fatalf("swarm_park 应进入 ARMED，实际 %+v err=%v", pRes, err)
+		}
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{
+			Offset: 2, Kind: spi.FactTurnClosed, TurnID: "t-park-1",
+			CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED,
+		})
+		if _, _, uniq := collab.snapshot(); uniq != 0 {
+			t.Fatalf("本轮已主动 swarm_park 选择静默时应抑制 auto_reply，实际提交 %d 条", uniq)
+		}
+	})
+
+	// 2. 批次混合多作用域（同时含 board 与 room）：目标不唯一，抑制 auto_reply 避免跨作用域错投。
+	t.Run("SuppressOnMixedMultiScopeBatch", func(t *testing.T) {
+		rt, collab, _ := setupAutoReplyRuntime(t)
+		// 先占住一个活跃回合，再同时入箱 board 与 room 两条消息，待第一轮结束后合批派发。
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{Offset: 1, Kind: spi.FactTurnOpened, TurnID: "t-hold"})
+		boardFrame := makeSwarmFrame(10, "owner-alice", "看板任务", "")
+		roomFrame := &nervv1.DeliveryFrame{
+			FrameVersion:   "v1",
+			AuthorityClass: nervv1.AuthorityClass_AUTHORITY_CLASS_OWNER,
+			From:           "owner-alice",
+			OwnerId:        "owner-alice",
+			Trust:          "same_owner_open",
+			ContentKind:    "board_message",
+			EventRef: &nervv1.EventRef{
+				StreamKey: &nervv1.StreamKey{
+					AuthorityId: "hub-auto",
+					ScopeKind:   nervv1.ScopeKind_SCOPE_KIND_ROOM,
+					ScopeId:     "room-100",
+					HomeEpoch:   1,
+				},
+				Seq: 3,
+			},
+			EventUri: "room://hub-auto/room-100/1/3",
+			Payload:  []byte("会议室消息"),
+		}
+		if err := rt.Runner.EnqueueEvent(ctx, "ag-auto", boardFrame); err != nil {
+			t.Fatalf("EnqueueEvent(board) 失败: %v", err)
+		}
+		if err := rt.Runner.EnqueueEvent(ctx, "ag-auto", roomFrame); err != nil {
+			t.Fatalf("EnqueueEvent(room) 失败: %v", err)
+		}
+		// 关闭占位回合，自动合批派发 board + room 混合批次。
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{
+			Offset: 2, Kind: spi.FactTurnClosed, TurnID: "t-hold",
+			CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED,
+		})
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{Offset: 3, Kind: spi.FactTurnOpened, TurnID: "t-mixed"})
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{Kind: spi.FactSurfaceChunk, TurnID: "t-mixed", SurfaceChunkKind: "token_delta", SurfacePayload: []byte("不应该跨作用域错投")})
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{
+			Offset: 4, Kind: spi.FactTurnClosed, TurnID: "t-mixed",
+			CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED,
+		})
+		if _, _, uniq := collab.snapshot(); uniq != 0 {
+			t.Fatalf("混合多作用域批次应抑制 auto_reply 避免跨作用域错投，实际提交 %d 条", uniq)
+		}
+	})
+
+	// 3. 同一回合多段输出间夹杂工具调用/思考块时，auto_reply 必须自动补换行分隔，绝不首尾粘连。
+	t.Run("MultiSegmentOutputNewlineSeparator", func(t *testing.T) {
+		rt, collab, _ := setupAutoReplyRuntime(t)
+		if err := rt.Runner.EnqueueEvent(ctx, "ag-auto", makeSwarmFrame(1, "owner-alice", "请分步汇报", "")); err != nil {
+			t.Fatalf("EnqueueEvent 失败: %v", err)
+		}
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{Offset: 1, Kind: spi.FactTurnOpened, TurnID: "t-seg-1"})
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{Kind: spi.FactSurfaceChunk, TurnID: "t-seg-1", SurfaceChunkKind: "token_delta", SurfacePayload: []byte("第一段开始，")})
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{Kind: spi.FactSurfaceChunk, TurnID: "t-seg-1", SurfaceChunkKind: "token_delta", SurfacePayload: []byte("先查日志。")})
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{Kind: spi.FactSurfaceChunk, TurnID: "t-seg-1", SurfaceChunkKind: "tool_call", SurfacePayload: []byte(`{"tool":"board_read"}`)})
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{Kind: spi.FactSurfaceChunk, TurnID: "t-seg-1", SurfaceChunkKind: "tool_result", SurfacePayload: []byte(`{"status":"ok"}`)})
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{Kind: spi.FactSurfaceChunk, TurnID: "t-seg-1", SurfaceChunkKind: "token_delta", SurfacePayload: []byte("第二段结论：全部正常。")})
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{
+			Offset: 2, Kind: spi.FactTurnClosed, TurnID: "t-seg-1",
+			CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED,
+		})
+		_, envs, uniq := collab.snapshot()
+		if uniq != 1 || len(envs) != 1 {
+			t.Fatalf("期望 1 条自动回板，实际 %d", uniq)
+		}
+		var posted nervv1.MessagePostedEvent
+		_ = proto.Unmarshal(envs[0].GetPayload(), &posted)
+		want := "第一段开始，先查日志。\n第二段结论：全部正常。"
+		if posted.GetBody() != want {
+			t.Fatalf("多段输出间缺少换行分隔:\ngot =%q\nwant=%q", posted.GetBody(), want)
+		}
+	})
+
+	// 4. 主动 CancelTurn 触发 ABORTED 时必须抑制 [执行异常] auto_reply。
+	t.Run("SuppressOnProactiveCancelTurn", func(t *testing.T) {
+		rt, collab, _ := setupAutoReplyRuntime(t)
+		if err := rt.Runner.EnqueueEvent(ctx, "ag-auto", makeSwarmFrame(1, "owner-alice", "长任务", "")); err != nil {
+			t.Fatalf("EnqueueEvent 失败: %v", err)
+		}
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{Offset: 1, Kind: spi.FactTurnOpened, TurnID: "t-cancel-1"})
+		if _, err := rt.Runner.CancelTurn(ctx, &nervv1.OpKey{
+			Issuer: "hub-auto", SubjectId: "owner-alice", TargetScope: "agent:ag-auto", OpId: "cancel-auto-1",
+		}, "ag-auto", "t-cancel-1"); err != nil {
+			t.Fatalf("CancelTurn 失败: %v", err)
+		}
+		_ = rt.Runner.HandleDriverFact(ctx, "ag-auto", spi.DriverFact{
+			Offset: 2, Kind: spi.FactTurnClosed, TurnID: "t-cancel-1",
+			CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED,
+			ErrorDetail: "stopReason=cancelled",
+		})
+		if _, _, uniq := collab.snapshot(); uniq != 0 {
+			t.Fatalf("主动 CancelTurn 导致的 ABORTED 应抑制 auto_reply，实际提交 %d 条", uniq)
+		}
+	})
 }

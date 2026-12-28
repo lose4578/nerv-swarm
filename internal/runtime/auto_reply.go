@@ -98,6 +98,7 @@ func submitTurnAutoReplyWithRunner(
 	var payloadType string
 	var payloadBytes []byte
 
+	var subjectSubpath string
 	if strings.HasPrefix(channel, "dm.") {
 		toAddr = resolveDMReplyTarget(channel, reply.AgentID, reply.TriggerFrom)
 		pairID := fmt.Sprintf("%s:%s", reply.AgentID, toAddr)
@@ -115,8 +116,11 @@ func submitTurnAutoReplyWithRunner(
 			Body:   body,
 		})
 	} else {
-		if channel == "" && stream.GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_SWARM {
-			channel = "main"
+		if stream.GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_SWARM {
+			if channel == "" {
+				channel = "main"
+			}
+			subjectSubpath = "board.post"
 		}
 		payloadType = payloadTypeMessagePosted
 		payloadBytes, err = proto.Marshal(&nervv1.MessagePostedEvent{
@@ -135,6 +139,7 @@ func submitTurnAutoReplyWithRunner(
 		OpKey:           opKey,
 		Principal:       principal,
 		AuthorityId:     stream.GetAuthorityId(),
+		SubjectSubpath:  subjectSubpath,
 		From:            principal.GetSubjectId(),
 		To:              toAddr,
 		Channel:         channel,

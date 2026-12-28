@@ -40,14 +40,17 @@ type turnTarget struct {
 	triggerFrom string
 	swarmID     string
 	controlOnly bool
+	ambiguous   bool
 }
 
 type turnTrack struct {
-	turnID    string
-	target    turnTarget
-	hasTarget bool
-	text      strings.Builder
-	posted    bool
+	turnID        string
+	target        turnTarget
+	hasTarget     bool
+	text          strings.Builder
+	posted        bool
+	parked        bool
+	segmentBroken bool
 }
 
 type agentTurnState struct {
@@ -55,6 +58,9 @@ type agentTurnState struct {
 	pending          *turnTrack
 	turns            map[string]*turnTrack
 	postedBeforeOpen bool
+	parkedBeforeOpen bool
+	cancelledTurns   map[string]bool
+	cancelRequested  bool
 }
 
 // SetOnTurnAutoReply 线程安全地注册或替换回合结束自动回板/失败汇报回调。
@@ -119,6 +125,135 @@ func (r *Runner) MarkAgentPosted(agentID string) {
 	r.MarkTurnPosted(agentID, "")
 }
 
+// MarkTurnParked 标记目标 Agent 指定回合已主动调用 swarm_park 进入静默/休眠，抑制回合结束时自动回板刷屏。
+func (r *Runner) MarkTurnParked(agentID, turnID string) {
+	if agentID == "" {
+		return
+	}
+	r.turnMu.Lock()
+	defer r.turnMu.Unlock()
+
+	st := r.ensureAgentTurnStateLocked(agentID)
+	if turnID != "" {
+		track := st.turns[turnID]
+		if track == nil {
+			if st.pending != nil {
+				track = st.pending
+				st.pending = nil
+				track.turnID = turnID
+			} else {
+				track = &turnTrack{turnID: turnID}
+			}
+			st.turns[turnID] = track
+		}
+		track.parked = true
+		return
+	}
+
+	marked := false
+	if st.activeTurnID != "" {
+		if track := st.turns[st.activeTurnID]; track != nil {
+			track.parked = true
+			marked = true
+		}
+	}
+	if st.pending != nil {
+		st.pending.parked = true
+		marked = true
+	}
+	if !marked {
+		st.parkedBeforeOpen = true
+	}
+}
+
+func (r *Runner) markTurnSegmentBoundary(agentID, turnID string) {
+	if agentID == "" {
+		return
+	}
+	r.turnMu.Lock()
+	defer r.turnMu.Unlock()
+
+	st := r.turnStates[agentID]
+	if st == nil {
+		return
+	}
+	tid := turnID
+	if tid == "" {
+		tid = st.activeTurnID
+	}
+	var track *turnTrack
+	if tid != "" {
+		track = st.turns[tid]
+	}
+	if track == nil {
+		track = st.pending
+	}
+	if track != nil && track.text.Len() > 0 {
+		track.segmentBroken = true
+	}
+}
+
+func (r *Runner) markTurnCancelled(agentID, turnID string) {
+	if agentID == "" {
+		return
+	}
+	r.turnMu.Lock()
+	defer r.turnMu.Unlock()
+
+	st := r.ensureAgentTurnStateLocked(agentID)
+	if st.cancelledTurns == nil {
+		st.cancelledTurns = make(map[string]bool)
+	}
+	if turnID != "" {
+		st.cancelledTurns[turnID] = true
+	}
+	if st.activeTurnID != "" {
+		st.cancelledTurns[st.activeTurnID] = true
+	}
+	if turnID == "" {
+		st.cancelRequested = true
+	}
+}
+
+func (r *Runner) unmarkTurnCancelled(agentID, turnID string) {
+	if agentID == "" {
+		return
+	}
+	r.turnMu.Lock()
+	defer r.turnMu.Unlock()
+
+	st := r.turnStates[agentID]
+	if st == nil {
+		return
+	}
+	if turnID != "" {
+		delete(st.cancelledTurns, turnID)
+	}
+	if turnID == "" {
+		st.cancelRequested = false
+	}
+}
+
+func (r *Runner) consumeTurnCancelled(agentID, turnID string) bool {
+	if agentID == "" {
+		return false
+	}
+	r.turnMu.Lock()
+	defer r.turnMu.Unlock()
+
+	st := r.turnStates[agentID]
+	if st == nil {
+		return false
+	}
+	matched := st.cancelRequested
+	if turnID != "" && st.cancelledTurns[turnID] {
+		matched = true
+		delete(st.cancelledTurns, turnID)
+	}
+	st.cancelRequested = false
+	return matched
+}
+
 // ActiveTurnChannel 返回指定 Agent 当前活跃或在途回合的触发频道，无活跃回合或未记录频道时返回空串。
 func (r *Runner) ActiveTurnChannel(agentID, turnID string) string {
 	if agentID == "" {
@@ -150,7 +285,10 @@ func (r *Runner) ActiveTurnChannel(agentID, turnID string) string {
 func (r *Runner) ensureAgentTurnStateLocked(agentID string) *agentTurnState {
 	st := r.turnStates[agentID]
 	if st == nil {
-		st = &agentTurnState{turns: make(map[string]*turnTrack)}
+		st = &agentTurnState{
+			turns:          make(map[string]*turnTrack),
+			cancelledTurns: make(map[string]bool),
+		}
 		r.turnStates[agentID] = st
 	}
 	return st
@@ -167,6 +305,8 @@ func (r *Runner) recordDispatchTarget(agentID string, target turnTarget) {
 		hasTarget: true,
 	}
 	st.postedBeforeOpen = false
+	st.parkedBeforeOpen = false
+	st.cancelRequested = false
 	r.turnMu.Unlock()
 }
 
@@ -206,19 +346,34 @@ func (r *Runner) onTurnOpenedTrack(agentID, turnID string) {
 		st.turns[turnID].posted = true
 		st.postedBeforeOpen = false
 	}
+	if st.parkedBeforeOpen {
+		st.turns[turnID].parked = true
+		st.parkedBeforeOpen = false
+	}
 	st.activeTurnID = turnID
 	r.turnMu.Unlock()
 }
 
 func (r *Runner) appendTurnSurfaceChunk(agentID, turnID, chunkKind string, payload []byte) {
-	// 仅聚合助手正文输出块（token_delta），严禁混入 tool_diff / pty_viewport / reasoning_delta / transient_gap。
-	if agentID == "" || chunkKind != "token_delta" || len(payload) == 0 {
+	if agentID == "" {
+		return
+	}
+	// 非正文活动块（工具调用/结果/思维链/终端输出等）标志着前后输出分段边界，避免两段话首尾粘连。
+	if chunkKind != "token_delta" {
+		switch chunkKind {
+		case "tool_call", "tool_result", "tool_diff", "pty_viewport", "reasoning_delta", "turn_event":
+			r.markTurnSegmentBoundary(agentID, turnID)
+		}
+		return
+	}
+	if len(payload) == 0 {
 		return
 	}
 	txt := extractAssistantChunkText(payload)
 	if txt == "" {
 		return
 	}
+	isStandaloneBlock := isStandaloneAssistantChunk(payload)
 
 	r.turnMu.Lock()
 	defer r.turnMu.Unlock()
@@ -246,6 +401,10 @@ func (r *Runner) appendTurnSurfaceChunk(agentID, turnID, chunkKind string, paylo
 				track.posted = true
 				st.postedBeforeOpen = false
 			}
+			if st.parkedBeforeOpen {
+				track.parked = true
+				st.parkedBeforeOpen = false
+			}
 			st.turns[tid] = track
 		}
 	} else {
@@ -254,19 +413,26 @@ func (r *Runner) appendTurnSurfaceChunk(agentID, turnID, chunkKind string, paylo
 		}
 		track = st.pending
 	}
+	if (track.segmentBroken || isStandaloneBlock) && track.text.Len() > 0 {
+		existing := track.text.String()
+		if !strings.HasSuffix(existing, "\n") && !strings.HasPrefix(txt, "\n") {
+			appendBoundedUTF8(&track.text, "\n", MaxTurnReplyBytes)
+		}
+		track.segmentBroken = false
+	}
 	appendBoundedUTF8(&track.text, txt, MaxTurnReplyBytes)
 }
 
-func (r *Runner) finishTurnTrack(agentID, turnID string) (turnTarget, string, bool) {
+func (r *Runner) finishTurnTrack(agentID, turnID string) (turnTarget, string, bool, bool) {
 	if agentID == "" {
-		return turnTarget{}, "", false
+		return turnTarget{}, "", false, false
 	}
 	r.turnMu.Lock()
 	defer r.turnMu.Unlock()
 
 	st := r.turnStates[agentID]
 	if st == nil {
-		return turnTarget{}, "", false
+		return turnTarget{}, "", false, false
 	}
 	tid := turnID
 	if tid == "" {
@@ -290,11 +456,14 @@ func (r *Runner) finishTurnTrack(agentID, turnID string) (turnTarget, string, bo
 
 	posted := st.postedBeforeOpen
 	st.postedBeforeOpen = false
+	parked := st.parkedBeforeOpen
+	st.parkedBeforeOpen = false
 	if track == nil {
-		return turnTarget{}, "", posted
+		return turnTarget{}, "", posted, parked
 	}
 	posted = posted || track.posted
-	return track.target, track.text.String(), posted
+	parked = parked || track.parked
+	return track.target, track.text.String(), posted, parked
 }
 
 func (r *Runner) clearAgentTurnTracks(agentID string) {
@@ -325,34 +494,52 @@ func mergePendingIntoTrack(dst, pending *turnTrack) {
 		dst.hasTarget = true
 	}
 	dst.posted = dst.posted || pending.posted
+	dst.parked = dst.parked || pending.parked
 	if pending.text.Len() > 0 && dst.text.Len() == 0 {
 		dst.text.WriteString(pending.text.String())
+		dst.segmentBroken = pending.segmentBroken
 	}
 }
 
 // extractBatchTarget 从即将投递的收件箱批次提取本轮回板目标 (scopeRef, channel, triggerFrom, swarmID)。
+// 若批次同时混合多个不同作用域或频道（如 board 与 room、公开板与 DM），标记 ambiguous=true 以抑制跨作用域错投。
 func extractBatchTarget(rows []inboxRow, deliveryID, swarmID, authorityID string) turnTarget {
 	target := turnTarget{
 		deliveryID: deliveryID,
 		swarmID:    swarmID,
 	}
-	for i := len(rows) - 1; i >= 0; i-- {
-		row := rows[i]
-		if row.IsControl {
+	seenKeys := make(map[string]struct{})
+	hasExplicit := false
+	for _, row := range rows {
+		if row.IsControl || IsBootstrapContextFrame(row.Frame) {
 			continue
 		}
 		if strings.HasPrefix(row.ScopeRef, "board://") || strings.HasPrefix(row.ScopeRef, "room://") {
+			hasExplicit = true
+			ch := FrameChannel(row.Frame)
+			normCh := ch
+			if normCh == "" && strings.HasPrefix(row.ScopeRef, "board://") {
+				normCh = "main"
+			}
+			seenKeys[row.ScopeRef+"\x1f"+normCh] = struct{}{}
 			target.scopeRef = row.ScopeRef
-			target.channel = FrameChannel(row.Frame)
+			target.channel = ch
 			target.triggerFrom = row.Frame.GetFrom()
-			return target
 		}
+	}
+	if hasExplicit {
+		if len(seenKeys) > 1 {
+			target.scopeRef = ""
+			target.channel = ""
+			target.triggerFrom = ""
+			target.ambiguous = true
+		}
+		return target
 	}
 	// 无显式 board:// 或 room:// 时，检查是否包含非控制业务帧（如测试/Steer 直接投递）并回退本群看板。
 	for i := len(rows) - 1; i >= 0; i-- {
 		row := rows[i]
-		ck := row.Frame.GetContentKind()
-		if row.IsControl || ck == "turn0_role_card" || ck == "handoff_snapshot" {
+		if row.IsControl || IsBootstrapContextFrame(row.Frame) {
 			continue
 		}
 		if swarmID != "" && authorityID != "" {
@@ -374,8 +561,7 @@ func formatInboxRowPayload(row inboxRow) []byte {
 		return nil
 	}
 	raw := f.GetPayload()
-	ck := f.GetContentKind()
-	if row.IsControl || ck == "turn0_role_card" || ck == "handoff_snapshot" {
+	if row.IsControl || IsBootstrapContextFrame(f) {
 		return raw
 	}
 	if !strings.HasPrefix(row.ScopeRef, "board://") && !strings.HasPrefix(row.ScopeRef, "room://") {
@@ -389,6 +575,14 @@ func formatInboxRowPayload(row inboxRow) []byte {
 	var hdr strings.Builder
 	hdr.WriteString("[nerv.message scope=")
 	hdr.WriteString(row.ScopeRef)
+	eventURI := strings.TrimSpace(row.EventURI)
+	if eventURI == "" {
+		eventURI = strings.TrimSpace(f.GetEventUri())
+	}
+	if eventURI != "" {
+		hdr.WriteString(" uri=")
+		hdr.WriteString(eventURI)
+	}
 	if ch := FrameChannel(f); ch != "" {
 		hdr.WriteString(" channel=")
 		hdr.WriteString(ch)
@@ -409,6 +603,17 @@ func formatInboxRowPayload(row inboxRow) []byte {
 		return raw
 	}
 	return out
+}
+
+func isStandaloneAssistantChunk(payload []byte) bool {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var obj struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(trimmed, &obj) == nil && obj.Type == "assistant"
 }
 
 // extractAssistantChunkText 从 FactSurfaceChunk(token_delta) 提取纯助手正文文本，

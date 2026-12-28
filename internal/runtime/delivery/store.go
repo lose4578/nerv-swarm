@@ -258,6 +258,10 @@ func listAgentsTx(ctx context.Context, tx *localstore.ScopedTx) ([]*AgentRecord,
 }
 
 func enqueueInboxTx(ctx context.Context, tx *localstore.ScopedTx, agentID string, frame *nervv1.DeliveryFrame, mentionsAgent bool, now time.Time) (uint64, bool, error) {
+	return enqueueInboxWithStageTx(ctx, tx, agentID, frame, mentionsAgent, StageOffered, now)
+}
+
+func enqueueInboxWithStageTx(ctx context.Context, tx *localstore.ScopedTx, agentID string, frame *nervv1.DeliveryFrame, mentionsAgent bool, stage DeliveryStage, now time.Time) (uint64, bool, error) {
 	scopeRef := FrameScopeRef(frame)
 	seq := uint64(0)
 	if frame.GetEventRef() != nil && frame.GetEventRef().GetSeq() > 0 {
@@ -292,7 +296,7 @@ INSERT OR IGNORE INTO runtime_inbox (
 	agent_id, scope_ref, seq, event_uri, delivery_id, stage, staged_ack_turn,
 	is_control, mentions_agent, frame_pb, created_at, updated_at
 ) VALUES (?, ?, ?, ?, '', ?, '', ?, ?, ?, ?, ?)`,
-		agentID, scopeRef, seq, frame.GetEventUri(), string(StageOffered),
+		agentID, scopeRef, seq, frame.GetEventUri(), string(stage),
 		ctrlInt, mentionInt, framePB, now.UnixNano(), now.UnixNano(),
 	)
 	if err != nil {
@@ -303,6 +307,7 @@ INSERT OR IGNORE INTO runtime_inbox (
 		return 0, false, err
 	}
 	if n > 0 {
+		// 入箱仅刷新四级覆盖区间（last_offered_seq 等），严禁垫高模型可见读游标 read_cursor_seq。
 		if err := rebuildScopeCursorTx(ctx, tx, agentID, scopeRef, now); err != nil {
 			return 0, false, err
 		}
@@ -310,7 +315,7 @@ INSERT OR IGNORE INTO runtime_inbox (
 	return seq, n > 0, nil
 }
 
-func queryPendingInboxTx(ctx context.Context, tx *localstore.ScopedTx, agentID string, watches []spi.WatchScope, mentionsOnly bool, includeStaged bool) ([]inboxRow, error) {
+func queryPendingInboxTx(ctx context.Context, tx *localstore.ScopedTx, agentID string, watches []spi.WatchScope, mentionsOnly bool, includeStaged bool, swarmID string) ([]inboxRow, error) {
 	query := `
 SELECT id, agent_id, scope_ref, seq, event_uri, delivery_id, stage, staged_ack_turn, is_control, mentions_agent, frame_pb
 FROM runtime_inbox
@@ -326,7 +331,9 @@ WHERE agent_id = ? AND stage IN ('offered', 'driver_accepted')`
 	}
 	defer rows.Close()
 
-	var out []inboxRow
+	var controls []inboxRow
+	var bootstrap []inboxRow
+	var business []inboxRow
 	for rows.Next() {
 		var r inboxRow
 		var stageStr string
@@ -343,15 +350,43 @@ WHERE agent_id = ? AND stage IN ('offered', 'driver_accepted')`
 			return nil, err
 		}
 		// 控制事件（STOP/撤权/盲评揭晓/审批结果/cron）永远绕过可选 watches 与 mentions_only 过滤。
-		if !r.IsControl && !matchesWatchPolicy(r, watches, mentionsOnly) {
+		if r.IsControl {
+			controls = append(controls, r)
 			continue
 		}
-		out = append(out, r)
+		// 首轮附着上下文（turn0_role_card / handoff_snapshot）不独立触发唤醒，仅随真实业务/控制帧附着在批次前端。
+		if IsBootstrapContextFrame(r.Frame) {
+			bootstrap = append(bootstrap, r)
+			continue
+		}
+		if !matchesWatchPolicyForAgent(r, watches, mentionsOnly, swarmID) {
+			continue
+		}
+		business = append(business, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// 无任何真实业务或控制帧时，绝不因预入箱的 turn0_role_card / handoff_snapshot 触发空转唤醒。
+	if len(controls) == 0 && len(business) == 0 {
+		return nil, nil
+	}
+	out := make([]inboxRow, 0, len(controls)+len(bootstrap)+len(business))
+	out = append(out, controls...)
+	out = append(out, bootstrap...)
+	out = append(out, business...)
+	return out, nil
 }
 
 func matchesWatchPolicy(r inboxRow, watches []spi.WatchScope, defaultMentionsOnly bool) bool {
+	return matchesWatchPolicyForAgent(r, watches, defaultMentionsOnly, "")
+}
+
+func matchesWatchPolicyForAgent(r inboxRow, watches []spi.WatchScope, defaultMentionsOnly bool, swarmID string) bool {
+	// 发给该 Agent 的 DM 私信永远必须唤醒，不受可选 watches 过滤吞噬。
+	if isDirectMessageRow(r) && r.MentionsAgent {
+		return true
+	}
 	if len(watches) == 0 {
 		if defaultMentionsOnly && !r.MentionsAgent {
 			return false
@@ -367,11 +402,40 @@ func matchesWatchPolicy(r inboxRow, watches []spi.WatchScope, defaultMentionsOnl
 			mOnly = *w.MentionsOnly
 		}
 		if mOnly && !r.MentionsAgent {
-			return false
+			continue
 		}
 		return true
 	}
+	// 即使配置了会议室等局部 watches，Agent 归属 Swarm 主板上的显式 @mention 仍必须唤醒，严禁吞掉主板点名。
+	if r.MentionsAgent && isAgentHomeBoardScope(r.ScopeRef, swarmID) {
+		return true
+	}
 	return false
+}
+
+func isDirectMessageRow(r inboxRow) bool {
+	if r.Frame == nil {
+		return false
+	}
+	if strings.HasPrefix(FrameChannel(r.Frame), "dm.") {
+		return true
+	}
+	ck := strings.TrimSpace(r.Frame.GetContentKind())
+	return ck == "dm" || ck == "direct_message" || strings.HasPrefix(ck, "dm.")
+}
+
+func isAgentHomeBoardScope(scopeRef, swarmID string) bool {
+	if swarmID == "" || !strings.HasPrefix(scopeRef, "board://") {
+		return false
+	}
+	if parsed, err := spi.ParseScopeRef(scopeRef); err == nil && parsed.StreamKey != nil {
+		return parsed.StreamKey.GetScopeKind() == nervv1.ScopeKind_SCOPE_KIND_SWARM &&
+			parsed.StreamKey.GetScopeId() == swarmID
+	}
+	// 兜底匹配 board://<authority>/<swarm_id>/...
+	rest := strings.TrimPrefix(scopeRef, "board://")
+	parts := strings.Split(rest, "/")
+	return len(parts) >= 2 && parts[1] == swarmID
 }
 
 func stageTurnAcksTx(ctx context.Context, tx *localstore.ScopedTx, agentID, turnID string, now time.Time) error {
@@ -387,14 +451,136 @@ WHERE agent_id = ? AND stage = 'driver_accepted' AND staged_ack_turn = ''`,
 	return err
 }
 
+func promoteStagingTurnAcksTx(ctx context.Context, tx *localstore.ScopedTx, agentID, turnID string, now time.Time) error {
+	if agentID == "" || turnID == "" {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `
+UPDATE runtime_inbox
+SET staged_ack_turn = ?, updated_at = ?
+WHERE agent_id = ? AND staged_ack_turn = 'turn-staging'`,
+		turnID, now.UnixNano(), agentID,
+	)
+	return err
+}
+
+// acceptImmediateParkBatchTx 在 swarm_park 返回 immediate_messages 前，于同一写事务内原子将已交模型的 matched 行
+// 推进至 driver_accepted、绑定 delivery_id 与 staged_ack_turn，并同步推进可见读游标，杜绝同轮死循环与跨轮重投。
+func acceptImmediateParkBatchTx(
+	ctx context.Context,
+	tx *localstore.ScopedTx,
+	agentID string,
+	matched []inboxRow,
+	deliveryID string,
+	stagedTurn string,
+	now time.Time,
+) error {
+	if len(matched) == 0 {
+		return nil
+	}
+	maxSeqByScope := make(map[string]uint64)
+	for _, row := range matched {
+		if _, err := tx.Exec(ctx, `
+UPDATE runtime_inbox
+SET stage = ?,
+	delivery_id = CASE WHEN ? != '' THEN ? ELSE delivery_id END,
+	staged_ack_turn = CASE WHEN ? != '' THEN ? ELSE staged_ack_turn END,
+	updated_at = ?
+WHERE id = ? AND agent_id = ? AND stage != ?`,
+			string(StageDriverAccepted),
+			deliveryID, deliveryID,
+			stagedTurn, stagedTurn,
+			now.UnixNano(),
+			row.ID, agentID, string(StageDiscardedByAuthority),
+		); err != nil {
+			return err
+		}
+		if row.Seq > maxSeqByScope[row.ScopeRef] {
+			maxSeqByScope[row.ScopeRef] = row.Seq
+		} else if _, exists := maxSeqByScope[row.ScopeRef]; !exists {
+			maxSeqByScope[row.ScopeRef] = row.Seq
+		}
+	}
+	for sc, maxSeq := range maxSeqByScope {
+		if err := rebuildScopeCursorTx(ctx, tx, agentID, sc, now); err != nil {
+			return err
+		}
+		if !strings.HasPrefix(sc, "control://") && maxSeq > 0 {
+			if err := advanceReadCursorTx(ctx, tx, agentID, sc, maxSeq, now); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func commitCompletedTurnAcksTx(ctx context.Context, tx *localstore.ScopedTx, agentID, turnID, activeDeliveryID string, now time.Time) error {
-	// 1. 找出本轮涉及的所有作用域以便重算四级游标区间。
+	// 1. 找出本轮涉及的所有作用域及最大序号，以便重算四级游标区间并推进模型可见读游标。
+	rows, err := tx.Query(ctx, `
+SELECT scope_ref, COALESCE(MAX(seq), 0) FROM runtime_inbox
+WHERE agent_id = ? AND stage != ? AND (
+	(staged_ack_turn != '' AND (staged_ack_turn = ? OR staged_ack_turn = 'turn-staging' OR ? = ''))
+	OR (stage = 'driver_accepted' AND (delivery_id = ? OR ? = ''))
+)
+GROUP BY scope_ref`, agentID, string(StageDiscardedByAuthority), turnID, turnID, activeDeliveryID, activeDeliveryID)
+	if err != nil {
+		return err
+	}
+	type scopeMax struct {
+		scopeRef string
+		maxSeq   uint64
+	}
+	var scopes []scopeMax
+	for rows.Next() {
+		var sm scopeMax
+		if err := rows.Scan(&sm.scopeRef, &sm.maxSeq); err != nil {
+			rows.Close()
+			return err
+		}
+		scopes = append(scopes, sm)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	// 2. 仅将本轮合法暂存确认及具备可靠完成证明的 driver_accepted 批次推进至 acknowledged_coverage。
+	_, err = tx.Exec(ctx, `
+UPDATE runtime_inbox
+SET stage = ?, staged_ack_turn = '', updated_at = ?
+WHERE agent_id = ? AND stage != ? AND (
+	(staged_ack_turn != '' AND (staged_ack_turn = ? OR staged_ack_turn = 'turn-staging' OR ? = ''))
+	OR (stage = 'driver_accepted' AND (delivery_id = ? OR ? = ''))
+)`, string(StageAcknowledgedCoverage), now.UnixNano(), agentID, string(StageDiscardedByAuthority), turnID, turnID, activeDeliveryID, activeDeliveryID)
+	if err != nil {
+		return err
+	}
+
+	for _, sm := range scopes {
+		if err := rebuildScopeCursorTx(ctx, tx, agentID, sm.scopeRef, now); err != nil {
+			return err
+		}
+		if !strings.HasPrefix(sm.scopeRef, "control://") && sm.maxSeq > 0 {
+			if err := advanceReadCursorTx(ctx, tx, agentID, sm.scopeRef, sm.maxSeq, now); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// discardActiveDeliveryTx 在主动 CancelTurn 导致的 ABORTED 回合关闭时，仅作废该被取消回合的已投递/暂存批次，
+// 不误伤期间新入箱的 offered 待件，也不错误落 redelivery_pending。
+func discardActiveDeliveryTx(ctx context.Context, tx *localstore.ScopedTx, agentID, turnID, activeDeliveryID string, now time.Time) error {
+	if agentID == "" || (turnID == "" && activeDeliveryID == "") {
+		return nil
+	}
 	rows, err := tx.Query(ctx, `
 SELECT DISTINCT scope_ref FROM runtime_inbox
-WHERE agent_id = ? AND (
-	(staged_ack_turn != '' AND (staged_ack_turn = ? OR ? = ''))
-	OR (stage = 'driver_accepted' AND (delivery_id = ? OR ? = ''))
-)`, agentID, turnID, turnID, activeDeliveryID, activeDeliveryID)
+WHERE agent_id = ? AND stage IN ('offered', 'driver_accepted') AND (
+	(staged_ack_turn != '' AND (staged_ack_turn = ? OR staged_ack_turn = 'turn-staging'))
+	OR (? != '' AND delivery_id = ?)
+)`, agentID, turnID, activeDeliveryID, activeDeliveryID)
 	if err != nil {
 		return err
 	}
@@ -411,19 +597,18 @@ WHERE agent_id = ? AND (
 	if err := rows.Err(); err != nil {
 		return err
 	}
-
-	// 2. 仅将本轮合法暂存确认及具备可靠完成证明的 driver_accepted 批次推进至 acknowledged_coverage。
-	_, err = tx.Exec(ctx, `
+	if len(scopes) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `
 UPDATE runtime_inbox
 SET stage = ?, staged_ack_turn = '', updated_at = ?
-WHERE agent_id = ? AND (
-	(staged_ack_turn != '' AND (staged_ack_turn = ? OR ? = ''))
-	OR (stage = 'driver_accepted' AND (delivery_id = ? OR ? = ''))
-)`, string(StageAcknowledgedCoverage), now.UnixNano(), agentID, turnID, turnID, activeDeliveryID, activeDeliveryID)
-	if err != nil {
+WHERE agent_id = ? AND stage IN ('offered', 'driver_accepted') AND (
+	(staged_ack_turn != '' AND (staged_ack_turn = ? OR staged_ack_turn = 'turn-staging'))
+	OR (? != '' AND delivery_id = ?)
+)`, string(StageDiscardedByAuthority), now.UnixNano(), agentID, turnID, activeDeliveryID, activeDeliveryID); err != nil {
 		return err
 	}
-
 	for _, sc := range scopes {
 		if err := rebuildScopeCursorTx(ctx, tx, agentID, sc, now); err != nil {
 			return err
@@ -447,15 +632,20 @@ func markDeliveryBatchTx(ctx context.Context, tx *localstore.ScopedTx, agentID s
 	if len(ids) == 0 {
 		return nil
 	}
-	scopes := make(map[string]struct{})
+	maxSeqByScope := make(map[string]uint64)
 	for _, id := range ids {
 		var scopeRef string
-		row, err := tx.QueryRow(ctx, "SELECT scope_ref FROM runtime_inbox WHERE id = ?", id)
+		var seq uint64
+		row, err := tx.QueryRow(ctx, "SELECT scope_ref, seq FROM runtime_inbox WHERE id = ?", id)
 		if err != nil {
 			return err
 		}
-		if err := row.Scan(&scopeRef); err == nil {
-			scopes[scopeRef] = struct{}{}
+		if err := row.Scan(&scopeRef, &seq); err == nil {
+			if seq > maxSeqByScope[scopeRef] {
+				maxSeqByScope[scopeRef] = seq
+			} else if _, exists := maxSeqByScope[scopeRef]; !exists {
+				maxSeqByScope[scopeRef] = seq
+			}
 		}
 		if _, err := tx.Exec(ctx,
 			"UPDATE runtime_inbox SET delivery_id = ?, stage = ?, updated_at = ? WHERE id = ? AND agent_id = ? AND stage != ?",
@@ -464,9 +654,14 @@ func markDeliveryBatchTx(ctx context.Context, tx *localstore.ScopedTx, agentID s
 			return err
 		}
 	}
-	for sc := range scopes {
+	for sc, maxSeq := range maxSeqByScope {
 		if err := rebuildScopeCursorTx(ctx, tx, agentID, sc, now); err != nil {
 			return err
+		}
+		if (stage == StageDriverAccepted || stage == StageAcknowledgedCoverage) && !strings.HasPrefix(sc, "control://") && maxSeq > 0 {
+			if err := advanceReadCursorTx(ctx, tx, agentID, sc, maxSeq, now); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -480,21 +675,26 @@ func promoteDeliveryToDriverAcceptedTx(ctx context.Context, tx *localstore.Scope
 		return nil
 	}
 	rows, err := tx.Query(ctx, `
-SELECT DISTINCT scope_ref FROM runtime_inbox
-WHERE agent_id = ? AND delivery_id = ? AND stage = ?`,
+SELECT scope_ref, COALESCE(MAX(seq), 0) FROM runtime_inbox
+WHERE agent_id = ? AND delivery_id = ? AND stage = ?
+GROUP BY scope_ref`,
 		agentID, deliveryID, string(StageOffered),
 	)
 	if err != nil {
 		return err
 	}
-	var scopes []string
+	type scopeMax struct {
+		scopeRef string
+		maxSeq   uint64
+	}
+	var scopes []scopeMax
 	for rows.Next() {
-		var sc string
-		if err := rows.Scan(&sc); err != nil {
+		var sm scopeMax
+		if err := rows.Scan(&sm.scopeRef, &sm.maxSeq); err != nil {
 			rows.Close()
 			return err
 		}
-		scopes = append(scopes, sc)
+		scopes = append(scopes, sm)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -511,9 +711,14 @@ WHERE agent_id = ? AND delivery_id = ? AND stage = ?`,
 	); err != nil {
 		return err
 	}
-	for _, sc := range scopes {
-		if err := rebuildScopeCursorTx(ctx, tx, agentID, sc, now); err != nil {
+	for _, sm := range scopes {
+		if err := rebuildScopeCursorTx(ctx, tx, agentID, sm.scopeRef, now); err != nil {
 			return err
+		}
+		if !strings.HasPrefix(sm.scopeRef, "control://") && sm.maxSeq > 0 {
+			if err := advanceReadCursorTx(ctx, tx, agentID, sm.scopeRef, sm.maxSeq, now); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -614,8 +819,8 @@ func rebuildScopeCursorTx(ctx context.Context, tx *localstore.ScopedTx, agentID,
 	_, err = tx.Exec(ctx, `
 INSERT INTO runtime_cursors (
 	agent_id, scope_ref, last_offered_seq, last_driver_accepted_seq, last_acked_seq,
-	offered_seqs, driver_accepted_seqs, acknowledged_seqs, discarded_seqs, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	read_cursor_seq, offered_seqs, driver_accepted_seqs, acknowledged_seqs, discarded_seqs, updated_at
+) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
 ON CONFLICT(agent_id, scope_ref) DO UPDATE SET
 	last_offered_seq = excluded.last_offered_seq,
 	last_driver_accepted_seq = excluded.last_driver_accepted_seq,
@@ -634,7 +839,7 @@ ON CONFLICT(agent_id, scope_ref) DO UPDATE SET
 
 func readCursorSeqTx(ctx context.Context, tx *localstore.ScopedTx, agentID, scopeRef string) (uint64, error) {
 	row, err := tx.QueryRow(ctx,
-		"SELECT last_offered_seq FROM runtime_cursors WHERE agent_id = ? AND scope_ref = ?",
+		"SELECT read_cursor_seq FROM runtime_cursors WHERE agent_id = ? AND scope_ref = ?",
 		agentID, scopeRef,
 	)
 	if err != nil {
@@ -650,18 +855,52 @@ func readCursorSeqTx(ctx context.Context, tx *localstore.ScopedTx, agentID, scop
 	return seq, nil
 }
 
-func advanceOfferedCursorTx(ctx context.Context, tx *localstore.ScopedTx, agentID, scopeRef string, seq uint64, now time.Time) error {
+func advanceReadCursorTx(ctx context.Context, tx *localstore.ScopedTx, agentID, scopeRef string, seq uint64, now time.Time) error {
+	if agentID == "" || scopeRef == "" || seq == 0 {
+		return nil
+	}
 	_, err := tx.Exec(ctx, `
 INSERT INTO runtime_cursors (
 	agent_id, scope_ref, last_offered_seq, last_driver_accepted_seq, last_acked_seq,
-	offered_seqs, driver_accepted_seqs, acknowledged_seqs, discarded_seqs, updated_at
-) VALUES (?, ?, ?, 0, 0, ?, '', '', '', ?)
+	read_cursor_seq, offered_seqs, driver_accepted_seqs, acknowledged_seqs, discarded_seqs, updated_at
+) VALUES (?, ?, 0, 0, 0, ?, '', '', '', '', ?)
 ON CONFLICT(agent_id, scope_ref) DO UPDATE SET
-	last_offered_seq = CASE WHEN excluded.last_offered_seq > runtime_cursors.last_offered_seq THEN excluded.last_offered_seq ELSE runtime_cursors.last_offered_seq END,
+	read_cursor_seq = CASE WHEN excluded.read_cursor_seq > runtime_cursors.read_cursor_seq THEN excluded.read_cursor_seq ELSE runtime_cursors.read_cursor_seq END,
 	updated_at = excluded.updated_at`,
-		agentID, scopeRef, seq, fmt.Sprintf("%d", seq), now.UnixNano(),
+		agentID, scopeRef, seq, now.UnixNano(),
 	)
 	return err
+}
+
+func resetReadCursorTx(ctx context.Context, tx *localstore.ScopedTx, agentID, scopeRef string, now time.Time) error {
+	if agentID == "" {
+		return nil
+	}
+	if scopeRef == "" {
+		_, err := tx.Exec(ctx,
+			"UPDATE runtime_cursors SET read_cursor_seq = 0, updated_at = ? WHERE agent_id = ?",
+			now.UnixNano(), agentID,
+		)
+		return err
+	}
+	_, err := tx.Exec(ctx,
+		"UPDATE runtime_cursors SET read_cursor_seq = 0, updated_at = ? WHERE agent_id = ? AND scope_ref = ?",
+		now.UnixNano(), agentID, scopeRef,
+	)
+	return err
+}
+
+func advanceOfferedCursorTx(ctx context.Context, tx *localstore.ScopedTx, agentID, scopeRef string, seq uint64, now time.Time) error {
+	return advanceReadCursorTx(ctx, tx, agentID, scopeRef, seq, now)
+}
+
+// convergeStaleInboxOnRespawnTx 在 RespawnFromHandoff 换代前收敛旧 run_epoch 残留的 offered/driver_accepted 行，
+// 并将模型可见读游标归零，避免重生新上下文首次 board_read({}) 恒返空或旧未读倒灌。
+func convergeStaleInboxOnRespawnTx(ctx context.Context, tx *localstore.ScopedTx, agentID string, now time.Time) error {
+	if err := discardPendingInboxTx(ctx, tx, agentID, now); err != nil {
+		return err
+	}
+	return resetReadCursorTx(ctx, tx, agentID, "", now)
 }
 
 func listCoveragesTx(ctx context.Context, tx *localstore.ScopedTx, agentID string) ([]*nervv1.CoverageView, error) {
@@ -812,6 +1051,13 @@ func savePendingRequestTx(ctx context.Context, tx *localstore.ScopedTx, agentID,
 	if req.LocalOnly {
 		localOnly = 1
 	}
+	var createdNS, expiresNS int64
+	if !req.CreatedAt.IsZero() {
+		createdNS = req.CreatedAt.UnixNano()
+	}
+	if !req.ExpiresAt.IsZero() {
+		expiresNS = req.ExpiresAt.UnixNano()
+	}
 	_, err = tx.Exec(ctx, `
 INSERT INTO runtime_pending_requests (
 	request_id, agent_id, card_id, kind, request_key_pb, summary, local_only, created_at, expires_at
@@ -824,7 +1070,7 @@ ON CONFLICT(request_id) DO UPDATE SET
 	local_only = excluded.local_only,
 	expires_at = excluded.expires_at`,
 		pendingRequestPK(req.RequestKey), agentID, cardID, int32(req.Kind), rkPB, req.Summary,
-		localOnly, req.CreatedAt.UnixNano(), req.ExpiresAt.UnixNano(),
+		localOnly, createdNS, expiresNS,
 	)
 	return err
 }
@@ -832,6 +1078,107 @@ ON CONFLICT(request_id) DO UPDATE SET
 func deletePendingRequestTx(ctx context.Context, tx *localstore.ScopedTx, rk *nervv1.RequestKey) error {
 	_, err := tx.Exec(ctx, "DELETE FROM runtime_pending_requests WHERE request_id = ?", pendingRequestPK(rk))
 	return err
+}
+
+func clearPendingRequestsForAgentTx(
+	ctx context.Context,
+	tx *localstore.ScopedTx,
+	agentID string,
+	finalState nervv1.CardState,
+	reason string,
+	now time.Time,
+) ([]PendingRequestClosure, error) {
+	if agentID == "" {
+		return nil, nil
+	}
+	entries, err := listPendingRequestEntriesTx(ctx, tx, agentID)
+	if err != nil || len(entries) == 0 {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, "DELETE FROM runtime_pending_requests WHERE agent_id = ?", agentID); err != nil {
+		return nil, err
+	}
+	closures := make([]PendingRequestClosure, 0, len(entries))
+	for _, ent := range entries {
+		cid := ent.CardID
+		if cid == "" && ent.RequestKey != nil {
+			cid = DeterministicNativeCardID(ent.RequestKey)
+		}
+		st := finalState
+		if !ent.ExpiresAt.IsZero() && !now.Before(ent.ExpiresAt) {
+			st = nervv1.CardState_CARD_STATE_EXPIRED
+		}
+		closures = append(closures, PendingRequestClosure{
+			AgentID:    agentID,
+			CardID:     cid,
+			RequestKey: ent.RequestKey,
+			FinalState: st,
+			Reason:     reason,
+			ClosedAt:   now,
+		})
+	}
+	return closures, nil
+}
+
+func clearExpiredPendingRequestsTx(
+	ctx context.Context,
+	tx *localstore.ScopedTx,
+	agentID string,
+	reason string,
+	now time.Time,
+) ([]PendingRequestClosure, error) {
+	if agentID == "" {
+		return nil, nil
+	}
+	rows, err := tx.Query(ctx,
+		"SELECT request_id, request_key_pb, card_id FROM runtime_pending_requests WHERE agent_id = ? AND expires_at > 0 AND expires_at <= ? ORDER BY created_at ASC",
+		agentID, now.UnixNano(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	type expiredRow struct {
+		reqID  string
+		rkPB   []byte
+		cardID string
+	}
+	var expired []expiredRow
+	for rows.Next() {
+		var er expiredRow
+		if err := rows.Scan(&er.reqID, &er.rkPB, &er.cardID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		expired = append(expired, er)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil || len(expired) == 0 {
+		return nil, err
+	}
+
+	closures := make([]PendingRequestClosure, 0, len(expired))
+	for _, er := range expired {
+		if _, err := tx.Exec(ctx, "DELETE FROM runtime_pending_requests WHERE request_id = ?", er.reqID); err != nil {
+			return nil, err
+		}
+		rk := &nervv1.RequestKey{}
+		if err := proto.Unmarshal(er.rkPB, rk); err != nil {
+			return nil, err
+		}
+		cid := er.cardID
+		if cid == "" {
+			cid = DeterministicNativeCardID(rk)
+		}
+		closures = append(closures, PendingRequestClosure{
+			AgentID:    agentID,
+			CardID:     cid,
+			RequestKey: rk,
+			FinalState: nervv1.CardState_CARD_STATE_EXPIRED,
+			Reason:     reason,
+			ClosedAt:   now,
+		})
+	}
+	return closures, nil
 }
 
 // PendingRequestEntry 表示持久化在本地的挂起原生请求及其原生过期时间。

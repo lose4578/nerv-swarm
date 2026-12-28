@@ -28,7 +28,40 @@ const (
 	DefaultMaxBridgedParkWait = 50 * time.Second
 	// DefaultMaxAutoRedeliveries 回合 truncated/aborted 后的默认有界重投次数上限（Doc 02 §4.3）。
 	DefaultMaxAutoRedeliveries = 1
+	// DefaultPendingRequestTTL 驱动未显式设置原生请求过期时间时的统一默认有效期。
+	DefaultPendingRequestTTL = 5 * time.Minute
 )
+
+// PendingRequestClosure 描述节点侧原子清理的一条挂起原生请求，供上层向 Hub 上报终态（CANCELLED/EXPIRED/STALE）。
+type PendingRequestClosure struct {
+	AgentID    string
+	CardID     string
+	RequestKey *nervv1.RequestKey
+	FinalState nervv1.CardState
+	Reason     string
+	ClosedAt   time.Time
+}
+
+// DeterministicNativeCardID 基于 10 元组 RequestKey 生成确定性卡片 ID（与 internal/runtime.deterministicNativeCardID 同源）。
+func DeterministicNativeCardID(rk *nervv1.RequestKey) string {
+	if rk == nil {
+		return ""
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%d\x1f%d\x1f%s\x1f%d\x1f%d\x1f%x\x1f%x",
+		rk.GetOwnerId(),
+		rk.GetNodeId(),
+		rk.GetInstanceId(),
+		rk.GetRunEpoch(),
+		rk.GetConnEpoch(),
+		rk.GetNativeRequestId(),
+		rk.GetRequestGeneration(),
+		rk.GetCardRev(),
+		rk.GetRequestDigest(),
+		rk.GetOptionsDigest(),
+	)
+	return "card_" + hex.EncodeToString(h.Sum(nil)[:8])
+}
 
 // Config 配置 M4 双谓词投递状态机 Runner。
 type Config struct {
@@ -47,7 +80,12 @@ type Config struct {
 	AutoStreamFacts        bool
 	Now                    func() time.Time
 	OnPendingNativeRequest func(ctx context.Context, agentID string, req spi.PendingNativeRequest)
-	OnStateChanged         func(agentID string, state nervv1.RuntimeState)
+	// OnPendingRequestClosed 在回合关闭、取消、进程退出、终止、急停或启动对账清理本地挂起权限/提问请求时回调，
+	// 供上层（Wave 2 internal/app / Supervisor）向 Hub 上报 CARD_STATE_CANCELLED / EXPIRED / STALE。
+	OnPendingRequestClosed func(ctx context.Context, closures []PendingRequestClosure)
+	// CardIDFunc 可选覆盖确定性原生卡片 ID 生成算法；留空默认使用 DeterministicNativeCardID。
+	CardIDFunc     func(rk *nervv1.RequestKey) string
+	OnStateChanged func(agentID string, state nervv1.RuntimeState)
 	// OnTurnAutoReply 在回合正常结束且未主动调用 board_post/dm_send、或异常终结未回板时回调，
 	// 由运行时桥接提交至原作用域对话板，彻底消除模型跑完不回板与报错静默吞噬。
 	OnTurnAutoReply func(ctx context.Context, reply TurnAutoReply)
@@ -74,6 +112,9 @@ type Runner struct {
 	now                    func() time.Time
 
 	onPendingNativeRequest func(ctx context.Context, agentID string, req spi.PendingNativeRequest)
+	pendingCloseMu         sync.RWMutex
+	onPendingRequestClosed func(ctx context.Context, closures []PendingRequestClosure)
+	cardIDFunc             func(rk *nervv1.RequestKey) string
 	onStateChanged         func(agentID string, state nervv1.RuntimeState)
 	stateCbMu              sync.RWMutex
 	onAgentStateChanged    func(agentID string)
@@ -234,6 +275,8 @@ func NewRunner(cfg Config) (*Runner, error) {
 		autoStreamFacts:        cfg.AutoStreamFacts,
 		now:                    cfg.Now,
 		onPendingNativeRequest: cfg.OnPendingNativeRequest,
+		onPendingRequestClosed: cfg.OnPendingRequestClosed,
+		cardIDFunc:             cfg.CardIDFunc,
 		onStateChanged:         cfg.OnStateChanged,
 		endpointMetaFunc:       cfg.EndpointMetaFunc,
 		roleHeaderFunc:         cfg.RoleHeaderFunc,
@@ -264,6 +307,42 @@ func (r *Runner) SetOnSurfaceDetailChunk(fn func(ownerID string, chunk *nervv1al
 	r.surfaceMu.Lock()
 	r.onSurfaceDetailChunk = fn
 	r.surfaceMu.Unlock()
+}
+
+// SetOnPendingRequestClosed 线程安全地注册或替换本地挂起原生请求清理回调，供上层向 Hub 同步关闭失效卡片。
+func (r *Runner) SetOnPendingRequestClosed(fn func(ctx context.Context, closures []PendingRequestClosure)) {
+	r.pendingCloseMu.Lock()
+	r.onPendingRequestClosed = fn
+	r.pendingCloseMu.Unlock()
+}
+
+// NotifyPendingRequestClosed 在事务提交后安全触发 OnPendingRequestClosed 回调（供 Supervisor 等复合事务调用方复用）。
+func (r *Runner) NotifyPendingRequestClosed(ctx context.Context, closures []PendingRequestClosure) {
+	if len(closures) == 0 {
+		return
+	}
+	r.pendingCloseMu.RLock()
+	cb := r.onPendingRequestClosed
+	r.pendingCloseMu.RUnlock()
+	if cb != nil {
+		cb(ctx, closures)
+	}
+}
+
+func (r *Runner) resolvePendingCardID(rk *nervv1.RequestKey) string {
+	if rk == nil {
+		return ""
+	}
+	if r.cardIDFunc != nil {
+		if id := strings.TrimSpace(r.cardIDFunc(rk)); id != "" {
+			return id
+		}
+	}
+	return DeterministicNativeCardID(rk)
+}
+
+func isStopLockedReason(reason string) bool {
+	return strings.HasPrefix(strings.TrimSpace(reason), "stop_locked")
 }
 
 func (r *Runner) cacheAgentSurfaceMeta(agentID, ownerID, swarmID string) {
@@ -816,21 +895,95 @@ func (r *Runner) EnqueueEvent(ctx context.Context, agentID string, frame *nervv1
 
 // EnqueueEventWithMeta 允许调用方显式标明该帧是否在结构化 mentions[] 中点名了目标 Agent。
 func (r *Runner) EnqueueEventWithMeta(ctx context.Context, agentID string, frame *nervv1.DeliveryFrame, mentionsAgent bool) error {
-	var rec *AgentRecord
-	now := r.now()
-	if err := r.scoped.InTx(ctx, func(tx *localstore.ScopedTx) error {
-		var err error
-		rec, err = loadAgentTx(ctx, tx, agentID)
-		if err != nil {
-			return err
-		}
-		if err := ValidateFrameAdmission(rec.Agent, frame); err != nil {
-			return err
-		}
-		_, _, err = enqueueInboxTx(ctx, tx, agentID, frame, mentionsAgent, now)
+	// 1. 先只读加载目标 Agent 并核验准入红线与终态/本地 STOP 锁（绝不在 SQLite 写事务内重入 GetStopState）。
+	rec, err := r.GetAgent(ctx, agentID)
+	if err != nil {
 		return err
+	}
+	if err := ValidateFrameAdmission(rec.Agent, frame); err != nil {
+		return err
+	}
+	if rec.Agent.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+		if isStopLockedReason(rec.Agent.GetBlockedReason()) {
+			return spi.NewError(nervv1.ErrorCode_ERROR_CODE_STOP_EPOCH_ACTIVE, "Agent %q 已急停终止（DEAD/stop_locked），拒绝入箱", agentID)
+		}
+		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "Agent %q 已处于 DEAD 终态，拒绝入箱", agentID)
+	}
+	preStopped, stopEpoch, stopReason, err := r.checkStopped(ctx, rec.Agent.GetNodeId(), rec.Agent.GetSwarmId(), agentID)
+	if err != nil {
+		return err
+	}
+
+	now := r.now()
+	isControl := IsControlFrame(frame)
+	isBootstrap := IsBootstrapContextFrame(frame)
+	candidate := inboxRow{
+		AgentID:       agentID,
+		ScopeRef:      FrameScopeRef(frame),
+		IsControl:     isControl,
+		MentionsAgent: mentionsAgent || isControl,
+		Frame:         frame,
+	}
+
+	if preStopped || isStopLockedReason(rec.Agent.GetBlockedReason()) {
+		// 命中 STOP 锁：直接记为 discarded_by_authority 并拒绝，杜绝急停后反向入箱污染 pending_event_refs。
+		if err := r.scoped.ControlTx(ctx, func(tx *localstore.ScopedTx) error {
+			cur, lErr := loadAgentTx(ctx, tx, agentID)
+			if lErr != nil {
+				return lErr
+			}
+			if cur.Agent.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+				return nil
+			}
+			_, _, eErr := enqueueInboxWithStageTx(ctx, tx, agentID, frame, mentionsAgent, StageDiscardedByAuthority, now)
+			return eErr
+		}); err != nil {
+			return err
+		}
+		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_STOP_EPOCH_ACTIVE, "Agent %q 命中 STOP 锁(epoch=%d:%s)，消息已作废（discarded_by_authority）", agentID, stopEpoch, stopReason)
+	}
+
+	var rejectedErr error
+	var shouldWake bool
+	if err := r.scoped.InTx(ctx, func(tx *localstore.ScopedTx) error {
+		cur, lErr := loadAgentTx(ctx, tx, agentID)
+		if lErr != nil {
+			return lErr
+		}
+		rec = cur
+		if err := ValidateFrameAdmission(cur.Agent, frame); err != nil {
+			return err
+		}
+		if cur.Agent.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+			rejectedErr = spi.NewError(nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "Agent %q 已处于 DEAD 终态，拒绝入箱", agentID)
+			return nil
+		}
+		if isStopLockedReason(cur.Agent.GetBlockedReason()) {
+			if _, _, eErr := enqueueInboxWithStageTx(ctx, tx, agentID, frame, mentionsAgent, StageDiscardedByAuthority, now); eErr != nil {
+				return eErr
+			}
+			rejectedErr = spi.NewError(nervv1.ErrorCode_ERROR_CODE_STOP_EPOCH_ACTIVE, "Agent %q 处于 stop_locked，消息已作废（discarded_by_authority）", agentID)
+			return nil
+		}
+		matchesPolicy := isControl || (!isBootstrap && matchesWatchPolicyForAgent(candidate, cur.Watches, cur.MentionsOnly, cur.Agent.GetSwarmId()))
+		// 对 mentions_only=true 且未被点名的普通广播，直接旁路不落盘 offered，避免永久积压污染 ExplainAgent。
+		if !isControl && !isBootstrap && !mentionsAgent && !matchesPolicy {
+			return nil
+		}
+		if _, _, eErr := enqueueInboxTx(ctx, tx, agentID, frame, mentionsAgent, now); eErr != nil {
+			return eErr
+		}
+		shouldWake = matchesPolicy
+		return nil
 	}); err != nil {
 		return err
+	}
+	if rejectedErr != nil {
+		return rejectedErr
+	}
+	// 仅当本次入箱帧本身满足唤醒策略时才通知长轮询与触发 TryDispatchPending，杜绝未点名广播借道预入箱控制帧误唤醒。
+	if !shouldWake {
+		return nil
 	}
 
 	// 唤醒任何阻塞于有界长轮询的 Bridged 会话。
@@ -897,13 +1050,24 @@ func (r *Runner) ParkWithActor(ctx context.Context, agentID string, req spi.Park
 			return err
 		}
 
-		// 2. 在单事务内判空（控制事件自动绕过 watches 与 mentions_only）。
-		matched, err = queryPendingInboxTx(ctx, tx, agentID, req.Watches, req.MentionsOnly, false)
+		// 2. 在单事务内判空（控制事件与归属主板 @mention / DM 自动满足唤醒策略）。
+		matched, err = queryPendingInboxTx(ctx, tx, agentID, req.Watches, req.MentionsOnly, false, rec.Agent.GetSwarmId())
 		if err != nil {
 			return err
 		}
 		if len(matched) > 0 {
-			// 有匹配未读待件：立即合批返回，绝不切 ARMED。
+			// 有匹配未读待件：返回 immediate_messages 前在同一写事务内原子推进至 driver_accepted、
+			// 绑定 delivery_id 与 staged_ack_turn，杜绝同轮后续 swarm_park 死循环与跨轮重复投递。
+			stagedTurn := ""
+			if rec.Agent.GetTurnOpen() || rec.ActiveDeliveryID != "" {
+				stagedTurn = rec.CurrentTurnID
+				if stagedTurn == "" {
+					stagedTurn = "turn-staging"
+				}
+			}
+			if err := acceptImmediateParkBatchTx(ctx, tx, agentID, matched, rec.ActiveDeliveryID, stagedTurn, now); err != nil {
+				return err
+			}
 			rec.Watches = req.Watches
 			rec.MentionsOnly = req.MentionsOnly
 			return saveAgentTx(ctx, tx, rec, now)
@@ -929,6 +1093,7 @@ func (r *Runner) ParkWithActor(ctx context.Context, agentID string, req spi.Park
 	}
 
 	if len(matched) > 0 {
+		r.markTurnSegmentBoundary(agentID, rec.CurrentTurnID)
 		return spi.ParkResult{
 			Status:         spi.ParkStatusImmediateMessages,
 			WaitGeneration: rec.WaitGeneration,
@@ -940,6 +1105,9 @@ func (r *Runner) ParkWithActor(ctx context.Context, agentID string, req spi.Park
 	if isBridged {
 		return r.bridgedBoundedPark(ctx, agentID, req)
 	}
+
+	// 记录本回合已显式 swarm_park 切入 ARMED 静默，抑制回合结束时 auto_reply 刷屏。
+	r.MarkTurnParked(agentID, rec.CurrentTurnID)
 
 	// 将严格单调 wait_generation 同步写入 localstore 单调计数器（防跨重启回退）。
 	_ = r.store.AdvanceMonotonic(ctx, "wait_generation", agentID, rec.WaitGeneration, nil)
@@ -975,30 +1143,62 @@ func (r *Runner) bridgedBoundedPark(ctx context.Context, agentID string, req spi
 				return err
 			}
 			waitGen = rec.WaitGeneration
-			matched, err = queryPendingInboxTx(ctx, tx, agentID, req.Watches, req.MentionsOnly, false)
+			matched, err = queryPendingInboxTx(ctx, tx, agentID, req.Watches, req.MentionsOnly, false, rec.Agent.GetSwarmId())
 			return err
 		})
 		if err != nil {
 			return spi.ParkResult{}, err
 		}
 		if len(matched) > 0 {
-			return spi.ParkResult{
-				Status:         spi.ParkStatusImmediateMessages,
-				WaitGeneration: waitGen,
-				Frames:         extractFrames(matched),
-			}, nil
+			// 在写事务内原子认领并推进至 driver_accepted，避免 Bridged 连续长轮询重复收到同一批消息。
+			var claimed []inboxRow
+			var curTurnID string
+			now := r.now()
+			err = r.scoped.InTx(ctx, func(tx *localstore.ScopedTx) error {
+				rec, err := loadAgentTx(ctx, tx, agentID)
+				if err != nil {
+					return err
+				}
+				waitGen = rec.WaitGeneration
+				curTurnID = rec.CurrentTurnID
+				claimed, err = queryPendingInboxTx(ctx, tx, agentID, req.Watches, req.MentionsOnly, false, rec.Agent.GetSwarmId())
+				if err != nil || len(claimed) == 0 {
+					return err
+				}
+				stagedTurn := ""
+				if rec.Agent.GetTurnOpen() || rec.ActiveDeliveryID != "" {
+					stagedTurn = rec.CurrentTurnID
+					if stagedTurn == "" {
+						stagedTurn = "turn-staging"
+					}
+				}
+				return acceptImmediateParkBatchTx(ctx, tx, agentID, claimed, rec.ActiveDeliveryID, stagedTurn, now)
+			})
+			if err != nil {
+				return spi.ParkResult{}, err
+			}
+			if len(claimed) > 0 {
+				r.markTurnSegmentBoundary(agentID, curTurnID)
+				return spi.ParkResult{
+					Status:         spi.ParkStatusImmediateMessages,
+					WaitGeneration: waitGen,
+					Frames:         extractFrames(claimed),
+				}, nil
+			}
 		}
 
 		select {
 		case <-ctx.Done():
 			return spi.ParkResult{}, ctx.Err()
 		case <-timer.C:
+			r.MarkTurnParked(agentID, "")
 			return spi.ParkResult{
 				Status:         spi.ParkStatusQuiet,
 				WaitGeneration: waitGen,
 			}, nil
 		case _, ok := <-ch:
 			if !ok {
+				r.MarkTurnParked(agentID, "")
 				return spi.ParkResult{Status: spi.ParkStatusQuiet, WaitGeneration: waitGen}, nil
 			}
 		}
@@ -1018,6 +1218,7 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 
 	var shouldDispatch bool
 	var pendingToReport *spi.PendingNativeRequest
+	var closedPendingReqs []PendingRequestClosure
 	var nextState nervv1.RuntimeState
 	var ownerID, nodeID, swarmID, instanceID string
 	var runEpoch uint64
@@ -1026,9 +1227,21 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 	var closedReason nervv1.TurnCloseReason
 	var closedErrDetail string
 	var turnClosedFresh bool
+	var closedByStop bool
+	var closedByCancel bool
 	var procExited bool
 	var skipped bool
 	now := r.now()
+
+	// 在开启 SQLite 写事务前先检查本地 STOP 锁，避免在 ControlTx 内重入 GetStopState。
+	var preStopped bool
+	if fact.Kind == spi.FactTurnClosed || fact.Kind == spi.FactProcExited {
+		if preRec, gErr := r.GetAgent(ctx, agentID); gErr == nil && preRec != nil && preRec.Agent != nil {
+			if st, _, _, sErr := r.checkStopped(ctx, preRec.Agent.GetNodeId(), preRec.Agent.GetSwarmId(), agentID); sErr == nil {
+				preStopped = st
+			}
+		}
+	}
 
 	err := r.scoped.ControlTx(ctx, func(tx *localstore.ScopedTx) error {
 		rec, err := loadAgentTx(ctx, tx, agentID)
@@ -1058,12 +1271,17 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 			rec.Agent.TurnOpen = true
 			rec.CurrentTurnID = string(fact.TurnID)
 			openedTurnID = string(fact.TurnID)
-			// 若同轮子进程已抢先完成 swarm_park 切至 ARMED，保留 ARMED 避免迟到 TurnOpened 覆盖休眠态。
-			if rec.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_ARMED {
-				rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_WORKING
+			if err := promoteStagingTurnAcksTx(ctx, tx, agentID, openedTurnID, now); err != nil {
+				return err
 			}
-			rec.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED
-			rec.Agent.BlockedReason = ""
+			// 若同轮子进程已抢先完成 swarm_park 切至 ARMED，或已命中 stop_locked，保留原态避免迟到 TurnOpened 覆盖。
+			if !isStopLockedReason(rec.Agent.GetBlockedReason()) {
+				if rec.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_ARMED {
+					rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_WORKING
+				}
+				rec.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED
+				rec.Agent.BlockedReason = ""
+			}
 			if rec.ActiveDeliveryID != "" {
 				intentStatus, found, err := getWakeIntentStatusTx(ctx, tx, rec.ActiveDeliveryID)
 				if err != nil {
@@ -1094,70 +1312,116 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 			closedErrDetail = strings.TrimSpace(fact.ErrorDetail)
 			turnClosedFresh = true
 
+			wasCancelled := r.consumeTurnCancelled(agentID, turnID)
+			isStopLocked := preStopped || isStopLockedReason(rec.Agent.GetBlockedReason())
+			closedByStop = isStopLocked
+			closedByCancel = !isStopLocked && fact.CloseReason == nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED && wasCancelled
+
 			rec.Agent.TurnOpen = false
 			rec.LastClosedTurnID = turnID
 			rec.CurrentTurnID = ""
 			rec.LastTurnCloseReason = fact.CloseReason
 
-			switch fact.CloseReason {
-			case nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED:
-				// 单事务严格三步（Doc 02 §4.3）：
-				// 1. 提交暂存确认与本轮可靠完成批次覆盖；
-				if err := commitCompletedTurnAcksTx(ctx, tx, agentID, turnID, rec.ActiveDeliveryID, now); err != nil {
-					return err
+			// 非 AWAITING_HUMAN 结轮时原子清理本 Agent 残留的挂起原生请求，防止权限卡永久滞留。
+			if fact.CloseReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_AWAITING_HUMAN {
+				closeCardState := nervv1.CardState_CARD_STATE_STALE
+				closeCardReason := "turn closed: " + fact.CloseReason.String()
+				if isStopLocked {
+					closeCardState = nervv1.CardState_CARD_STATE_CANCELLED
+					closeCardReason = "turn closed under emergency stop"
+				} else if closedByCancel || fact.CloseReason == nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED {
+					closeCardState = nervv1.CardState_CARD_STATE_CANCELLED
+					closeCardReason = "turn cancelled"
 				}
-				rec.ActiveDeliveryID = ""
-				rec.RedeliveryCount = 0
-
-				// 2. 基于最新覆盖评估剩余待件；
-				pending, err := queryPendingInboxTx(ctx, tx, agentID, rec.Watches, rec.MentionsOnly, false)
+				closedPendingReqs, err = clearPendingRequestsForAgentTx(ctx, tx, agentID, closeCardState, closeCardReason, now)
 				if err != nil {
 					return err
 				}
+			}
 
-				// 3. 判空原子迁移 WAITING，非空则保留 wait_generation 并在事务外执行出站派发。
-				if rec.WaitGeneration == 0 {
-					rec.WaitGeneration++
+			if isStopLocked {
+				// 急停锁生效时严禁将 stop_locked 覆写为 redelivery_pending 或其他阻塞原因。
+				if err := discardPendingInboxTx(ctx, tx, agentID, now); err != nil {
+					return err
 				}
+				rec.ActiveDeliveryID = ""
+				if rec.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+					rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_BLOCKED
+				}
+				rec.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_RUNTIME_BLOCKED
+				if !isStopLockedReason(rec.Agent.GetBlockedReason()) {
+					rec.Agent.BlockedReason = "stop_locked"
+				}
+			} else if closedByCancel {
+				// 主动 CancelTurn 触发的 ABORTED：作废被取消回合批次并回到干净 WAITING，不误落 redelivery_pending。
+				if err := discardActiveDeliveryTx(ctx, tx, agentID, turnID, rec.ActiveDeliveryID, now); err != nil {
+					return err
+				}
+				rec.ActiveDeliveryID = ""
 				rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_WAITING
 				rec.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED
 				rec.Agent.BlockedReason = ""
-				if len(pending) > 0 {
-					shouldDispatch = true
-				}
+			} else {
+				switch fact.CloseReason {
+				case nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED:
+					// 单事务严格三步（Doc 02 §4.3）：
+					// 1. 提交暂存确认与本轮可靠完成批次覆盖；
+					if err := commitCompletedTurnAcksTx(ctx, tx, agentID, turnID, rec.ActiveDeliveryID, now); err != nil {
+						return err
+					}
+					rec.ActiveDeliveryID = ""
+					rec.RedeliveryCount = 0
 
-			case nervv1.TurnCloseReason_TURN_CLOSE_REASON_AWAITING_HUMAN:
-				if err := rollbackStagedAcksTx(ctx, tx, agentID, now); err != nil {
-					return err
-				}
-				rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_BLOCKED
-				if rec.Agent.GetBlockedKind() == nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED {
-					rec.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_PERMISSION
-				}
-				rec.Agent.BlockedReason = "awaiting_human"
+					// 2. 基于最新覆盖评估剩余待件；
+					pending, err := queryPendingInboxTx(ctx, tx, agentID, rec.Watches, rec.MentionsOnly, false, rec.Agent.GetSwarmId())
+					if err != nil {
+						return err
+					}
 
-			case nervv1.TurnCloseReason_TURN_CLOSE_REASON_TRUNCATED, nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED:
-				// 异常终结立即撤销暂存确认，严禁推进 acknowledged_coverage，落 BLOCKED(redelivery_pending)。
-				if err := rollbackStagedAcksTx(ctx, tx, agentID, now); err != nil {
-					return err
-				}
-				rec.ActiveDeliveryID = ""
-				rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_BLOCKED
-				rec.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_RUNTIME_BLOCKED
-				rec.Agent.BlockedReason = "redelivery_pending"
+					// 3. 判空原子迁移 WAITING，非空则保留 wait_generation 并在事务外执行出站派发。
+					if rec.WaitGeneration == 0 {
+						rec.WaitGeneration++
+					}
+					rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_WAITING
+					rec.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED
+					rec.Agent.BlockedReason = ""
+					if len(pending) > 0 {
+						shouldDispatch = true
+					}
 
-			default:
-				if err := rollbackStagedAcksTx(ctx, tx, agentID, now); err != nil {
-					return err
-				}
-				rec.ActiveDeliveryID = ""
-				rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_BLOCKED
-				rec.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_RUNTIME_BLOCKED
-				label := closeReasonBlockedLabel(fact.CloseReason)
-				if closedErrDetail != "" {
-					rec.Agent.BlockedReason = label + ": " + closedErrDetail
-				} else {
-					rec.Agent.BlockedReason = label
+				case nervv1.TurnCloseReason_TURN_CLOSE_REASON_AWAITING_HUMAN:
+					if err := rollbackStagedAcksTx(ctx, tx, agentID, now); err != nil {
+						return err
+					}
+					rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_BLOCKED
+					if rec.Agent.GetBlockedKind() == nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED {
+						rec.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_PERMISSION
+					}
+					rec.Agent.BlockedReason = "awaiting_human"
+
+				case nervv1.TurnCloseReason_TURN_CLOSE_REASON_TRUNCATED, nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED:
+					// 异常终结立即撤销暂存确认，严禁推进 acknowledged_coverage，落 BLOCKED(redelivery_pending)。
+					if err := rollbackStagedAcksTx(ctx, tx, agentID, now); err != nil {
+						return err
+					}
+					rec.ActiveDeliveryID = ""
+					rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_BLOCKED
+					rec.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_RUNTIME_BLOCKED
+					rec.Agent.BlockedReason = "redelivery_pending"
+
+				default:
+					if err := rollbackStagedAcksTx(ctx, tx, agentID, now); err != nil {
+						return err
+					}
+					rec.ActiveDeliveryID = ""
+					rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_BLOCKED
+					rec.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_RUNTIME_BLOCKED
+					label := closeReasonBlockedLabel(fact.CloseReason)
+					if closedErrDetail != "" {
+						rec.Agent.BlockedReason = label + ": " + closedErrDetail
+					} else {
+						rec.Agent.BlockedReason = label
+					}
 				}
 			}
 
@@ -1165,18 +1429,25 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 			if fact.PendingRequest == nil || fact.PendingRequest.RequestKey == nil {
 				return spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "FactNativeRequestPending 缺少 PendingRequest/RequestKey")
 			}
-			if err := savePendingRequestTx(ctx, tx, agentID, "", *fact.PendingRequest); err != nil {
+			reqCopy := *fact.PendingRequest
+			if reqCopy.CreatedAt.IsZero() {
+				reqCopy.CreatedAt = now
+			}
+			if reqCopy.ExpiresAt.IsZero() {
+				reqCopy.ExpiresAt = now.Add(DefaultPendingRequestTTL)
+			}
+			cardID := r.resolvePendingCardID(reqCopy.RequestKey)
+			if err := savePendingRequestTx(ctx, tx, agentID, cardID, reqCopy); err != nil {
 				return err
 			}
 			rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_BLOCKED
-			kind := fact.PendingRequest.Kind
+			kind := reqCopy.Kind
 			if kind == nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED {
 				kind = nervv1.BlockedKind_BLOCKED_KIND_PERMISSION
 			}
 			rec.Agent.BlockedKind = kind
 			rec.Agent.BlockedReason = "awaiting_human"
-			cp := *fact.PendingRequest
-			pendingToReport = &cp
+			pendingToReport = &reqCopy
 
 		case spi.FactGap:
 			// holder 下行环溢出：立即进入 BLOCKED(turn_state_unknown)，封锁 SubmitTurn 与 Steer。
@@ -1187,9 +1458,24 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 		case spi.FactProcExited:
 			rec.Agent.TurnOpen = false
 			rec.CurrentTurnID = ""
+			rec.ActiveDeliveryID = ""
 			rec.Agent.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_DEAD
 			rec.Agent.QuiesceState = nervv1.QuiesceState_QUIESCE_STATE_QUIESCENT
 			rec.LiveChildPIDs = nil
+			stopLocked := preStopped || isStopLockedReason(rec.Agent.GetBlockedReason())
+			if !stopLocked {
+				// 非急停退出落 DEAD 时清除陈旧 redelivery_pending / awaiting_human 等阻塞状态。
+				rec.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED
+				rec.Agent.BlockedReason = ""
+			}
+			exitCardState := nervv1.CardState_CARD_STATE_STALE
+			if stopLocked {
+				exitCardState = nervv1.CardState_CARD_STATE_CANCELLED
+			}
+			closedPendingReqs, err = clearPendingRequestsForAgentTx(ctx, tx, agentID, exitCardState, "agent process exited", now)
+			if err != nil {
+				return err
+			}
 			procExited = true
 
 		case spi.FactForeignInputDetected:
@@ -1212,6 +1498,9 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 		return err
 	}
 
+	if len(closedPendingReqs) > 0 {
+		r.NotifyPendingRequestClosed(ctx, closedPendingReqs)
+	}
 	r.cacheAgentSurfaceMeta(agentID, ownerID, swarmID)
 	if openedTurnID != "" {
 		r.onTurnOpenedTrack(agentID, openedTurnID)
@@ -1293,13 +1582,14 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 		isFailure := !isCompleted &&
 			closedReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_AWAITING_HUMAN &&
 			closedReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_UNSPECIFIED
+		suppressErrorAndAutoReply := closedByStop || closedByCancel
 		endStatus := "ok"
-		if closedReason == nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED {
+		if closedReason == nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED || closedByStop {
 			endStatus = "aborted"
 		} else if isFailure {
 			endStatus = "error"
 		}
-		if isFailure || closedErrDetail != "" {
+		if !suppressErrorAndAutoReply && (isFailure || closedErrDetail != "") {
 			errSummary := closedErrDetail
 			if errSummary == "" {
 				errSummary = closeReasonBlockedLabel(closedReason)
@@ -1331,13 +1621,14 @@ func (r *Runner) HandleDriverFact(ctx context.Context, agentID string, fact spi.
 		}
 		r.actMu.Unlock()
 
-		target, assistantText, posted := r.finishTurnTrack(agentID, closedTurnID)
+		target, assistantText, posted, parked := r.finishTurnTrack(agentID, closedTurnID)
 		scopeRef := target.scopeRef
-		if scopeRef == "" && !target.controlOnly && swarmID != "" && r.authorityID != "" {
+		if scopeRef == "" && !target.controlOnly && !target.ambiguous && swarmID != "" && r.authorityID != "" {
 			scopeRef = fmt.Sprintf("board://%s/%s/1", r.authorityID, swarmID)
 		}
-		if scopeRef != "" && !posted {
-			if (isCompleted && strings.TrimSpace(assistantText) != "") || isFailure {
+		// 主动取消、急停、已显式回板、已主动 swarm_park 静默或混合多作用域目标不唯一时，抑制 auto_reply。
+		if scopeRef != "" && !posted && !target.ambiguous && !suppressErrorAndAutoReply {
+			if (isCompleted && !parked && strings.TrimSpace(assistantText) != "") || isFailure {
 				delID := target.deliveryID
 				if delID == "" {
 					delID = closedDeliveryID
@@ -1400,7 +1691,7 @@ func (r *Runner) TryDispatchPending(ctx context.Context, agentID string) error {
 			return nil
 		}
 		queriedPending = true
-		pending, err = queryPendingInboxTx(ctx, tx, agentID, rec.Watches, rec.MentionsOnly, false)
+		pending, err = queryPendingInboxTx(ctx, tx, agentID, rec.Watches, rec.MentionsOnly, false, rec.Agent.GetSwarmId())
 		return err
 	})
 	if err != nil || rec == nil {
@@ -1473,7 +1764,7 @@ func (r *Runner) TryDispatchPending(ctx context.Context, agentID string) error {
 		if cur.Agent.GetTurnOpen() || cur.Agent.GetRuntimeState() != nervv1.RuntimeState_RUNTIME_STATE_WAITING {
 			return nil
 		}
-		pendingNow, err := queryPendingInboxTx(ctx, tx, agentID, cur.Watches, cur.MentionsOnly, false)
+		pendingNow, err := queryPendingInboxTx(ctx, tx, agentID, cur.Watches, cur.MentionsOnly, false, cur.Agent.GetSwarmId())
 		if err != nil {
 			return err
 		}
@@ -1728,16 +2019,40 @@ func (r *Runner) cancelTurnInternal(ctx context.Context, key *nervv1.OpKey, agen
 		return nil, err
 	}
 
+	// 在调用驱动 CancelTurn 前登记主动取消标记，避免异步 FactTurnClosed(ABORTED) 先到而误落 redelivery_pending。
+	r.markTurnCancelled(agentID, string(turnID))
+
 	// 直接走非阻塞控制通道取消，绝不等待任何挂起的权限卡。
 	res, callErr := driver.CancelTurn(ctx, rec.Handle, key, turnID)
 	if callErr != nil {
+		r.unmarkTurnCancelled(agentID, string(turnID))
 		return nil, callErr
 	}
 	if res == nil {
 		res = unknownResult(key, "driver.CancelTurn returned nil result")
 	}
-	if err := r.persistOpResult(ctx, key, agentID, "cancel_turn", curTag, res); err != nil {
+	if res.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_REJECTED {
+		r.unmarkTurnCancelled(agentID, string(turnID))
+	}
+	now := r.now()
+	var closedPending []PendingRequestClosure
+	if err := r.scoped.ControlTx(ctx, func(tx *localstore.ScopedTx) error {
+		if err := saveOpResultTx(ctx, tx, key, agentID, "cancel_turn", curTag, res, now); err != nil {
+			return err
+		}
+		if res.GetStatus() == nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+			var cErr error
+			closedPending, cErr = clearPendingRequestsForAgentTx(ctx, tx, agentID, nervv1.CardState_CARD_STATE_CANCELLED, "turn cancelled", now)
+			if cErr != nil {
+				return cErr
+			}
+		}
+		return nil
+	}); err != nil {
 		return nil, err
+	}
+	if len(closedPending) > 0 {
+		r.NotifyPendingRequestClosed(ctx, closedPending)
 	}
 	return res, nil
 }
@@ -1884,7 +2199,7 @@ func (r *Runner) Explain(ctx context.Context, agentID string) (*nervv1.AgentExpl
 		if err != nil {
 			return err
 		}
-		pendingInbox, err := queryPendingInboxTx(ctx, tx, agentID, nil, false, true)
+		pendingInbox, err := queryPendingInboxTx(ctx, tx, agentID, rec.Watches, rec.MentionsOnly, true, rec.Agent.GetSwarmId())
 		if err != nil {
 			return err
 		}
@@ -2062,6 +2377,7 @@ func (r *Runner) killAgentInternal(ctx context.Context, key *nervv1.OpKey, agent
 		nextState = nervv1.RuntimeState_RUNTIME_STATE_SUSPENDED
 	}
 	var shouldStopPump, shouldEmit bool
+	var closedPending []PendingRequestClosure
 	if err := r.scoped.ControlTx(ctx, func(tx *localstore.ScopedTx) error {
 		if err := saveOpResultTx(ctx, tx, key, agentID, "close", wantCloseTag, res, now); err != nil {
 			return err
@@ -2077,8 +2393,22 @@ func (r *Runner) killAgentInternal(ctx context.Context, key *nervv1.OpKey, agent
 		if confirmed {
 			cur.Agent.TurnOpen = false
 			cur.CurrentTurnID = ""
+			cur.ActiveDeliveryID = ""
 			cur.Agent.RuntimeState = nextState
 			cur.LiveChildPIDs = nil
+			if nextState == nervv1.RuntimeState_RUNTIME_STATE_DEAD && !isStopLockedReason(cur.Agent.GetBlockedReason()) {
+				// 非急停终止落 DEAD 时清除陈旧 redelivery_pending / awaiting_human 等阻塞状态。
+				cur.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED
+				cur.Agent.BlockedReason = ""
+			}
+			closeCardState := nervv1.CardState_CARD_STATE_CANCELLED
+			if mode == spi.CloseDetach {
+				closeCardState = nervv1.CardState_CARD_STATE_STALE
+			}
+			closedPending, err = clearPendingRequestsForAgentTx(ctx, tx, agentID, closeCardState, "agent closed ("+string(mode)+")", now)
+			if err != nil {
+				return err
+			}
 			shouldStopPump = true
 			shouldEmit = true
 			return saveAgentTx(ctx, tx, cur, now)
@@ -2092,6 +2422,9 @@ func (r *Runner) killAgentInternal(ctx context.Context, key *nervv1.OpKey, agent
 		return nil
 	}); err != nil {
 		return nil, err
+	}
+	if len(closedPending) > 0 {
+		r.NotifyPendingRequestClosed(ctx, closedPending)
 	}
 	if shouldStopPump {
 		r.clearAgentTurnTracks(agentID)
@@ -2243,7 +2576,8 @@ func (r *Runner) RespawnFromHandoff(ctx context.Context, key *nervv1.OpKey, agen
 	}
 	handoff := spec.Handoff
 	if handoff == nil {
-		handoff, err = r.ExportHandoff(ctx, agentID, "")
+		notes := r.buildAutoHandoffNotes(ctx, oldRec)
+		handoff, err = r.ExportHandoff(ctx, agentID, notes)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2311,6 +2645,14 @@ func (r *Runner) RespawnFromHandoff(ctx context.Context, key *nervv1.OpKey, agen
 		}
 	}
 
+	// 换代前收敛旧 run_epoch 残留的 offered/driver_accepted 收件箱行，并将模型可见读游标归零，
+	// 防止重生新会话继承旧游标导致首次 board_read({}) 恒返空或旧待办倒灌。
+	if err := r.scoped.ControlTx(ctx, func(tx *localstore.ScopedTx) error {
+		return convergeStaleInboxOnRespawnTx(ctx, tx, agentID, r.now())
+	}); err != nil {
+		return nil, nil, err
+	}
+
 	nextAgent.RunEpoch = oldRec.Agent.GetRunEpoch() + 1
 	nextAgent.InstanceId = fmt.Sprintf("inst-%s-%d", nextAgent.GetAgentId(), nextAgent.GetRunEpoch())
 	spec.Agent = nextAgent
@@ -2371,38 +2713,57 @@ func (r *Runner) NotifySelf(ctx context.Context, key *nervv1.OpKey, instanceID s
 // StopScope 压制目标作用域（node:/swarm:/agent:）下全部 Agent 的 desired_state、落 stop_locked 并作废未起发待件。
 func (r *Runner) StopScope(ctx context.Context, scopeKey string, stopEpoch uint64, reason string) ([]*AgentRecord, error) {
 	var affected []*AgentRecord
+	var closures []PendingRequestClosure
 	err := r.scoped.ControlTx(ctx, func(tx *localstore.ScopedTx) error {
 		var err error
-		affected, err = r.StopScopeInTx(ctx, tx, scopeKey, stopEpoch, reason)
+		affected, closures, err = r.StopScopeWithClosuresInTx(ctx, tx, scopeKey, stopEpoch, reason)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
+	r.NotifyPendingRequestClosed(ctx, closures)
 	r.EmitStoppedStates(affected)
 	return affected, nil
 }
 
-// StopScopeInTx 在调用方持有的复合控制事务（如 localstore.TriggerStopAtomic）内原子压制 Agent 并作废未起发待件（P0-05）。
+// StopScopeInTx 在调用方持有的复合控制事务（如 localstore.TriggerStopAtomic）内原子压制 Agent、作废未起发待件并清理挂起请求（P0-05）。
 func (r *Runner) StopScopeInTx(ctx context.Context, tx *localstore.ScopedTx, scopeKey string, stopEpoch uint64, reason string) ([]*AgentRecord, error) {
+	affected, _, err := r.StopScopeWithClosuresInTx(ctx, tx, scopeKey, stopEpoch, reason)
+	return affected, err
+}
+
+// StopScopeWithClosuresInTx 在调用方持有的复合控制事务内原子压制 Agent、作废未起发待件并清理挂起原生请求，
+// 返回被清理的挂起请求清单，由调用方在事务提交后经 NotifyPendingRequestClosed 通知上层关闭 Hub 卡片。
+func (r *Runner) StopScopeWithClosuresInTx(ctx context.Context, tx *localstore.ScopedTx, scopeKey string, stopEpoch uint64, reason string) ([]*AgentRecord, []PendingRequestClosure, error) {
 	var affected []*AgentRecord
+	var closures []PendingRequestClosure
 	now := r.now()
 	agents, err := listAgentsTx(ctx, tx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	closeReason := "emergency_stop"
+	if strings.TrimSpace(reason) != "" {
+		closeReason = "emergency_stop: " + strings.TrimSpace(reason)
 	}
 	for _, rec := range agents {
 		if !agentMatchesStopScope(rec.Agent, scopeKey) {
 			continue
 		}
 		if err := discardPendingInboxTx(ctx, tx, rec.Agent.GetAgentId(), now); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		cleared, err := clearPendingRequestsForAgentTx(ctx, tx, rec.Agent.GetAgentId(), nervv1.CardState_CARD_STATE_CANCELLED, closeReason, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		closures = append(closures, cleared...)
 		rec.Agent.StopEpoch = stopEpoch
 		rec.ActiveDeliveryID = ""
 		if rec.Agent.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD && len(rec.LiveChildPIDs) == 0 {
 			if err := saveAgentTx(ctx, tx, rec, now); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			continue
 		}
@@ -2410,11 +2771,11 @@ func (r *Runner) StopScopeInTx(ctx context.Context, tx *localstore.ScopedTx, sco
 		rec.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_RUNTIME_BLOCKED
 		rec.Agent.BlockedReason = "stop_locked"
 		if err := saveAgentTx(ctx, tx, rec, now); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		affected = append(affected, rec)
 	}
-	return affected, nil
+	return affected, closures, nil
 }
 
 // EmitStoppedStates 在原子 STOP 事务提交后向观察者发送 BLOCKED 状态变更通知。
@@ -2461,7 +2822,7 @@ func (r *Runner) ClearStopScope(ctx context.Context, scopeKey string, expectedSt
 	return nil
 }
 
-// ReadCursorSeq 返回指定 (agent_id, scope_ref) 当前服务端托管的已展示游标水位（last_offered_seq）。
+// ReadCursorSeq 返回指定 (agent_id, scope_ref) 当前模型可见读游标水位（read_cursor_seq，已与未送达入箱水位解耦）。
 func (r *Runner) ReadCursorSeq(ctx context.Context, agentID, scopeRef string) (uint64, error) {
 	var seq uint64
 	err := r.scoped.ReadTx(ctx, func(tx *localstore.ScopedTx) error {
@@ -2472,14 +2833,30 @@ func (r *Runner) ReadCursorSeq(ctx context.Context, agentID, scopeRef string) (u
 	return seq, err
 }
 
-// AdvanceOfferedCursor 仅推进服务端托管的未读翻页水位（last_offered_seq），绝不推进 acknowledged_coverage；
-// 子代理读取（isSubagent=true）严禁推进父会话游标。
+// AdvanceOfferedCursor 仅推进模型可见读游标水位（read_cursor_seq），绝不推进 acknowledged_coverage；
+// 子代理读取（isSubagent=true）严禁推进父会话游标（保留旧名向后兼容，等价于 AdvanceReadCursor）。
 func (r *Runner) AdvanceOfferedCursor(ctx context.Context, agentID, scopeRef string, seq uint64, isSubagent bool) error {
+	return r.AdvanceReadCursor(ctx, agentID, scopeRef, seq, isSubagent)
+}
+
+// AdvanceReadCursor 显式推进指定 (agent_id, scope_ref) 的模型可见读游标（read_cursor_seq），
+// 子代理读取（isSubagent=true）严禁推进父会话游标。
+func (r *Runner) AdvanceReadCursor(ctx context.Context, agentID, scopeRef string, seq uint64, isSubagent bool) error {
 	if isSubagent || agentID == "" || scopeRef == "" || seq == 0 {
 		return nil
 	}
 	return r.scoped.InTx(ctx, func(tx *localstore.ScopedTx) error {
-		return advanceOfferedCursorTx(ctx, tx, agentID, scopeRef, seq, r.now())
+		return advanceReadCursorTx(ctx, tx, agentID, scopeRef, seq, r.now())
+	})
+}
+
+// ResetReadCursor 将指定 Agent（或特定 scopeRef；为空时覆盖该 Agent 全部作用域）的模型可见读游标归零。
+func (r *Runner) ResetReadCursor(ctx context.Context, agentID, scopeRef string) error {
+	if agentID == "" {
+		return nil
+	}
+	return r.scoped.ControlTx(ctx, func(tx *localstore.ScopedTx) error {
+		return resetReadCursorTx(ctx, tx, agentID, scopeRef, r.now())
 	})
 }
 
@@ -2491,11 +2868,15 @@ func (r *Runner) ReadUnread(ctx context.Context, agentID, scopeRef string, limit
 	}
 	var out []*nervv1.DeliveryFrame
 	err := r.scoped.ReadTx(ctx, func(tx *localstore.ScopedTx) error {
+		var swarmID string
+		if rec, lErr := loadAgentTx(ctx, tx, agentID); lErr == nil && rec != nil && rec.Agent != nil {
+			swarmID = rec.Agent.GetSwarmId()
+		}
 		var watches []spi.WatchScope
 		if scopeRef != "" {
 			watches = []spi.WatchScope{{ScopeRef: scopeRef}}
 		}
-		rows, err := queryPendingInboxTx(ctx, tx, agentID, watches, false, true)
+		rows, err := queryPendingInboxTx(ctx, tx, agentID, watches, false, true, swarmID)
 		if err != nil {
 			return err
 		}
@@ -2700,6 +3081,7 @@ func (r *Runner) markReattachFailedAfterRestart(ctx context.Context, agentID, bl
 		blockedReason = spi.ErrHolderGoneAfterRestart.Error()
 	}
 	now := r.now()
+	var closedPending []PendingRequestClosure
 	err := r.scoped.ControlTx(ctx, func(tx *localstore.ScopedTx) error {
 		cur, err := loadAgentTx(ctx, tx, agentID)
 		if err != nil {
@@ -2713,14 +3095,129 @@ func (r *Runner) markReattachFailedAfterRestart(ctx context.Context, agentID, bl
 		cur.Agent.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_RUNTIME_BLOCKED
 		cur.Agent.BlockedReason = blockedReason
 		cur.LiveChildPIDs = nil
+		closedPending, err = clearPendingRequestsForAgentTx(ctx, tx, agentID, nervv1.CardState_CARD_STATE_STALE, blockedReason, now)
+		if err != nil {
+			return err
+		}
 		return saveAgentTx(ctx, tx, cur, now)
 	})
 	if err == nil {
+		if len(closedPending) > 0 {
+			r.NotifyPendingRequestClosed(ctx, closedPending)
+		}
 		r.clearAgentTurnTracks(agentID)
 		r.StopFactPump(agentID)
 		r.emitState(agentID, nervv1.RuntimeState_RUNTIME_STATE_DEAD)
 	}
 	return err
+}
+
+// PurgePendingRequests 原子清理指定 Agent 的全部（onlyExpired=false）或已过期（onlyExpired=true）挂起原生请求，
+// 提交后自动触发 OnPendingRequestClosed 回调并返回被清理的请求清单。
+func (r *Runner) PurgePendingRequests(
+	ctx context.Context,
+	agentID string,
+	onlyExpired bool,
+	finalState nervv1.CardState,
+	reason string,
+) ([]PendingRequestClosure, error) {
+	if agentID == "" {
+		return nil, nil
+	}
+	now := r.now()
+	var closures []PendingRequestClosure
+	err := r.scoped.ControlTx(ctx, func(tx *localstore.ScopedTx) error {
+		var cErr error
+		if onlyExpired {
+			closures, cErr = clearExpiredPendingRequestsTx(ctx, tx, agentID, reason, now)
+		} else {
+			closures, cErr = clearPendingRequestsForAgentTx(ctx, tx, agentID, finalState, reason, now)
+		}
+		return cErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(closures) > 0 {
+		r.NotifyPendingRequestClosed(ctx, closures)
+	}
+	return closures, nil
+}
+
+// buildAutoHandoffNotes 为未显式提供交接摘要的 RespawnFromHandoff 构造精简客观交接摘要，
+// 包含前代状态、工作目录、已确认覆盖与最近关键活动，避免重生后仅收到空白交接帧。
+func (r *Runner) buildAutoHandoffNotes(ctx context.Context, oldRec *AgentRecord) string {
+	if oldRec == nil || oldRec.Agent == nil {
+		return ""
+	}
+	var parts []string
+	parts = append(parts, fmt.Sprintf("previous_instance=%s@%d state=%s",
+		oldRec.Agent.GetInstanceId(), oldRec.Agent.GetRunEpoch(), oldRec.Agent.GetRuntimeState().String()))
+	if oldRec.WorkDir != "" {
+		parts = append(parts, "work_dir="+oldRec.WorkDir)
+	}
+	if oldRec.LastTurnCloseReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_UNSPECIFIED {
+		parts = append(parts, "last_close="+oldRec.LastTurnCloseReason.String())
+	}
+	if br := strings.TrimSpace(oldRec.Agent.GetBlockedReason()); br != "" {
+		parts = append(parts, "blocked="+br)
+	}
+	var coverages []*nervv1.CoverageView
+	var recentActs []*nervv1alpha1.AgentActivityItem
+	_ = r.scoped.ReadTx(ctx, func(tx *localstore.ScopedTx) error {
+		coverages, _ = listCoveragesTx(ctx, tx, oldRec.Agent.GetAgentId())
+		rows, err := tx.Query(ctx, `
+SELECT kind, title, summary, status FROM runtime_agent_activities
+WHERE agent_id = ?
+ORDER BY activity_seq DESC LIMIT 8`, oldRec.Agent.GetAgentId())
+		if err != nil {
+			return nil
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var it nervv1alpha1.AgentActivityItem
+			var k int32
+			if rows.Scan(&k, &it.Title, &it.Summary, &it.Status) == nil {
+				it.Kind = nervv1alpha1.AgentActivityKind(k)
+				recentActs = append(recentActs, &it)
+			}
+		}
+		return nil
+	})
+	var ackParts []string
+	for _, cv := range coverages {
+		if cv.GetAcknowledgedCoverageRange() != "" && !strings.HasPrefix(cv.GetScopeRef(), "control://") {
+			ackParts = append(ackParts, cv.GetScopeRef()+"#"+cv.GetAcknowledgedCoverageRange())
+		}
+	}
+	if len(ackParts) > 0 {
+		parts = append(parts, "acked="+strings.Join(ackParts, ", "))
+	}
+	var actSummaries []string
+	for i := len(recentActs) - 1; i >= 0; i-- {
+		it := recentActs[i]
+		switch it.GetKind() {
+		case nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TASK_RECEIVED,
+			nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_BOARD_POST,
+			nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_OUTPUT,
+			nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_ERROR,
+			nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT:
+			line := strings.TrimSpace(it.GetSummary())
+			if line == "" {
+				line = strings.TrimSpace(it.GetTitle())
+			}
+			if line != "" {
+				actSummaries = append(actSummaries, truncateActivityUTF8(line, 120))
+			}
+		}
+		if len(actSummaries) >= 4 {
+			break
+		}
+	}
+	if len(actSummaries) > 0 {
+		parts = append(parts, "recent="+strings.Join(actSummaries, " | "))
+	}
+	return truncateActivityUTF8(strings.Join(parts, "; "), 2048)
 }
 
 // UpdateAgentBlockState 在控制事务内更新 Agent 的运行态与阻塞原因。
@@ -3519,6 +4016,10 @@ func endpointPathForRole(role nervv1.McpEndpointRole) string {
 
 func closeReasonBlockedLabel(r nervv1.TurnCloseReason) string {
 	switch r {
+	case nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED:
+		return "aborted"
+	case nervv1.TurnCloseReason_TURN_CLOSE_REASON_TRUNCATED:
+		return "truncated"
 	case nervv1.TurnCloseReason_TURN_CLOSE_REASON_LIMIT_REACHED:
 		return "limit_reached"
 	case nervv1.TurnCloseReason_TURN_CLOSE_REASON_CONTEXT_OVERFLOW:

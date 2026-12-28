@@ -78,17 +78,18 @@ func seedTestAgentRecord(t *testing.T, r *Runner, agentID, driverName, holderUDS
 }
 
 // TestAgentActivitiesBoundedRetentionAndDeltaCoalescing 验证：
-// 1. 超过 500 条上限时自动按旧 activity_seq 淘汰，仅保留最新 500 条；
-// 2. 2000 个单字符 token_delta / reasoning_delta 按阶段聚合为干净摘要，绝不刷爆 500 条上限；
+// 1. 超过 MaxAgentActivities(2000) 条上限时自动按旧 activity_seq 淘汰，仅保留最新 2000 条；
+// 2. 2000 个单字符 token_delta / reasoning_delta 按阶段聚合为干净摘要，绝不刷爆上限；
 // 3. after_seq / turn_id / limit 分页查询严格准确。
 func TestAgentActivitiesBoundedRetentionAndDeltaCoalescing(t *testing.T) {
 	ctx := context.Background()
 	r, _ := newTestActivityRunner(t)
 	seedTestAgentRecord(t, r, "ag-bound", "codex", "")
 
-	// 1. 写入 600 条，必须自动裁剪为最新 500 条（seq 101..600）
-	batch := make([]*nervv1alpha1.AgentActivityItem, 0, 600)
-	for i := 1; i <= 600; i++ {
+	// 1. 写入 MaxAgentActivities+100 条（2100 条），必须自动裁剪为最新 2000 条（seq 101..2100）
+	total := MaxAgentActivities + 100
+	batch := make([]*nervv1alpha1.AgentActivityItem, 0, total)
+	for i := 1; i <= total; i++ {
 		batch = append(batch, &nervv1alpha1.AgentActivityItem{
 			AgentId: "ag-bound",
 			TurnId:  fmt.Sprintf("turn-%d", i%3),
@@ -102,20 +103,21 @@ func TestAgentActivitiesBoundedRetentionAndDeltaCoalescing(t *testing.T) {
 		t.Fatalf("RecordActivity 失败: %v", err)
 	}
 
-	items, latest, hasMore, source, err := r.ListAgentActivities(ctx, "ag-bound", 0, 500, "")
+	items, latest, hasMore, source, err := r.ListAgentActivities(ctx, "ag-bound", 0, uint32(MaxAgentActivities), "")
 	if err != nil {
 		t.Fatalf("ListAgentActivities 失败: %v", err)
 	}
-	if source != "node_store" || latest != 600 || hasMore || len(items) != MaxAgentActivities {
-		t.Fatalf("有界保留结果异常: len=%d latest=%d hasMore=%v source=%q", len(items), latest, hasMore, source)
+	if source != "node_store" || latest != uint64(total) || hasMore || len(items) != MaxAgentActivities {
+		t.Fatalf("有界保留结果异常: len=%d latest=%d hasMore=%v source=%q want=%d", len(items), latest, hasMore, source, MaxAgentActivities)
 	}
-	if items[0].GetActivitySeq() != 101 || items[len(items)-1].GetActivitySeq() != 600 {
-		t.Fatalf("活动序号范围应为 101..600，实际 %d..%d", items[0].GetActivitySeq(), items[len(items)-1].GetActivitySeq())
+	if items[0].GetActivitySeq() != 101 || items[len(items)-1].GetActivitySeq() != uint64(total) {
+		t.Fatalf("活动序号范围应为 101..%d，实际 %d..%d", total, items[0].GetActivitySeq(), items[len(items)-1].GetActivitySeq())
 	}
 
 	// 验证 after_seq 增量游标与 limit/has_more
-	page, _, pageMore, _, err := r.ListAgentActivities(ctx, "ag-bound", 590, 5, "")
-	if err != nil || !pageMore || len(page) != 5 || page[0].GetActivitySeq() != 591 || page[4].GetActivitySeq() != 595 {
+	afterBase := uint64(total - 10)
+	page, _, pageMore, _, err := r.ListAgentActivities(ctx, "ag-bound", afterBase, 5, "")
+	if err != nil || !pageMore || len(page) != 5 || page[0].GetActivitySeq() != afterBase+1 || page[4].GetActivitySeq() != afterBase+5 {
 		t.Fatalf("after_seq 增量翻页异常: len=%d hasMore=%v err=%v", len(page), pageMore, err)
 	}
 
@@ -372,5 +374,112 @@ func TestExplainAgentEnrichedOnReattachAndProbeCache(t *testing.T) {
 	}
 	if exp.GetCapabilityEvidence() == nil || exp.GetCapabilityEvidence().GetBinary() != "codex" || len(exp.GetCapabilityEvidence().GetEntries()) == 0 {
 		t.Fatalf("ExplainAgent 缺少实测 CapabilityEvidence: %+v", exp.GetCapabilityEvidence())
+	}
+}
+
+// TestAgentActivitiesCallIDInPlaceMergeAndRetentionLimit 验证：
+// 1. MaxAgentActivities 已提升至 2000；
+// 2. 同一 call:<id> 的 running -> 多次 running -> 终态记录就地合并为单条，且空字段保留原值；
+// 3. 不同 call:<id> 与非 call: URI（如 board://）互不干扰；
+// 4. 离散 JSON chunk 中的 call_id 自动提取为 call:<id> 并就地合并。
+func TestAgentActivitiesCallIDInPlaceMergeAndRetentionLimit(t *testing.T) {
+	ctx := context.Background()
+	if MaxAgentActivities != 2000 {
+		t.Fatalf("MaxAgentActivities 应为 2000，实际 %d", MaxAgentActivities)
+	}
+	r, _ := newTestActivityRunner(t)
+	seedTestAgentRecord(t, r, "ag-merge", "codex", "")
+
+	// 1. 同一 call:tc-1 依次产生 running -> running -> ok 终态，必须合并为单条记录。
+	if err := r.RecordActivity(ctx, "ag-merge",
+		&nervv1alpha1.AgentActivityItem{
+			AgentId:   "ag-merge",
+			TurnId:    "t-1",
+			Kind:      nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL,
+			Title:     "nerv.board_read",
+			Summary:   "调用 nerv.board_read",
+			Detail:    `{"seqs":[1,2]}`,
+			Status:    "running",
+			SourceRef: "call:tc-1",
+		},
+		&nervv1alpha1.AgentActivityItem{
+			AgentId:   "ag-merge",
+			TurnId:    "t-1",
+			Kind:      nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL,
+			Title:     "nerv.board_read",
+			Summary:   "执行中 nerv.board_read",
+			Status:    "running",
+			SourceRef: "call:tc-1",
+		},
+		&nervv1alpha1.AgentActivityItem{
+			AgentId:   "ag-merge",
+			TurnId:    "t-1",
+			Kind:      nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT,
+			Title:     "nerv.board_read",
+			Summary:   "nerv.board_read -> ok",
+			Detail:    `{"messages":[]}`,
+			Status:    "ok",
+			SourceRef: "call:tc-1",
+		},
+	); err != nil {
+		t.Fatalf("RecordActivity 合并写入失败: %v", err)
+	}
+
+	// 2. 同一 call:cmd-1 命令终态若 detail 为空，保留 running 时的原 detail。
+	if err := r.RecordActivity(ctx, "ag-merge",
+		&nervv1alpha1.AgentActivityItem{
+			AgentId:   "ag-merge",
+			TurnId:    "t-1",
+			Kind:      nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND,
+			Title:     "ls -la",
+			Summary:   "执行命令: ls -la",
+			Detail:    "$ ls -la",
+			Status:    "running",
+			SourceRef: "call:cmd-1",
+		},
+		&nervv1alpha1.AgentActivityItem{
+			AgentId:   "ag-merge",
+			TurnId:    "t-1",
+			Kind:      nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND,
+			Title:     "ls -la",
+			Summary:   "命令结束 (aborted): ls -la",
+			Detail:    "",
+			Status:    "aborted",
+			SourceRef: "call:cmd-1",
+		},
+	); err != nil {
+		t.Fatalf("RecordActivity 命令合并失败: %v", err)
+	}
+
+	// 3. 离散 JSON chunk 自动提取 call_id 并合并。
+	_ = r.HandleDriverFact(ctx, "ag-merge", spi.DriverFact{
+		Kind: spi.FactSurfaceChunk, TurnID: "t-1", SurfaceChunkKind: "tool_call",
+		SurfacePayload: []byte(`{"call_id":"sdk-9","tool":"ref_get","status":"running"}`),
+		ObservedAt:     time.Now(),
+	})
+	_ = r.HandleDriverFact(ctx, "ag-merge", spi.DriverFact{
+		Kind: spi.FactSurfaceChunk, TurnID: "t-1", SurfaceChunkKind: "tool_result",
+		SurfacePayload: []byte(`{"call_id":"sdk-9","tool":"ref_get","status":"ok","summary":"found"}`),
+		ObservedAt:     time.Now(),
+	})
+
+	items, _, _, _, err := r.ListAgentActivities(ctx, "ag-merge", 0, 50, "")
+	if err != nil {
+		t.Fatalf("ListAgentActivities 失败: %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("期望 3 次调用各合并为 1 条共 3 条活动，实际 %d 条: %+v", len(items), items)
+	}
+	if items[0].GetKind() != nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT ||
+		items[0].GetStatus() != "ok" || items[0].GetSourceRef() != "call:tc-1" {
+		t.Fatalf("第 1 条工具调用合并异常: %+v", items[0])
+	}
+	if items[1].GetKind() != nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND ||
+		items[1].GetStatus() != "aborted" || items[1].GetDetail() != "$ ls -la" {
+		t.Fatalf("第 2 条命令合并异常（应保留原 detail）: %+v", items[1])
+	}
+	if items[2].GetKind() != nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT ||
+		items[2].GetStatus() != "ok" || items[2].GetSourceRef() != "call:sdk-9" {
+		t.Fatalf("第 3 条离散 JSON chunk 合并异常: %+v", items[2])
 	}
 }
