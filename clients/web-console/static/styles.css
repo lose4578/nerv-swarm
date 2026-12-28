@@ -751,6 +751,24 @@ textarea {
   vertical-align: middle;
 }
 
+/* 收件箱直批抽屉参数对比表：避免超长枚举值把最右「级别」列挤出窄抽屉 */
+.data-table[data-card-rendered-params] {
+  table-layout: fixed;
+}
+.data-table[data-card-rendered-params] th,
+.data-table[data-card-rendered-params] td {
+  padding: 7px 8px;
+  overflow-wrap: anywhere;
+}
+.data-table[data-card-rendered-params] th:nth-child(1),
+.data-table[data-card-rendered-params] td:nth-child(1) { width: 32%; }
+.data-table[data-card-rendered-params] th:nth-child(2),
+.data-table[data-card-rendered-params] td:nth-child(2) { width: 10%; }
+.data-table[data-card-rendered-params] th:nth-child(3),
+.data-table[data-card-rendered-params] td:nth-child(3) { width: 44%; }
+.data-table[data-card-rendered-params] th:nth-child(4),
+.data-table[data-card-rendered-params] td:nth-child(4) { width: 14%; white-space: nowrap; }
+
 .data-table tbody tr { transition: background var(--dur-1) var(--ease-out); }
 .data-table tbody tr:hover { background: var(--bg-3); }
 .data-table tbody tr.selected {

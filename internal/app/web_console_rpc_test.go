@@ -365,6 +365,21 @@ func TestWebConsoleFirstClassRPCsG01ToG30AndSecurityBlockers(t *testing.T) {
 	if err != nil || gotProp.Msg.GetProposal().GetState() != nervv1.ProposalState_PROPOSAL_STATE_COMMITTED {
 		t.Fatalf("B-13 提案全员签完后应推进至 COMMITTED，实际 resp=%+v err=%v", gotProp, err)
 	}
+	// SWARM_BRIEF 提案落定后，Swarm.Brief 必须同步更新标题与递增版本号
+	swarmsAfterProp, err := swarmCli.ListSwarms(ctx, connect.NewRequest(&nervv1.ListSwarmsRequest{}))
+	if err != nil {
+		t.Fatalf("SWARM_BRIEF 生效后 ListSwarms 失败: %v", err)
+	}
+	var updatedSwarm *nervv1.Swarm
+	for _, s := range swarmsAfterProp.Msg.GetSwarms() {
+		if s.GetSwarmId() == swarmID {
+			updatedSwarm = s
+			break
+		}
+	}
+	if updatedSwarm == nil || updatedSwarm.GetBrief().GetTitle() != "v2" || updatedSwarm.GetBrief().GetRev() < 2 {
+		t.Fatalf("SWARM_BRIEF 提案 COMMITTED 后 Swarm.Brief 未同步落盘: %+v", updatedSwarm)
+	}
 
 	// G-25：WithdrawProposal 撤回未决提案
 	prop2, err := fedCli.Propose(ctx, withIdentity(connect.NewRequest(&nervv1.ProposeRequest{

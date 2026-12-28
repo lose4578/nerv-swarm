@@ -6604,6 +6604,11 @@ func (b *appBackend) SignProposal(ctx context.Context, req *nervv1.SignProposalR
 	if !propUpdated {
 		return nil, spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "签署提案 %s CAS 并发冲突超限", req.GetChangeId())
 	}
+	if finalProp != nil && finalProp.GetState() == nervv1.ProposalState_PROPOSAL_STATE_COMMITTED {
+		if err := b.applyCommittedProposalEffect(ctx, finalProp); err != nil {
+			return nil, err
+		}
+	}
 
 	// 步骤 3：推进签字卡 DECIDED -> APPLIED
 	if err := b.markCardTerminalStateCASStrict(ctx, signerCardID, nervv1.CardState_CARD_STATE_APPLIED); err != nil {

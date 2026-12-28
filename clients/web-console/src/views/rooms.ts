@@ -1027,10 +1027,24 @@ export function mountRoomsView(
   clearChildren(container);
   container.appendChild(root);
 
+  const refreshRoomList = async () => {
+    if (disposed || !ctx.clients?.collab?.listRooms) return;
+    const res = await ctx.clients.collab
+      .listRooms({ includeClosed: true, pageSize: 100 })
+      .catch(() => undefined);
+    if (disposed || !res?.rooms) return;
+    ctx.store.update((prev) => ({ ...prev, rooms: res.rooms }));
+  };
+
   if (activeRef) {
     void loadRoomDetail();
   } else {
     renderRoomList();
+    // 已建立会话后进入会议室列表立即拉取最新 ListRooms，确保 Agent 经 MCP room_ctl 新建的会议室即时可见
+    const st0 = ctx.store.get();
+    if (st0.authorityId || st0.connection === "live") {
+      void refreshRoomList();
+    }
   }
 
   return {

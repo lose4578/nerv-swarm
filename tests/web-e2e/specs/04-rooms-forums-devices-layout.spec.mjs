@@ -93,9 +93,11 @@ test.describe("场景 8：Rooms / Forums / 治理设备管理 / 全路由巡检�
       await page.locator('[data-room-action="reveal"]').click();
       await expect(page.locator(".workspace")).toContainText("支持 /tcb/* 与 6 个签字 RPC 物理分流");
 
-      // 3. Forums：验证毕业帖可见、发新中文帖、中文 FTS 检索命中与详情展示
+      // 3. Forums：验证默认进入 /forums「全部」聚合视图、毕业帖直接可见、发新中文帖、中文 FTS 检索命中与详情展示
       await page.locator('[data-rail-section="forums"]').click();
+      await page.waitForURL(/\/forums$/);
       await expect(page.locator(".view-title")).toContainText("论坛广场");
+      await expect(page.locator('[data-forum-scope-tab="all"]')).toHaveClass(/active/);
       await expect(page.locator(".workspace")).toContainText("流式背压架构决议");
 
       // 发布一篇新的中文测试帖
@@ -205,6 +207,7 @@ test.describe("场景 8：Rooms / Forums / 治理设备管理 / 全路由巡检�
         { path: "/inbox", expectText: "收件箱" },
         { path: "/nodes", expectText: "多节点集群与能力矩阵" },
         { path: "/rooms", expectText: "会议室" },
+        { path: "/forums", expectText: "论坛广场" },
         { path: "/forums/global", expectText: "论坛广场" },
         { path: "/governance/proposals", expectText: "PROPOSALS" },
         { path: "/governance/delegations", expectText: "DELEGATIONS" },

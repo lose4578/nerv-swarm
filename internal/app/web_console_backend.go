@@ -1372,9 +1372,80 @@ func (b *appBackend) applyProposalCardDecision(ctx context.Context, changeID, si
 			}
 			return uErr
 		}
+		if prop.GetState() == nervv1.ProposalState_PROPOSAL_STATE_COMMITTED {
+			if err := b.applyCommittedProposalEffect(ctx, &prop); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	return spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "更新提案 %s 多签状态 CAS 冲突超限", changeID)
+}
+
+// applyCommittedProposalEffect 将已提交终态（PROPOSAL_STATE_COMMITTED）的多签提案变更落盘至对应受控资源。
+func (b *appBackend) applyCommittedProposalEffect(ctx context.Context, prop *nervv1.ProposalChange) error {
+	if prop == nil || prop.GetState() != nervv1.ProposalState_PROPOSAL_STATE_COMMITTED {
+		return nil
+	}
+	if prop.GetResourceKind() != nervv1.GovernedResourceKind_GOVERNED_RESOURCE_KIND_SWARM_BRIEF {
+		return nil
+	}
+	swarmID := strings.TrimSpace(prop.GetResourceKey())
+	if swarmID == "" || b.transport == nil || b.transport.KVStore() == nil {
+		return nil
+	}
+	var delta struct {
+		Title       *string  `json:"title"`
+		Body        *string  `json:"body"`
+		Constraints []string `json:"constraints"`
+	}
+	if err := json.Unmarshal(prop.GetTypedDelta(), &delta); err != nil {
+		return spi.NewError(nervv1.ErrorCode_ERROR_CODE_INVALID_SCOPE_REF, "解析 SWARM_BRIEF 提案变更 JSON 失败: %v", err)
+	}
+	kv := b.transport.KVStore()
+	for attempt := 0; attempt < 16; attempt++ {
+		entry, err := kv.Get(ctx, kvBucketSwarms, swarmID)
+		if err != nil {
+			if spi.ErrorCodeOf(err) == nervv1.ErrorCode_ERROR_CODE_NOT_FOUND {
+				return nil
+			}
+			return err
+		}
+		var sw nervv1.Swarm
+		if err := proto.Unmarshal(entry.Value, &sw); err != nil {
+			return err
+		}
+		if sw.Brief == nil {
+			sw.Brief = &nervv1.SwarmBrief{SwarmId: swarmID}
+		}
+		if delta.Title != nil {
+			sw.Brief.Title = strings.TrimSpace(*delta.Title)
+		}
+		if delta.Body != nil {
+			sw.Brief.Body = strings.TrimSpace(*delta.Body)
+		}
+		if delta.Constraints != nil {
+			sw.Brief.Constraints = slices.Clone(delta.Constraints)
+		}
+		nextRev := sw.Brief.GetRev() + 1
+		if prop.GetBaseRev() >= nextRev {
+			nextRev = prop.GetBaseRev() + 1
+		}
+		sw.Brief.Rev = nextRev
+		sw.Brief.UpdatedAt = timestamppb.Now()
+		raw, err := proto.Marshal(&sw)
+		if err != nil {
+			return err
+		}
+		if _, uErr := kv.Update(ctx, kvBucketSwarms, swarmID, raw, entry.Revision); uErr != nil {
+			if spi.ErrorCodeOf(uErr) == nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH {
+				continue
+			}
+			return uErr
+		}
+		return nil
+	}
+	return spi.NewError(nervv1.ErrorCode_ERROR_CODE_EXPECTED_REV_MISMATCH, "更新 Swarm %s Brief CAS 冲突超限", swarmID)
 }
 
 // cancelOpenProposalCards 通过乐观 CAS 取消提案关联的全部 OPEN 卡片（可选跳过 skipCardID），

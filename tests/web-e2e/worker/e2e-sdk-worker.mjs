@@ -243,6 +243,30 @@ async function handleSubmitTurn(msg) {
       return;
     }
 
+    // 2b. 执行真实 MCP 工具调用序列（用于验证 room_ctl 创建/毕业、向会议室发消息等跨流闭环）
+    const mcpMatch = body.match(/\[MCP_CALL:([A-Za-z0-9+/=]+)\]/);
+    if (mcpMatch) {
+      const payload = JSON.parse(Buffer.from(mcpMatch[1], "base64").toString("utf8"));
+      const calls = Array.isArray(payload.calls) ? payload.calls : [];
+      for (const item of calls) {
+        await callMcpTool(item.name, item.args || {});
+      }
+      const ack = payload.ack || "MCP工具序列执行完成";
+      await callMcpTool("board_post", { body: ack });
+      send({
+        type: "surface_chunk",
+        turn_id: turnId,
+        chunk_kind: "token_delta",
+        chunk_payload: ack,
+      });
+      send({
+        type: "turn_closed",
+        turn_id: turnId,
+        close_reason: "completed",
+      });
+      return;
+    }
+
     // 3a. 显式 MCP board_post（当处于主对话/未指定特殊频道时，故意不传 selector，严格测试 #126 契约；支持 [MENTION:<agent>] 转发给子 Worker）
     if (body.includes("[USE_BOARD_POST]")) {
       const { cleaned, mentions } = extractMentionTags(body.replace("[USE_BOARD_POST]", ""));

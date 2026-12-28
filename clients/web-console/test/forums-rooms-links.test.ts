@@ -830,4 +830,42 @@ test("深链 ?seq=N 定位高亮（论坛 / 会议室 / 对话）与会议室 #s
   assert.equal(hlChatRows[0]?.attrs["data-msg-seq"], "5");
   assert.equal(hlChatRows[0]?.scrolledIntoView, true);
   chatHandle.destroy();
+
+  // 5. 已登录态进入会议室列表页时自动刷新 ListRooms，确保 Agent 经 MCP room_ctl 新建的会议室即时出现
+  const mcpRoom = create(RoomSummarySchema, {
+    roomScopeRef: "room://hub-aws/room-mcp-fresh/1",
+    config: buildRoomScopeConfig({
+      preset: "room_free_floor",
+      scopeId: "room-mcp-fresh",
+      participants: [],
+      topic: "MCP 实时建房测试",
+    }),
+  });
+  const liveRoomsStore = createStore({
+    ...createInitialConsoleState(),
+    connection: "live",
+    authorityId: "hub-aws",
+    rooms: [],
+  });
+  let listRoomsCalls = 0;
+  const listHost = new FakeNode("div");
+  const listHandle = mountRoomsView(
+    listHost as unknown as HTMLElement,
+    makeCtx(liveRoomsStore, {
+      clients: {
+        collab: {
+          listRooms: async () => {
+            listRoomsCalls += 1;
+            return { rooms: [mcpRoom] };
+          },
+        },
+      } as never,
+    }),
+  );
+  await flush();
+  listHandle.update();
+  assert.equal(listRoomsCalls, 1);
+  assert.equal(liveRoomsStore.get().rooms.length, 1);
+  assert.ok(listHost.textAll().includes("room-mcp-fresh"));
+  listHandle.destroy();
 });

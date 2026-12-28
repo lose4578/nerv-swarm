@@ -20,6 +20,7 @@ import {
   resolveSwarmDisplayName,
   type SemanticTone,
 } from "@nerv/ui-core";
+import { isDirectApprovalEnabled } from "../components/card-approval";
 import { mountModalShell, openFormModal } from "../components/modal";
 import { renderStatusCode } from "../components/primitives";
 import type { AppContext } from "../context";
@@ -145,9 +146,12 @@ export async function openEditBriefModal(ctx: AppContext, swarmId: string): Prom
 
   const myCardId = (res.myCardId ?? "").trim();
   if (myCardId) {
+    const directEnabled = isDirectApprovalEnabled(ctx.store.get());
     ctx.pushToast({
       title: "Swarm 目标更新提案已发起",
-      detail: "请前往 TCB 确认页签署后生效",
+      detail: directEnabled
+        ? "可直接点击同意/拒绝批复生效，或在收件箱中处理"
+        : "请前往 TCB 确认页签署后生效",
       tone: "signal",
       cardId: myCardId,
     });

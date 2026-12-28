@@ -2688,7 +2688,9 @@ export function mountChatView(
         if (myCardId) {
           ctx.pushToast({
             title: "SwarmBrief 提案已发起",
-            detail: "请前往 TCB 确认页签署",
+            detail: isDirectApprovalEnabled(ctx.store.get())
+              ? "可直接点击同意/拒绝批复生效，或在收件箱中处理"
+              : "请前往 TCB 确认页签署",
             tone: "signal",
             cardId: myCardId,
           });
