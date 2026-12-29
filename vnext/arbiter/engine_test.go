@@ -370,21 +370,31 @@ func (w *realGitWorktree) BranchFrom(ctx context.Context, repoDir, baseRef, swar
 }
 
 func (w *realGitWorktree) DiffStat(ctx context.Context, worktreeDir string) (core.WorktreeDiff, error) {
+	return w.DiffStatAgainstBase(ctx, worktreeDir, "HEAD")
+}
+
+func (w *realGitWorktree) DiffStatAgainstBase(ctx context.Context, worktreeDir, baseCommit string) (core.WorktreeDiff, error) {
 	out, err := runTestGit(ctx, "-C", worktreeDir, "status", "--porcelain=v1", "-uall")
 	if err != nil {
 		return core.WorktreeDiff{}, err
 	}
-	if strings.TrimSpace(out) == "" {
+	dirty := strings.TrimSpace(out) != ""
+	ref := strings.TrimSpace(baseCommit)
+	if ref == "" {
+		ref = "HEAD"
+	}
+	if !dirty && ref == "HEAD" {
 		return core.WorktreeDiff{}, nil
 	}
-	var files []string
-	for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
-		if len(line) >= 4 {
-			files = append(files, strings.TrimSpace(line[3:]))
+	fileSet := make(map[string]struct{})
+	if dirty {
+		for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+			if len(line) >= 4 {
+				fileSet[strings.TrimSpace(line[3:])] = struct{}{}
+			}
 		}
 	}
-	slices.Sort(files)
-	numstat, err := runTestGit(ctx, "-C", worktreeDir, "diff", "--numstat", "HEAD")
+	numstat, err := runTestGit(ctx, "-C", worktreeDir, "diff", "--numstat", ref)
 	if err != nil {
 		return core.WorktreeDiff{}, err
 	}
@@ -394,20 +404,28 @@ func (w *realGitWorktree) DiffStat(ctx context.Context, worktreeDir string) (cor
 			continue
 		}
 		parts := strings.Split(line, "\t")
-		if len(parts) >= 2 {
+		if len(parts) >= 3 {
 			if n, e := strconv.Atoi(parts[0]); e == nil {
 				ins += n
 			}
 			if n, e := strconv.Atoi(parts[1]); e == nil {
 				del += n
 			}
+			if p := strings.TrimSpace(parts[2]); p != "" {
+				fileSet[p] = struct{}{}
+			}
 		}
 	}
+	files := make([]string, 0, len(fileSet))
+	for p := range fileSet {
+		files = append(files, p)
+	}
+	slices.Sort(files)
 	return core.WorktreeDiff{
 		ChangedFiles: files,
 		Insertions:   ins,
 		Deletions:    del,
-		Dirty:        true,
+		Dirty:        dirty,
 	}, nil
 }
 

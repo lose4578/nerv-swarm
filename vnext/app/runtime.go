@@ -265,6 +265,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 
 	actualAddr := ln.Addr().String()
 	baseURL := "http://" + normalizeConnectAddr(actualAddr)
+	mcpBaseURL := resolveMCPBaseURL(cfg.AdvertiseHTTPAddr, baseURL)
 
 	watchCtx, watchCancel := context.WithCancel(context.Background())
 	cleanupWatch := true
@@ -378,7 +379,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		arbCfg.Worktree = wtAdapter
 	}
 	if strings.TrimSpace(arbCfg.MCPBaseURL) == "" {
-		arbCfg.MCPBaseURL = baseURL
+		arbCfg.MCPBaseURL = mcpBaseURL
 	}
 	arbMCPBase := strings.TrimRight(strings.TrimSpace(arbCfg.MCPBaseURL), "/")
 	if arbCfg.ArbiterEndpointFunc == nil && arbMCPBase != "" {
@@ -453,25 +454,26 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	}
 
 	eng, err := mcp.NewEngine(mcp.Config{
-		Store:              rt.store,
-		Runner:             rt.runner,
-		Bus:                bus,
-		Worktree:           wtAdapter,
-		Authenticator:      auth,
-		Authorizer:         authz,
-		DebateRunner:       debateRunner,
-		VerdictHandler:     verdictHandler,
-		PoolProvider:       rt.PoolNodes,
-		MCPBaseURL:         baseURL,
-		LocalNodeID:        nodeID,
-		DefaultHarness:     cfg.DefaultHarness,
-		DefaultModel:       cfg.DefaultModel,
-		DefaultEffort:      cfg.DefaultEffort,
-		DefaultWorkDir:     workDir,
-		TempDir:            cfg.TempDir,
-		SpillThreshold:     cfg.SpillThreshold,
-		WaitTimeout:        cfg.WaitTimeout,
-		DebateRoundTimeout: cfg.DebateRoundTimeout,
+		Store:                 rt.store,
+		Runner:                rt.runner,
+		Bus:                   bus,
+		Worktree:              wtAdapter,
+		Authenticator:         auth,
+		Authorizer:            authz,
+		DebateRunner:          debateRunner,
+		VerdictHandler:        verdictHandler,
+		PoolProvider:          rt.PoolNodes,
+		OnMemberCursorAdvance: rt.delivery.advanceSeen,
+		MCPBaseURL:            mcpBaseURL,
+		LocalNodeID:           nodeID,
+		DefaultHarness:        cfg.DefaultHarness,
+		DefaultModel:          cfg.DefaultModel,
+		DefaultEffort:         cfg.DefaultEffort,
+		DefaultWorkDir:        workDir,
+		TempDir:               cfg.TempDir,
+		SpillThreshold:        cfg.SpillThreshold,
+		WaitTimeout:           cfg.WaitTimeout,
+		DebateRoundTimeout:    cfg.DebateRoundTimeout,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("初始化 MCP 内核失败: %w", err)
@@ -479,18 +481,19 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	rt.engine = eng
 
 	apiSrv, err := api.NewServer(api.Deps{
-		Store:           rt.store,
-		Bus:             bus,
-		Auth:            auth,
-		Authorizer:      authz,
-		SwarmController: &runtimeSwarmController{rt: rt},
-		WorktreeDiff:    wtAdapter,
-		Pool:            api.PoolReaderFunc(rt.PoolNodes),
-		Arbiter:         api.ArbiterReaderFunc(rt.listArbiterRecords),
-		Version:         Version,
-		NodeID:          nodeID,
-		DefaultWorkDir:  workDir,
-		CORSAllowOrigin: cfg.CORSAllowOrigin,
+		Store:            rt.store,
+		Bus:              bus,
+		Auth:             auth,
+		Authorizer:       authz,
+		SwarmController:  &runtimeSwarmController{rt: rt},
+		WorktreeDiff:     wtAdapter,
+		Pool:             api.PoolReaderFunc(rt.PoolNodes),
+		Arbiter:          api.ArbiterReaderFunc(rt.listArbiterRecords),
+		Version:          Version,
+		NodeID:           nodeID,
+		DefaultWorkDir:   workDir,
+		DefaultProjectID: mcp.ProjectIDForWorkDir(workDir),
+		CORSAllowOrigin:  cfg.CORSAllowOrigin,
 	})
 	if err != nil {
 		_ = eng.Close()
@@ -1272,6 +1275,47 @@ func (o *observingRunner) attachAuthTokenEnv(req core.SpawnRequest) core.SpawnRe
 	return cp
 }
 
+type sessionHandleQuerier interface {
+	SessionHandle(agentID string) (core.SessionHandle, error)
+}
+
+func (o *observingRunner) queryLiveSessionHandle(agentID string) (core.SessionHandle, bool) {
+	if q, ok := o.Runner.(sessionHandleQuerier); ok {
+		if h, err := q.SessionHandle(agentID); err == nil {
+			return h, true
+		}
+	}
+	if o.rt.rawRunner != nil && o.rt.rawRunner != o.Runner {
+		if q, ok := o.rt.rawRunner.(sessionHandleQuerier); ok {
+			if h, err := q.SessionHandle(agentID); err == nil {
+				return h, true
+			}
+		}
+	}
+	return core.SessionHandle{}, false
+}
+
+func (o *observingRunner) syncLiveSessionID(ctx context.Context, swarmID, agentName, agentID string, handle *core.SessionHandle) {
+	live, ok := o.queryLiveSessionHandle(agentID)
+	if !ok {
+		return
+	}
+	sid := strings.TrimSpace(live.SessionID)
+	if sid == "" {
+		return
+	}
+	if handle != nil && handle.SessionID != sid {
+		handle.SessionID = sid
+		o.mu.Lock()
+		if cur, exists := o.sessions[handle.AgentID]; exists && cur.handle.AgentID == handle.AgentID {
+			cur.handle.SessionID = sid
+			o.sessions[handle.AgentID] = cur
+		}
+		o.mu.Unlock()
+	}
+	o.rt.tracker.syncSessionID(ctx, swarmID, agentName, agentID, sid)
+}
+
 func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.SessionHandle) {
 	agentID := strings.TrimSpace(req.AgentID)
 	if agentID == "" {
@@ -1343,6 +1387,10 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 				if !ok || sessCtx.Err() != nil {
 					return
 				}
+				switch ev.Kind {
+				case core.RunnerEventTurnStarted, core.RunnerEventTurnDone, core.RunnerEventUsage:
+					o.syncLiveSessionID(sessCtx, req.SwarmID, req.AgentName, agentID, &handle)
+				}
 				diff, stateChanged := o.rt.tracker.applyEvent(sessCtx, req.SwarmID, req.AgentName, agentID, req.WorkDir, ev)
 				if stateChanged != nil {
 					publishedAt := ev.ObservedAt
@@ -1385,7 +1433,7 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 							lastDiffSig = sig
 							if diffAlert, diffTriggered := o.rt.arbiter.Monitor().RecordDiffStat(req.SwarmID, req.AgentName, *diff); diffTriggered {
 								o.rt.dispatchArbiterAlert(*diffAlert)
-							} else if diff.Dirty && (diff.Insertions > 0 || diff.Deletions > 0 || len(diff.ChangedFiles) > 0) {
+							} else if diff.Insertions > 0 || diff.Deletions > 0 || (diff.Dirty && len(diff.ChangedFiles) > 0) {
 								o.rt.arbiter.RecordProgress(req.SwarmID, req.AgentName, arbiter.ProgressReport{
 									Kind:         "worktree_diff",
 									TouchedPaths: diff.ChangedFiles,
@@ -1456,6 +1504,20 @@ func normalizeConnectAddr(addr string) string {
 		host = "127.0.0.1"
 	}
 	return net.JoinHostPort(host, port)
+}
+
+// resolveMCPBaseURL 优先使用显式配置的对外可达 AdvertiseHTTPAddr（支持跨物理机 Tailscale/LAN），
+// 仅为空时回退至本机 baseURL。
+func resolveMCPBaseURL(advertiseHTTPAddr, baseURL string) string {
+	addr := strings.TrimRight(strings.TrimSpace(advertiseHTTPAddr), "/")
+	if addr == "" {
+		return strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	}
+	lower := strings.ToLower(addr)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		addr = "http://" + addr
+	}
+	return addr
 }
 
 func extractHTTPBearer(r *http.Request) string {

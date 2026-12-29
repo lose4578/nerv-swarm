@@ -68,10 +68,11 @@ type Config struct {
 	Worktree           core.WorktreeManager
 	Authenticator      core.Authenticator
 	Authorizer         core.Authorizer
-	DebateRunner       DebateRunner
-	VerdictHandler     VerdictHandler
-	PoolProvider       PoolProvider
-	MCPBaseURL         string
+	DebateRunner          DebateRunner
+	VerdictHandler        VerdictHandler
+	PoolProvider          PoolProvider
+	OnMemberCursorAdvance func(swarmID, agentName string, seq int64)
+	MCPBaseURL            string
 	LocalNodeID        string
 	DefaultHarness     string
 	DefaultModel       string
@@ -111,10 +112,11 @@ type Engine struct {
 	worktree           core.WorktreeManager
 	auth               core.Authenticator
 	authz              core.Authorizer
-	debateRunner       DebateRunner
-	verdictHandler     VerdictHandler
-	poolProvider       PoolProvider
-	mcpBaseURL         string
+	debateRunner          DebateRunner
+	verdictHandler        VerdictHandler
+	poolProvider          PoolProvider
+	onMemberCursorAdvance func(swarmID, agentName string, seq int64)
+	mcpBaseURL            string
 	localNodeID        string
 	defaultHarness     string
 	defaultModel       string
@@ -205,10 +207,11 @@ func NewEngine(cfg Config) (*Engine, error) {
 		worktree:           cfg.Worktree,
 		auth:               auth,
 		authz:              authz,
-		debateRunner:       cfg.DebateRunner,
-		verdictHandler:     cfg.VerdictHandler,
-		poolProvider:       cfg.PoolProvider,
-		mcpBaseURL:         strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
+		debateRunner:          cfg.DebateRunner,
+		verdictHandler:        cfg.VerdictHandler,
+		poolProvider:          cfg.PoolProvider,
+		onMemberCursorAdvance: cfg.OnMemberCursorAdvance,
+		mcpBaseURL:            strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
 		localNodeID:        localNode,
 		defaultHarness:     strings.TrimSpace(cfg.DefaultHarness),
 		defaultModel:       strings.TrimSpace(cfg.DefaultModel),
@@ -338,6 +341,18 @@ func (e *Engine) decWaitCount(swarmID, agentName string) {
 		e.waitCounts[k] = n - 1
 	}
 	e.waitMu.Unlock()
+}
+
+func (e *Engine) advanceMemberCursor(swarmID, agentName string, seq int64) {
+	if seq <= 0 || e.onMemberCursorAdvance == nil {
+		return
+	}
+	sid := strings.TrimSpace(swarmID)
+	name := strings.TrimSpace(agentName)
+	if sid == "" || name == "" {
+		return
+	}
+	e.onMemberCursorAdvance(sid, name, seq)
 }
 
 // isToolCallPermitted 统一裁决端点角色是否允许调用指定工具：

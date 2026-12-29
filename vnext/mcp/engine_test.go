@@ -389,6 +389,10 @@ func (w *fakeWorktree) DiffStat(context.Context, string) (core.WorktreeDiff, err
 	return core.WorktreeDiff{}, nil
 }
 
+func (w *fakeWorktree) DiffStatAgainstBase(context.Context, string, string) (core.WorktreeDiff, error) {
+	return core.WorktreeDiff{}, nil
+}
+
 func (w *fakeWorktree) SnapshotDirty(context.Context, string, string) (core.WorktreeSnapshot, error) {
 	return core.WorktreeSnapshot{}, nil
 }

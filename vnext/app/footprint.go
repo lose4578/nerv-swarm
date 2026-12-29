@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,10 +19,12 @@ import (
 )
 
 type footprintEntry struct {
-	agentID  string
-	fp       core.ContextFootprint
-	hasState bool
-	state    core.AgentState
+	agentID            string
+	fp                 core.ContextFootprint
+	hasState           bool
+	state              core.AgentState
+	sessionID          string
+	sessionIDPersisted bool
 }
 
 // footprintTracker 维护活跃 Agent 的客观旁路 ContextFootprint（绝不伪造 CompactCount/FillRatio），
@@ -237,12 +241,78 @@ func (t *footprintTracker) overlayLocked(agent *core.AgentInfo) {
 	}
 	merged := mergeFootprint(agent.Footprint, &ent.fp)
 	agent.Footprint = &merged
+	if ent.sessionID != "" && agent.SessionID != ent.sessionID {
+		agent.SessionID = ent.sessionID
+	}
 	if ent.hasState && agent.State != core.AgentStateKilled {
 		if agent.State == core.AgentStateStopped && ent.state != core.AgentStateKilled {
 			return
 		}
 		agent.State = ent.state
 	}
+}
+
+// syncSessionID 原子记录底层驱动异步刷新出的真实 SessionID，并在与 SQLite 已存值不同时立即落盘。
+// 严格遵守 persistMu -> mu 锁序，避免与并发 SaveAgent 发生覆写竞态或死锁。
+func (t *footprintTracker) syncSessionID(ctx context.Context, swarmID, agentName, agentID, sessionID string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" || strings.TrimSpace(swarmID) == "" || strings.TrimSpace(agentName) == "" {
+		return
+	}
+	key := fpKey(swarmID, agentName)
+	t.mu.Lock()
+	ent := t.entries[key]
+	if ent == nil {
+		ent = &footprintEntry{agentID: agentID, fp: core.ContextFootprint{Badge: core.HealthBadgeFresh}}
+		t.entries[key] = ent
+	}
+	if ent.agentID != agentID {
+		t.mu.Unlock()
+		return
+	}
+	if ent.sessionID == sid && ent.sessionIDPersisted {
+		t.mu.Unlock()
+		return
+	}
+	ent.sessionID = sid
+	ent.sessionIDPersisted = false
+	t.mu.Unlock()
+
+	if ctx.Err() != nil {
+		return
+	}
+	t.persistMu.Lock()
+	defer t.persistMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	agent, err := t.rawStore.GetAgent(ctx, swarmID, agentName)
+	if err != nil || agent.ID != agentID {
+		return
+	}
+	if agent.SessionID == sid {
+		t.markSessionIDPersisted(swarmID, agentName, agentID, sid)
+		return
+	}
+	agent.SessionID = sid
+	t.overlayLocked(&agent)
+	agent.UpdatedAt = time.Now().UTC()
+	if err := t.rawStore.SaveAgent(ctx, agent); err == nil {
+		t.markSessionIDPersisted(swarmID, agentName, agentID, sid)
+	}
+}
+
+func (t *footprintTracker) markSessionIDPersisted(swarmID, agentName, agentID, sessionID string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return
+	}
+	t.mu.Lock()
+	ent := t.entries[fpKey(swarmID, agentName)]
+	if ent != nil && (ent.agentID == "" || agentID == "" || ent.agentID == agentID) && ent.sessionID == sid {
+		ent.sessionIDPersisted = true
+	}
+	t.mu.Unlock()
 }
 
 type footprintStore struct {
@@ -286,6 +356,7 @@ func (s *footprintStore) SaveAgent(ctx context.Context, agent core.AgentInfo) er
 	if err := s.Store.SaveAgent(ctx, agent); err != nil {
 		return err
 	}
+	s.tracker.markSessionIDPersisted(agent.SwarmID, agent.Name, agent.ID, agent.SessionID)
 	if s.onAgentSaved != nil {
 		s.onAgentSaved(agent)
 	}
@@ -408,25 +479,15 @@ func errorFingerprint(raw string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// truncatedToolArgPathRe 兜底提取因 >2048B 硬截断而破坏 JSON 结构的 Write/Edit 顶层路径字段，
+// 前置边界 (?:^|[{,\s]) 避免误匹配嵌入在代码正文字符串中转义过的 \"path\" 字段。
+var truncatedToolArgPathRe = regexp.MustCompile(`(?:^|[{,\s])"(?:file_path|path|target_file|absolute_path|file)"\s*:\s*"((?:[^"\\]|\\.)+)"`)
+
 func extractTouchedPaths(ev core.RunnerEvent, workDir string) []string {
 	var paths []string
 	args := strings.TrimSpace(ev.ToolArgs)
 	if strings.HasPrefix(args, "{") {
-		var obj struct {
-			Path         string   `json:"path"`
-			File         string   `json:"file"`
-			FilePath     string   `json:"file_path"`
-			TargetFile   string   `json:"target_file"`
-			AbsolutePath string   `json:"absolute_path"`
-			Paths        []string `json:"paths"`
-		}
-		if json.Unmarshal([]byte(args), &obj) == nil {
-			for _, p := range append([]string{obj.Path, obj.File, obj.FilePath, obj.TargetFile, obj.AbsolutePath}, obj.Paths...) {
-				if clean := normalizeTouchedPath(p, workDir); clean != "" {
-					paths = append(paths, clean)
-				}
-			}
-		}
+		paths = append(paths, extractPathFromToolArgs(args, workDir)...)
 	}
 	for _, line := range strings.Split(args, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -442,6 +503,40 @@ func extractTouchedPaths(ev core.RunnerEvent, workDir string) []string {
 		}
 	}
 	return mergePaths(nil, paths)
+}
+
+func extractPathFromToolArgs(args, workDir string) []string {
+	var paths []string
+	var obj struct {
+		Path         string   `json:"path"`
+		File         string   `json:"file"`
+		FilePath     string   `json:"file_path"`
+		TargetFile   string   `json:"target_file"`
+		AbsolutePath string   `json:"absolute_path"`
+		Paths        []string `json:"paths"`
+	}
+	if json.Unmarshal([]byte(args), &obj) == nil {
+		for _, p := range append([]string{obj.Path, obj.File, obj.FilePath, obj.TargetFile, obj.AbsolutePath}, obj.Paths...) {
+			if clean := normalizeTouchedPath(p, workDir); clean != "" {
+				paths = append(paths, clean)
+			}
+		}
+		return paths
+	}
+	// JSON 因大文件写入被驱动硬截断时，使用轻量正则精准提取路径字段并统一经 workDir 相对化过滤。
+	for _, m := range truncatedToolArgPathRe.FindAllStringSubmatch(args, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		raw := m[1]
+		if unquoted, err := strconv.Unquote(`"` + raw + `"`); err == nil {
+			raw = unquoted
+		}
+		if clean := normalizeTouchedPath(raw, workDir); clean != "" {
+			paths = append(paths, clean)
+		}
+	}
+	return paths
 }
 
 func normalizeTouchedPaths(rawPaths []string, workDir string) []string {

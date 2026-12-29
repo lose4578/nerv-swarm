@@ -47,6 +47,7 @@ type deliveryTarget struct {
 	idlePending bool
 	queue       []core.Message
 	lastSeq     int64
+	seenSeq     int64
 
 	// 用于识别并跳过 Spawn / Arbiter 换血已通过 InitialPrompt 直接下发的同名群板公开回显。
 	initialBrief        string
@@ -215,6 +216,50 @@ func (p *deliveryPump) syncAgentMeta(ag core.AgentInfo) {
 	if t.parentName == "" && strings.TrimSpace(ag.ParentName) != "" {
 		t.parentName = strings.TrimSpace(ag.ParentName)
 	}
+	if ag.LastSeq > t.seenSeq {
+		t.seenSeq = ag.LastSeq
+		p.pruneSeenLocked(t)
+	}
+}
+
+// advanceSeen 在目标成员主动调用 MCP read / post / wait 消费或产出消息后推进已见游标，
+// 并立即剪除队列中所有 seq <= seenSeq 的陈旧待投递项，避免回合结束时重复唤醒。
+func (p *deliveryPump) advanceSeen(swarmID, agentName string, seq int64) {
+	if p == nil || seq <= 0 {
+		return
+	}
+	key := fpKey(swarmID, agentName)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	t, ok := p.targets[key]
+	if !ok {
+		return
+	}
+	if seq > t.seenSeq {
+		t.seenSeq = seq
+	}
+	p.pruneSeenLocked(t)
+}
+
+func (p *deliveryPump) pruneSeenLocked(t *deliveryTarget) {
+	if len(t.queue) == 0 || t.seenSeq <= 0 {
+		return
+	}
+	kept := t.queue[:0]
+	for _, m := range t.queue {
+		if m.Seq > 0 && m.Seq <= t.seenSeq {
+			continue
+		}
+		kept = append(kept, m)
+	}
+	for i := len(kept); i < len(t.queue); i++ {
+		t.queue[i] = core.Message{}
+	}
+	if len(kept) == 0 {
+		t.queue = nil
+	} else {
+		t.queue = kept
+	}
 }
 
 func (p *deliveryPump) unregister(swarmID, agentName, agentID string) {
@@ -346,7 +391,7 @@ func (p *deliveryPump) handleMessage(msg core.Message) {
 		if p.isWaiting != nil && p.isWaiting(t.swarmID, t.agentName) {
 			continue
 		}
-		if msg.Seq > 0 && msg.Seq <= t.lastSeq {
+		if msg.Seq > 0 && (msg.Seq <= t.lastSeq || msg.Seq <= t.seenSeq) {
 			continue
 		}
 		if msg.Seq > t.lastSeq {
@@ -360,6 +405,7 @@ func (p *deliveryPump) handleMessage(msg core.Message) {
 }
 
 func (p *deliveryPump) flushLocked(t *deliveryTarget) {
+	p.pruneSeenLocked(t)
 	if p.closed || len(t.queue) == 0 || t.working || t.sending || p.runner == nil {
 		return
 	}

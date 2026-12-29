@@ -381,3 +381,89 @@ func TestConcurrentCreateRaceSafe(t *testing.T) {
 		}
 	}
 }
+
+func TestDiffStatIncludesCommittedBranchChangesAndHonestDirty(t *testing.T) {
+	ctx := context.Background()
+	repoDir, baseHead := initTestRepo(t)
+	mgr := worktree.NewManager(t.TempDir())
+
+	wt, err := mgr.Create(ctx, repoDir, "s-commit", "parser")
+	if err != nil {
+		t.Fatalf("创建 worktree 失败: %v", err)
+	}
+
+	// 1. 在 worktree 内新建文件、修改文件并完成 git commit（工作树干净）。
+	writeTestFile(t, filepath.Join(wt.WorktreeDir, "README.md"), "# demo\nline2\nline3-committed\n")
+	writeTestFile(t, filepath.Join(wt.WorktreeDir, "pkg", "new_parser.go"), "package pkg\n\nfunc Parse() string { return \"ok\" }\n")
+	mustRunGit(t, wt.WorktreeDir, "add", "-A")
+	mustRunGit(t, wt.WorktreeDir, "commit", "-m", "提交分支改动")
+
+	// 即使主仓后续推进，记录的 nerv-base-commit 仍精准锚定分支创建基线。
+	writeTestFile(t, filepath.Join(repoDir, "main_only.txt"), "main-ahead\n")
+	mustRunGit(t, repoDir, "add", "-A")
+	mustRunGit(t, repoDir, "commit", "-m", "主仓推进")
+
+	committedStat, err := mgr.DiffStat(ctx, wt.WorktreeDir)
+	if err != nil {
+		t.Fatalf("已提交分支 DiffStat 失败: %v", err)
+	}
+	if committedStat.Dirty {
+		t.Fatalf("所有改动已提交，Dirty 必须诚实为 false，实际: %+v", committedStat)
+	}
+	wantCommittedFiles := []string{"README.md", "pkg/new_parser.go"}
+	if !slices.Equal(committedStat.ChangedFiles, wantCommittedFiles) {
+		t.Fatalf("已提交分支 ChangedFiles 不匹配: got=%v want=%v", committedStat.ChangedFiles, wantCommittedFiles)
+	}
+	// README.md +1，pkg/new_parser.go +3 => +4/-0
+	if committedStat.Insertions != 4 || committedStat.Deletions != 0 {
+		t.Fatalf("已提交分支增删行统计异常: got=+%d/-%d want=+4/-0", committedStat.Insertions, committedStat.Deletions)
+	}
+
+	// 2. 再叠加未提交修改 + 未追踪文件：应合并展示分支已提交改动 + 工作树未提交脏改动，且 Dirty=true。
+	writeTestFile(t, filepath.Join(wt.WorktreeDir, "README.md"), "# demo\nline2-dirty\nline3-committed\n")
+	writeTestFile(t, filepath.Join(wt.WorktreeDir, "scratch.txt"), "u1\nu2\n")
+
+	combinedStat, err := mgr.DiffStat(ctx, wt.WorktreeDir)
+	if err != nil {
+		t.Fatalf("合并已提交与脏改动 DiffStat 失败: %v", err)
+	}
+	if !combinedStat.Dirty {
+		t.Fatalf("存在未提交改动时 Dirty 必须为 true，实际: %+v", combinedStat)
+	}
+	wantCombinedFiles := []string{"README.md", "pkg/new_parser.go", "scratch.txt"}
+	if !slices.Equal(combinedStat.ChangedFiles, wantCombinedFiles) {
+		t.Fatalf("合并 ChangedFiles 不匹配: got=%v want=%v", combinedStat.ChangedFiles, wantCombinedFiles)
+	}
+	// README.md 相对 baseHead (+2/-1), pkg/new_parser.go (+3), scratch.txt (+2) => +7/-1
+	if combinedStat.Insertions != 7 || combinedStat.Deletions != 1 {
+		t.Fatalf("合并增删行统计异常: got=+%d/-%d want=+7/-1", combinedStat.Insertions, combinedStat.Deletions)
+	}
+
+	// 3. 显式 DiffStatAgainstBase(..., "HEAD") 仅统计相对当前 HEAD 的脏改动；非法 baseRef 必须报错。
+	headOnly, err := mgr.DiffStatAgainstBase(ctx, wt.WorktreeDir, "HEAD")
+	if err != nil {
+		t.Fatalf("DiffStatAgainstBase(HEAD) 失败: %v", err)
+	}
+	if !headOnly.Dirty || !slices.Equal(headOnly.ChangedFiles, []string{"README.md", "scratch.txt"}) {
+		t.Fatalf("相对 HEAD 差异不应包含已提交且未再改动的 pkg/new_parser.go，实际: %+v", headOnly)
+	}
+	if _, err := mgr.DiffStatAgainstBase(ctx, wt.WorktreeDir, "refs/heads/no-such-base"); err == nil {
+		t.Fatal("非法 baseCommit 必须明确报错")
+	}
+
+	// 4. 移除 nerv-base-commit 元文件后，仍能通过 merge-base 自动推导分支基线（baseHead）。
+	wtGitDir := mustRunGit(t, wt.WorktreeDir, "rev-parse", "--git-dir")
+	if !filepath.IsAbs(wtGitDir) {
+		wtGitDir = filepath.Join(wt.WorktreeDir, wtGitDir)
+	}
+	if err := os.Remove(filepath.Join(wtGitDir, "nerv-base-commit")); err != nil {
+		t.Fatalf("删除 nerv-base-commit 元文件失败: %v", err)
+	}
+	fallbackStat, err := mgr.DiffStat(ctx, wt.WorktreeDir)
+	if err != nil {
+		t.Fatalf("merge-base 兜底 DiffStat 失败: %v", err)
+	}
+	if !fallbackStat.Dirty || !slices.Equal(fallbackStat.ChangedFiles, wantCombinedFiles) {
+		t.Fatalf("merge-base 兜底结果不匹配 (base=%s): got=%+v wantFiles=%v", baseHead, fallbackStat, wantCombinedFiles)
+	}
+}

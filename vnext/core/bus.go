@@ -306,5 +306,9 @@ func cloneBusEvent(ev BusEvent) BusEvent {
 		}
 		cp.Debate = &d
 	}
+	if ev.Arbiter != nil {
+		arb := *ev.Arbiter
+		cp.Arbiter = &arb
+	}
 	return cp
 }

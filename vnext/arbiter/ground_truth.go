@@ -63,12 +63,14 @@ func BuildGroundTruthPack(ctx context.Context, deps GroundTruthDeps, alert Alert
 	}
 
 	// 1. 原始顶层 Goal（Swarm Title/Goal）。
+	var targetBaseCommit string
 	if deps.Monitor != nil {
 		pack.Goal = deps.Monitor.SwarmGoal(alert.SwarmID)
 		if meta, ok := deps.Monitor.AgentSnapshot(alert.SwarmID, alert.AgentName); ok {
 			pack.SliceBrief = meta.OriginalBrief
 			pack.TargetWorkDir = meta.WorkDir
 			pack.TargetBranch = meta.WorktreeBranch
+			targetBaseCommit = strings.TrimSpace(meta.BaseCommit)
 			if pack.TargetHarness == "" {
 				pack.TargetHarness = meta.Harness
 			}
@@ -121,12 +123,22 @@ func BuildGroundTruthPack(ctx context.Context, deps GroundTruthDeps, alert Alert
 			}
 		}
 
-		// 仅提取客观已入柜的 artifact:// 指针（SpilledURI/Refs/Links），严禁读取 msg.Text 或旧 Agent 聊天自述。
+		// 仅提取与当前切片（目标 Agent / SliceID / 所属频道）相关的客观 artifact:// 指针，
+		// 严禁读取 msg.Text 或旧 Agent 聊天自述，亦绝不混入并行无关切片的附件。
+		activeChannels := slices.Clone(pack.Footprint.ActiveChannels)
+		if hasAgentInfo && agentInfo.Footprint != nil {
+			for _, ch := range agentInfo.Footprint.ActiveChannels {
+				activeChannels = appendUniqueString(activeChannels, ch)
+			}
+		}
 		if res, err := deps.Store.ReadMessages(ctx, core.ReadMessagesQuery{
 			SwarmID: alert.SwarmID,
 			Tail:    50,
 		}); err == nil {
 			for _, msg := range res.Messages {
+				if !messageBelongsToAlertSlice(msg, alert.AgentName, pack.SliceID, activeChannels) {
+					continue
+				}
 				if msg.SpilledURI != "" {
 					if sha, pErr := core.ParseArtifactURI(msg.SpilledURI); pErr == nil {
 						pack.ArtifactRefs = appendUniqueString(pack.ArtifactRefs, core.ArtifactURI(sha))
@@ -151,10 +163,18 @@ func BuildGroundTruthPack(ctx context.Context, deps GroundTruthDeps, alert Alert
 		pack.RecentErrors = slices.Clone(pack.RecentErrors[len(pack.RecentErrors)-DefaultMaxRecentErrors:])
 	}
 
-	// 3. 采集客观 WorktreeManager.DiffStat 摘要。
+	// 3. 采集客观 WorktreeManager.DiffStat 摘要（优先相对切片基线提交覆盖已提交 + 未提交改动）。
 	if deps.Worktree != nil && pack.TargetWorkDir != "" && deps.Worktree.IsGitRepo(pack.TargetWorkDir) {
 		diffCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		diff, err := deps.Worktree.DiffStat(diffCtx, pack.TargetWorkDir)
+		var (
+			diff core.WorktreeDiff
+			err  error
+		)
+		if targetBaseCommit != "" {
+			diff, err = deps.Worktree.DiffStatAgainstBase(diffCtx, pack.TargetWorkDir, targetBaseCommit)
+		} else {
+			diff, err = deps.Worktree.DiffStat(diffCtx, pack.TargetWorkDir)
+		}
 		cancel()
 		if err == nil {
 			d := diff
@@ -319,4 +339,62 @@ func ClampLines(text string, maxLines int) string {
 		}
 	}
 	return strings.Join(kept, "\n")
+}
+
+// messageBelongsToAlertSlice 判定一条群板消息是否属于当前待裁决切片（发送者、被点名目标、
+// 同切片历史换血成员或目标所属私聊/活跃频道），彻底隔离并行无关切片的附件引用。
+func messageBelongsToAlertSlice(msg core.Message, targetAgent, sliceID string, activeChannels []string) bool {
+	if matchesSliceMember(msg.SenderName, targetAgent, sliceID) {
+		return true
+	}
+	for _, m := range msg.Mentions {
+		if matchesSliceMember(m, targetAgent, sliceID) {
+			return true
+		}
+	}
+	ch := strings.TrimSpace(msg.Channel)
+	if ch == "" {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(ch), "dm:") {
+		if matchesSliceMember(ch[3:], targetAgent, sliceID) {
+			return true
+		}
+	}
+	for _, ac := range activeChannels {
+		if trimmed := strings.TrimSpace(ac); trimmed != "" && strings.EqualFold(trimmed, ch) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesSliceMember(name, targetAgent, sliceID string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return false
+	}
+	if t := strings.ToLower(strings.TrimSpace(targetAgent)); t != "" && n == t {
+		return true
+	}
+	if s := strings.ToLower(strings.TrimSpace(sliceID)); s != "" {
+		if n == s {
+			return true
+		}
+		// 匹配同切片历史换血成员（形如 <sliceID>-r1、<sliceID>-r2）。
+		prefix := s + "-r"
+		if strings.HasPrefix(n, prefix) && len(n) > len(prefix) {
+			allDigits := true
+			for i := len(prefix); i < len(n); i++ {
+				if n[i] < '0' || n[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return true
+			}
+		}
+	}
+	return false
 }

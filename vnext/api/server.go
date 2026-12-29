@@ -108,13 +108,14 @@ type Deps struct {
 	Arbiter         ArbiterReader
 
 	// 可选运行时展示与传输参数（零值均走安全默认值）。
-	Version         string
-	NodeID          string
-	DefaultWorkDir  string
-	CORSAllowOrigin string
-	SSEHeartbeat    time.Duration
-	MaxBodyBytes    int64
-	Now             func() time.Time
+	Version          string
+	NodeID           string
+	DefaultWorkDir   string
+	DefaultProjectID string
+	CORSAllowOrigin  string
+	SSEHeartbeat     time.Duration
+	MaxBodyBytes     int64
+	Now              func() time.Time
 }
 
 // SwarmSummary 描述单条蜂群的轻量观测摘要。
@@ -198,10 +199,11 @@ type Server struct {
 	worktreeDiff    WorktreeDiffReader
 	pool            PoolReader
 	arbiter         ArbiterReader
-	version         string
-	nodeID          string
-	defaultWorkDir  string
-	corsAllowOrigin string
+	version          string
+	nodeID           string
+	defaultWorkDir   string
+	defaultProjectID string
+	corsAllowOrigin  string
 	sseHeartbeat    time.Duration
 	maxBodyBytes    int64
 	now             func() time.Time
@@ -257,10 +259,11 @@ func NewServer(deps Deps) (*Server, error) {
 		worktreeDiff:    deps.WorktreeDiff,
 		pool:            deps.Pool,
 		arbiter:         deps.Arbiter,
-		version:         strings.TrimSpace(deps.Version),
-		nodeID:          strings.TrimSpace(deps.NodeID),
-		defaultWorkDir:  strings.TrimSpace(deps.DefaultWorkDir),
-		corsAllowOrigin: strings.TrimSpace(deps.CORSAllowOrigin),
+		version:          strings.TrimSpace(deps.Version),
+		nodeID:           strings.TrimSpace(deps.NodeID),
+		defaultWorkDir:   strings.TrimSpace(deps.DefaultWorkDir),
+		defaultProjectID: strings.TrimSpace(deps.DefaultProjectID),
+		corsAllowOrigin:  strings.TrimSpace(deps.CORSAllowOrigin),
 		sseHeartbeat:    heartbeat,
 		maxBodyBytes:    maxBody,
 		now:             nowFn,
@@ -308,6 +311,9 @@ func (s *Server) buildHandler() http.Handler {
 	}
 	memoryResource := func(r *http.Request) string {
 		pid := strings.TrimSpace(r.URL.Query().Get("project_id"))
+		if pid == "" {
+			pid = s.defaultProjectID
+		}
 		if pid == "" {
 			return "memory"
 		}
@@ -883,6 +889,9 @@ func (s *Server) handleSearchMemory(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	q := r.URL.Query()
 	projectID := strings.TrimSpace(q.Get("project_id"))
+	if projectID == "" {
+		projectID = s.defaultProjectID
+	}
 	if projectID == "" {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "project_id 不能为空")
 		return
