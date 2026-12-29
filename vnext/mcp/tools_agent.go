@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -155,6 +157,7 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 		actualWorkspace := wantWorkspace
 		actualWorkDir := inheritWorkDir
 		worktreeBranch := ""
+		worktreeBaseCommit := ""
 		workspaceFallback := ""
 
 		if actualWorkspace == core.WorkspaceModeWorktree {
@@ -173,16 +176,26 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 				} else {
 					actualWorkDir = wtInfo.Dir
 					worktreeBranch = wtInfo.Branch
+					worktreeBaseCommit = strings.TrimSpace(wtInfo.BaseCommit)
+					e.setWorktreeBaseCommit(actualWorkDir, worktreeBaseCommit)
 				}
 			}
 		}
 
 		agentID := newRandomID("agent")
 		childDepth := callerDepth + 1
-		initialPrompt := fmt.Sprintf(
-			"[self swarm=%s name=%s role=%s depth=%d work_dir=%s workspace=%s]\n%s",
-			swarm.ID, t.name, targetRole, childDepth, actualWorkDir, actualWorkspace, t.brief,
-		)
+		var selfHeader strings.Builder
+		fmt.Fprintf(&selfHeader, "[self swarm=%s name=%s role=%s depth=%d work_dir=%s workspace=%s",
+			swarm.ID, t.name, targetRole, childDepth, actualWorkDir, actualWorkspace)
+		if worktreeBranch != "" {
+			fmt.Fprintf(&selfHeader, " worktree_branch=%s", worktreeBranch)
+		}
+		if worktreeBaseCommit != "" {
+			fmt.Fprintf(&selfHeader, " base_commit=%s", worktreeBaseCommit)
+		}
+		selfHeader.WriteString("]\n")
+		selfHeader.WriteString(t.brief)
+		initialPrompt := selfHeader.String()
 
 		mcpURL := ""
 		sessionToken := ""
@@ -327,6 +340,9 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 			"read_only":       readOnly,
 			"brief_seq":       savedMsg.Seq,
 		}
+		if worktreeBaseCommit != "" {
+			item["base_commit"] = worktreeBaseCommit
+		}
 		if info.ForkFrom != "" {
 			item["fork_from"] = info.ForkFrom
 			item["fork_mode"] = info.ForkMode
@@ -393,6 +409,12 @@ func (e *Engine) handleAgentStatus(ctx context.Context, call CallContext) (any, 
 		}
 		if a.WorktreeBranch != "" {
 			row["branch"] = a.WorktreeBranch
+			row["worktree_branch"] = a.WorktreeBranch
+		}
+		if a.Workspace == core.WorkspaceModeWorktree || a.WorktreeBranch != "" {
+			if baseCommit := e.resolveWorktreeBaseCommit(a.WorkDir); baseCommit != "" {
+				row["base_commit"] = baseCommit
+			}
 		}
 		if a.ForkMode != "" {
 			row["fork_from"] = a.ForkFrom
@@ -529,6 +551,7 @@ func (e *Engine) handleAgentKill(ctx context.Context, call CallContext, args age
 			}
 		} else {
 			worktreeCleaned = true
+			e.deleteWorktreeBaseCommit(target.WorkDir)
 		}
 	}
 
@@ -643,7 +666,58 @@ func (e *Engine) lookupCallerAgent(ctx context.Context, swarmID, name string) (c
 func (e *Engine) cleanupCreatedWorktree(ctx context.Context, repoDir string, ws core.WorkspaceMode, dir, branch string) {
 	if e.worktree != nil && ws == core.WorkspaceModeWorktree && dir != "" && branch != "" {
 		_ = e.worktree.Cleanup(ctx, repoDir, dir, branch, true)
+		e.deleteWorktreeBaseCommit(dir)
 	}
+}
+
+type worktreeInfoLookup interface {
+	Lookup(worktreeDir string) (core.WorktreeInfo, bool)
+}
+
+func (e *Engine) resolveWorktreeBaseCommit(workDir string) string {
+	dir := strings.TrimSpace(workDir)
+	if dir == "" {
+		return ""
+	}
+	if commit := e.getWorktreeBaseCommit(dir); commit != "" {
+		return commit
+	}
+	if lookup, ok := e.worktree.(worktreeInfoLookup); ok {
+		if info, found := lookup.Lookup(dir); found && strings.TrimSpace(info.BaseCommit) != "" {
+			commit := strings.TrimSpace(info.BaseCommit)
+			e.setWorktreeBaseCommit(dir, commit)
+			return commit
+		}
+	}
+	if commit := readWorktreeBaseCommitFromDisk(dir); commit != "" {
+		e.setWorktreeBaseCommit(dir, commit)
+		return commit
+	}
+	return ""
+}
+
+// readWorktreeBaseCommitFromDisk 零子进程读取联接 worktree 私有 gitdir 中持久化的 nerv-base-commit 元数据。
+func readWorktreeBaseCommitFromDisk(workDir string) string {
+	raw, err := os.ReadFile(filepath.Join(workDir, ".git"))
+	if err != nil {
+		return ""
+	}
+	line, _, _ := strings.Cut(strings.TrimSpace(string(raw)), "\n")
+	if !strings.HasPrefix(line, "gitdir:") {
+		return ""
+	}
+	gitDir := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if gitDir == "" {
+		return ""
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(workDir, gitDir)
+	}
+	meta, err := os.ReadFile(filepath.Join(filepath.Clean(gitDir), "nerv-base-commit"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(meta))
 }
 
 func parseSpawnRole(raw string) (core.AgentRole, error) {

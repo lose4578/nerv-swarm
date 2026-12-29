@@ -20,6 +20,8 @@ type GroundTruthPack struct {
 	TargetHarness     string                `json:"target_harness,omitempty"`
 	TargetWorkDir     string                `json:"target_work_dir,omitempty"`
 	TargetBranch      string                `json:"target_branch,omitempty"`
+	ProcessAlive      bool                  `json:"process_alive"`
+	DonePosted        bool                  `json:"done_posted"`
 	Signals           []Signal              `json:"signals"`
 	DiffStat          *core.WorktreeDiff    `json:"diff_stat,omitempty"`
 	RecentErrors      []ErrorEvidence       `json:"recent_errors,omitempty"`
@@ -54,6 +56,8 @@ func BuildGroundTruthPack(ctx context.Context, deps GroundTruthDeps, alert Alert
 		SliceID:           firstNonEmpty(alert.SliceID, strings.ToLower(alert.AgentName)),
 		TargetAgent:       alert.AgentName,
 		TargetHarness:     alert.Harness,
+		ProcessAlive:      true,
+		DonePosted:        alert.DonePosted,
 		Signals:           slices.Clone(alert.Signals),
 		RecentErrors:      slices.Clone(alert.RecentErrors),
 		Footprint:         cloneFootprint(alert.Footprint),
@@ -66,6 +70,10 @@ func BuildGroundTruthPack(ctx context.Context, deps GroundTruthDeps, alert Alert
 	var targetBaseCommit string
 	if deps.Monitor != nil {
 		pack.Goal = deps.Monitor.SwarmGoal(alert.SwarmID)
+		if alive, donePosted, ok := deps.Monitor.RuntimeStatus(alert.SwarmID, alert.AgentName); ok {
+			pack.ProcessAlive = alive
+			pack.DonePosted = pack.DonePosted || donePosted
+		}
 		if meta, ok := deps.Monitor.AgentSnapshot(alert.SwarmID, alert.AgentName); ok {
 			pack.SliceBrief = meta.OriginalBrief
 			pack.TargetWorkDir = meta.WorkDir
@@ -189,6 +197,15 @@ func BuildGroundTruthPack(ctx context.Context, deps GroundTruthDeps, alert Alert
 	if pack.SliceBrief == "" && hasAgentInfo {
 		pack.SliceBrief = strings.TrimSpace(agentInfo.Brief)
 	}
+	if hasAgentInfo && (agentInfo.State == core.AgentStateStopped || agentInfo.State == core.AgentStateKilled) {
+		pack.ProcessAlive = false
+	}
+	for _, s := range alert.Signals {
+		if s.Kind == SignalAbnormalExit {
+			pack.ProcessAlive = false
+			break
+		}
+	}
 	if !pack.Footprint.Badge.Valid() {
 		pack.Footprint.Badge = core.HealthBadgeFresh
 	}
@@ -208,6 +225,12 @@ func (p GroundTruthPack) FormatPrompt() string {
 	} else if p.TargetWorkDir != "" {
 		fmt.Fprintf(&b, "- 工作目录: %s\n", p.TargetWorkDir)
 	}
+	procState := "alive"
+	if !p.ProcessAlive {
+		procState = "stopped"
+	}
+	fmt.Fprintf(&b, "- 进程状态: %s\n", procState)
+	fmt.Fprintf(&b, "- 结单状态: done_posted=%v\n", p.DonePosted)
 	fmt.Fprintf(&b, "- 本切片累计换血: %d/%d\n\n", p.PriorReplacements, p.MaxReplacements)
 
 	fmt.Fprintf(&b, "## 1. 原始顶层 Goal\n%s\n\n", p.Goal)
@@ -309,7 +332,7 @@ func FormatReplacementPrompt(p ReplacementPromptParams) string {
 		fmt.Fprintf(&b, "原始顶层目标：%s\n", strings.TrimSpace(p.Goal))
 	}
 	if strings.TrimSpace(p.OriginalBrief) != "" {
-		fmt.Fprintf(&b, "切片原始边界：%s\n", strings.TrimSpace(p.OriginalBrief))
+		fmt.Fprintf(&b, "历史任务摘要（原 Brief，仅供参考）：%s\n", strings.TrimSpace(p.OriginalBrief))
 	}
 	if p.Branch != "" {
 		fmt.Fprintf(&b, "新独立工作树分支：%s（基线提交：%s）\n", p.Branch, firstNonEmpty(p.BaseCommit, "HEAD"))
@@ -317,7 +340,7 @@ func FormatReplacementPrompt(p ReplacementPromptParams) string {
 	if strings.TrimSpace(p.SnapshotArtifactURI) != "" {
 		fmt.Fprintf(&b, "旧现场快照 Diff 指针：%s（按需 recall 查看）\n", strings.TrimSpace(p.SnapshotArtifactURI))
 	}
-	fmt.Fprintf(&b, "\n地面真相交接（Fresh Arbiter 核实）：\n%s", strings.TrimSpace(p.GroundTruthBrief))
+	fmt.Fprintf(&b, "\n现行指令（Fresh Arbiter 地面真相交接，以此为准）：\n%s", strings.TrimSpace(p.GroundTruthBrief))
 	return b.String()
 }
 

@@ -105,6 +105,29 @@ func (a *WorktreeAdapter) DiffStatAgainstBase(ctx context.Context, worktreeDir, 
 	}, nil
 }
 
+// DiffPatch 以只读方式导出工作树相对基线提交的 unified diff；空 baseRef 优先使用适配器追踪的基线提交。
+func (a *WorktreeAdapter) DiffPatch(ctx context.Context, worktreeDir, baseRef, file string, maxBytes int) (core.WorktreePatch, error) {
+	if maxBytes < 0 {
+		return core.WorktreePatch{}, fmt.Errorf("%w: maxBytes 不能为负数 (%d)", core.ErrInvalidArgument, maxBytes)
+	}
+	if strings.TrimSpace(baseRef) == "" {
+		if info, ok := a.Lookup(worktreeDir); ok && strings.TrimSpace(info.BaseCommit) != "" {
+			baseRef = info.BaseCommit
+		}
+	}
+	patch, err := a.mgr.DiffPatch(ctx, worktreeDir, baseRef, file, maxBytes)
+	if err != nil {
+		return core.WorktreePatch{}, mapWorktreeErr(err)
+	}
+	return core.WorktreePatch{
+		BaseCommit: patch.BaseCommit,
+		File:       patch.File,
+		Patch:      patch.Patch,
+		Truncated:  patch.Truncated,
+		Dirty:      patch.Dirty,
+	}, nil
+}
+
 // SnapshotDirty 在换血前对脏工作树执行保护性快照提交并返回 diff。
 func (a *WorktreeAdapter) SnapshotDirty(ctx context.Context, worktreeDir, agentName string) (core.WorktreeSnapshot, error) {
 	snap, err := a.mgr.SnapshotDirty(ctx, worktreeDir, agentName)
@@ -157,7 +180,16 @@ func mapWorktreeErr(err error) error {
 		return fmt.Errorf("%w: %w", core.ErrNotGitRepo, err)
 	case errors.Is(err, worktree.ErrDirtyWorktree):
 		return fmt.Errorf("%w: %w", core.ErrDirtyWorktree, err)
+	case isWorktreeInvalidArgErr(err):
+		return fmt.Errorf("%w: %w", core.ErrInvalidArgument, err)
 	default:
 		return err
 	}
+}
+
+func isWorktreeInvalidArgErr(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "file 过滤路径") ||
+		strings.Contains(msg, "拒绝过滤读取 .git 元数据路径") ||
+		strings.Contains(msg, "maxBytes 不能为负数")
 }

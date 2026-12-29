@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nerv-project/nerv/vnext/core"
 )
@@ -412,5 +413,45 @@ func TestPeerArtifactClientBypassesProxyForLoopback(t *testing.T) {
 				t.Fatalf("回环拉取 (%s) 内容不符", tc.base)
 			}
 		})
+	}
+}
+
+// TestTransparentStoreArbiterPersistencePassthrough 验证 TransparentStore 完整透传新增的 5 个裁决/升级存储方法。
+func TestTransparentStoreArbiterPersistencePassthrough(t *testing.T) {
+	ctx := context.Background()
+	local := newTestMemStore()
+	ts, err := NewTransparentStore(local, nil, nil)
+	if err != nil {
+		t.Fatalf("构造 TransparentStore 失败: %v", err)
+	}
+	defer ts.Close()
+
+	now := time.Now().UTC()
+	if err := ts.SaveArbiterRecord(ctx, core.ArbiterRecord{
+		ID: "rec-1", SwarmID: "sw-tr", TargetAgent: "w1", Decision: core.ArbiterDecisionNudge, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("SaveArbiterRecord 失败: %v", err)
+	}
+	recs, err := ts.ListArbiterRecords(ctx, "sw-tr")
+	if err != nil || len(recs) != 1 || recs[0].ID != "rec-1" {
+		t.Fatalf("ListArbiterRecords 异常: recs=%+v err=%v", recs, err)
+	}
+
+	if err := ts.SaveEscalation(ctx, core.ArbiterEscalation{
+		ID: "esc-1", SwarmID: "sw-tr", TargetAgent: "w1", EscalatedTo: "coordinator", Question: "Q", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("SaveEscalation 失败: %v", err)
+	}
+	pending, err := ts.ListEscalations(ctx, "sw-tr", false)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("ListEscalations(false) 异常: pending=%+v err=%v", pending, err)
+	}
+	resolved, err := ts.ResolveEscalationsBefore(ctx, "sw-tr", now.Add(time.Second))
+	if err != nil || resolved != 1 {
+		t.Fatalf("ResolveEscalationsBefore 异常: resolved=%d err=%v", resolved, err)
+	}
+	afterPending, err := ts.ListEscalations(ctx, "sw-tr", false)
+	if err != nil || len(afterPending) != 0 {
+		t.Fatalf("消解后未解决列表应为空: %+v err=%v", afterPending, err)
 	}
 }

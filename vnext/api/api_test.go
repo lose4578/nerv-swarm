@@ -25,17 +25,19 @@ import (
 
 // memStore 是仅依赖 Go 标准库与 vnext/core 的并发安全内存 core.Store 测试替身。
 type memStore struct {
-	mu            sync.RWMutex
-	swarms        map[string]core.SwarmInfo
-	swarmOrder    []string
-	agents        map[string]map[string]core.AgentInfo
-	debates       map[string]map[string]core.Debate
-	messages      map[string][]core.Message
-	artifacts     map[string]core.Artifact
-	memories      []core.MemoryEntry
-	readPageLimit int // 非零时在 ReadMessages 中人为按页截断，用于测试分页游标补发
-	lastActor     core.Actor
-	hasLastActor  bool
+	mu             sync.RWMutex
+	swarms         map[string]core.SwarmInfo
+	swarmOrder     []string
+	agents         map[string]map[string]core.AgentInfo
+	debates        map[string]map[string]core.Debate
+	messages       map[string][]core.Message
+	artifacts      map[string]core.Artifact
+	memories       []core.MemoryEntry
+	arbiterRecords []core.ArbiterRecord
+	escalations    []core.ArbiterEscalation
+	readPageLimit  int // 非零时在 ReadMessages 中人为按页截断，用于测试分页游标补发
+	lastActor      core.Actor
+	hasLastActor   bool
 }
 
 var _ core.Store = (*memStore)(nil)
@@ -327,6 +329,88 @@ func (s *memStore) ListDebates(_ context.Context, swarmID string) ([]core.Debate
 		out = append(out, m[id])
 	}
 	return out, nil
+}
+
+func (s *memStore) SaveArbiterRecord(_ context.Context, rec core.ArbiterRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.arbiterRecords {
+		if s.arbiterRecords[i].ID == rec.ID {
+			s.arbiterRecords[i] = rec
+			return nil
+		}
+	}
+	s.arbiterRecords = append(s.arbiterRecords, rec)
+	return nil
+}
+
+func (s *memStore) ListArbiterRecords(_ context.Context, swarmID string) ([]core.ArbiterRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []core.ArbiterRecord
+	for _, r := range s.arbiterRecords {
+		if swarmID == "" || r.SwarmID == swarmID {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (s *memStore) SaveEscalation(_ context.Context, esc core.ArbiterEscalation) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := esc
+	cp.ArtifactRefs = slices.Clone(esc.ArtifactRefs)
+	if esc.ResolvedAt != nil {
+		t := *esc.ResolvedAt
+		cp.ResolvedAt = &t
+	}
+	for i := range s.escalations {
+		if s.escalations[i].ID == cp.ID {
+			s.escalations[i] = cp
+			return nil
+		}
+	}
+	s.escalations = append(s.escalations, cp)
+	return nil
+}
+
+func (s *memStore) ListEscalations(_ context.Context, swarmID string, includeResolved bool) ([]core.ArbiterEscalation, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []core.ArbiterEscalation
+	for _, e := range s.escalations {
+		if swarmID != "" && e.SwarmID != swarmID {
+			continue
+		}
+		if !includeResolved && e.Resolved {
+			continue
+		}
+		cp := e
+		cp.ArtifactRefs = slices.Clone(e.ArtifactRefs)
+		if e.ResolvedAt != nil {
+			t := *e.ResolvedAt
+			cp.ResolvedAt = &t
+		}
+		out = append(out, cp)
+	}
+	return out, nil
+}
+
+func (s *memStore) ResolveEscalationsBefore(_ context.Context, swarmID string, before time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	t := before.UTC()
+	for i := range s.escalations {
+		if s.escalations[i].SwarmID == swarmID && !s.escalations[i].Resolved && !s.escalations[i].CreatedAt.After(t) {
+			s.escalations[i].Resolved = true
+			rt := t
+			s.escalations[i].ResolvedAt = &rt
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (s *memStore) Close() error { return nil }
@@ -748,16 +832,14 @@ func TestAllJSONEndpointsAndErrorCases(t *testing.T) {
 			}
 			return []ArbiterRecord{
 				{
-					ID:        "arb-1",
-					SwarmID:   swarmID,
-					AgentName: "api-dev",
-					Trigger:   "error_streak",
-					Verdict: core.ArbiterVerdict{
-						Decision:  core.ArbiterDecisionNudge,
-						Reason:    "重复测试报错",
-						NudgeText: "请先修复上下文导入",
-					},
-					CreatedAt: fixedNow,
+					ID:           "arb-1",
+					SwarmID:      swarmID,
+					TargetAgent:  "api-dev",
+					TriggerLayer: "L2",
+					TriggerKind:  "error_streak",
+					Decision:     core.ArbiterDecisionNudge,
+					Reason:       "重复测试报错",
+					CreatedAt:    fixedNow,
 				},
 			}, nil
 		}),
@@ -869,7 +951,7 @@ func TestAllJSONEndpointsAndErrorCases(t *testing.T) {
 	if workerView.WorktreeDiff == nil || !workerView.WorktreeDiff.Dirty || workerView.WorktreeDiff.Insertions != 120 {
 		t.Fatalf("Agent 实时 worktree_diff 缺失或不匹配: %+v", workerView)
 	}
-	if detailResp.ArbiterRecords[0].Verdict.Decision != core.ArbiterDecisionNudge {
+	if detailResp.ArbiterRecords[0].Decision != core.ArbiterDecisionNudge {
 		t.Fatalf("ArbiterRecords 裁决内容不匹配: %+v", detailResp.ArbiterRecords)
 	}
 	rec = httptest.NewRecorder()

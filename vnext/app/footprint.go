@@ -25,6 +25,9 @@ type footprintEntry struct {
 	state              core.AgentState
 	sessionID          string
 	sessionIDPersisted bool
+	turnHadToolError   bool
+	turnHadToolSuccess bool
+	turnHadOutput      bool
 }
 
 // footprintTracker 维护活跃 Agent 的客观旁路 ContextFootprint（绝不伪造 CompactCount/FillRatio），
@@ -100,6 +103,9 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 	stateEvent := false
 	switch ev.Kind {
 	case core.RunnerEventTurnStarted:
+		ent.turnHadToolError = false
+		ent.turnHadToolSuccess = false
+		ent.turnHadOutput = false
 		if !(ent.hasState && (ent.state == core.AgentStateKilled || ent.state == core.AgentStateStopped)) {
 			ent.state = core.AgentStateWorking
 			ent.hasState = true
@@ -108,8 +114,16 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 
 	case core.RunnerEventTurnDone:
 		ent.fp.AgeTurns++
-		ent.fp.ErrorStreak = 0
-		ent.fp.LastErrorFingerprint = ""
+		hasOutput := ent.turnHadOutput || strings.TrimSpace(ev.Text) != ""
+		hasEffectiveActivity := hasOutput || ent.turnHadToolSuccess || len(diffFiles) > 0
+		// 若本轮发生过工具错误或紧接无产出的空回合 TurnDone，保留 error_streak 不被误清零。
+		if !ent.turnHadToolError && hasEffectiveActivity {
+			ent.fp.ErrorStreak = 0
+			ent.fp.LastErrorFingerprint = ""
+		}
+		ent.turnHadToolError = false
+		ent.turnHadToolSuccess = false
+		ent.turnHadOutput = false
 		ts := observed
 		ent.fp.LastProgressAt = &ts
 		if len(diffFiles) > 0 {
@@ -124,6 +138,9 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 
 	case core.RunnerEventTurnFailed:
 		ent.fp.AgeTurns++
+		ent.turnHadToolError = true
+		ent.turnHadToolSuccess = false
+		ent.turnHadOutput = false
 		recordErrorFingerprint(&ent.fp, ev.Error)
 		fpChanged = true
 		if !(ent.hasState && (ent.state == core.AgentStateKilled || ent.state == core.AgentStateStopped)) {
@@ -142,6 +159,9 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 	case core.RunnerEventOutputDelta:
 		ts := observed
 		ent.fp.LastProgressAt = &ts
+		if strings.TrimSpace(ev.Text) != "" {
+			ent.turnHadOutput = true
+		}
 		fpChanged = true
 
 	case core.RunnerEventToolCall:
@@ -149,8 +169,11 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 			ent.fp.TouchedPaths = mergePaths(ent.fp.TouchedPaths, paths)
 		}
 		if strings.TrimSpace(ev.Error) != "" {
+			ent.turnHadToolError = true
+			ent.turnHadOutput = false
 			recordErrorFingerprint(&ent.fp, ev.Error)
 		} else {
+			ent.turnHadToolSuccess = true
 			ts := observed
 			ent.fp.LastProgressAt = &ts
 		}
@@ -553,10 +576,13 @@ func normalizeTouchedPaths(rawPaths []string, workDir string) []string {
 }
 
 // normalizeTouchedPath 将工具调用或 diff 中提取的文件路径统一相对化到 Agent 的 workDir，
-// 彻底过滤 workDir 之外的只读配置/内部路径（如 ~/.gemini/antigravity-cli/mcp/...），消除绝对与相对路径重复。
+// 彻底过滤 workDir 之外的只读配置/内部路径与 .git/ 内部元数据锁文件，消除绝对与相对路径重复。
 func normalizeTouchedPath(raw, workDir string) string {
 	p := strings.TrimSpace(raw)
 	if p == "" || p == "/dev/null" {
+		return ""
+	}
+	if isGitMetadataPath(p) {
 		return ""
 	}
 	if strings.HasPrefix(p, "~/") {
@@ -573,7 +599,7 @@ func normalizeTouchedPath(raw, workDir string) string {
 			return ""
 		}
 		rel, ok := relativizeWithinDir(wd, p)
-		if !ok {
+		if !ok || isGitMetadataPath(rel) {
 			return ""
 		}
 		return rel
@@ -581,10 +607,33 @@ func normalizeTouchedPath(raw, workDir string) string {
 
 	cleaned := filepath.ToSlash(filepath.Clean(p))
 	cleaned = strings.TrimPrefix(cleaned, "./")
-	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || isGitMetadataPath(cleaned) {
 		return ""
 	}
 	return cleaned
+}
+
+// isGitMetadataPath 识别 .git 内部目录与常见 Git 锁/状态文件（index.lock/ORIG_HEAD/COMMIT_EDITMSG/FETCH_HEAD 等），
+// 防止观测器将 Git 内部元数据噪音误记为 Agent 业务改动文件。
+func isGitMetadataPath(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	norm := strings.ReplaceAll(trimmed, "\\", "/")
+	norm = strings.TrimPrefix(norm, "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".git" {
+			return true
+		}
+	}
+	base := filepath.Base(norm)
+	switch base {
+	case "index.lock", "ORIG_HEAD", "COMMIT_EDITMSG", "FETCH_HEAD",
+		"MERGE_HEAD", "MERGE_MSG", "CHERRY_PICK_HEAD", "REVERT_HEAD", "HEAD.lock":
+		return true
+	}
+	return false
 }
 
 func relativizeWithinDir(baseDir, absPath string) (string, bool) {
@@ -652,7 +701,10 @@ func mergePaths(existing, incoming []string) []string {
 	out := make([]string, 0, len(existing)+len(incoming))
 	for _, list := range [][]string{existing, incoming} {
 		for _, p := range list {
-			if _, ok := seen[p]; !ok && p != "" {
+			if p == "" || isGitMetadataPath(p) {
+				continue
+			}
+			if _, ok := seen[p]; !ok {
 				seen[p] = struct{}{}
 				out = append(out, p)
 			}

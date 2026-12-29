@@ -101,6 +101,7 @@ type Alert struct {
 	Footprint       core.ContextFootprint `json:"footprint"`
 	RecentErrors    []ErrorEvidence       `json:"recent_errors,omitempty"`
 	OscillatingPath string                `json:"oscillating_path,omitempty"`
+	DonePosted      bool                  `json:"done_posted,omitempty"`
 }
 
 // AgentMeta 描述被监测 Agent 的身份、切片归属与工作区基线信息。
@@ -214,6 +215,8 @@ type agentTrack struct {
 	lastStallAlertAt         time.Time
 	lastErrorCommand         string
 	turnHadError             bool
+	donePosted               bool
+	exited                   bool
 	hardTriggered            bool
 	recentErrors             []ErrorEvidence
 	artifactRefs             []string
@@ -324,6 +327,27 @@ func (m *Monitor) UnregisterAgent(swarmID, agentName string) {
 	m.mu.Lock()
 	delete(m.agents, monitorAgentKey(swarmID, agentName))
 	m.mu.Unlock()
+}
+
+// MarkDonePosted 标记指定成员已通过 post(done=true) 正式结单；
+// 后续若该成员正常退出将静默归档不误报 SignalAbnormalExit，下次新回合启动时自动重置。
+func (m *Monitor) MarkDonePosted(swarmID, agentName string) {
+	m.mu.Lock()
+	if tr := m.agents[monitorAgentKey(swarmID, agentName)]; tr != nil {
+		tr.donePosted = true
+	}
+	m.mu.Unlock()
+}
+
+// RuntimeStatus 返回指定成员当前的客观进程存活态与结单状态。
+func (m *Monitor) RuntimeStatus(swarmID, agentName string) (alive bool, donePosted bool, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tr, exists := m.agents[monitorAgentKey(swarmID, agentName)]
+	if !exists {
+		return false, false, false
+	}
+	return !tr.exited, tr.donePosted, true
 }
 
 // AgentSnapshot 返回指定 Agent 当前登记的元数据快照。
@@ -531,6 +555,8 @@ func (m *Monitor) Observe(swarmID, agentName string, ev core.RunnerEvent) (*Aler
 	switch ev.Kind {
 	case core.RunnerEventTurnStarted:
 		tr.turnHadError = false
+		tr.donePosted = false
+		tr.exited = false
 
 	case core.RunnerEventTurnDone:
 		tr.fp.AgeTurns++
@@ -610,6 +636,12 @@ func (m *Monitor) Observe(swarmID, agentName string, ev core.RunnerEvent) (*Aler
 		}
 
 	case core.RunnerEventExited:
+		tr.exited = true
+		if tr.donePosted {
+			// 已通过 post(done=true) 正式结单后的正常退出：静默归档，绝不误报 SignalAbnormalExit。
+			delete(m.agents, key)
+			return nil, false
+		}
 		if ev.ExitCode != 0 || strings.TrimSpace(ev.Error) != "" {
 			tr.hardTriggered = true
 			detail := strings.TrimSpace(ev.Error)
@@ -899,6 +931,7 @@ func (tr *agentTrack) buildAlertLocked(cfg MonitorConfig, triggers []Signal, at 
 		Footprint:       cloneFootprint(tr.fp),
 		RecentErrors:    slices.Clone(tr.recentErrors),
 		OscillatingPath: tr.oscillatingPath,
+		DonePosted:      tr.donePosted,
 	}
 }
 
@@ -1173,10 +1206,29 @@ func normalizePath(raw string) string {
 	}
 	p = filepath.ToSlash(filepath.Clean(p))
 	p = strings.TrimPrefix(p, "./")
-	if p == "." {
+	if p == "." || isGitMetadataPath(p) {
 		return ""
 	}
 	return p
+}
+
+// isGitMetadataPath 过滤 .git 内部元数据与锁文件，避免干扰 touched_paths 与编辑震荡判定。
+func isGitMetadataPath(p string) bool {
+	norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(p)), "/")
+	if norm == "" {
+		return false
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".git" {
+			return true
+		}
+	}
+	switch filepath.Base(norm) {
+	case "index.lock", "ORIG_HEAD", "COMMIT_EDITMSG", "FETCH_HEAD",
+		"MERGE_HEAD", "MERGE_MSG", "CHERRY_PICK_HEAD", "REVERT_HEAD", "HEAD.lock":
+		return true
+	}
+	return false
 }
 
 func mergeTrackedPaths(existing, incoming []string) []string {
@@ -1187,7 +1239,7 @@ func mergeTrackedPaths(existing, incoming []string) []string {
 	out := make([]string, 0, len(existing)+len(incoming))
 	for _, list := range [][]string{existing, incoming} {
 		for _, p := range list {
-			if p == "" {
+			if p == "" || isGitMetadataPath(p) {
 				continue
 			}
 			if _, ok := seen[p]; !ok {

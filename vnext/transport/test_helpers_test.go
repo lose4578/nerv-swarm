@@ -17,10 +17,12 @@ import (
 
 // testMemStore 是在 vnext/transport 单测中使用的纯内存 core.Store 实现（不导入 vnext/storage，遵守架构守卫）。
 type testMemStore struct {
-	mu        sync.RWMutex
-	artifacts map[string]core.Artifact
-	getCount  atomic.Int64
-	putCount  atomic.Int64
+	mu             sync.RWMutex
+	artifacts      map[string]core.Artifact
+	arbiterRecords []core.ArbiterRecord
+	escalations    []core.ArbiterEscalation
+	getCount       atomic.Int64
+	putCount       atomic.Int64
 }
 
 var _ core.Store = (*testMemStore)(nil)
@@ -112,6 +114,59 @@ func (s *testMemStore) GetDebate(_ context.Context, _ string) (core.Debate, erro
 }
 func (s *testMemStore) ListDebates(_ context.Context, _ string) ([]core.Debate, error) {
 	return nil, nil
+}
+func (s *testMemStore) SaveArbiterRecord(_ context.Context, rec core.ArbiterRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.arbiterRecords = append(s.arbiterRecords, rec)
+	return nil
+}
+func (s *testMemStore) ListArbiterRecords(_ context.Context, swarmID string) ([]core.ArbiterRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []core.ArbiterRecord
+	for _, r := range s.arbiterRecords {
+		if swarmID == "" || r.SwarmID == swarmID {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+func (s *testMemStore) SaveEscalation(_ context.Context, esc core.ArbiterEscalation) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.escalations = append(s.escalations, esc)
+	return nil
+}
+func (s *testMemStore) ListEscalations(_ context.Context, swarmID string, includeResolved bool) ([]core.ArbiterEscalation, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []core.ArbiterEscalation
+	for _, e := range s.escalations {
+		if swarmID != "" && e.SwarmID != swarmID {
+			continue
+		}
+		if !includeResolved && e.Resolved {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
+func (s *testMemStore) ResolveEscalationsBefore(_ context.Context, swarmID string, before time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	t := before.UTC()
+	for i := range s.escalations {
+		if s.escalations[i].SwarmID == swarmID && !s.escalations[i].Resolved && !s.escalations[i].CreatedAt.After(t) {
+			s.escalations[i].Resolved = true
+			rt := t
+			s.escalations[i].ResolvedAt = &rt
+			n++
+		}
+	}
+	return n, nil
 }
 func (s *testMemStore) Close() error { return nil }
 

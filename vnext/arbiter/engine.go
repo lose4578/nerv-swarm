@@ -57,50 +57,24 @@ const (
 	RecordStatusEscalated RecordStatus = "escalated"
 )
 
-// Record 描述一条可供 Cut 4 vnext/api 玻璃观察窗展示的可观测 Arbiter 裁决历史。
-type Record struct {
-	ID                  string               `json:"id"`
-	SwarmID             string               `json:"swarm_id"`
-	SliceID             string               `json:"slice_id"`
-	TargetAgent         string               `json:"target_agent"`
-	TargetHarness       string               `json:"target_harness,omitempty"`
-	ArbiterAgent        string               `json:"arbiter_agent,omitempty"`
-	ArbiterHarness      string               `json:"arbiter_harness,omitempty"`
-	Signals             []Signal             `json:"signals,omitempty"`
-	Status              RecordStatus         `json:"status"`
-	Verdict             *core.ArbiterVerdict `json:"verdict,omitempty"`
-	ReplacementAgent    string               `json:"replacement_agent,omitempty"`
-	ReplacementBranch   string               `json:"replacement_branch,omitempty"`
-	SnapshotCommit      string               `json:"snapshot_commit,omitempty"`
-	SnapshotArtifactURI string               `json:"snapshot_artifact_uri,omitempty"`
-	OldWorktreeCleaned  bool                 `json:"old_worktree_cleaned,omitempty"`
-	AutoEscalated       bool                 `json:"auto_escalated,omitempty"`
-	CoalescedCount      int                  `json:"coalesced_count,omitempty"`
-	Error               string               `json:"error,omitempty"`
-	CreatedAt           time.Time            `json:"created_at"`
-	CompletedAt         time.Time            `json:"completed_at"`
-}
+// Record 为 core.ArbiterRecord 的包内兼容别名，统一使用 vnext/core 持久化模型。
+type Record = core.ArbiterRecord
 
-// Escalation 表示经 Arbiter 聚合后写入待问队列、仅发往 Coordinator 的升级事项。
-type Escalation struct {
-	ID            string    `json:"id"`
-	SwarmID       string    `json:"swarm_id"`
-	SliceID       string    `json:"slice_id"`
-	TargetAgent   string    `json:"target_agent"`
-	Reason        string    `json:"reason"`
-	HumanQuestion string    `json:"human_question"`
-	ArtifactRefs  []string  `json:"artifact_refs,omitempty"`
-	MessageSeq    int64     `json:"message_seq,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
-}
+// Escalation 为 core.ArbiterEscalation 的包内兼容别名，统一使用 vnext/core 持久化模型。
+type Escalation = core.ArbiterEscalation
 
 // HandleResult 描述一次 Alert 或 RunnerEvent 经过 Guard 与裁决执行后的返回值。
 type HandleResult struct {
-	Action     GuardAction `json:"action"`
-	Record     *Record     `json:"record,omitempty"`
-	Coalesced  bool        `json:"coalesced,omitempty"`
-	Suppressed bool        `json:"suppressed,omitempty"`
-	Reason     string      `json:"reason,omitempty"`
+	Action             GuardAction          `json:"action"`
+	Status             RecordStatus         `json:"status,omitempty"`
+	Record             *core.ArbiterRecord  `json:"record,omitempty"`
+	Verdict            *core.ArbiterVerdict `json:"verdict,omitempty"`
+	AutoEscalated      bool                 `json:"auto_escalated,omitempty"`
+	OldWorktreeCleaned bool                 `json:"old_worktree_cleaned,omitempty"`
+	CoalescedCount     int                  `json:"coalesced_count,omitempty"`
+	Coalesced          bool                 `json:"coalesced,omitempty"`
+	Suppressed         bool                 `json:"suppressed,omitempty"`
+	Reason             string               `json:"reason,omitempty"`
 }
 
 // Config 定义 Fresh Arbiter 动态裁决引擎的装配参数。
@@ -117,6 +91,7 @@ type Config struct {
 	MCPBaseURL                string
 	ArbiterEndpointFunc       func(swarmID, arbiterName string) (endpointURL string, cleanup func())
 	WorkerEndpointFunc        func(swarmID, agentName string, role core.AgentRole, ownerID string) (endpointURL string, cleanup func())
+	OnEscalation              func(ctx context.Context, esc core.ArbiterEscalation)
 	DefaultArbiterHarness     string
 	ArbiterModel              string
 	ArbiterEffort             string
@@ -138,6 +113,7 @@ type Engine struct {
 	mcpBaseURL                string
 	arbiterEndpointFunc       func(swarmID, arbiterName string) (endpointURL string, cleanup func())
 	workerEndpointFunc        func(swarmID, agentName string, role core.AgentRole, ownerID string) (endpointURL string, cleanup func())
+	onEscalation              func(ctx context.Context, esc core.ArbiterEscalation)
 	defaultArbiterHarness     string
 	arbiterModel              string
 	arbiterEffort             string
@@ -149,8 +125,8 @@ type Engine struct {
 	mu             sync.RWMutex
 	sessions       map[string]core.SessionHandle
 	pendingVerdict map[string]chan core.ArbiterVerdict
-	records        map[string][]Record
-	escalations    map[string][]Escalation
+	records        map[string][]core.ArbiterRecord
+	escalations    map[string][]core.ArbiterEscalation
 }
 
 // NewEngine 创建 Fresh Arbiter 动态裁决引擎；Store 不能为空，其余未提供组件使用安全默认值。
@@ -213,7 +189,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 		durExt = DefaultContinueDurationExtension
 	}
 
-	return &Engine{
+	eng := &Engine{
 		store:                     cfg.Store,
 		runner:                    cfg.Runner,
 		bus:                       bus,
@@ -224,6 +200,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 		mcpBaseURL:                strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
 		arbiterEndpointFunc:       cfg.ArbiterEndpointFunc,
 		workerEndpointFunc:        cfg.WorkerEndpointFunc,
+		onEscalation:              cfg.OnEscalation,
 		defaultArbiterHarness:     strings.TrimSpace(cfg.DefaultArbiterHarness),
 		arbiterModel:              strings.TrimSpace(cfg.ArbiterModel),
 		arbiterEffort:             strings.TrimSpace(cfg.ArbiterEffort),
@@ -233,9 +210,26 @@ func NewEngine(cfg Config) (*Engine, error) {
 		now:                       nowFn,
 		sessions:                  make(map[string]core.SessionHandle),
 		pendingVerdict:            make(map[string]chan core.ArbiterVerdict),
-		records:                   make(map[string][]Record),
-		escalations:               make(map[string][]Escalation),
-	}, nil
+		records:                   make(map[string][]core.ArbiterRecord),
+		escalations:               make(map[string][]core.ArbiterEscalation),
+	}
+
+	// 启动时从持久化存储恢复历史裁决记录、升级项与 Guard 换血计数，保证进程重启后零失忆。
+	if persistedRecs, err := cfg.Store.ListArbiterRecords(context.Background(), ""); err == nil && len(persistedRecs) > 0 {
+		for _, rec := range persistedRecs {
+			eng.records[rec.SwarmID] = append(eng.records[rec.SwarmID], rec)
+		}
+		if cfg.Guard == nil {
+			grd.RestoreFromRecords(persistedRecs)
+		}
+	}
+	if persistedEscs, err := cfg.Store.ListEscalations(context.Background(), "", true); err == nil && len(persistedEscs) > 0 {
+		for _, esc := range persistedEscs {
+			eng.escalations[esc.SwarmID] = append(eng.escalations[esc.SwarmID], cloneEscalation(esc))
+		}
+	}
+
+	return eng, nil
 }
 
 // Monitor 返回引擎内置的三层旁路监测器。
@@ -264,6 +258,13 @@ func (e *Engine) TrackAgent(meta AgentMeta, handle *core.SessionHandle) {
 func (e *Engine) UntrackAgent(swarmID, agentName string) {
 	e.monitor.UnregisterAgent(swarmID, agentName)
 	e.deleteSession(swarmID, agentName)
+}
+
+// MarkDonePosted 标记指定成员已通过 post(done=true) 正式结单，后续正常退出不误触发 SignalAbnormalExit。
+func (e *Engine) MarkDonePosted(swarmID, agentName string) {
+	if e != nil && e.monitor != nil {
+		e.monitor.MarkDonePosted(swarmID, agentName)
+	}
 }
 
 // RecordProgress 记录切片有效进展，同时同步重置监测器震荡计数与 Guard 冷却窗。
@@ -346,21 +347,30 @@ func (e *Engine) ReceiveVerdict(_ context.Context, swarmID, arbiterName string, 
 	}
 }
 
-// Records 返回指定蜂群的 Arbiter 裁决历史（防御性深拷贝，供 Cut 4 vnext/api 玻璃观察窗展示）。
+// Records 返回指定蜂群的持久化 Arbiter 裁决历史（优先读取 core.Store，支持重启恢复）。
 // 当 swarmID 为空时返回全部蜂群的裁决历史。
-func (e *Engine) Records(swarmID string) []Record {
+func (e *Engine) Records(swarmID string) []core.ArbiterRecord {
+	id := strings.TrimSpace(swarmID)
+	if e.store != nil {
+		if recs, err := e.store.ListArbiterRecords(context.Background(), id); err == nil {
+			if recs == nil {
+				return []core.ArbiterRecord{}
+			}
+			return recs
+		}
+	}
+
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	id := strings.TrimSpace(swarmID)
 	if id != "" {
 		return cloneRecords(e.records[id])
 	}
-	all := make([]Record, 0)
+	all := make([]core.ArbiterRecord, 0)
 	for _, list := range e.records {
 		all = append(all, cloneRecords(list)...)
 	}
-	slices.SortFunc(all, func(a, b Record) int {
+	slices.SortFunc(all, func(a, b core.ArbiterRecord) int {
 		if a.CreatedAt.Before(b.CreatedAt) {
 			return -1
 		}
@@ -372,21 +382,47 @@ func (e *Engine) Records(swarmID string) []Record {
 	return all
 }
 
-// Escalations 返回指定蜂群聚合后的待确认人工升级记录拷贝。
-func (e *Engine) Escalations(swarmID string) []Escalation {
+// ListEscalations 查询指定蜂群的持久化升级事项列表（swarmID 为空时聚合全部蜂群）。
+func (e *Engine) ListEscalations(ctx context.Context, swarmID string, includeResolved bool) ([]core.ArbiterEscalation, error) {
+	if e.store != nil {
+		list, err := e.store.ListEscalations(ctx, strings.TrimSpace(swarmID), includeResolved)
+		if err != nil {
+			return nil, err
+		}
+		if list == nil {
+			return []core.ArbiterEscalation{}, nil
+		}
+		return list, nil
+	}
+	return e.escalationsFromMemory(strings.TrimSpace(swarmID), includeResolved), nil
+}
+
+// Escalations 返回指定蜂群聚合后的持久化升级事项列表拷贝（含已解决与待处理项，支持重启恢复）。
+func (e *Engine) Escalations(swarmID string) []core.ArbiterEscalation {
+	list, err := e.ListEscalations(context.Background(), swarmID, true)
+	if err == nil {
+		return list
+	}
+	return e.escalationsFromMemory(strings.TrimSpace(swarmID), true)
+}
+
+func (e *Engine) escalationsFromMemory(swarmID string, includeResolved bool) []core.ArbiterEscalation {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	list := e.escalations[strings.TrimSpace(swarmID)]
-	if len(list) == 0 {
-		return []Escalation{}
-	}
-	out := make([]Escalation, len(list))
-	for i, esc := range list {
-		cp := esc
-		if len(esc.ArtifactRefs) > 0 {
-			cp.ArtifactRefs = slices.Clone(esc.ArtifactRefs)
+	var raw []core.ArbiterEscalation
+	if swarmID != "" {
+		raw = e.escalations[swarmID]
+	} else {
+		for _, list := range e.escalations {
+			raw = append(raw, list...)
 		}
-		out[i] = cp
+	}
+	out := make([]core.ArbiterEscalation, 0, len(raw))
+	for _, esc := range raw {
+		if !includeResolved && esc.Resolved {
+			continue
+		}
+		out = append(out, cloneEscalation(esc))
 	}
 	return out
 }
@@ -492,6 +528,7 @@ func (e *Engine) HandleAlert(ctx context.Context, alert Alert) (HandleResult, er
 }
 
 func (e *Engine) handleAutoEscalation(ctx context.Context, alert Alert, decision GuardDecision) (HandleResult, error) {
+	wallStart := time.Now()
 	createdAt := e.now().UTC()
 	verdict := *decision.EscalationVerdict
 
@@ -511,47 +548,54 @@ func (e *Engine) handleAutoEscalation(ctx context.Context, alert Alert, decision
 		}
 	}
 
-	rec := Record{
+	trigLayer, trigKind, trigReason := extractPrimaryTrigger(alert.Signals)
+	rec := core.ArbiterRecord{
 		ID:            newArbiterID("arbrec"),
 		SwarmID:       alert.SwarmID,
 		SliceID:       decision.SliceID,
 		TargetAgent:   alert.AgentName,
-		TargetHarness: pack.TargetHarness,
-		ArbiterAgent:  "arbiter-guard",
-		Signals:       slices.Clone(alert.Signals),
-		Status:        RecordStatusEscalated,
-		Verdict:       &verdict,
-		AutoEscalated: true,
+		ArbiterName:   "arbiter-guard",
+		TriggerLayer:  trigLayer,
+		TriggerKind:   trigKind,
+		TriggerReason: trigReason,
+		Decision:      verdict.Decision,
+		Reason:        verdict.Reason,
 		CreatedAt:     createdAt,
 	}
 
-	execErr := e.executeEscalateHuman(ctx, pack, verdict, &rec)
-	rec.CompletedAt = e.now().UTC()
-	rec.CoalescedCount = decision.Lease.MergedCount()
+	execErr := e.executeEscalation(ctx, alert, pack, verdict, &rec)
+	completedAt := e.now().UTC()
+	rec.DurationMs = max(time.Since(wallStart).Milliseconds(), 0)
 	if execErr != nil {
 		rec.Error = execErr.Error()
 	}
 
-	e.appendRecord(rec)
+	e.appendRecord(ctx, rec)
 	e.publishArbiterEvent(alert.SwarmID, rec, nil)
 
-	recCopy := cloneRecord(rec)
+	recCopy := rec
+	verdictCopy := verdict
 	res := HandleResult{
-		Action: GuardEscalateHuman,
-		Record: &recCopy,
-		Reason: decision.Reason,
+		Action:         GuardEscalateHuman,
+		Status:         RecordStatusEscalated,
+		Record:         &recCopy,
+		Verdict:        &verdictCopy,
+		AutoEscalated:  true,
+		CoalescedCount: decision.Lease.MergedCount(),
+		Reason:         decision.Reason,
 	}
 	decision.Lease.SetResult(res, execErr)
 	decision.Lease.Release(GuardOutcome{
 		Applied:     execErr == nil,
 		Replaced:    false,
 		Reason:      verdict.Reason,
-		CompletedAt: rec.CompletedAt,
+		CompletedAt: completedAt,
 	})
 	return res, execErr
 }
 
 func (e *Engine) handleAllowedAlert(ctx context.Context, alert Alert, decision GuardDecision) (HandleResult, error) {
+	wallStart := time.Now()
 	createdAt := e.now().UTC()
 	arbiterID := newArbiterID("arb")
 	arbiterName := "arbiter-" + arbiterID[len(arbiterID)-6:]
@@ -565,7 +609,7 @@ func (e *Engine) handleAllowedAlert(ctx context.Context, alert Alert, decision G
 		Now:               e.now,
 	}, alert)
 	if err != nil {
-		return e.degradeArbiter(ctx, alert, decision, arbiterName, "", nil, createdAt, fmt.Errorf("组装一手地面真相包失败: %w", err))
+		return e.degradeArbiter(ctx, alert, decision, arbiterName, "", nil, createdAt, wallStart, fmt.Errorf("组装一手地面真相包失败: %w", err))
 	}
 
 	arbiterHarness := e.selectArbiterHarness(ctx, pack.TargetHarness)
@@ -595,19 +639,38 @@ func (e *Engine) handleAllowedAlert(ctx context.Context, alert Alert, decision G
 	cancel()
 
 	if arbErr != nil {
-		return e.degradeArbiter(ctx, alert, decision, arbiterName, arbiterHarness, &pack, createdAt, arbErr)
+		return e.degradeArbiter(ctx, alert, decision, arbiterName, arbiterHarness, &pack, createdAt, wallStart, arbErr)
 	}
 	if verdict.Decision == core.ArbiterDecisionReplaceWithGroundTruth && verdict.ReplaceBase == "" {
 		verdict.ReplaceBase = core.ReplaceBaseSnapshot
 	}
 	if err := verdict.Validate(); err != nil {
-		return e.degradeArbiter(ctx, alert, decision, arbiterName, arbiterHarness, &pack, createdAt, fmt.Errorf("白纸裁判返回非法裁决: %w", err))
+		return e.degradeArbiter(ctx, alert, decision, arbiterName, arbiterHarness, &pack, createdAt, wallStart, fmt.Errorf("白纸裁判返回非法裁决: %w", err))
 	}
 	if verdict.IssuedAt.IsZero() {
 		verdict.IssuedAt = e.now().UTC()
 	}
 
-	// 二次防线：若裁决要求换血但切片累计换血已达上限，强制转为聚合 escalate_human。
+	// 客观物理守卫：对 SignalAbnormalExit 且未结单（!donePosted）的已死进程，
+	// 若 Arbiter 误判为 continue/nudge（死进程物理上无法继续），自动纠正为基于快照的 replace_with_ground_truth。
+	if isDeadUnfinishedAlert(alert, pack) &&
+		(verdict.Decision == core.ArbiterDecisionContinue || verdict.Decision == core.ArbiterDecisionNudge) {
+		origDecision := verdict.Decision
+		origReason := strings.TrimSpace(verdict.Reason)
+		brief := firstNonEmpty(pack.SliceBrief, fmt.Sprintf("继续完成切片 %s 的剩余任务", decision.SliceID))
+		if nudge := strings.TrimSpace(verdict.NudgeText); nudge != "" {
+			brief = brief + "\n补充提示：" + nudge
+		}
+		verdict = core.ArbiterVerdict{
+			Decision:         core.ArbiterDecisionReplaceWithGroundTruth,
+			Reason:           fmt.Sprintf("目标进程已异常退出且未结单，自动将 %s 纠正为 replace_with_ground_truth（原判：%s）", origDecision, origReason),
+			ReplaceBase:      core.ReplaceBaseSnapshot,
+			GroundTruthBrief: brief,
+			IssuedAt:         e.now().UTC(),
+		}
+	}
+
+	// 二次防线：若裁决要求换血但切片累计换血已达上限，自动转为向父级管理节点逐级升格。
 	autoEscalated := false
 	if verdict.Decision == core.ArbiterDecisionReplaceWithGroundTruth &&
 		e.guard.Replacements(alert.SwarmID, decision.SliceID) >= e.guard.MaxReplacementsPerSlice() {
@@ -615,26 +678,34 @@ func (e *Engine) handleAllowedAlert(ctx context.Context, alert Alert, decision G
 		autoEscalated = true
 	}
 
-	verdictCopy := verdict
-	rec := Record{
+	allSignals := slices.Clone(alert.Signals)
+	if merged := decision.Lease.MergedSignals(); len(merged) > 0 {
+		allSignals = append(allSignals, merged...)
+	}
+	trigLayer, trigKind, trigReason := extractPrimaryTrigger(allSignals)
+
+	rec := core.ArbiterRecord{
 		ID:             newArbiterID("arbrec"),
 		SwarmID:        alert.SwarmID,
 		SliceID:        decision.SliceID,
 		TargetAgent:    alert.AgentName,
-		TargetHarness:  pack.TargetHarness,
-		ArbiterAgent:   arbiterName,
+		ArbiterName:    arbiterName,
 		ArbiterHarness: arbiterHarness,
-		Signals:        slices.Clone(alert.Signals),
-		Status:         RecordStatusApplied,
-		Verdict:        &verdictCopy,
-		AutoEscalated:  autoEscalated,
+		TriggerLayer:   trigLayer,
+		TriggerKind:    trigKind,
+		TriggerReason:  trigReason,
+		Decision:       verdict.Decision,
+		Reason:         verdict.Reason,
+		ReplaceBase:    verdict.ReplaceBase,
 		CreatedAt:      createdAt,
 	}
-	if autoEscalated {
-		rec.Status = RecordStatusEscalated
+	status := RecordStatusApplied
+	if autoEscalated || verdict.Decision == core.ArbiterDecisionEscalateHuman {
+		status = RecordStatusEscalated
 	}
 
 	replaced := false
+	oldWorktreeCleaned := false
 	var targetAgentForEvent *core.AgentInfo
 	var execErr error
 	switch verdict.Decision {
@@ -644,28 +715,25 @@ func (e *Engine) handleAllowedAlert(ctx context.Context, alert Alert, decision G
 		execErr = e.executeNudge(ctx, alert.SwarmID, alert.AgentName, arbiterID, arbiterName, verdict)
 	case core.ArbiterDecisionReplaceWithGroundTruth:
 		var newAgent core.AgentInfo
-		newAgent, execErr = e.executeReplaceWithGroundTruth(ctx, pack, verdict, decision.PriorReplacements+1, &rec)
+		newAgent, oldWorktreeCleaned, execErr = e.executeReplaceWithGroundTruth(ctx, pack, verdict, decision.PriorReplacements+1, &rec)
 		if execErr == nil {
 			replaced = true
 			cp := newAgent
 			targetAgentForEvent = &cp
 		}
 	case core.ArbiterDecisionEscalateHuman:
-		execErr = e.executeEscalateHuman(ctx, pack, verdict, &rec)
+		execErr = e.executeEscalation(ctx, alert, pack, verdict, &rec)
 	}
 
-	rec.CompletedAt = e.now().UTC()
-	rec.CoalescedCount = decision.Lease.MergedCount()
-	if merged := decision.Lease.MergedSignals(); len(merged) > 0 {
-		rec.Signals = append(rec.Signals, merged...)
-	}
+	completedAt := e.now().UTC()
+	rec.DurationMs = max(time.Since(wallStart).Milliseconds(), 0)
 	if execErr != nil {
-		rec.Status = RecordStatusDegraded
+		status = RecordStatusDegraded
 		rec.Error = execErr.Error()
 		e.logf("[arbiter] 执行裁决 %s 失败（swarm=%s agent=%s）: %v", verdict.Decision, alert.SwarmID, alert.AgentName, execErr)
 	}
 
-	e.appendRecord(rec)
+	e.appendRecord(ctx, rec)
 	if targetAgentForEvent == nil {
 		if ag, err := e.store.GetAgent(ctx, alert.SwarmID, alert.AgentName); err == nil {
 			cp := ag
@@ -674,17 +742,23 @@ func (e *Engine) handleAllowedAlert(ctx context.Context, alert Alert, decision G
 	}
 	e.publishArbiterEvent(alert.SwarmID, rec, targetAgentForEvent)
 
-	recCopy := cloneRecord(rec)
+	recCopy := rec
+	verdictCopy := verdict
 	res := HandleResult{
-		Action: GuardAllow,
-		Record: &recCopy,
+		Action:             GuardAllow,
+		Status:             status,
+		Record:             &recCopy,
+		Verdict:            &verdictCopy,
+		AutoEscalated:      autoEscalated,
+		OldWorktreeCleaned: oldWorktreeCleaned,
+		CoalescedCount:     decision.Lease.MergedCount(),
 	}
 	decision.Lease.SetResult(res, execErr)
 	decision.Lease.Release(GuardOutcome{
 		Applied:     execErr == nil,
 		Replaced:    replaced,
 		Reason:      verdict.Reason,
-		CompletedAt: rec.CompletedAt,
+		CompletedAt: completedAt,
 	})
 	return res, execErr
 }
@@ -696,35 +770,33 @@ func (e *Engine) degradeArbiter(
 	alert Alert,
 	decision GuardDecision,
 	arbiterName, arbiterHarness string,
-	pack *GroundTruthPack,
+	_ *GroundTruthPack,
 	createdAt time.Time,
+	wallStart time.Time,
 	cause error,
 ) (HandleResult, error) {
 	completedAt := e.now().UTC()
 	e.logf("[arbiter degraded] swarm=%s slice=%s agent=%s arbiter=%s(%s) err=%v（保守降级，未递归拉起新裁判）",
 		alert.SwarmID, decision.SliceID, alert.AgentName, arbiterName, arbiterHarness, cause)
 
-	targetHarness := alert.Harness
-	if pack != nil && pack.TargetHarness != "" {
-		targetHarness = pack.TargetHarness
+	allSignals := slices.Clone(alert.Signals)
+	if merged := decision.Lease.MergedSignals(); len(merged) > 0 {
+		allSignals = append(allSignals, merged...)
 	}
-	rec := Record{
+	trigLayer, trigKind, trigReason := extractPrimaryTrigger(allSignals)
+	rec := core.ArbiterRecord{
 		ID:             newArbiterID("arbrec"),
 		SwarmID:        alert.SwarmID,
 		SliceID:        decision.SliceID,
 		TargetAgent:    alert.AgentName,
-		TargetHarness:  targetHarness,
-		ArbiterAgent:   arbiterName,
+		ArbiterName:    arbiterName,
 		ArbiterHarness: arbiterHarness,
-		Signals:        slices.Clone(alert.Signals),
-		Status:         RecordStatusDegraded,
-		CoalescedCount: decision.Lease.MergedCount(),
+		TriggerLayer:   trigLayer,
+		TriggerKind:    trigKind,
+		TriggerReason:  trigReason,
+		DurationMs:     max(time.Since(wallStart).Milliseconds(), 0),
 		Error:          cause.Error(),
 		CreatedAt:      createdAt,
-		CompletedAt:    completedAt,
-	}
-	if merged := decision.Lease.MergedSignals(); len(merged) > 0 {
-		rec.Signals = append(rec.Signals, merged...)
 	}
 
 	// 写入一条温和的无 @mention 群板留痕通知，不中断主控也不刷屏人类主对话。
@@ -747,14 +819,16 @@ func (e *Engine) degradeArbiter(
 		e.bus.Publish(core.NewMessageEvent(savedMsg))
 	}
 
-	e.appendRecord(rec)
+	e.appendRecord(context.Background(), rec)
 	e.publishArbiterEvent(alert.SwarmID, rec, nil)
 
-	recCopy := cloneRecord(rec)
+	recCopy := rec
 	res := HandleResult{
-		Action: GuardAllow,
-		Record: &recCopy,
-		Reason: "白纸裁判异常或超时，已保守降级",
+		Action:         GuardAllow,
+		Status:         RecordStatusDegraded,
+		Record:         &recCopy,
+		CoalescedCount: decision.Lease.MergedCount(),
+		Reason:         "白纸裁判异常或超时，已保守降级",
 	}
 	decision.Lease.SetResult(res, nil)
 	decision.Lease.Release(GuardOutcome{
@@ -1097,20 +1171,21 @@ func (e *Engine) executeReplaceWithGroundTruth(
 	pack GroundTruthPack,
 	verdict core.ArbiterVerdict,
 	replacementSeq int,
-	rec *Record,
-) (core.AgentInfo, error) {
+	rec *core.ArbiterRecord,
+) (core.AgentInfo, bool, error) {
 	swarm, err := e.store.GetSwarm(ctx, pack.SwarmID)
 	if err != nil {
-		return core.AgentInfo{}, fmt.Errorf("读取蜂群 %s 失败: %w", pack.SwarmID, err)
+		return core.AgentInfo{}, false, fmt.Errorf("读取蜂群 %s 失败: %w", pack.SwarmID, err)
 	}
 	oldAgent, err := e.store.GetAgent(ctx, pack.SwarmID, pack.TargetAgent)
 	if err != nil {
-		return core.AgentInfo{}, fmt.Errorf("读取待换血成员 %s 失败: %w", pack.TargetAgent, err)
+		return core.AgentInfo{}, false, fmt.Errorf("读取待换血成员 %s 失败: %w", pack.TargetAgent, err)
 	}
 
 	oldMeta, _ := e.monitor.AgentSnapshot(pack.SwarmID, oldAgent.Name)
 	sliceID := firstNonEmpty(pack.SliceID, oldMeta.SliceID, strings.ToLower(oldAgent.Name))
 	originalBrief := firstNonEmpty(oldMeta.OriginalBrief, pack.SliceBrief, oldAgent.Brief)
+	activeBrief := firstNonEmpty(verdict.GroundTruthBrief, originalBrief)
 	sliceBaseCommit := strings.TrimSpace(oldMeta.BaseCommit)
 
 	replaceBase := verdict.ReplaceBase
@@ -1130,7 +1205,7 @@ func (e *Engine) executeReplaceWithGroundTruth(
 	}
 	if e.runner != nil {
 		if err := e.runner.Kill(ctx, oldHandle); err != nil && !errors.Is(err, core.ErrNotFound) {
-			return core.AgentInfo{}, fmt.Errorf("换血第一步终止旧成员 %s 进程失败: %w", oldAgent.Name, err)
+			return core.AgentInfo{}, false, fmt.Errorf("换血第一步终止旧成员 %s 进程失败: %w", oldAgent.Name, err)
 		}
 	}
 
@@ -1138,12 +1213,12 @@ func (e *Engine) executeReplaceWithGroundTruth(
 	oldAgent.State = core.AgentStateKilled
 	oldAgent.UpdatedAt = now
 	if err := e.store.SaveAgent(ctx, oldAgent); err != nil {
-		return core.AgentInfo{}, fmt.Errorf("标记旧成员 %s 为 killed 失败: %w", oldAgent.Name, err)
+		return core.AgentInfo{}, false, fmt.Errorf("标记旧成员 %s 为 killed 失败: %w", oldAgent.Name, err)
 	}
 	e.bus.Publish(core.BusEvent{
 		Kind:        core.BusEventAgentState,
 		SwarmID:     pack.SwarmID,
-		Sender:      rec.ArbiterAgent,
+		Sender:      rec.ArbiterName,
 		Agent:       &oldAgent,
 		PublishedAt: now,
 	})
@@ -1158,7 +1233,7 @@ func (e *Engine) executeReplaceWithGroundTruth(
 	if inWorktreeMode {
 		snap, snapErr := e.worktree.SnapshotDirty(ctx, oldAgent.WorkDir, oldAgent.Name)
 		if snapErr != nil {
-			return core.AgentInfo{}, fmt.Errorf("换血第二步保护脏工作树现场失败: %w", snapErr)
+			return core.AgentInfo{}, false, fmt.Errorf("换血第二步保护脏工作树现场失败: %w", snapErr)
 		}
 		snapshotCommit = snap.CommitSHA
 		rec.SnapshotCommit = snapshotCommit
@@ -1178,17 +1253,17 @@ func (e *Engine) executeReplaceWithGroundTruth(
 				CreatedAt:   now,
 			})
 			if putErr != nil {
-				return core.AgentInfo{}, fmt.Errorf("换血第二步写入快照 diff 对象柜失败: %w", putErr)
+				return core.AgentInfo{}, false, fmt.Errorf("换血第二步写入快照 diff 对象柜失败: %w", putErr)
 			}
 			snapshotArtifactURI = firstNonEmpty(art.URI, core.ArtifactURI(shaHex))
-			rec.SnapshotArtifactURI = snapshotArtifactURI
+			rec.SnapshotArtifact = snapshotArtifactURI
 		}
 	}
 
 	// Step 3: 按裁决 replace_base（snapshot 或 base_commit）开全新独立 worktree 分支。
 	newName, err := e.allocateReplacementName(ctx, pack.SwarmID, sliceID, replacementSeq)
 	if err != nil {
-		return core.AgentInfo{}, err
+		return core.AgentInfo{}, false, err
 	}
 
 	newWorkspace := oldAgent.Workspace
@@ -1207,7 +1282,7 @@ func (e *Engine) executeReplaceWithGroundTruth(
 
 		newWT, wtErr := e.worktree.BranchFrom(ctx, repoDir, baseRef, pack.SwarmID, newName)
 		if wtErr != nil {
-			return core.AgentInfo{}, fmt.Errorf("换血第三步基于 %s(%s) 创建独立 worktree 失败: %w", replaceBase, baseRef, wtErr)
+			return core.AgentInfo{}, false, fmt.Errorf("换血第三步基于 %s(%s) 创建独立 worktree 失败: %w", replaceBase, baseRef, wtErr)
 		}
 		newWorkspace = core.WorkspaceModeWorktree
 		newWorkDir = newWT.Dir
@@ -1253,7 +1328,7 @@ func (e *Engine) executeReplaceWithGroundTruth(
 		workerMCPURL = e.mcpBaseURL + PathWorkerMCP
 	}
 
-	// 先绑定新成员至同一逻辑切片 SliceID 再派生进程，避免首回合事件抢跑在 RegisterAgent 之前按新名建轨。
+	// 先绑定新成员至同一逻辑切片 SliceID 再派生进程，并同步刷新现行指令为 ground_truth_brief。
 	e.monitor.RegisterAgent(AgentMeta{
 		SwarmID:        pack.SwarmID,
 		SliceID:        sliceID,
@@ -1264,7 +1339,7 @@ func (e *Engine) executeReplaceWithGroundTruth(
 		WorkDir:        newWorkDir,
 		WorktreeBranch: newBranch,
 		BaseCommit:     firstNonEmpty(sliceBaseCommit, newBaseCommit),
-		OriginalBrief:  originalBrief,
+		OriginalBrief:  activeBrief,
 		StartedAt:      now,
 	})
 	if snapshotArtifactURI != "" {
@@ -1301,7 +1376,7 @@ func (e *Engine) executeReplaceWithGroundTruth(
 			if newWorkspace == core.WorkspaceModeWorktree && e.worktree != nil && newWorkDir != "" && newBranch != "" {
 				_ = e.worktree.Cleanup(ctx, repoDir, newWorkDir, newBranch, true)
 			}
-			return core.AgentInfo{}, fmt.Errorf("换血第四步派生干净成员 %s 失败: %w", newName, spawnErr)
+			return core.AgentInfo{}, false, fmt.Errorf("换血第四步派生干净成员 %s 失败: %w", newName, spawnErr)
 		}
 		e.setSession(pack.SwarmID, newName, newHandle)
 	}
@@ -1325,7 +1400,7 @@ func (e *Engine) executeReplaceWithGroundTruth(
 		SessionID:      newHandle.SessionID,
 		ForkFrom:       oldAgent.Name,
 		ForkMode:       core.ForkModeGroundTruthHandoff,
-		Brief:          originalBrief,
+		Brief:          activeBrief,
 		Footprint:      &core.ContextFootprint{Badge: core.HealthBadgeFresh},
 		CreatedAt:      now,
 		UpdatedAt:      now,
@@ -1339,12 +1414,12 @@ func (e *Engine) executeReplaceWithGroundTruth(
 			e.deleteSession(pack.SwarmID, newName)
 			_ = e.runner.Kill(context.Background(), newHandle)
 		}
-		return core.AgentInfo{}, fmt.Errorf("保存换血新成员 %s 失败: %w", newName, err)
+		return core.AgentInfo{}, false, fmt.Errorf("保存换血新成员 %s 失败: %w", newName, err)
 	}
 	e.bus.Publish(core.BusEvent{
 		Kind:        core.BusEventAgentState,
 		SwarmID:     pack.SwarmID,
-		Sender:      rec.ArbiterAgent,
+		Sender:      rec.ArbiterName,
 		Agent:       &newAgent,
 		PublishedAt: now,
 	})
@@ -1356,8 +1431,8 @@ func (e *Engine) executeReplaceWithGroundTruth(
 	}
 	handoffMsg, msgErr := e.store.AppendMessage(ctx, core.Message{
 		SwarmID:    pack.SwarmID,
-		SenderName: firstNonEmpty(rec.ArbiterAgent, "arbiter"),
-		ActorID:    firstNonEmpty(rec.ArbiterAgent, "arbiter"),
+		SenderName: firstNonEmpty(rec.ArbiterName, "arbiter"),
+		ActorID:    firstNonEmpty(rec.ArbiterName, "arbiter"),
 		OwnerID:    newAgent.OwnerID,
 		Mentions:   []string{strings.ToLower(newName)},
 		Text:       fmt.Sprintf("@%s [arbiter replace_with_ground_truth base=%s]\n%s", newName, replaceBase, verdict.GroundTruthBrief),
@@ -1373,63 +1448,107 @@ func (e *Engine) executeReplaceWithGroundTruth(
 	rec.ReplacementBranch = newBranch
 
 	// 旧 worktree 若已 clean（快照提交后必为 clean）则安全回收目录；保留未合并快照分支供回溯。
+	oldWorktreeCleaned := false
 	if inWorktreeMode && oldAgent.WorkDir != newWorkDir {
 		if cleanErr := e.worktree.Cleanup(ctx, repoDir, oldAgent.WorkDir, oldAgent.WorktreeBranch, false); cleanErr == nil {
-			rec.OldWorktreeCleaned = true
+			oldWorktreeCleaned = true
 		} else if !errors.Is(cleanErr, core.ErrDirtyWorktree) {
 			e.logf("[arbiter] 安全清理旧 worktree %s 失败（已保留现场）: %v", oldAgent.WorkDir, cleanErr)
 		}
 	}
-	return newAgent, nil
+	return newAgent, oldWorktreeCleaned, nil
 }
 
-// executeEscalateHuman 写入聚合待问队列并仅向 Coordinator 发 1 条清晰汇总帖，绝不直接向人类主对话刷屏。
-func (e *Engine) executeEscalateHuman(ctx context.Context, pack GroundTruthPack, verdict core.ArbiterVerdict, rec *Record) error {
+// resolveEscalationTarget 按层级管理树确定升格目标：
+// 1. 若目标有明确父级管理节点（ParentName != ""），逐级升格给 ParentName（如 Helper -> Worker）；
+// 2. 否则若目标自身不是最顶层 coordinator，升格给 "coordinator"；
+// 3. 仅最顶层 coordinator 自身无上级可升格时，才落为 "human"。
+func resolveEscalationTarget(target core.AgentInfo) string {
+	parent := strings.TrimSpace(target.ParentName)
+	if parent != "" && !strings.EqualFold(parent, strings.TrimSpace(target.Name)) {
+		return parent
+	}
+	if target.Role != core.AgentRoleCoordinator && !strings.EqualFold(strings.TrimSpace(target.Name), "coordinator") {
+		return "coordinator"
+	}
+	return "human"
+}
+
+// executeEscalation 按层级管理树逐级升格：持久化 core.ArbiterEscalation，
+// 当 EscalatedTo != "human" 时通过公告板/事件总线自动 @<EscalatedTo> 唤醒父级管理节点动态决策，
+// 仅无上级可升格时落为 human 可见升级项。
+func (e *Engine) executeEscalation(ctx context.Context, alert Alert, pack GroundTruthPack, verdict core.ArbiterVerdict, rec *core.ArbiterRecord) error {
 	now := e.now().UTC()
 	ownerID := core.DefaultOwnerID
 	if sw, err := e.store.GetSwarm(ctx, pack.SwarmID); err == nil && strings.TrimSpace(sw.OwnerID) != "" {
 		ownerID = sw.OwnerID
 	}
 
+	targetAgent, err := e.store.GetAgent(ctx, pack.SwarmID, pack.TargetAgent)
+	if err != nil {
+		targetAgent = core.AgentInfo{
+			SwarmID: pack.SwarmID,
+			Name:    pack.TargetAgent,
+			Role:    alert.AgentRole,
+		}
+	}
+	escalatedTo := resolveEscalationTarget(targetAgent)
+	rec.EscalatedTo = escalatedTo
+
+	question := firstNonEmpty(verdict.HumanQuestion, verdict.Reason, "切片受阻，请上级管理节点动态决策")
+	esc := core.ArbiterEscalation{
+		ID:           newArbiterID("esc"),
+		SwarmID:      pack.SwarmID,
+		SliceID:      pack.SliceID,
+		TargetAgent:  pack.TargetAgent,
+		EscalatedTo:  escalatedTo,
+		Question:     question,
+		Reason:       verdict.Reason,
+		ArtifactRefs: slices.Clone(pack.ArtifactRefs),
+		Resolved:     false,
+		CreatedAt:    now,
+	}
+	if err := e.store.SaveEscalation(ctx, esc); err != nil {
+		return fmt.Errorf("持久化升级事项失败: %w", err)
+	}
+
+	e.mu.Lock()
+	e.escalations[pack.SwarmID] = append(e.escalations[pack.SwarmID], cloneEscalation(esc))
+	e.mu.Unlock()
+
 	var b strings.Builder
-	fmt.Fprintf(&b, "@coordinator [arbiter escalate] slice=%s agent=%s\n", pack.SliceID, pack.TargetAgent)
+	var mentions []string
+	if !strings.EqualFold(escalatedTo, "human") {
+		fmt.Fprintf(&b, "@%s [arbiter escalate] slice=%s agent=%s\n", escalatedTo, pack.SliceID, pack.TargetAgent)
+		mentions = []string{strings.ToLower(escalatedTo)}
+	} else {
+		fmt.Fprintf(&b, "[arbiter escalate -> human] slice=%s agent=%s\n", pack.SliceID, pack.TargetAgent)
+	}
 	fmt.Fprintf(&b, "原因：%s\n", verdict.Reason)
-	fmt.Fprintf(&b, "待确认问题：%s", verdict.HumanQuestion)
+	fmt.Fprintf(&b, "待决策问题：%s", question)
 	if len(pack.ArtifactRefs) > 0 {
 		fmt.Fprintf(&b, "\n参考制品：%s", strings.Join(pack.ArtifactRefs, ", "))
 	}
 
 	savedMsg, err := e.store.AppendMessage(ctx, core.Message{
 		SwarmID:    pack.SwarmID,
-		SenderName: firstNonEmpty(rec.ArbiterAgent, "arbiter"),
-		ActorID:    firstNonEmpty(rec.ArbiterAgent, "arbiter"),
+		SenderName: firstNonEmpty(rec.ArbiterName, "arbiter"),
+		ActorID:    firstNonEmpty(rec.ArbiterName, "arbiter"),
 		OwnerID:    ownerID,
-		Mentions:   []string{"coordinator"},
+		Mentions:   mentions,
 		Text:       b.String(),
 		Refs:       slices.Clone(pack.ArtifactRefs),
 		Links:      slices.Clone(pack.ArtifactRefs),
 		CreatedAt:  now,
 	})
 	if err != nil {
-		return fmt.Errorf("发送 escalate_human 汇总帖至 Coordinator 失败: %w", err)
+		return fmt.Errorf("发送升格汇总帖至 %s 失败: %w", escalatedTo, err)
 	}
 	e.bus.Publish(core.NewMessageEvent(savedMsg))
 
-	esc := Escalation{
-		ID:            newArbiterID("esc"),
-		SwarmID:       pack.SwarmID,
-		SliceID:       pack.SliceID,
-		TargetAgent:   pack.TargetAgent,
-		Reason:        verdict.Reason,
-		HumanQuestion: verdict.HumanQuestion,
-		ArtifactRefs:  slices.Clone(pack.ArtifactRefs),
-		MessageSeq:    savedMsg.Seq,
-		CreatedAt:     now,
+	if e.onEscalation != nil {
+		e.onEscalation(ctx, cloneEscalation(esc))
 	}
-
-	e.mu.Lock()
-	e.escalations[pack.SwarmID] = append(e.escalations[pack.SwarmID], esc)
-	e.mu.Unlock()
 	return nil
 }
 
@@ -1479,24 +1598,28 @@ func sanitizeAgentBase(raw string) string {
 	return out
 }
 
-func (e *Engine) publishArbiterEvent(swarmID string, rec Record, agent *core.AgentInfo) {
+func (e *Engine) publishArbiterEvent(swarmID string, rec core.ArbiterRecord, agent *core.AgentInfo) {
 	if e.bus == nil || strings.TrimSpace(swarmID) == "" {
 		return
 	}
-	arbiterName := firstNonEmpty(rec.ArbiterAgent, "arbiter")
+	arbiterName := firstNonEmpty(rec.ArbiterName, "arbiter")
+	reason := rec.Reason
+	if reason == "" {
+		reason = rec.Error
+	}
 	payload := &core.ArbiterEventPayload{
 		RecordID:         rec.ID,
 		TargetAgent:      rec.TargetAgent,
 		ArbiterName:      arbiterName,
-		SnapshotArtifact: rec.SnapshotArtifactURI,
+		Decision:         rec.Decision,
+		Reason:           reason,
+		ReplaceBase:      rec.ReplaceBase,
+		SnapshotArtifact: rec.SnapshotArtifact,
 		ReplacementAgent: rec.ReplacementAgent,
 	}
-	if rec.Verdict != nil {
-		payload.Decision = rec.Verdict.Decision
-		payload.Reason = rec.Verdict.Reason
-		payload.ReplaceBase = rec.Verdict.ReplaceBase
-	} else if rec.Error != "" {
-		payload.Reason = rec.Error
+	publishedAt := e.now().UTC()
+	if publishedAt.IsZero() {
+		publishedAt = rec.CreatedAt
 	}
 	e.bus.Publish(core.BusEvent{
 		Kind:        core.BusEventArbiter,
@@ -1504,14 +1627,57 @@ func (e *Engine) publishArbiterEvent(swarmID string, rec Record, agent *core.Age
 		Sender:      arbiterName,
 		Agent:       agent,
 		Arbiter:     payload,
-		PublishedAt: rec.CompletedAt,
+		PublishedAt: publishedAt,
 	})
 }
 
-func (e *Engine) appendRecord(rec Record) {
+func (e *Engine) appendRecord(ctx context.Context, rec core.ArbiterRecord) {
+	if e.store != nil {
+		saveCtx := ctx
+		if saveCtx == nil || saveCtx.Err() != nil {
+			var cancel context.CancelFunc
+			saveCtx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+		}
+		if err := e.store.SaveArbiterRecord(saveCtx, rec); err != nil {
+			e.logf("[arbiter] 持久化裁决记录 %s 失败: %v", rec.ID, err)
+		}
+	}
 	e.mu.Lock()
-	e.records[rec.SwarmID] = append(e.records[rec.SwarmID], cloneRecord(rec))
+	e.records[rec.SwarmID] = append(e.records[rec.SwarmID], rec)
 	e.mu.Unlock()
+}
+
+func extractPrimaryTrigger(signals []Signal) (layer, kind, reason string) {
+	if len(signals) == 0 {
+		return "", "", ""
+	}
+	picked := signals[0]
+	for _, s := range signals {
+		if s.Layer == SignalLayerL2 || s.Layer == SignalLayerL3 {
+			picked = s
+			break
+		}
+	}
+	var details []string
+	for _, s := range signals {
+		if d := strings.TrimSpace(s.Detail); d != "" {
+			details = appendUniqueString(details, d)
+		}
+	}
+	return string(picked.Layer), string(picked.Kind), strings.Join(details, "; ")
+}
+
+func isDeadUnfinishedAlert(alert Alert, pack GroundTruthPack) bool {
+	if pack.DonePosted || alert.DonePosted {
+		return false
+	}
+	for _, s := range alert.Signals {
+		if s.Kind == SignalAbnormalExit {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) setSession(swarmID, agentName string, handle core.SessionHandle) {
@@ -1562,25 +1728,21 @@ func newArbiterID(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(buf[:])
 }
 
-func cloneRecord(r Record) Record {
-	cp := r
-	if len(r.Signals) > 0 {
-		cp.Signals = slices.Clone(r.Signals)
+func cloneRecords(list []core.ArbiterRecord) []core.ArbiterRecord {
+	if len(list) == 0 {
+		return []core.ArbiterRecord{}
 	}
-	if r.Verdict != nil {
-		v := *r.Verdict
-		cp.Verdict = &v
-	}
-	return cp
+	return slices.Clone(list)
 }
 
-func cloneRecords(list []Record) []Record {
-	if len(list) == 0 {
-		return []Record{}
+func cloneEscalation(esc core.ArbiterEscalation) core.ArbiterEscalation {
+	cp := esc
+	if len(esc.ArtifactRefs) > 0 {
+		cp.ArtifactRefs = slices.Clone(esc.ArtifactRefs)
 	}
-	out := make([]Record, len(list))
-	for i, r := range list {
-		out[i] = cloneRecord(r)
+	if esc.ResolvedAt != nil {
+		t := *esc.ResolvedAt
+		cp.ResolvedAt = &t
 	}
-	return out
+	return cp
 }

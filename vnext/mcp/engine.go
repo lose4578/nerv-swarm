@@ -72,6 +72,7 @@ type Config struct {
 	VerdictHandler        VerdictHandler
 	PoolProvider          PoolProvider
 	OnMemberCursorAdvance func(swarmID, agentName string, seq int64)
+	OnAgentDone           func(swarmID, agentName string)
 	MCPBaseURL            string
 	LocalNodeID        string
 	DefaultHarness     string
@@ -116,6 +117,7 @@ type Engine struct {
 	verdictHandler        VerdictHandler
 	poolProvider          PoolProvider
 	onMemberCursorAdvance func(swarmID, agentName string, seq int64)
+	onAgentDone           func(swarmID, agentName string)
 	mcpBaseURL            string
 	localNodeID        string
 	defaultHarness     string
@@ -129,9 +131,10 @@ type Engine struct {
 	debateRoundTimeout time.Duration
 	now                func() time.Time
 
-	mu            sync.RWMutex
-	sessions      map[string]core.SessionHandle
-	sessionTokens map[string]SessionBinding
+	mu                  sync.RWMutex
+	sessions            map[string]core.SessionHandle
+	sessionTokens       map[string]SessionBinding
+	worktreeBaseCommits map[string]string
 
 	waitMu     sync.RWMutex
 	waitCounts map[string]int
@@ -211,6 +214,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 		verdictHandler:        cfg.VerdictHandler,
 		poolProvider:          cfg.PoolProvider,
 		onMemberCursorAdvance: cfg.OnMemberCursorAdvance,
+		onAgentDone:           cfg.OnAgentDone,
 		mcpBaseURL:            strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
 		localNodeID:        localNode,
 		defaultHarness:     strings.TrimSpace(cfg.DefaultHarness),
@@ -223,8 +227,9 @@ func NewEngine(cfg Config) (*Engine, error) {
 		waitTimeout:        waitTimeout,
 		debateRoundTimeout: debateTimeout,
 		now:                nowFn,
-		sessions:           make(map[string]core.SessionHandle),
-		sessionTokens:      make(map[string]SessionBinding),
+		sessions:            make(map[string]core.SessionHandle),
+		sessionTokens:       make(map[string]SessionBinding),
+		worktreeBaseCommits: make(map[string]string),
 		waitCounts:         make(map[string]int),
 		bgCtx:              bgCtx,
 		bgCancel:           bgCancel,
@@ -738,6 +743,38 @@ func (e *Engine) popSession(swarmID, agentName string) (core.SessionHandle, bool
 	delete(e.sessions, k)
 	e.mu.Unlock()
 	return h, ok
+}
+
+func (e *Engine) setWorktreeBaseCommit(workDir, baseCommit string) {
+	dir := strings.TrimSpace(workDir)
+	commit := strings.TrimSpace(baseCommit)
+	if dir == "" || commit == "" {
+		return
+	}
+	e.mu.Lock()
+	e.worktreeBaseCommits[filepath.Clean(dir)] = commit
+	e.mu.Unlock()
+}
+
+func (e *Engine) getWorktreeBaseCommit(workDir string) string {
+	dir := strings.TrimSpace(workDir)
+	if dir == "" {
+		return ""
+	}
+	e.mu.RLock()
+	commit := e.worktreeBaseCommits[filepath.Clean(dir)]
+	e.mu.RUnlock()
+	return commit
+}
+
+func (e *Engine) deleteWorktreeBaseCommit(workDir string) {
+	dir := strings.TrimSpace(workDir)
+	if dir == "" {
+		return
+	}
+	e.mu.Lock()
+	delete(e.worktreeBaseCommits, filepath.Clean(dir))
+	e.mu.Unlock()
 }
 
 func decodeStrictArgs(raw json.RawMessage, dst any) error {

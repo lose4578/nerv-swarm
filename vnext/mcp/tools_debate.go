@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nerv-project/nerv/vnext/core"
 )
@@ -108,6 +109,10 @@ func (e *Engine) handleDebate(ctx context.Context, call CallContext, rawArgs jso
 
 func (e *Engine) resolveDebateParticipants(ctx context.Context, specs []string) []core.DebateParticipant {
 	if len(specs) > 0 {
+		var caps []core.HarnessCapability
+		if e.runner != nil {
+			caps, _ = e.runner.Harnesses(ctx)
+		}
 		seen := make(map[string]int, len(specs))
 		out := make([]core.DebateParticipant, 0, len(specs))
 		for _, raw := range specs {
@@ -118,6 +123,9 @@ func (e *Engine) resolveDebateParticipants(ctx context.Context, specs []string) 
 			harness, model, _ := strings.Cut(raw, ":")
 			harness = strings.TrimSpace(harness)
 			model = strings.TrimSpace(model)
+			if model == "" {
+				model = defaultModelForHarness(caps, harness)
+			}
 			baseName := strings.ToLower(strings.ReplaceAll(harness, "/", "-"))
 			if baseName == "" {
 				baseName = "reviewer"
@@ -161,9 +169,10 @@ func (e *Engine) resolveDebateParticipants(ctx context.Context, specs []string) 
 				return out
 			}
 			if fallbackHarness != "" {
+				fbModel := defaultModelForHarness(caps, fallbackHarness)
 				return []core.DebateParticipant{
-					{Name: "critic-a", Harness: fallbackHarness, NodeID: e.localNodeID},
-					{Name: "critic-b", Harness: fallbackHarness, NodeID: e.localNodeID},
+					{Name: "critic-a", Harness: fallbackHarness, Model: fbModel, NodeID: e.localNodeID},
+					{Name: "critic-b", Harness: fallbackHarness, Model: fbModel, NodeID: e.localNodeID},
 				}
 			}
 		}
@@ -336,6 +345,7 @@ type debateRoundRecord struct {
 	Round       int
 	Participant core.DebateParticipant
 	Position    string
+	DurationMs  int64
 	Err         error
 	TimedOut    bool
 }
@@ -360,6 +370,16 @@ func (e *Engine) runDebateAsync(debate core.Debate, workDir string) {
 		cancel()
 
 		allRounds = append(allRounds, records)
+		for i, rec := range records {
+			if i < len(debate.Participants) {
+				if rec.Participant.Harness != "" {
+					debate.Participants[i].Harness = rec.Participant.Harness
+				}
+				if rec.Participant.Model != "" {
+					debate.Participants[i].Model = rec.Participant.Model
+				}
+			}
+		}
 		// 齐交或单轮超时后原子齐揭：生成本轮聚合摘要供下一轮或最终落盘使用。
 		previousSummary = formatRevealedRound(round, records)
 	}
@@ -375,6 +395,13 @@ func (e *Engine) runDebateAsync(debate core.Debate, workDir string) {
 	for i, rec := range lastRound {
 		p := rec.Participant
 		p.Round = debate.Rounds
+		var totalDurMs int64
+		for _, rnd := range allRounds {
+			if i < len(rnd) {
+				totalDurMs += rnd[i].DurationMs
+			}
+		}
+		p.DurationMs = totalDurMs
 		if rec.Err != nil {
 			p.Error = rec.Err.Error()
 			if rec.TimedOut {
@@ -482,6 +509,7 @@ func (e *Engine) executeDebateRound(
 		for i, p := range debate.Participants {
 			go func(idx int, part core.DebateParticipant) {
 				defer wg.Done()
+				pStart := time.Now()
 				res, err := runner(roundCtx, DebateParticipantRequest{
 					DebateID:        debate.ID,
 					SwarmID:         debate.SwarmID,
@@ -492,16 +520,22 @@ func (e *Engine) executeDebateRound(
 					ContextRefs:     slices.Clone(debate.ContextRefs),
 					PreviousSummary: previousSummary,
 				})
-				if res.Harness != "" {
-					part.Harness = res.Harness
+				durMs := time.Since(pStart).Milliseconds()
+				if durMs < 0 {
+					durMs = 0
 				}
-				if res.Model != "" {
-					part.Model = res.Model
+				if strings.TrimSpace(res.Harness) != "" {
+					part.Harness = strings.TrimSpace(res.Harness)
 				}
+				if strings.TrimSpace(res.Model) != "" {
+					part.Model = strings.TrimSpace(res.Model)
+				}
+				part.DurationMs = durMs
 				records[idx] = debateRoundRecord{
 					Round:       round,
 					Participant: part,
 					Position:    strings.TrimSpace(res.Position),
+					DurationMs:  durMs,
 					Err:         err,
 					TimedOut:    errors.Is(err, context.DeadlineExceeded),
 				}
@@ -517,6 +551,7 @@ func (e *Engine) executeDebateRound(
 		visible.WriteString(previousSummary)
 	}
 	for i, part := range debate.Participants {
+		pStart := time.Now()
 		res, err := runner(roundCtx, DebateParticipantRequest{
 			DebateID:        debate.ID,
 			SwarmID:         debate.SwarmID,
@@ -527,17 +562,23 @@ func (e *Engine) executeDebateRound(
 			ContextRefs:     slices.Clone(debate.ContextRefs),
 			PreviousSummary: visible.String(),
 		})
-		if res.Harness != "" {
-			part.Harness = res.Harness
+		durMs := time.Since(pStart).Milliseconds()
+		if durMs < 0 {
+			durMs = 0
 		}
-		if res.Model != "" {
-			part.Model = res.Model
+		if strings.TrimSpace(res.Harness) != "" {
+			part.Harness = strings.TrimSpace(res.Harness)
 		}
+		if strings.TrimSpace(res.Model) != "" {
+			part.Model = strings.TrimSpace(res.Model)
+		}
+		part.DurationMs = durMs
 		pos := strings.TrimSpace(res.Position)
 		records[i] = debateRoundRecord{
 			Round:       round,
 			Participant: part,
 			Position:    pos,
+			DurationMs:  durMs,
 			Err:         err,
 			TimedOut:    errors.Is(err, context.DeadlineExceeded),
 		}
@@ -551,11 +592,47 @@ func (e *Engine) executeDebateRound(
 	return records
 }
 
+type sessionModelQuerier interface {
+	SessionModel(agentID string) string
+}
+
+func defaultModelForHarness(caps []core.HarnessCapability, harness string) string {
+	h := strings.TrimSpace(harness)
+	if h == "" {
+		return ""
+	}
+	for _, c := range caps {
+		if strings.EqualFold(strings.TrimSpace(c.Name), h) && len(c.Models) > 0 {
+			if m := strings.TrimSpace(c.Models[0]); m != "" {
+				return m
+			}
+		}
+	}
+	return ""
+}
+
+func (e *Engine) resolveObjectiveModel(ctx context.Context, agentID, harness, existing string) string {
+	if q, ok := e.runner.(sessionModelQuerier); ok && strings.TrimSpace(agentID) != "" {
+		if m := strings.TrimSpace(q.SessionModel(agentID)); m != "" {
+			return m
+		}
+	}
+	if m := strings.TrimSpace(existing); m != "" {
+		return m
+	}
+	if e.runner != nil {
+		if caps, err := e.runner.Harnesses(ctx); err == nil {
+			return defaultModelForHarness(caps, harness)
+		}
+	}
+	return ""
+}
+
 func (e *Engine) runDebateViaCoreRunner(ctx context.Context, workDir string, req DebateParticipantRequest) (DebateParticipantResult, error) {
 	if e.runner == nil {
 		return DebateParticipantResult{}, fmt.Errorf("%w: 未配置 DebateRunner 或 Runner，无法执行辩论参评", core.ErrUnsupported)
 	}
-	prompt := fmt.Sprintf("议题：%s\n轮次：%d（只读独立评审，请直接给出简洁立场与风险权衡）", req.Topic, req.Round)
+	prompt := fmt.Sprintf("议题：%s\n轮次：%d（只读独立评审）", req.Topic, req.Round)
 	if len(req.ContextRefs) > 0 {
 		prompt += "\n参考引用：" + strings.Join(req.ContextRefs, ", ")
 	}
@@ -563,13 +640,14 @@ func (e *Engine) runDebateViaCoreRunner(ctx context.Context, workDir string, req
 		prompt += "\n\n前序已齐揭立场：\n" + req.PreviousSummary
 	}
 
+	resolvedModel := e.resolveObjectiveModel(ctx, "", req.Participant.Harness, req.Participant.Model)
 	handle, err := e.runner.Spawn(ctx, core.SpawnRequest{
 		SwarmID:   req.SwarmID,
 		AgentID:   newRandomID("debp"),
 		AgentName: req.Participant.Name,
 		Role:      core.AgentRoleVerifier,
 		Harness:   req.Participant.Harness,
-		Model:     req.Participant.Model,
+		Model:     resolvedModel,
 		Effort:    req.Participant.Effort,
 		WorkDir:   workDir,
 		ReadOnly:  true,
@@ -590,6 +668,15 @@ func (e *Engine) runDebateViaCoreRunner(ctx context.Context, workDir string, req
 		return DebateParticipantResult{}, err
 	}
 
+	actualHarness := firstNonEmpty(handle.Harness, req.Participant.Harness)
+	finalizeResult := func(pos string) DebateParticipantResult {
+		return DebateParticipantResult{
+			Position: pos,
+			Harness:  actualHarness,
+			Model:    e.resolveObjectiveModel(ctx, handle.AgentID, actualHarness, resolvedModel),
+		}
+	}
+
 	var out strings.Builder
 	for {
 		select {
@@ -601,11 +688,7 @@ func (e *Engine) runDebateViaCoreRunner(ctx context.Context, workDir string, req
 				if pos == "" {
 					return DebateParticipantResult{}, fmt.Errorf("参评者 %s 事件流提前关闭且无立场输出", req.Participant.Name)
 				}
-				return DebateParticipantResult{
-					Position: pos,
-					Harness:  req.Participant.Harness,
-					Model:    req.Participant.Model,
-				}, nil
+				return finalizeResult(pos), nil
 			}
 			if ev.TurnID != "" && turnID != "" && ev.TurnID != turnID {
 				continue
@@ -617,21 +700,13 @@ func (e *Engine) runDebateViaCoreRunner(ctx context.Context, workDir string, req
 				if out.Len() == 0 && ev.Text != "" {
 					out.WriteString(ev.Text)
 				}
-				return DebateParticipantResult{
-					Position: strings.TrimSpace(out.String()),
-					Harness:  req.Participant.Harness,
-					Model:    req.Participant.Model,
-				}, nil
+				return finalizeResult(strings.TrimSpace(out.String())), nil
 			case core.RunnerEventTurnFailed:
 				return DebateParticipantResult{}, fmt.Errorf("参评者 %s 回合失败: %s", req.Participant.Name, ev.Error)
 			case core.RunnerEventExited:
 				pos := strings.TrimSpace(out.String())
 				if pos != "" {
-					return DebateParticipantResult{
-						Position: pos,
-						Harness:  req.Participant.Harness,
-						Model:    req.Participant.Model,
-					}, nil
+					return finalizeResult(pos), nil
 				}
 				return DebateParticipantResult{}, fmt.Errorf("参评者 %s 意外退出: %s", req.Participant.Name, ev.Error)
 			}

@@ -325,7 +325,7 @@ func (g *Guard) TryAcquire(req GuardRequest) GuardDecision {
 		}
 	}
 
-	// 5. 单切片换血硬上限：累计换血达 MaxReplacementsPerSlice 后直接生成聚合 escalate_human，绝不再盲换。
+	// 5. 单切片换血硬上限：累计换血达 MaxReplacementsPerSlice 后不再继续盲换，交由上级管理节点逐级动态决策。
 	if sl.replacements >= g.cfg.MaxReplacementsPerSlice {
 		flight := &flightState{
 			swarmID:           swarmID,
@@ -342,7 +342,7 @@ func (g *Guard) TryAcquire(req GuardRequest) GuardDecision {
 			Lease:             &GuardLease{guard: g, flight: flight},
 			EscalationVerdict: &verdict,
 			PriorReplacements: sl.replacements,
-			Reason:            fmt.Sprintf("切片 %s 累计换血已达上限 %d 次，禁止继续盲换并自动升级为聚合 escalate_human", sliceID, g.cfg.MaxReplacementsPerSlice),
+			Reason:            fmt.Sprintf("切片 %s 累计换血已达上限 %d 次，不再继续盲换并自动向上级管理节点升格", sliceID, g.cfg.MaxReplacementsPerSlice),
 		}
 	}
 
@@ -431,7 +431,7 @@ func (g *Guard) TotalArbiters(swarmID string) int {
 	return 0
 }
 
-// BuildAggregatedEscalation 为换血超限的切片构造聚合 escalate_human 裁决（供 Engine 二次兜底调用）。
+// BuildAggregatedEscalation 为换血超限的切片构造聚合升格裁决（供 Engine 二次兜底调用）。
 func (g *Guard) BuildAggregatedEscalation(swarmID, sliceID, agentName string, signals []Signal, now time.Time) core.ArbiterVerdict {
 	if now.IsZero() {
 		now = g.cfg.Now().UTC()
@@ -440,6 +440,38 @@ func (g *Guard) BuildAggregatedEscalation(swarmID, sliceID, agentName string, si
 	defer g.mu.Unlock()
 	sl := g.ensureSliceLocked(guardSliceKey(swarmID, sliceID))
 	return g.buildAggregatedEscalationVerdict(sliceID, agentName, sl, signals, now)
+}
+
+// RestoreFromRecords 在重启恢复时从持久化的 core.ArbiterRecord 重建切片换血计数、冷却窗与蜂群配额。
+func (g *Guard) RestoreFromRecords(recs []core.ArbiterRecord) {
+	if len(recs) == 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, rec := range recs {
+		swarmID := strings.TrimSpace(rec.SwarmID)
+		sliceID := firstNonEmpty(rec.SliceID, strings.ToLower(strings.TrimSpace(rec.TargetAgent)))
+		if swarmID == "" || sliceID == "" {
+			continue
+		}
+		if rec.ArbiterName != "arbiter-guard" {
+			sw := g.ensureSwarmLocked(swarmID)
+			sw.total++
+		}
+		sl := g.ensureSliceLocked(guardSliceKey(swarmID, sliceID))
+		if !rec.CreatedAt.IsZero() && rec.CreatedAt.After(sl.lastVerdictAt) {
+			sl.lastVerdictAt = rec.CreatedAt.UTC()
+		}
+		if rec.Decision == core.ArbiterDecisionReplaceWithGroundTruth &&
+			strings.TrimSpace(rec.ReplacementAgent) != "" &&
+			strings.TrimSpace(rec.Error) == "" {
+			sl.replacements++
+			if r := strings.TrimSpace(rec.Reason); r != "" {
+				sl.replacementReasons = append(sl.replacementReasons, r)
+			}
+		}
+	}
 }
 
 func (g *Guard) releaseFlight(flight *flightState, outcome GuardOutcome) {
@@ -522,8 +554,8 @@ func (g *Guard) buildAggregatedEscalationVerdict(sliceID, agentName string, sl *
 
 	reason := fmt.Sprintf("切片 %s（当前成员 %s）已累计换血 %d 次（上限 %d 次）仍触发异常：%s；历史换血记录：%s",
 		sliceID, firstNonEmpty(agentName, sliceID), sl.replacements, g.cfg.MaxReplacementsPerSlice, latestSummary, historySummary)
-	question := fmt.Sprintf("切片 %s 已换血 %d 次仍受阻（%s），请确认是否调整需求边界、拆分切片或由人工介入排查？",
-		sliceID, sl.replacements, trimStringBytes(latestSummary, 160))
+	question := fmt.Sprintf("切片 %s（成员 %s）已换血 %d 次仍受阻（%s），请上级管理节点动态决策如何调整方案、拆分边界或继续向上升格？",
+		sliceID, firstNonEmpty(agentName, sliceID), sl.replacements, trimStringBytes(latestSummary, 160))
 
 	return core.ArbiterVerdict{
 		Decision:      core.ArbiterDecisionEscalateHuman,

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -55,6 +57,11 @@ type WorktreeDiffReader interface {
 	DiffStat(ctx context.Context, worktreeDir string) (core.WorktreeDiff, error)
 }
 
+// WorktreePatchReader 按工作树目录导出只读 unified diff（core.WorktreeManager 天然满足此接口）。
+type WorktreePatchReader interface {
+	DiffPatch(ctx context.Context, worktreeDir, baseRef, file string, maxBytes int) (core.WorktreePatch, error)
+}
+
 // PoolReader 返回单机或跨机算力池节点快照。
 type PoolReader interface {
 	ListNodes(ctx context.Context) ([]core.PoolNode, error)
@@ -68,44 +75,64 @@ func (f PoolReaderFunc) ListNodes(ctx context.Context) ([]core.PoolNode, error) 
 	return f(ctx)
 }
 
-// ArbiterRecord 描述单次 Fresh Arbiter 裁决的观测摘要，避免 vnext/api 强耦合 vnext/arbiter。
-type ArbiterRecord struct {
-	ID               string              `json:"id"`
-	SwarmID          string              `json:"swarm_id"`
-	AgentName        string              `json:"agent_name"`
-	Trigger          string              `json:"trigger,omitempty"`
-	Signals          []string            `json:"signals,omitempty"`
-	ArbiterHarness   string              `json:"arbiter_harness,omitempty"`
-	Verdict          core.ArbiterVerdict `json:"verdict"`
-	SnapshotArtifact string              `json:"snapshot_artifact,omitempty"`
-	ReplacementAgent string              `json:"replacement_agent,omitempty"`
-	Error            string              `json:"error,omitempty"`
-	CreatedAt        time.Time           `json:"created_at"`
-}
+// ArbiterRecord 为 core.ArbiterRecord 的契约类型别名，与持久化存储及 TUI 严格对齐。
+type ArbiterRecord = core.ArbiterRecord
 
-// ArbiterReader 返回指定蜂群近期的 Fresh Arbiter 裁决摘要列表。
+// ArbiterEscalation 为 core.ArbiterEscalation 的契约类型别名。
+type ArbiterEscalation = core.ArbiterEscalation
+
+// ArbiterReader 返回指定蜂群持久化的 Fresh Arbiter 裁决记录列表。
 type ArbiterReader interface {
-	ListArbiterRecords(ctx context.Context, swarmID string) ([]ArbiterRecord, error)
+	ListArbiterRecords(ctx context.Context, swarmID string) ([]core.ArbiterRecord, error)
 }
 
 // ArbiterReaderFunc 允许直接使用函数适配 ArbiterReader。
-type ArbiterReaderFunc func(ctx context.Context, swarmID string) ([]ArbiterRecord, error)
+type ArbiterReaderFunc func(ctx context.Context, swarmID string) ([]core.ArbiterRecord, error)
 
 // ListArbiterRecords 调用底层裁决记录读取函数。
-func (f ArbiterReaderFunc) ListArbiterRecords(ctx context.Context, swarmID string) ([]ArbiterRecord, error) {
+func (f ArbiterReaderFunc) ListArbiterRecords(ctx context.Context, swarmID string) ([]core.ArbiterRecord, error) {
 	return f(ctx, swarmID)
+}
+
+// EscalationReader 返回指定蜂群的 Fresh Arbiter 升级事项列表。
+type EscalationReader interface {
+	ListEscalations(ctx context.Context, swarmID string, includeResolved bool) ([]core.ArbiterEscalation, error)
+}
+
+// EscalationReaderFunc 允许直接使用函数适配 EscalationReader。
+type EscalationReaderFunc func(ctx context.Context, swarmID string, includeResolved bool) ([]core.ArbiterEscalation, error)
+
+// ListEscalations 调用底层升级事项读取函数。
+func (f EscalationReaderFunc) ListEscalations(ctx context.Context, swarmID string, includeResolved bool) ([]core.ArbiterEscalation, error) {
+	return f(ctx, swarmID, includeResolved)
+}
+
+// EscalationResolver 批量消解指定蜂群在给定时间之前的未解决升级事项。
+type EscalationResolver interface {
+	ResolveEscalationsBefore(ctx context.Context, swarmID string, before time.Time) (int, error)
+}
+
+// EscalationResolverFunc 允许直接使用函数适配 EscalationResolver。
+type EscalationResolverFunc func(ctx context.Context, swarmID string, before time.Time) (int, error)
+
+// ResolveEscalationsBefore 调用底层升级事项消解函数。
+func (f EscalationResolverFunc) ResolveEscalationsBefore(ctx context.Context, swarmID string, before time.Time) (int, error) {
+	return f(ctx, swarmID, before)
 }
 
 // Deps 聚合纯 Headless 玻璃观察窗与单对话控制 API 所需的极简可注入依赖。
 type Deps struct {
-	Store           core.Store
-	Bus             core.EventBus
-	Auth            core.Authenticator
-	Authorizer      core.Authorizer
-	SwarmController SwarmController
-	WorktreeDiff    WorktreeDiffReader
-	Pool            PoolReader
-	Arbiter         ArbiterReader
+	Store              core.Store
+	Bus                core.EventBus
+	Auth               core.Authenticator
+	Authorizer         core.Authorizer
+	SwarmController    SwarmController
+	WorktreeDiff       WorktreeDiffReader
+	WorktreePatch      WorktreePatchReader
+	Pool               PoolReader
+	Arbiter            ArbiterReader
+	Escalations        EscalationReader
+	ResolveEscalations EscalationResolver
 
 	// 可选运行时展示与传输参数（零值均走安全默认值）。
 	Version          string
@@ -120,17 +147,21 @@ type Deps struct {
 
 // SwarmSummary 描述单条蜂群的轻量观测摘要。
 type SwarmSummary struct {
-	ID           string           `json:"id"`
-	Title        string           `json:"title,omitempty"`
-	WorkDir      string           `json:"work_dir"`
-	OwnerID      string           `json:"owner_id"`
-	Status       core.SwarmStatus `json:"status"`
-	Head         int64            `json:"head"`
-	AgentCount   int              `json:"agent_count"`
-	ActiveAgents int              `json:"active_agents"`
-	DebateCount  int              `json:"debate_count"`
-	CreatedAt    time.Time        `json:"created_at"`
-	UpdatedAt    time.Time        `json:"updated_at"`
+	ID                 string           `json:"id"`
+	Title              string           `json:"title,omitempty"`
+	WorkDir            string           `json:"work_dir"`
+	ProjectID          string           `json:"project_id"`
+	OwnerID            string           `json:"owner_id"`
+	Status             core.SwarmStatus `json:"status"`
+	Head               int64            `json:"head"`
+	AgentCount         int              `json:"agent_count"`
+	ActiveAgents       int              `json:"active_agents"`
+	WorkingAgents      int              `json:"working_agents"`
+	WaitingAgents      int              `json:"waiting_agents"`
+	PendingEscalations int              `json:"pending_escalations"`
+	DebateCount        int              `json:"debate_count"`
+	CreatedAt          time.Time        `json:"created_at"`
+	UpdatedAt          time.Time        `json:"updated_at"`
 }
 
 // StatusResponse 描述 GET /v1/status 的全局节点池与活跃蜂群摘要响应。
@@ -144,9 +175,10 @@ type StatusResponse struct {
 	UpdatedAt    time.Time       `json:"updated_at"`
 }
 
-// ListSwarmsResponse 描述 GET /v1/swarms 响应体。
+// ListSwarmsResponse 描述 GET /v1/swarms 响应体（传 include=agents 时附加轻量全量成员）。
 type ListSwarmsResponse struct {
-	Swarms []SwarmSummary `json:"swarms"`
+	Swarms []SwarmSummary   `json:"swarms"`
+	Agents []core.AgentInfo `json:"agents,omitempty"`
 }
 
 // SwarmResponse 描述创建或停止蜂群的返回结构。
@@ -161,13 +193,23 @@ type AgentView struct {
 	WorktreeDiffError string             `json:"worktree_diff_error,omitempty"`
 }
 
+// AgentDiffResponse 描述 GET /v1/swarms/{id}/agents/{name}/diff 的只读 unified diff 响应。
+type AgentDiffResponse struct {
+	BaseCommit string `json:"base_commit"`
+	File       string `json:"file"`
+	Patch      string `json:"patch"`
+	Truncated  bool   `json:"truncated"`
+	Dirty      bool   `json:"dirty"`
+}
+
 // SwarmDetailResponse 描述 GET /v1/swarms/{id} 的完整观察窗快照。
 type SwarmDetailResponse struct {
-	Swarm          core.SwarmInfo  `json:"swarm"`
-	Agents         []AgentView     `json:"agents"`
-	Debates        []core.Debate   `json:"debates"`
-	ArbiterRecords []ArbiterRecord `json:"arbiter_records"`
-	Head           int64           `json:"head"`
+	Swarm          core.SwarmInfo           `json:"swarm"`
+	Agents         []AgentView              `json:"agents"`
+	Debates        []core.Debate            `json:"debates"`
+	ArbiterRecords []core.ArbiterRecord     `json:"arbiter_records"`
+	Escalations    []core.ArbiterEscalation `json:"escalations"`
+	Head           int64                    `json:"head"`
 }
 
 // MessagesResponse 描述 GET /v1/swarms/{id}/messages 响应，恒返权威 head 与 truncated。
@@ -192,21 +234,24 @@ type MemorySearchResponse struct {
 
 // Server 提供纯 Headless 玻璃观察窗 REST/JSON 与 SSE 实时事件流 http.Handler。
 type Server struct {
-	store           core.Store
-	bus             core.EventBus
-	authMW          *AuthMiddleware
-	controller      SwarmController
-	worktreeDiff    WorktreeDiffReader
-	pool            PoolReader
-	arbiter         ArbiterReader
-	version          string
-	nodeID           string
-	defaultWorkDir   string
-	defaultProjectID string
-	corsAllowOrigin  string
-	sseHeartbeat    time.Duration
-	maxBodyBytes    int64
-	now             func() time.Time
+	store              core.Store
+	bus                core.EventBus
+	authMW             *AuthMiddleware
+	controller         SwarmController
+	worktreeDiff       WorktreeDiffReader
+	worktreePatch      WorktreePatchReader
+	pool               PoolReader
+	arbiter            ArbiterReader
+	escalations        EscalationReader
+	resolveEscalations EscalationResolver
+	version            string
+	nodeID             string
+	defaultWorkDir     string
+	defaultProjectID   string
+	corsAllowOrigin    string
+	sseHeartbeat       time.Duration
+	maxBodyBytes       int64
+	now                func() time.Time
 
 	handler       http.Handler
 	closeCh       chan struct{}
@@ -251,23 +296,33 @@ func NewServer(deps Deps) (*Server, error) {
 		nowFn = time.Now
 	}
 
+	worktreePatch := deps.WorktreePatch
+	if worktreePatch == nil && deps.WorktreeDiff != nil {
+		if pr, ok := deps.WorktreeDiff.(WorktreePatchReader); ok {
+			worktreePatch = pr
+		}
+	}
+
 	s := &Server{
-		store:           deps.Store,
-		bus:             bus,
-		authMW:          NewAuthMiddleware(deps.Auth, deps.Authorizer),
-		controller:      deps.SwarmController,
-		worktreeDiff:    deps.WorktreeDiff,
-		pool:            deps.Pool,
-		arbiter:         deps.Arbiter,
-		version:          strings.TrimSpace(deps.Version),
-		nodeID:           strings.TrimSpace(deps.NodeID),
-		defaultWorkDir:   strings.TrimSpace(deps.DefaultWorkDir),
-		defaultProjectID: strings.TrimSpace(deps.DefaultProjectID),
-		corsAllowOrigin:  strings.TrimSpace(deps.CORSAllowOrigin),
-		sseHeartbeat:    heartbeat,
-		maxBodyBytes:    maxBody,
-		now:             nowFn,
-		closeCh:         make(chan struct{}),
+		store:              deps.Store,
+		bus:                bus,
+		authMW:             NewAuthMiddleware(deps.Auth, deps.Authorizer),
+		controller:         deps.SwarmController,
+		worktreeDiff:       deps.WorktreeDiff,
+		worktreePatch:      worktreePatch,
+		pool:               deps.Pool,
+		arbiter:            deps.Arbiter,
+		escalations:        deps.Escalations,
+		resolveEscalations: deps.ResolveEscalations,
+		version:            strings.TrimSpace(deps.Version),
+		nodeID:             strings.TrimSpace(deps.NodeID),
+		defaultWorkDir:     strings.TrimSpace(deps.DefaultWorkDir),
+		defaultProjectID:   strings.TrimSpace(deps.DefaultProjectID),
+		corsAllowOrigin:    strings.TrimSpace(deps.CORSAllowOrigin),
+		sseHeartbeat:       heartbeat,
+		maxBodyBytes:       maxBody,
+		now:                nowFn,
+		closeCh:            make(chan struct{}),
 	}
 	s.handler = s.buildHandler()
 	return s, nil
@@ -302,6 +357,9 @@ func (s *Server) buildHandler() http.Handler {
 	swarmResource := func(r *http.Request) string {
 		return "swarm:" + strings.TrimSpace(r.PathValue("id"))
 	}
+	agentDiffResource := func(r *http.Request) string {
+		return "swarm:" + strings.TrimSpace(r.PathValue("id")) + ":agent:" + strings.TrimSpace(r.PathValue("name")) + ":diff"
+	}
 	artifactResource := func(r *http.Request) string {
 		raw := strings.TrimSpace(r.PathValue("sha256"))
 		if sha, err := core.ParseArtifactURI(raw); err == nil {
@@ -331,6 +389,9 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("POST /v1/swarms",
 		s.authMW.WrapFunc(ActionSwarmsCreate, constResource("swarms"), nil, s.handleCreateSwarm))
 
+	mux.Handle("GET /v1/events",
+		s.authMW.WrapFunc(ActionEventsSubscribe, constResource("events"), nil, s.handleGlobalEvents))
+
 	mux.Handle("GET /v1/swarms/{id}",
 		s.authMW.WrapFunc(ActionSwarmsRead, swarmResource, swarmIDFromPath, s.handleGetSwarm))
 	mux.Handle("POST /v1/swarms/{id}/stop",
@@ -339,6 +400,8 @@ func (s *Server) buildHandler() http.Handler {
 		s.authMW.WrapFunc(ActionMessagesRead, swarmResource, swarmIDFromPath, s.handleGetMessages))
 	mux.Handle("POST /v1/swarms/{id}/chat",
 		s.authMW.WrapFunc(ActionChatSend, swarmResource, swarmIDFromPath, s.handlePostChat))
+	mux.Handle("GET /v1/swarms/{id}/agents/{name}/diff",
+		s.authMW.WrapFunc(ActionAgentDiffRead, agentDiffResource, swarmIDFromPath, s.handleGetAgentDiff))
 	mux.Handle("GET /v1/swarms/{id}/events",
 		s.authMW.WrapFunc(ActionEventsSubscribe, swarmResource, swarmIDFromPath, s.handleSwarmEvents))
 
@@ -411,7 +474,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		if sw.Status == core.SwarmStatusStopped {
 			continue
 		}
-		summary, err := s.buildSwarmSummary(ctx, sw)
+		summary, _, err := s.buildSwarmSummary(ctx, sw)
 		if err != nil {
 			writeAPIError(w, err)
 			return
@@ -437,6 +500,11 @@ func (s *Server) handleListSwarms(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("非法 status 过滤值 %q，仅支持 active 或 stopped", rawStatus))
 		return
 	}
+	includeAgents, err := parseIncludeAgentsQuery(r.URL.Query().Get("include"))
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
 
 	swarms, err := s.store.ListSwarms(ctx)
 	if err != nil {
@@ -445,16 +513,35 @@ func (s *Server) handleListSwarms(w http.ResponseWriter, r *http.Request) {
 	}
 
 	summaries := make([]SwarmSummary, 0, len(swarms))
+	var allAgents []core.AgentInfo
+	if includeAgents {
+		allAgents = []core.AgentInfo{}
+	}
 	for _, sw := range swarms {
 		if rawStatus != "" && string(sw.Status) != rawStatus {
 			continue
 		}
-		summary, err := s.buildSwarmSummary(ctx, sw)
+		summary, agents, err := s.buildSwarmSummary(ctx, sw)
 		if err != nil {
 			writeAPIError(w, err)
 			return
 		}
 		summaries = append(summaries, summary)
+		if includeAgents && len(agents) > 0 {
+			allAgents = append(allAgents, agents...)
+		}
+	}
+
+	if includeAgents {
+		// 显式请求 include=agents 时即使当前无成员也稳定返回 `"agents": []`。
+		writeJSON(w, http.StatusOK, struct {
+			Swarms []SwarmSummary   `json:"swarms"`
+			Agents []core.AgentInfo `json:"agents"`
+		}{
+			Swarms: summaries,
+			Agents: allAgents,
+		})
+		return
 	}
 
 	writeJSON(w, http.StatusOK, ListSwarmsResponse{Swarms: summaries})
@@ -613,16 +700,25 @@ func (s *Server) handleGetSwarm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	arbiterRecords := []ArbiterRecord{}
-	if s.arbiter != nil {
-		recs, err := s.arbiter.ListArbiterRecords(ctx, swarmID)
-		if err != nil {
-			writeAPIError(w, fmt.Errorf("读取 Arbiter 裁决摘要失败: %w", err))
+	includeResolved := true
+	if rawIncRes := strings.TrimSpace(r.URL.Query().Get("include_resolved")); rawIncRes != "" {
+		v, pErr := parseBoolFlagQuery(rawIncRes, "include_resolved")
+		if pErr != nil {
+			writeAPIError(w, pErr)
 			return
 		}
-		if recs != nil {
-			arbiterRecords = recs
-		}
+		includeResolved = v
+	}
+
+	arbiterRecords, err := s.listArbiterRecords(ctx, swarmID)
+	if err != nil {
+		writeAPIError(w, fmt.Errorf("读取 Arbiter 裁决记录失败: %w", err))
+		return
+	}
+	escalations, err := s.listEscalations(ctx, swarmID, includeResolved)
+	if err != nil {
+		writeAPIError(w, fmt.Errorf("读取 Arbiter 升级事项失败: %w", err))
+		return
 	}
 
 	agentViews := make([]AgentView, 0, len(agents))
@@ -648,7 +744,68 @@ func (s *Server) handleGetSwarm(w http.ResponseWriter, r *http.Request) {
 		Agents:         agentViews,
 		Debates:        debates,
 		ArbiterRecords: arbiterRecords,
+		Escalations:    escalations,
 		Head:           head,
+	})
+}
+
+func (s *Server) handleGetAgentDiff(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	swarmID := strings.TrimSpace(r.PathValue("id"))
+	agentName := strings.TrimSpace(r.PathValue("name"))
+	if swarmID == "" || agentName == "" {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "swarm id 与 agent name 不能为空")
+		return
+	}
+
+	cleanFile, err := validatePatchFileQuery(r.URL.Query().Get("file"))
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	maxBytes, err := parseNonNegIntQuery(r.URL.Query().Get("max_bytes"), "max_bytes")
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+
+	if _, err := s.store.GetSwarm(ctx, swarmID); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	agent, err := s.store.GetAgent(ctx, swarmID, agentName)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	if strings.TrimSpace(agent.WorkDir) == "" {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("成员 %s 未绑定有效工作树目录", agent.Name))
+		return
+	}
+	if s.worktreePatch == nil {
+		writeError(w, http.StatusNotFound, "not_found", "当前服务端未启用只读工作树 diff 导出能力")
+		return
+	}
+
+	patch, err := s.worktreePatch.DiffPatch(ctx, agent.WorkDir, "", cleanFile, maxBytes)
+	if err != nil {
+		switch {
+		case errors.Is(err, core.ErrInvalidArgument):
+			writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
+		case errors.Is(err, core.ErrNotFound), errors.Is(err, core.ErrNotGitRepo), errors.Is(err, os.ErrNotExist):
+			writeError(w, http.StatusNotFound, "not_found", err.Error())
+		default:
+			writeAPIError(w, fmt.Errorf("导出成员 %s 工作树 diff 失败: %w", agent.Name, err))
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, AgentDiffResponse{
+		BaseCommit: patch.BaseCommit,
+		File:       patch.File,
+		Patch:      patch.Patch,
+		Truncated:  patch.Truncated,
+		Dirty:      patch.Dirty,
 	})
 }
 
@@ -747,6 +904,7 @@ func (s *Server) handlePostChat(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, err)
 			return
 		}
+		s.resolveSwarmEscalations(ctx, swarmID, saved.CreatedAt)
 		writeJSON(w, http.StatusCreated, ChatResponse{
 			Message: saved,
 			Head:    saved.Seq,
@@ -822,6 +980,7 @@ func (s *Server) handlePostChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.resolveSwarmEscalations(ctx, swarmID, saved.CreatedAt)
 	s.bus.Publish(core.NewMessageEvent(saved))
 
 	writeJSON(w, http.StatusCreated, ChatResponse{
@@ -920,38 +1079,160 @@ func (s *Server) handleSearchMemory(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) buildSwarmSummary(ctx context.Context, sw core.SwarmInfo) (SwarmSummary, error) {
+func (s *Server) listArbiterRecords(ctx context.Context, swarmID string) ([]core.ArbiterRecord, error) {
+	var (
+		recs []core.ArbiterRecord
+		err  error
+	)
+	if s.arbiter != nil {
+		recs, err = s.arbiter.ListArbiterRecords(ctx, swarmID)
+	} else {
+		recs, err = s.store.ListArbiterRecords(ctx, swarmID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if recs == nil {
+		return []core.ArbiterRecord{}, nil
+	}
+	return recs, nil
+}
+
+func (s *Server) listEscalations(ctx context.Context, swarmID string, includeResolved bool) ([]core.ArbiterEscalation, error) {
+	var (
+		escs []core.ArbiterEscalation
+		err  error
+	)
+	if s.escalations != nil {
+		escs, err = s.escalations.ListEscalations(ctx, swarmID, includeResolved)
+	} else {
+		escs, err = s.store.ListEscalations(ctx, swarmID, includeResolved)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if escs == nil {
+		return []core.ArbiterEscalation{}, nil
+	}
+	return escs, nil
+}
+
+func (s *Server) resolveSwarmEscalations(ctx context.Context, swarmID string, msgTime time.Time) {
+	before := s.now().UTC()
+	if !msgTime.IsZero() && msgTime.UTC().After(before) {
+		before = msgTime.UTC()
+	}
+	if s.resolveEscalations != nil {
+		_, _ = s.resolveEscalations.ResolveEscalationsBefore(ctx, swarmID, before)
+		return
+	}
+	_, _ = s.store.ResolveEscalationsBefore(ctx, swarmID, before)
+}
+
+func (s *Server) buildSwarmSummary(ctx context.Context, sw core.SwarmInfo) (SwarmSummary, []core.AgentInfo, error) {
 	head, err := s.store.HeadSeq(ctx, sw.ID)
 	if err != nil {
-		return SwarmSummary{}, fmt.Errorf("读取蜂群 %s 游标失败: %w", sw.ID, err)
+		return SwarmSummary{}, nil, fmt.Errorf("读取蜂群 %s 游标失败: %w", sw.ID, err)
 	}
 	agents, err := s.store.ListAgents(ctx, sw.ID)
 	if err != nil {
-		return SwarmSummary{}, fmt.Errorf("读取蜂群 %s 成员失败: %w", sw.ID, err)
+		return SwarmSummary{}, nil, fmt.Errorf("读取蜂群 %s 成员失败: %w", sw.ID, err)
 	}
 	debates, err := s.store.ListDebates(ctx, sw.ID)
 	if err != nil {
-		return SwarmSummary{}, fmt.Errorf("读取蜂群 %s 辩论列表失败: %w", sw.ID, err)
+		return SwarmSummary{}, nil, fmt.Errorf("读取蜂群 %s 辩论列表失败: %w", sw.ID, err)
 	}
-	activeAgents := 0
+	pendingEscs, err := s.listEscalations(ctx, sw.ID, false)
+	if err != nil {
+		return SwarmSummary{}, nil, fmt.Errorf("读取蜂群 %s 待处理升级项失败: %w", sw.ID, err)
+	}
+	workingAgents := 0
+	waitingAgents := 0
 	for _, a := range agents {
-		if a.State == core.AgentStateWorking || a.State == core.AgentStateWaiting {
-			activeAgents++
+		switch a.State {
+		case core.AgentStateWorking:
+			workingAgents++
+		case core.AgentStateWaiting:
+			waitingAgents++
 		}
 	}
 	return SwarmSummary{
-		ID:           sw.ID,
-		Title:        sw.Title,
-		WorkDir:      sw.WorkDir,
-		OwnerID:      sw.OwnerID,
-		Status:       sw.Status,
-		Head:         head,
-		AgentCount:   len(agents),
-		ActiveAgents: activeAgents,
-		DebateCount:  len(debates),
-		CreatedAt:    sw.CreatedAt,
-		UpdatedAt:    sw.UpdatedAt,
-	}, nil
+		ID:                 sw.ID,
+		Title:              sw.Title,
+		WorkDir:            sw.WorkDir,
+		ProjectID:          projectIDForWorkDir(sw.WorkDir),
+		OwnerID:            sw.OwnerID,
+		Status:             sw.Status,
+		Head:               head,
+		AgentCount:         len(agents),
+		ActiveAgents:       workingAgents + waitingAgents,
+		WorkingAgents:      workingAgents,
+		WaitingAgents:      waitingAgents,
+		PendingEscalations: len(pendingEscs),
+		DebateCount:        len(debates),
+		CreatedAt:          sw.CreatedAt,
+		UpdatedAt:          sw.UpdatedAt,
+	}, agents, nil
+}
+
+// projectIDForWorkDir 与 mcp.ProjectIDForWorkDir 保持字节级一致的确定性项目隔离 ID 算法。
+func projectIDForWorkDir(workDir string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(workDir))
+	if cleaned == "" || cleaned == "." {
+		return "project.default"
+	}
+	sum := sha256.Sum256([]byte(cleaned))
+	return "project." + hex.EncodeToString(sum[:8])
+}
+
+func parseIncludeAgentsQuery(raw string) (bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false, nil
+	}
+	includeAgents := false
+	for _, part := range strings.Split(trimmed, ",") {
+		tok := strings.ToLower(strings.TrimSpace(part))
+		if tok == "" {
+			continue
+		}
+		if tok == "agents" {
+			includeAgents = true
+			continue
+		}
+		return false, fmt.Errorf("%w: 不支持的 include 参数值 %q（仅支持 agents）", core.ErrInvalidArgument, part)
+	}
+	return includeAgents, nil
+}
+
+func validatePatchFileQuery(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", fmt.Errorf("%w: file 参数包含非法 NUL 字节", core.ErrInvalidArgument)
+	}
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "\\") {
+		return "", fmt.Errorf("%w: file 参数必须为相对路径，拒绝绝对路径 %q", core.ErrInvalidArgument, raw)
+	}
+	if len(trimmed) >= 2 && trimmed[1] == ':' && ((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z')) {
+		return "", fmt.Errorf("%w: file 参数包含非法盘符前缀 %q", core.ErrInvalidArgument, raw)
+	}
+	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	cleaned := path.Clean(normalized)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("%w: file 参数存在非法目录穿越 %q", core.ErrInvalidArgument, raw)
+	}
+	if cleaned == ".git" || strings.HasPrefix(cleaned, ".git/") {
+		return "", fmt.Errorf("%w: 拒绝读取 .git 内部元数据路径 %q", core.ErrInvalidArgument, raw)
+	}
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == ".git" {
+			return "", fmt.Errorf("%w: 拒绝读取 .git 内部元数据路径 %q", core.ErrInvalidArgument, raw)
+		}
+	}
+	return cleaned, nil
 }
 
 var errBodyTooLarge = errors.New("请求体超过大小上限")

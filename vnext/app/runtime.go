@@ -464,16 +464,21 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		VerdictHandler:        verdictHandler,
 		PoolProvider:          rt.PoolNodes,
 		OnMemberCursorAdvance: rt.delivery.advanceSeen,
-		MCPBaseURL:            mcpBaseURL,
-		LocalNodeID:           nodeID,
-		DefaultHarness:        cfg.DefaultHarness,
-		DefaultModel:          cfg.DefaultModel,
-		DefaultEffort:         cfg.DefaultEffort,
-		DefaultWorkDir:        workDir,
-		TempDir:               cfg.TempDir,
-		SpillThreshold:        cfg.SpillThreshold,
-		WaitTimeout:           cfg.WaitTimeout,
-		DebateRoundTimeout:    cfg.DebateRoundTimeout,
+		OnAgentDone: func(swarmID, agentName string) {
+			if rt.arbiter != nil {
+				rt.arbiter.MarkDonePosted(swarmID, agentName)
+			}
+		},
+		MCPBaseURL:         mcpBaseURL,
+		LocalNodeID:        nodeID,
+		DefaultHarness:     cfg.DefaultHarness,
+		DefaultModel:       cfg.DefaultModel,
+		DefaultEffort:      cfg.DefaultEffort,
+		DefaultWorkDir:     workDir,
+		TempDir:            cfg.TempDir,
+		SpillThreshold:     cfg.SpillThreshold,
+		WaitTimeout:        cfg.WaitTimeout,
+		DebateRoundTimeout: cfg.DebateRoundTimeout,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("初始化 MCP 内核失败: %w", err)
@@ -481,19 +486,22 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	rt.engine = eng
 
 	apiSrv, err := api.NewServer(api.Deps{
-		Store:            rt.store,
-		Bus:              bus,
-		Auth:             auth,
-		Authorizer:       authz,
-		SwarmController:  &runtimeSwarmController{rt: rt},
-		WorktreeDiff:     wtAdapter,
-		Pool:             api.PoolReaderFunc(rt.PoolNodes),
-		Arbiter:          api.ArbiterReaderFunc(rt.listArbiterRecords),
-		Version:          Version,
-		NodeID:           nodeID,
-		DefaultWorkDir:   workDir,
-		DefaultProjectID: mcp.ProjectIDForWorkDir(workDir),
-		CORSAllowOrigin:  cfg.CORSAllowOrigin,
+		Store:              rt.store,
+		Bus:                bus,
+		Auth:               auth,
+		Authorizer:         authz,
+		SwarmController:    &runtimeSwarmController{rt: rt},
+		WorktreeDiff:       wtAdapter,
+		WorktreePatch:      wtAdapter,
+		Pool:               api.PoolReaderFunc(rt.PoolNodes),
+		Arbiter:            api.ArbiterReaderFunc(rt.listArbiterRecords),
+		Escalations:        api.EscalationReaderFunc(rt.listEscalations),
+		ResolveEscalations: api.EscalationResolverFunc(rt.resolveEscalationsBefore),
+		Version:            Version,
+		NodeID:             nodeID,
+		DefaultWorkDir:     workDir,
+		DefaultProjectID:   mcp.ProjectIDForWorkDir(workDir),
+		CORSAllowOrigin:    cfg.CORSAllowOrigin,
 	})
 	if err != nil {
 		_ = eng.Close()
@@ -703,11 +711,45 @@ func (r *Runtime) dispatchArbiterAlert(alert arbiter.Alert) {
 	}()
 }
 
-func (r *Runtime) listArbiterRecords(_ context.Context, swarmID string) ([]api.ArbiterRecord, error) {
-	if r.arbiter == nil {
-		return []api.ArbiterRecord{}, nil
+func (r *Runtime) listArbiterRecords(ctx context.Context, swarmID string) ([]core.ArbiterRecord, error) {
+	if r.store != nil {
+		recs, err := r.store.ListArbiterRecords(ctx, swarmID)
+		if err != nil {
+			return nil, err
+		}
+		if recs == nil {
+			return []core.ArbiterRecord{}, nil
+		}
+		return recs, nil
 	}
-	return mapArbiterRecords(r.arbiter.Records(swarmID)), nil
+	if r.arbiter == nil {
+		return []core.ArbiterRecord{}, nil
+	}
+	return r.arbiter.Records(swarmID), nil
+}
+
+func (r *Runtime) listEscalations(ctx context.Context, swarmID string, includeResolved bool) ([]core.ArbiterEscalation, error) {
+	if r.store != nil {
+		escs, err := r.store.ListEscalations(ctx, swarmID, includeResolved)
+		if err != nil {
+			return nil, err
+		}
+		if escs == nil {
+			return []core.ArbiterEscalation{}, nil
+		}
+		return escs, nil
+	}
+	if r.arbiter == nil {
+		return []core.ArbiterEscalation{}, nil
+	}
+	return r.arbiter.ListEscalations(ctx, swarmID, includeResolved)
+}
+
+func (r *Runtime) resolveEscalationsBefore(ctx context.Context, swarmID string, before time.Time) (int, error) {
+	if r.store == nil {
+		return 0, nil
+	}
+	return r.store.ResolveEscalationsBefore(ctx, swarmID, before)
 }
 
 func (r *Runtime) buildHTTPHandler(artifactAuth core.Authenticator, artifactAuthz core.Authorizer) http.Handler {
@@ -811,6 +853,7 @@ func (r *Runtime) defaultDebateRunner(ctx context.Context, req mcp.DebatePartici
 	if harness == "" {
 		harness = r.firstAvailableHarness(ctx)
 	}
+	model := r.resolveDebateModel(ctx, runner, "", harness, req.Participant.Model)
 
 	prompt := r.buildDebatePrompt(ctx, req)
 	agentID := fmt.Sprintf("debp-%s-r%d-%s-%s", req.DebateID, req.Round, req.Participant.Name, shortHex())
@@ -820,10 +863,10 @@ func (r *Runtime) defaultDebateRunner(ctx context.Context, req mcp.DebatePartici
 		AgentName:    req.Participant.Name,
 		Role:         core.AgentRoleVerifier,
 		Harness:      harness,
-		Model:        req.Participant.Model,
+		Model:        model,
 		Effort:       req.Participant.Effort,
 		WorkDir:      workDir,
-		SystemPrompt: "你是独立只读评审员。仅基于议题与参考信息独立给出简洁立场、关键依据与风险权衡，严禁修改文件。",
+		SystemPrompt: "你是独立只读评审员。仅基于议题与参考信息独立给出立场、关键依据与风险权衡，严禁修改文件。",
 		UseHolder:    false,
 		ReadOnly:     true,
 	})
@@ -848,6 +891,18 @@ func (r *Runtime) defaultDebateRunner(ctx context.Context, req mcp.DebatePartici
 		return mcp.DebateParticipantResult{}, fmt.Errorf("下发盲评审题至 %s 失败: %w", req.Participant.Name, err)
 	}
 
+	actualHarness := strings.TrimSpace(handle.Harness)
+	if actualHarness == "" {
+		actualHarness = harness
+	}
+	finalizeResult := func(pos string) mcp.DebateParticipantResult {
+		return mcp.DebateParticipantResult{
+			Position: pos,
+			Harness:  actualHarness,
+			Model:    r.resolveDebateModel(ctx, runner, handle.AgentID, actualHarness, model),
+		}
+	}
+
 	var out strings.Builder
 	for {
 		select {
@@ -862,11 +917,7 @@ func (r *Runtime) defaultDebateRunner(ctx context.Context, req mcp.DebatePartici
 				if pos == "" {
 					return mcp.DebateParticipantResult{}, fmt.Errorf("盲评审员 %s 事件流提前关闭且无立场输出", req.Participant.Name)
 				}
-				return mcp.DebateParticipantResult{
-					Position: pos,
-					Harness:  harness,
-					Model:    req.Participant.Model,
-				}, nil
+				return finalizeResult(pos), nil
 			}
 			if ev.TurnID != "" && turnID != "" && ev.TurnID != turnID {
 				continue
@@ -878,26 +929,54 @@ func (r *Runtime) defaultDebateRunner(ctx context.Context, req mcp.DebatePartici
 				if out.Len() == 0 && ev.Text != "" {
 					out.WriteString(ev.Text)
 				}
-				return mcp.DebateParticipantResult{
-					Position: strings.TrimSpace(out.String()),
-					Harness:  harness,
-					Model:    req.Participant.Model,
-				}, nil
+				return finalizeResult(strings.TrimSpace(out.String())), nil
 			case core.RunnerEventTurnFailed:
 				return mcp.DebateParticipantResult{}, fmt.Errorf("盲评审员 %s 回合失败: %s", req.Participant.Name, ev.Error)
 			case core.RunnerEventExited:
 				pos := strings.TrimSpace(out.String())
 				if pos != "" {
-					return mcp.DebateParticipantResult{
-						Position: pos,
-						Harness:  harness,
-						Model:    req.Participant.Model,
-					}, nil
+					return finalizeResult(pos), nil
 				}
 				return mcp.DebateParticipantResult{}, fmt.Errorf("盲评审员 %s 意外退出: %s", req.Participant.Name, ev.Error)
 			}
 		}
 	}
+}
+
+type sessionModelQuerier interface {
+	SessionModel(agentID string) string
+}
+
+func (r *Runtime) resolveDebateModel(ctx context.Context, runner core.Runner, agentID, harness, existing string) string {
+	if strings.TrimSpace(agentID) != "" {
+		if q, ok := runner.(sessionModelQuerier); ok {
+			if m := strings.TrimSpace(q.SessionModel(agentID)); m != "" {
+				return m
+			}
+		}
+		if r.rawRunner != nil && r.rawRunner != runner {
+			if q, ok := r.rawRunner.(sessionModelQuerier); ok {
+				if m := strings.TrimSpace(q.SessionModel(agentID)); m != "" {
+					return m
+				}
+			}
+		}
+	}
+	if m := strings.TrimSpace(existing); m != "" {
+		return m
+	}
+	if runner != nil {
+		if caps, err := runner.Harnesses(ctx); err == nil {
+			for _, c := range caps {
+				if strings.EqualFold(strings.TrimSpace(c.Name), strings.TrimSpace(harness)) && len(c.Models) > 0 {
+					if m := strings.TrimSpace(c.Models[0]); m != "" {
+						return m
+					}
+				}
+			}
+		}
+	}
+	return ""
 }
 
 const maxDebateContextRefBytes = 8 * 1024

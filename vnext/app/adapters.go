@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/nerv-project/nerv/vnext/api"
-	"github.com/nerv-project/nerv/vnext/arbiter"
 	"github.com/nerv-project/nerv/vnext/core"
 	"github.com/nerv-project/nerv/vnext/transport"
 )
@@ -194,62 +193,13 @@ func (c *runtimeSwarmController) SendHumanMessage(ctx context.Context, actor cor
 	if err != nil {
 		return core.Message{}, fmt.Errorf("定序写入人类指令失败: %w", err)
 	}
+	resolveAt := saved.CreatedAt
+	if resolveAt.IsZero() {
+		resolveAt = time.Now().UTC()
+	}
+	_, _ = c.rt.store.ResolveEscalationsBefore(ctx, swarmID, resolveAt)
 	c.rt.bus.Publish(core.NewMessageEvent(saved))
 	return saved, nil
-}
-
-// mapArbiterRecords 将 arbiter.Engine 的裁决历史映射为 vnext/api 解耦观测结构。
-func mapArbiterRecords(records []arbiter.Record) []api.ArbiterRecord {
-	if len(records) == 0 {
-		return []api.ArbiterRecord{}
-	}
-	out := make([]api.ArbiterRecord, 0, len(records))
-	for _, rec := range records {
-		item := api.ArbiterRecord{
-			ID:               rec.ID,
-			SwarmID:          rec.SwarmID,
-			AgentName:        rec.TargetAgent,
-			Trigger:          primarySignalTrigger(rec),
-			Signals:          formatArbiterSignals(rec.Signals),
-			ArbiterHarness:   rec.ArbiterHarness,
-			SnapshotArtifact: rec.SnapshotArtifactURI,
-			ReplacementAgent: rec.ReplacementAgent,
-			Error:            rec.Error,
-			CreatedAt:        rec.CreatedAt,
-		}
-		if rec.Verdict != nil {
-			item.Verdict = *rec.Verdict
-		}
-		out = append(out, item)
-	}
-	return out
-}
-
-func primarySignalTrigger(rec arbiter.Record) string {
-	for _, s := range rec.Signals {
-		if s.Layer == arbiter.SignalLayerL2 || s.Layer == arbiter.SignalLayerL3 {
-			return string(s.Kind)
-		}
-	}
-	if len(rec.Signals) > 0 {
-		return string(rec.Signals[0].Kind)
-	}
-	return string(rec.Status)
-}
-
-func formatArbiterSignals(signals []arbiter.Signal) []string {
-	if len(signals) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(signals))
-	for _, s := range signals {
-		if strings.TrimSpace(s.Detail) != "" {
-			out = append(out, fmt.Sprintf("%s/%s: %s", s.Layer, s.Kind, s.Detail))
-		} else {
-			out = append(out, fmt.Sprintf("%s/%s", s.Layer, s.Kind))
-		}
-	}
-	return out
 }
 
 // resolveAuthComponents 按 Config 装配外部 API/MCP 与跨机内部对象传输的可插拔认证组件。

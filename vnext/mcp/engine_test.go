@@ -265,6 +265,18 @@ func (s *memStore) ListDebates(_ context.Context, swarmID string) ([]core.Debate
 	return out, nil
 }
 
+func (s *memStore) SaveArbiterRecord(_ context.Context, _ core.ArbiterRecord) error { return nil }
+func (s *memStore) ListArbiterRecords(_ context.Context, _ string) ([]core.ArbiterRecord, error) {
+	return nil, nil
+}
+func (s *memStore) SaveEscalation(_ context.Context, _ core.ArbiterEscalation) error { return nil }
+func (s *memStore) ListEscalations(_ context.Context, _ string, _ bool) ([]core.ArbiterEscalation, error) {
+	return nil, nil
+}
+func (s *memStore) ResolveEscalationsBefore(_ context.Context, _ string, _ time.Time) (int, error) {
+	return 0, nil
+}
+
 func (s *memStore) Close() error { return nil }
 
 type fakeRunner struct {
@@ -391,6 +403,10 @@ func (w *fakeWorktree) DiffStat(context.Context, string) (core.WorktreeDiff, err
 
 func (w *fakeWorktree) DiffStatAgainstBase(context.Context, string, string) (core.WorktreeDiff, error) {
 	return core.WorktreeDiff{}, nil
+}
+
+func (w *fakeWorktree) DiffPatch(_ context.Context, _, _, file string, _ int) (core.WorktreePatch, error) {
+	return core.WorktreePatch{BaseCommit: "deadbeef", File: file}, nil
 }
 
 func (w *fakeWorktree) SnapshotDirty(context.Context, string, string) (core.WorktreeSnapshot, error) {

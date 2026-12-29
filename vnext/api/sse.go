@@ -15,6 +15,74 @@ import (
 
 const headerLastEventID = "Last-Event-ID"
 
+// SSESnapshotPayload 描述 GET /v1/swarms/{id}/events 在 Last-Event-ID 补发完成后推送的一帧状态同步快照。
+type SSESnapshotPayload struct {
+	SwarmID string           `json:"swarm_id"`
+	Agents  []core.AgentInfo `json:"agents"`
+	Debates []core.Debate    `json:"debates"`
+	Head    int64            `json:"head"`
+}
+
+// handleGlobalEvents 提供 GET /v1/events 全局级实时 SSE 事件流（订阅全部蜂群）。
+// 仅推送实时 message|agent_state|debate|arbiter 事件与 : ping 心跳，不回放历史消息。
+func (s *Server) handleGlobalEvents(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming_unsupported", "当前 HTTP 响应写入器不支持流式刷新")
+		return
+	}
+
+	select {
+	case <-s.closeCh:
+		writeError(w, http.StatusServiceUnavailable, "server_closed", "服务正在关闭，拒绝新的事件流订阅")
+		return
+	default:
+	}
+
+	evCh, unsubscribe := s.bus.Subscribe("")
+	defer unsubscribe()
+
+	s.activeStreams.Add(1)
+	defer s.activeStreams.Add(-1)
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	ticker := time.NewTicker(s.sseHeartbeat)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.closeCh:
+			return
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		case ev, ok := <-evCh:
+			if !ok {
+				return
+			}
+			if !isSupportedSSEEventKind(ev.Kind) {
+				continue
+			}
+			if err := writeSSEEvent(w, ev); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
 // handleSwarmEvents 提供 GET /v1/swarms/{id}/events 实时 SSE 事件流。
 // 先订阅 EventBus 再按 Last-Event-ID 补发历史消息，避免断连重连期间丢消息或重复推送；
 // 同时支持可配置心跳注释（: ping\n\n）与客户端断连/服务关停时的零泄漏资源回收。
@@ -69,6 +137,9 @@ func (s *Server) handleSwarmEvents(w http.ResponseWriter, r *http.Request) {
 		var replayErr error
 		highWaterSeq, replayErr = s.replayMissedMessages(ctx, w, flusher, swarmID, lastSeq)
 		if replayErr != nil {
+			return
+		}
+		if snapErr := s.writeSwarmSnapshotFrame(ctx, w, flusher, swarmID, highWaterSeq); snapErr != nil {
 			return
 		}
 	}
@@ -210,4 +281,47 @@ func writeSSEEvent(w io.Writer, ev core.BusEvent) error {
 
 	_, err = io.WriteString(w, sb.String())
 	return err
+}
+
+func (s *Server) writeSwarmSnapshotFrame(ctx context.Context, w io.Writer, flusher http.Flusher, swarmID string, minHead int64) error {
+	agents, err := s.store.ListAgents(ctx, swarmID)
+	if err != nil {
+		return err
+	}
+	debates, err := s.store.ListDebates(ctx, swarmID)
+	if err != nil {
+		return err
+	}
+	head, err := s.store.HeadSeq(ctx, swarmID)
+	if err != nil {
+		return err
+	}
+	if minHead > head {
+		head = minHead
+	}
+	if agents == nil {
+		agents = []core.AgentInfo{}
+	}
+	if debates == nil {
+		debates = []core.Debate{}
+	}
+	payload, err := json.Marshal(SSESnapshotPayload{
+		SwarmID: swarmID,
+		Agents:  agents,
+		Debates: debates,
+		Head:    head,
+	})
+	if err != nil {
+		return fmt.Errorf("序列化 SSE snapshot 帧失败: %w", err)
+	}
+	var sb strings.Builder
+	sb.Grow(len(payload) + 32)
+	sb.WriteString("event: snapshot\ndata: ")
+	sb.Write(payload)
+	sb.WriteString("\n\n")
+	if _, err := io.WriteString(w, sb.String()); err != nil {
+		return err
+	}
+	flusher.Flush()
+	return nil
 }

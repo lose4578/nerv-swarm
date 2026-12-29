@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,8 +48,14 @@ func (e *Engine) handlePost(ctx context.Context, call CallContext, rawArgs json.
 	if err != nil {
 		return nil, err
 	}
-	// 必须在 Spill 裁剪前从完整原文提取 @name，防止中段/尾部点名丢失。
-	mentions := dedupeStrings(append(toMentions, core.ExtractMentions(args.Text)...))
+	// 私聊通道 dm:<peer> 严格仅唤醒目标 <peer>，避免私聊正文中提及第三人导致误唤醒；
+	// 非私聊通道在 Spill 裁剪前从完整原文提取否定语境感知的 @name 列表。
+	var mentions []string
+	if strings.HasPrefix(channel, "dm:") {
+		mentions = dedupeStrings(toMentions)
+	} else {
+		mentions = dedupeStrings(append(toMentions, core.ExtractMentions(args.Text)...))
+	}
 
 	// 处理受限目录大文件直读入柜（attach_paths）。
 	refs := dedupeStrings(args.Refs)
@@ -148,6 +155,11 @@ func (e *Engine) handlePost(ctx context.Context, call CallContext, rawArgs json.
 	// 更新发言者客观通道轨迹、已见游标与最后进展时间（不阻断正常发帖）。
 	e.touchSenderFootprint(ctx, swarm.ID, call.AgentName, saved.Channel, saved.Seq, now)
 	e.advanceMemberCursor(swarm.ID, call.AgentName, saved.Seq)
+
+	// 若本次为结单发帖（done=true），先于事件广播同步通知运行态/Arbiter 记录 done_posted=true，消除退出竞态。
+	if saved.Done && e.onAgentDone != nil {
+		e.onAgentDone(swarm.ID, call.AgentName)
+	}
 
 	// 落盘后经 EventBus 即时唤醒被点名或私信目标成员。
 	e.bus.Publish(core.NewMessageEvent(saved))
@@ -457,16 +469,18 @@ func (e *Engine) handleWait(ctx context.Context, call CallContext, rawArgs json.
 		MentionsOnly: mentionsOnly,
 	})
 	if err != nil {
-		// 心跳超时返回 status:"quiet" + 权威 head，绝不报错。
+		// 心跳超时返回 status:"quiet" + 权威 head + 紧凑非退出同伴客观摘要，绝不报错。
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			head, headErr := e.store.HeadSeq(ctx, swarm.ID)
 			if headErr != nil {
 				return nil, headErr
 			}
+			active := e.buildWaitActivePeers(ctx, swarm.ID, call.AgentName)
 			return map[string]any{
 				"status":   "quiet",
 				"head":     head,
 				"messages": []core.Message{},
+				"active":   active,
 			}, nil
 		}
 		return nil, err
@@ -497,6 +511,73 @@ func (e *Engine) handleWait(ctx context.Context, call CallContext, rawArgs json.
 		"head":     head,
 		"messages": msgs,
 	}, nil
+}
+
+type waitActivePeer struct {
+	Name            string          `json:"name"`
+	State           core.AgentState `json:"state"`
+	Turns           int             `json:"turns"`
+	Errors          int             `json:"errors"`
+	LastProgressSec int64           `json:"last_progress_sec"`
+}
+
+// buildWaitActivePeers 返回非退出同伴的紧凑客观状态摘要（排除调用方自身与 stopped/killed），
+// 附带在 wait quiet 心跳回包中以省去纯盲询。
+func (e *Engine) buildWaitActivePeers(ctx context.Context, swarmID, selfName string) []waitActivePeer {
+	agents, err := e.store.ListAgents(ctx, swarmID)
+	if err != nil || len(agents) == 0 {
+		return []waitActivePeer{}
+	}
+	now := e.now().UTC()
+	out := make([]waitActivePeer, 0, len(agents))
+	for _, a := range agents {
+		if strings.EqualFold(a.Name, selfName) {
+			continue
+		}
+		if a.State == core.AgentStateStopped || a.State == core.AgentStateKilled {
+			continue
+		}
+		turns := 0
+		errStreak := 0
+		var refTime time.Time
+		if a.Footprint != nil {
+			turns = a.Footprint.AgeTurns
+			errStreak = a.Footprint.ErrorStreak
+			if a.Footprint.LastProgressAt != nil && !a.Footprint.LastProgressAt.IsZero() {
+				refTime = a.Footprint.LastProgressAt.UTC()
+			}
+		}
+		if refTime.IsZero() {
+			if !a.UpdatedAt.IsZero() {
+				refTime = a.UpdatedAt.UTC()
+			} else if !a.CreatedAt.IsZero() {
+				refTime = a.CreatedAt.UTC()
+			}
+		}
+		var lastProgressSec int64
+		if !refTime.IsZero() {
+			if sec := int64(now.Sub(refTime).Seconds()); sec > 0 {
+				lastProgressSec = sec
+			}
+		}
+		out = append(out, waitActivePeer{
+			Name:            a.Name,
+			State:           a.State,
+			Turns:           turns,
+			Errors:          errStreak,
+			LastProgressSec: lastProgressSec,
+		})
+	}
+	slices.SortFunc(out, func(a, b waitActivePeer) int {
+		if a.Name == "coordinator" && b.Name != "coordinator" {
+			return -1
+		}
+		if b.Name == "coordinator" && a.Name != "coordinator" {
+			return 1
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	return out
 }
 
 type recallArgs struct {

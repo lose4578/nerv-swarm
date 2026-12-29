@@ -34,6 +34,7 @@ const (
 	ActionSwarmsStop      = "api.swarms.stop"
 	ActionMessagesRead    = "api.messages.read"
 	ActionChatSend        = "api.chat.send"
+	ActionAgentDiffRead   = "api.agent_diff.read"
 	ActionArtifactsRead   = "api.artifacts.read"
 	ActionMemoryRead      = "api.memory.read"
 	ActionEventsSubscribe = "api.events.subscribe"

@@ -25,13 +25,15 @@ import (
 // ==================== 纯标准库测试桩与真实临时 Git Worktree 管理器 ====================
 
 type memStore struct {
-	mu        sync.Mutex
-	swarms    map[string]core.SwarmInfo
-	agents    map[string]core.AgentInfo
-	messages  map[string][]core.Message
-	artifacts map[string]core.Artifact
-	memories  map[string]core.MemoryEntry
-	debates   map[string]core.Debate
+	mu             sync.Mutex
+	swarms         map[string]core.SwarmInfo
+	agents         map[string]core.AgentInfo
+	messages       map[string][]core.Message
+	artifacts      map[string]core.Artifact
+	memories       map[string]core.MemoryEntry
+	debates        map[string]core.Debate
+	arbiterRecords []core.ArbiterRecord
+	escalations    []core.ArbiterEscalation
 }
 
 func newMemStore() *memStore {
@@ -220,6 +222,77 @@ func (s *memStore) ListDebates(_ context.Context, swarmID string) ([]core.Debate
 		}
 	}
 	return out, nil
+}
+
+func (s *memStore) SaveArbiterRecord(_ context.Context, rec core.ArbiterRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.arbiterRecords {
+		if s.arbiterRecords[i].ID == rec.ID {
+			s.arbiterRecords[i] = rec
+			return nil
+		}
+	}
+	s.arbiterRecords = append(s.arbiterRecords, rec)
+	return nil
+}
+
+func (s *memStore) ListArbiterRecords(_ context.Context, swarmID string) ([]core.ArbiterRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []core.ArbiterRecord
+	for _, r := range s.arbiterRecords {
+		if swarmID == "" || r.SwarmID == swarmID {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (s *memStore) SaveEscalation(_ context.Context, esc core.ArbiterEscalation) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := cloneEscalation(esc)
+	for i := range s.escalations {
+		if s.escalations[i].ID == cp.ID {
+			s.escalations[i] = cp
+			return nil
+		}
+	}
+	s.escalations = append(s.escalations, cp)
+	return nil
+}
+
+func (s *memStore) ListEscalations(_ context.Context, swarmID string, includeResolved bool) ([]core.ArbiterEscalation, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []core.ArbiterEscalation
+	for _, esc := range s.escalations {
+		if swarmID != "" && esc.SwarmID != swarmID {
+			continue
+		}
+		if !includeResolved && esc.Resolved {
+			continue
+		}
+		out = append(out, cloneEscalation(esc))
+	}
+	return out, nil
+}
+
+func (s *memStore) ResolveEscalationsBefore(_ context.Context, swarmID string, before time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	t := before.UTC()
+	for i := range s.escalations {
+		if s.escalations[i].SwarmID == swarmID && !s.escalations[i].Resolved && !s.escalations[i].CreatedAt.After(t) {
+			s.escalations[i].Resolved = true
+			rt := t
+			s.escalations[i].ResolvedAt = &rt
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (s *memStore) Close() error { return nil }
@@ -429,6 +502,22 @@ func (w *realGitWorktree) DiffStatAgainstBase(ctx context.Context, worktreeDir, 
 	}, nil
 }
 
+func (w *realGitWorktree) DiffPatch(ctx context.Context, worktreeDir, baseRef, file string, _ int) (core.WorktreePatch, error) {
+	ref := strings.TrimSpace(baseRef)
+	if ref == "" {
+		ref = "HEAD"
+	}
+	args := []string{"-C", worktreeDir, "diff", ref}
+	if strings.TrimSpace(file) != "" {
+		args = append(args, "--", file)
+	}
+	out, err := runTestGit(ctx, args...)
+	if err != nil {
+		return core.WorktreePatch{}, err
+	}
+	return core.WorktreePatch{BaseCommit: ref, File: file, Patch: out}, nil
+}
+
 func (w *realGitWorktree) SnapshotDirty(ctx context.Context, worktreeDir, agentName string) (core.WorktreeSnapshot, error) {
 	parentSHA, err := runTestGit(ctx, "-C", worktreeDir, "rev-parse", "HEAD")
 	if err != nil {
@@ -610,7 +699,7 @@ func TestGroundTruthPackExcludesOldChatHistoryAndSelectsHeterogeneousHarness(t *
 	if err != nil {
 		t.Fatalf("HandleAlert 失败: %v", err)
 	}
-	if res.Record == nil || res.Record.Status != RecordStatusApplied {
+	if res.Record == nil || res.Status != RecordStatusApplied {
 		t.Fatalf("期望裁决成功落盘，实际: %+v", res)
 	}
 
@@ -706,7 +795,7 @@ func TestEngineAllFourVerdictsAndRunnerCallbackPath(t *testing.T) {
 
 	// 1. continue：经默认 Runner + ReceiveVerdict 回调，退化同驱动 codex，顺延软预算。
 	r1, err := eng.HandleAlert(ctx, Alert{SwarmID: "sw-4v", SliceID: "worker-c", AgentID: "ag-c", AgentName: "worker-c", AgentRole: core.AgentRoleWorker, Harness: "codex", AgeTurns: 30, StartedAt: started, ObservedAt: clk.Now(), Signals: []Signal{{Layer: SignalLayerL2, Kind: SignalBudgetStalled, Detail: "soft"}}})
-	if err != nil || r1.Record == nil || r1.Record.Verdict.Decision != core.ArbiterDecisionContinue {
+	if err != nil || r1.Record == nil || r1.Record.Decision != core.ArbiterDecisionContinue {
 		t.Fatalf("continue 裁决异常: res=%+v err=%v", r1, err)
 	}
 	if r1.Record.ArbiterHarness != "codex" {
@@ -715,7 +804,7 @@ func TestEngineAllFourVerdictsAndRunnerCallbackPath(t *testing.T) {
 
 	// 2. nudge：裁剪至 <= 3 行，经 Runner.SendTurn 与群板消息双路投递。
 	r2, err := eng.HandleAlert(ctx, Alert{SwarmID: "sw-4v", SliceID: "worker-n", AgentID: "ag-n", AgentName: "worker-n", AgentRole: core.AgentRoleWorker, Harness: "codex", AgeTurns: 6, StartedAt: started, ObservedAt: clk.Now(), Signals: []Signal{{Layer: SignalLayerL2, Kind: SignalErrorStreak, Detail: "err"}}})
-	if err != nil || r2.Record == nil || r2.Record.Verdict.Decision != core.ArbiterDecisionNudge {
+	if err != nil || r2.Record == nil || r2.Record.Decision != core.ArbiterDecisionNudge {
 		t.Fatalf("nudge 裁决异常: res=%+v err=%v", r2, err)
 	}
 	runner.mu.Lock()
@@ -732,11 +821,11 @@ func TestEngineAllFourVerdictsAndRunnerCallbackPath(t *testing.T) {
 
 	// 3. escalate_human：写入聚合待问记录，并仅发 1 条 @coordinator [arbiter escalate] 汇总帖。
 	r3, err := eng.HandleAlert(ctx, Alert{SwarmID: "sw-4v", SliceID: "worker-e", AgentID: "ag-e", AgentName: "worker-e", AgentRole: core.AgentRoleWorker, Harness: "codex", AgeTurns: 6, StartedAt: started, ObservedAt: clk.Now(), Signals: []Signal{{Layer: SignalLayerL2, Kind: SignalErrorStreak, Detail: "ambiguous"}}})
-	if err != nil || r3.Record == nil || r3.Record.Verdict.Decision != core.ArbiterDecisionEscalateHuman {
+	if err != nil || r3.Record == nil || r3.Record.Decision != core.ArbiterDecisionEscalateHuman {
 		t.Fatalf("escalate_human 裁决异常: res=%+v err=%v", r3, err)
 	}
 	escs := eng.Escalations("sw-4v")
-	if len(escs) != 1 || escs[0].HumanQuestion != "请确认是否兼容旧版 JSON 字段名？" {
+	if len(escs) != 1 || escs[0].Question != "请确认是否兼容旧版 JSON 字段名？" || escs[0].EscalatedTo != "coordinator" {
 		t.Fatalf("期望写入 1 条聚合待问记录，实际: %+v", escs)
 	}
 	msgs, _ := store.ReadMessages(ctx, core.ReadMessagesQuery{SwarmID: "sw-4v"})
@@ -873,7 +962,7 @@ func TestDirtyWorktreeReplaceSnapshotAndBaseCommitRealGit(t *testing.T) {
 			t.Fatalf("snapshot 换血执行失败: %v", err)
 		}
 		rec := res.Record
-		if rec == nil || rec.Status != RecordStatusApplied {
+		if rec == nil || res.Status != RecordStatusApplied {
 			t.Fatalf("期望换血记录 applied，实际: %+v", rec)
 		}
 		if rec.ReplacementAgent != "worker-1-r1" {
@@ -882,10 +971,10 @@ func TestDirtyWorktreeReplaceSnapshotAndBaseCommitRealGit(t *testing.T) {
 		if rec.SnapshotCommit == "" || rec.SnapshotCommit == baseCommit {
 			t.Fatalf("必须生成新的脏现场快照提交，实际 SnapshotCommit=%q base=%q", rec.SnapshotCommit, baseCommit)
 		}
-		if rec.SnapshotArtifactURI == "" {
+		if rec.SnapshotArtifact == "" {
 			t.Fatal("必须将完整快照 diff 存入对象柜并返回 artifact:// URI")
 		}
-		art, err := store.GetArtifact(ctx, rec.SnapshotArtifactURI)
+		art, err := store.GetArtifact(ctx, rec.SnapshotArtifact)
 		if err != nil {
 			t.Fatalf("从对象柜读取快照 diff 失败: %v", err)
 		}
@@ -917,7 +1006,7 @@ func TestDirtyWorktreeReplaceSnapshotAndBaseCommitRealGit(t *testing.T) {
 		}
 
 		// 断言旧 worktree 目录已安全回收。
-		if !rec.OldWorktreeCleaned {
+		if !res.OldWorktreeCleaned {
 			t.Fatal("快照提交后旧 worktree 已干净，应安全回收")
 		}
 		if _, statErr := os.Stat(oldWT.Dir); !os.IsNotExist(statErr) {
@@ -955,7 +1044,7 @@ func TestDirtyWorktreeReplaceSnapshotAndBaseCommitRealGit(t *testing.T) {
 		if strings.TrimSpace(mainHead) != baseCommit {
 			t.Fatalf("新分支提交不得污染主仓库 HEAD，want=%s got=%s", baseCommit, strings.TrimSpace(mainHead))
 		}
-		if !strings.Contains(newSpawnReq.InitialPrompt, rec.SnapshotArtifactURI) || !strings.Contains(newSpawnReq.InitialPrompt, "实现 Answer 与 Helper") {
+		if !strings.Contains(newSpawnReq.InitialPrompt, rec.SnapshotArtifact) || !strings.Contains(newSpawnReq.InitialPrompt, "实现 Answer 与 Helper") {
 			t.Fatalf("新 Worker 启动提示词必须包含一手原始目标与快照 diff 指针:\n%s", newSpawnReq.InitialPrompt)
 		}
 	})
@@ -1038,10 +1127,10 @@ func TestDirtyWorktreeReplaceSnapshotAndBaseCommitRealGit(t *testing.T) {
 		}
 
 		// 仍必须先落盘快照 diff 至对象柜（零字节丢失用于审计）。
-		if res.Record.SnapshotArtifactURI == "" {
+		if res.Record.SnapshotArtifact == "" {
 			t.Fatal("即使回滚 base_commit 也必须把旧脏现场 diff 落盘至对象柜")
 		}
-		art, err := store.GetArtifact(ctx, res.Record.SnapshotArtifactURI)
+		art, err := store.GetArtifact(ctx, res.Record.SnapshotArtifact)
 		if err != nil || !strings.Contains(string(art.Data), "BROKEN SYNTAX") {
 			t.Fatalf("对象柜应完整留存旧脏现场 diff，err=%v data=%q", err, string(art.Data))
 		}
@@ -1058,7 +1147,7 @@ func TestDirtyWorktreeReplaceSnapshotAndBaseCommitRealGit(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(newAgent.WorkDir, "junk.tmp")); !os.IsNotExist(err) {
 			t.Fatal("base_commit 模式新 worktree 不应包含旧垃圾文件 junk.tmp")
 		}
-		if !res.Record.OldWorktreeCleaned {
+		if !res.OldWorktreeCleaned {
 			t.Fatal("旧 worktree 目录应已被安全回收")
 		}
 		if _, err := os.Stat(oldWT.Dir); !os.IsNotExist(err) {
@@ -1122,7 +1211,7 @@ func TestEngineSliceReplacementCapAutoEscalateAndSwarmCaps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("第 3 次触发自动升级不应返回错误: %v", err)
 	}
-	if r3.Action != GuardEscalateHuman || r3.Record == nil || !r3.Record.AutoEscalated || r3.Record.Verdict.Decision != core.ArbiterDecisionEscalateHuman {
+	if r3.Action != GuardEscalateHuman || r3.Record == nil || !r3.AutoEscalated || r3.Record.Decision != core.ArbiterDecisionEscalateHuman {
 		t.Fatalf("超过 2 次换血后必须自动升级为 escalate_human，实际: %+v", r3)
 	}
 	if execCalls.Load() != 2 {
@@ -1257,7 +1346,7 @@ func TestEngineSingleFlightConcurrentTriggersAndTimeoutDegradationZeroRecursion(
 		if err != nil {
 			t.Fatalf("Arbiter 超时应保守降级而非向上抛致命错误，实际 err=%v", err)
 		}
-		if res.Record == nil || res.Record.Status != RecordStatusDegraded {
+		if res.Record == nil || res.Status != RecordStatusDegraded {
 			t.Fatalf("超时后记录状态必须为 degraded，实际: %+v", res.Record)
 		}
 
@@ -1503,7 +1592,7 @@ func TestEngineLifecycleHelpersAndEvaluateDue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvaluateDue 失败: %v", err)
 	}
-	if len(results) != 1 || results[0].Record == nil || results[0].Record.Status != RecordStatusApplied {
+	if len(results) != 1 || results[0].Record == nil || results[0].Status != RecordStatusApplied {
 		t.Fatalf("期望 EvaluateDue 触发 1 次 L3 定期抽检，实际: %+v", results)
 	}
 	if capturedGoal != "顶层目标：完成全链路旁路监测" {
@@ -1581,12 +1670,12 @@ func TestArbiterEndpointFuncInjectionAndCleanup(t *testing.T) {
 			AgeTurns:   4,
 			StartedAt:  clk.Now().Add(-5 * time.Minute),
 			ObservedAt: clk.Now(),
-			Signals:    []Signal{{Layer: SignalLayerL2, Kind: SignalAbnormalExit, Detail: "SIGKILL"}},
+			Signals:    []Signal{{Layer: SignalLayerL2, Kind: SignalContextOverflow, Detail: "context overflow"}},
 		})
 		if err != nil {
 			t.Fatalf("HandleAlert 失败: %v", err)
 		}
-		if res.Record == nil || res.Record.Status != RecordStatusApplied {
+		if res.Record == nil || res.Status != RecordStatusApplied {
 			t.Fatalf("期望裁决成功 applied，实际: %+v", res)
 		}
 		if cleanupCount.Load() != 1 {
@@ -1644,7 +1733,7 @@ func TestArbiterEndpointFuncInjectionAndCleanup(t *testing.T) {
 		if err != nil {
 			t.Fatalf("保守降级不应返回上层错误: %v", err)
 		}
-		if res.Record == nil || res.Record.Status != RecordStatusDegraded {
+		if res.Record == nil || res.Status != RecordStatusDegraded {
 			t.Fatalf("期望超时后保守降级为 degraded，实际: %+v", res)
 		}
 		if cleanupCount.Load() != 1 {

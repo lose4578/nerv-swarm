@@ -500,9 +500,9 @@ func TestCut3ArbiterAndSSEObservationWindowE2E(t *testing.T) {
 		t.Fatalf("GET /v1/swarms/{id} 必须返回 arbiter_records，实际为空")
 	}
 	rec := detail.ArbiterRecords[0]
-	if rec.AgentName != "coder-a" || rec.ReplacementAgent != "coder-a-r1" ||
-		rec.Verdict.Decision != core.ArbiterDecisionReplaceWithGroundTruth ||
-		rec.Verdict.ReplaceBase != core.ReplaceBaseSnapshot {
+	if rec.TargetAgent != "coder-a" || rec.ReplacementAgent != "coder-a-r1" ||
+		rec.Decision != core.ArbiterDecisionReplaceWithGroundTruth ||
+		rec.ReplaceBase != core.ReplaceBaseSnapshot {
 		t.Fatalf("arbiter_records 裁决摘要不匹配: %+v", rec)
 	}
 	if !strings.HasPrefix(rec.SnapshotArtifact, "artifact://") {
