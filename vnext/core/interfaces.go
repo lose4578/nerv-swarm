@@ -11,6 +11,7 @@ type SpawnRequest struct {
 	AgentID        string            `json:"agent_id"`
 	AgentName      string            `json:"agent_name"`
 	Role           AgentRole         `json:"role"`
+	NodeID         string            `json:"node_id,omitempty"`
 	Harness        string            `json:"harness"`
 	Model          string            `json:"model,omitempty"`
 	Effort         string            `json:"effort,omitempty"`
@@ -26,6 +27,7 @@ type SpawnRequest struct {
 // SessionHandle 表示底层 Harness 运行会话的轻量不透明句柄。
 type SessionHandle struct {
 	AgentID   string   `json:"agent_id"`
+	NodeID    string   `json:"node_id,omitempty"`
 	Harness   string   `json:"harness"`
 	SessionID string   `json:"session_id"`
 	ForkMode  ForkMode `json:"fork_mode,omitempty"`

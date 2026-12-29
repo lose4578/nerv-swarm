@@ -486,8 +486,8 @@ func (m *Monitor) Observe(swarmID, agentName string, ev core.RunnerEvent) (*Aler
 	key := monitorAgentKey(swarmID, agentName)
 	tr := m.agents[key]
 	if tr == nil {
-		// 未提前注册时自动按默认 Worker 初始化轨迹；名称显式为 arbiter 时直接拒绝。
-		if strings.HasPrefix(strings.ToLower(agentName), "arbiter") {
+		// 未追踪或已主动注销的成员收到退出事件时绝不复活僵尸轨迹；名称显式为 arbiter 时直接拒绝。
+		if ev.Kind == core.RunnerEventExited || strings.HasPrefix(strings.ToLower(agentName), "arbiter") {
 			return nil, false
 		}
 		tr = &agentTrack{

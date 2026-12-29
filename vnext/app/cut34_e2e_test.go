@@ -17,13 +17,13 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nerv-project/nerv/vnext/api"
 	"github.com/nerv-project/nerv/vnext/app"
+	"github.com/nerv-project/nerv/vnext/arbiter"
 	"github.com/nerv-project/nerv/vnext/core"
 	"github.com/nerv-project/nerv/vnext/driverbridge"
 	"github.com/nerv-project/nerv/vnext/mcp"
@@ -182,7 +182,7 @@ func TestCut3ArbiterAndSSEObservationWindowE2E(t *testing.T) {
 	defer httpClient.CloseIdleConnections()
 
 	var mockRunner *driverbridge.MockBridgeRunner
-	var arbiterOnces sync.Map
+	var arbiterTurnCount atomic.Int32
 	var arbiterErrCh = make(chan error, 4)
 	var arbiterToolsCh = make(chan []string, 2)
 	var arbiterHarnessCh = make(chan string, 2)
@@ -203,82 +203,88 @@ func TestCut3ArbiterAndSSEObservationWindowE2E(t *testing.T) {
 				}
 			}
 			if spawnReq != nil && spawnReq.Role == core.AgentRoleArbiter {
-				onceVal, _ := arbiterOnces.LoadOrStore(handle.AgentID, &sync.Once{})
-				onceVal.(*sync.Once).Do(func() {
-					if !strings.HasSuffix(spawnReq.MCPEndpointURL, mcp.PathArbiter) {
-						arbiterErrCh <- fmt.Errorf("Arbiter MCPEndpointURL 必须以 %s 结尾，实际: %q", mcp.PathArbiter, spawnReq.MCPEndpointURL)
-						return
-					}
-					arbiterHarnessCh <- handle.Harness
+				turnNum := arbiterTurnCount.Add(1)
+				if turnNum > 1 {
+					arbiterErrCh <- fmt.Errorf("Fresh Arbiter 被重复下发第 %d 次回合（应仅单次 SendTurn）", turnNum)
+					return nil
+				}
+				if strings.TrimSpace(spawnReq.InitialPrompt) != "" {
+					arbiterErrCh <- fmt.Errorf("Fresh Arbiter Spawn 不应携带 InitialPrompt，避免与 SendTurn 重复触发首回合")
+					return nil
+				}
+				if !strings.HasSuffix(spawnReq.MCPEndpointURL, mcp.PathArbiter) {
+					arbiterErrCh <- fmt.Errorf("Arbiter MCPEndpointURL 必须以 %s 结尾，实际: %q", mcp.PathArbiter, spawnReq.MCPEndpointURL)
+					return nil
+				}
+				arbiterHarnessCh <- handle.Harness
 
-					headers := map[string]string{
-						mcp.HeaderSwarm: spawnReq.SwarmID,
-						mcp.HeaderAgent: spawnReq.AgentName,
-						mcp.HeaderRole:  "arbiter",
-					}
-					// 模拟独立子进程发起真实 HTTP 请求（不绑定会被 Kill 立即取消的 turnCtx）。
-					rpcCtx, rpcCancel := context.WithTimeout(context.Background(), 5*time.Second)
-					defer rpcCancel()
+				headers := map[string]string{
+					mcp.HeaderSwarm: spawnReq.SwarmID,
+					mcp.HeaderAgent: spawnReq.AgentName,
+					mcp.HeaderRole:  "arbiter",
+				}
+				// 模拟独立子进程发起真实 HTTP 请求（不绑定会被 Kill 立即取消的 turnCtx）。
+				rpcCtx, rpcCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer rpcCancel()
 
-					// 先验证 /mcp/arbiter 只读 2 工具端点。
-					listReq, _ := http.NewRequestWithContext(rpcCtx, http.MethodPost, spawnReq.MCPEndpointURL, bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)))
-					listReq.Header.Set("Content-Type", "application/json")
-					for k, v := range headers {
-						listReq.Header.Set(k, v)
+				// 先验证 /mcp/arbiter 只读 2 工具端点。
+				listReq, _ := http.NewRequestWithContext(rpcCtx, http.MethodPost, spawnReq.MCPEndpointURL, bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)))
+				listReq.Header.Set("Content-Type", "application/json")
+				for k, v := range headers {
+					listReq.Header.Set(k, v)
+				}
+				if listResp, err := httpClient.Do(listReq); err != nil {
+					arbiterErrCh <- fmt.Errorf("Arbiter 查询 /mcp/arbiter tools/list 失败: %w", err)
+					return nil
+				} else {
+					rawList, _ := io.ReadAll(listResp.Body)
+					listResp.Body.Close()
+					var rf rpcFrame
+					var tl struct {
+						Tools []struct {
+							Name string `json:"name"`
+						} `json:"tools"`
 					}
-					if listResp, err := httpClient.Do(listReq); err != nil {
-						arbiterErrCh <- fmt.Errorf("Arbiter 查询 /mcp/arbiter tools/list 失败: %w", err)
-						return
-					} else {
-						rawList, _ := io.ReadAll(listResp.Body)
-						listResp.Body.Close()
-						var rf rpcFrame
-						var tl struct {
-							Tools []struct {
-								Name string `json:"name"`
-							} `json:"tools"`
+					if json.Unmarshal(rawList, &rf) == nil && json.Unmarshal(rf.Result, &tl) == nil {
+						var names []string
+						for _, item := range tl.Tools {
+							names = append(names, item.Name)
 						}
-						if json.Unmarshal(rawList, &rf) == nil && json.Unmarshal(rf.Result, &tl) == nil {
-							var names []string
-							for _, item := range tl.Tools {
-								names = append(names, item.Name)
-							}
-							arbiterToolsCh <- names
-						}
+						arbiterToolsCh <- names
 					}
+				}
 
-					// 经真实 HTTP POST /mcp/arbiter 提交 replace_with_ground_truth(snapshot) 裁决。
-					callPayload, _ := json.Marshal(map[string]any{
-						"jsonrpc": "2.0",
-						"id":      2,
-						"method":  "tools/call",
-						"params": map[string]any{
-							"name": "verdict",
-							"arguments": map[string]any{
-								"decision":           "replace_with_ground_truth",
-								"replace_base":       "snapshot",
-								"reason":             "连续 2 次原生 Compact 且同指纹编译报错 3 连撞，保留未提交现场并换血交接",
-								"ground_truth_brief": "保留快照中的 feature_wip.go 实现，修复未定义符号并补齐单测",
-							},
+				// 经真实 HTTP POST /mcp/arbiter 提交 replace_with_ground_truth(snapshot) 裁决。
+				callPayload, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      2,
+					"method":  "tools/call",
+					"params": map[string]any{
+						"name": "verdict",
+						"arguments": map[string]any{
+							"decision":           "replace_with_ground_truth",
+							"replace_base":       "snapshot",
+							"reason":             "连续 2 次原生 Compact 且同指纹编译报错 3 连撞，保留未提交现场并换血交接",
+							"ground_truth_brief": "保留快照中的 feature_wip.go 实现，修复未定义符号并补齐单测",
 						},
-					})
-					vReq, _ := http.NewRequestWithContext(rpcCtx, http.MethodPost, spawnReq.MCPEndpointURL, bytes.NewReader(callPayload))
-					vReq.Header.Set("Content-Type", "application/json")
-					for k, v := range headers {
-						vReq.Header.Set(k, v)
-					}
-					vResp, err := httpClient.Do(vReq)
-					if err != nil {
-						arbiterErrCh <- fmt.Errorf("Arbiter 提交 HTTP /mcp/arbiter verdict 失败: %w", err)
-						return
-					}
-					vBody, _ := io.ReadAll(vResp.Body)
-					vResp.Body.Close()
-					if vResp.StatusCode != http.StatusOK || strings.Contains(string(vBody), `"isError":true`) {
-						arbiterErrCh <- fmt.Errorf("Arbiter verdict HTTP 响应异常 status=%d body=%s", vResp.StatusCode, string(vBody))
-						return
-					}
+					},
 				})
+				vReq, _ := http.NewRequestWithContext(rpcCtx, http.MethodPost, spawnReq.MCPEndpointURL, bytes.NewReader(callPayload))
+				vReq.Header.Set("Content-Type", "application/json")
+				for k, v := range headers {
+					vReq.Header.Set(k, v)
+				}
+				vResp, err := httpClient.Do(vReq)
+				if err != nil {
+					arbiterErrCh <- fmt.Errorf("Arbiter 提交 HTTP /mcp/arbiter verdict 失败: %w", err)
+					return nil
+				}
+				vBody, _ := io.ReadAll(vResp.Body)
+				vResp.Body.Close()
+				if vResp.StatusCode != http.StatusOK || strings.Contains(string(vBody), `"isError":true`) {
+					arbiterErrCh <- fmt.Errorf("Arbiter verdict HTTP 响应异常 status=%d body=%s", vResp.StatusCode, string(vBody))
+					return nil
+				}
 				emit(core.RunnerEvent{
 					Kind:   core.RunnerEventOutputDelta,
 					TurnID: turnID,
@@ -415,6 +421,11 @@ func TestCut3ArbiterAndSSEObservationWindowE2E(t *testing.T) {
 		case <-deadline:
 			t.Fatalf("等待 SSE arbiter 换血完成事件超时（已收到 %d 条 arbiter 事件）", len(receivedArbiterEvents))
 		}
+	}
+
+	// 校验 Fresh Arbiter 严格仅收到 1 次 SendTurn，无重复首回合。
+	if gotTurns := arbiterTurnCount.Load(); gotTurns != 1 {
+		t.Fatalf("Fresh Arbiter 必须严格仅收到 1 次回合调用，实际: %d", gotTurns)
 	}
 
 	// 校验 /mcp/arbiter 只读 2 工具端点与异构驱动选择。
@@ -781,7 +792,7 @@ func TestCut4MultiNodePoolChatAndAuthE2E(t *testing.T) {
 		t.Fatalf("MCP agent(pool) 应返回 2 个在线节点，实际: %+v", poolNodesRaw)
 	}
 
-	_, isErr, errMsg = httpCallTool(t, httpClient, hubRT.BaseURL()+mcp.PathCoordinator, coordHeaders, "agent", map[string]any{
+	remoteSpawnRes, isErr, errMsg := httpCallTool(t, httpClient, hubRT.BaseURL()+mcp.PathCoordinator, coordHeaders, "agent", map[string]any{
 		"action":    "spawn",
 		"name":      "remote-codex",
 		"harness":   "codex",
@@ -790,6 +801,10 @@ func TestCut4MultiNodePoolChatAndAuthE2E(t *testing.T) {
 	})
 	if isErr {
 		t.Fatalf("在 node-hub 派生 codex Worker 失败: %s", errMsg)
+	}
+	remoteAgents := remoteSpawnRes["agents"].([]any)
+	if len(remoteAgents) != 1 || remoteAgents[0].(map[string]any)["node_id"] != "node-leaf" {
+		t.Fatalf("跨机自动调度后 agent(spawn) 回包必须如实返回落地节点 node-leaf，实际: %+v", remoteSpawnRes)
 	}
 
 	// 等待远端 node-leaf 的 codex Worker 执行完毕并落盘 artifact。
@@ -976,6 +991,304 @@ func TestCut34WiringContracts(t *testing.T) {
 	}
 	if _, tracked := rt.Arbiter().Monitor().AgentSnapshot(swarmID, "helper-a"); tracked {
 		t.Fatal("停止蜂群后应从 Arbiter Monitor 取消追踪已停止成员 helper-a")
+	}
+}
+
+// sigkillOnKillRunner 模拟真实驱动 CloseTerminateOwned 在 Kill 时发出非零 ExitCode + signal:killed 退出事件。
+type sigkillOnKillRunner struct {
+	*driverbridge.MockBridgeRunner
+}
+
+func (r *sigkillOnKillRunner) Kill(ctx context.Context, handle core.SessionHandle) error {
+	_ = r.MockBridgeRunner.EmitEvent(handle.AgentID, core.RunnerEvent{
+		Kind:     core.RunnerEventExited,
+		AgentID:  handle.AgentID,
+		Harness:  handle.Harness,
+		ExitCode: 137,
+		Error:    "signal:killed",
+	})
+	return r.MockBridgeRunner.Kill(ctx, handle)
+}
+
+// TestBug2KillAndStopSwarmNoZombieArbiter 回归验证：
+// 主动 agent(kill) 与 POST /v1/swarms/{id}/stop 在底层发出 ExitCode=137 / signal:killed 时，
+// 绝不会在 Arbiter Monitor 中复活僵尸追踪项，更不会误触发 SignalAbnormalExit 拉起 Fresh Arbiter。
+func TestBug2KillAndStopSwarmNoZombieArbiter(t *testing.T) {
+	mock := driverbridge.NewMockBridgeRunner()
+	runner := &sigkillOnKillRunner{MockBridgeRunner: mock}
+
+	var arbiterInvoked atomic.Int32
+	rt, err := app.New(context.Background(), app.Config{
+		DataDir:    t.TempDir(),
+		WorkDir:    t.TempDir(),
+		ListenAddr: "127.0.0.1:0",
+		NodeID:     "kill-guard-node",
+		Runner:     runner,
+		ArbiterExecutor: func(_ context.Context, _ arbiter.ArbiterRequest) (core.ArbiterVerdict, error) {
+			arbiterInvoked.Add(1)
+			return core.ArbiterVerdict{Decision: core.ArbiterDecisionContinue, Reason: "unexpected"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("初始化 Runtime 失败: %v", err)
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = rt.Close(closeCtx)
+	}()
+
+	httpClient := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	defer httpClient.CloseIdleConnections()
+
+	var created api.SwarmResponse
+	code, _, raw := doAPIJSON(t, httpClient, http.MethodPost, rt.BaseURL()+"/v1/swarms", "", api.StartSwarmRequest{
+		Title: "验证主动 Kill 与 StopSwarm 不触发异常退出裁判",
+	}, &created)
+	if code != http.StatusCreated {
+		t.Fatalf("创建蜂群失败: status=%d body=%s", code, string(raw))
+	}
+	swarmID := created.Swarm.ID
+	coordHeaders := map[string]string{
+		mcp.HeaderSwarm: swarmID,
+		mcp.HeaderAgent: "coordinator",
+		mcp.HeaderRole:  "coordinator",
+	}
+
+	// 1. 派生 w-kill 并主动 agent(kill)。
+	_, isErr, errMsg := httpCallTool(t, httpClient, rt.BaseURL()+mcp.PathCoordinator, coordHeaders, "agent", map[string]any{
+		"action":    "spawn",
+		"name":      "w-kill",
+		"workspace": "inherit",
+		"brief":     "待主动终止成员",
+	})
+	if isErr {
+		t.Fatalf("派生 w-kill 失败: %s", errMsg)
+	}
+	_, isErr, errMsg = httpCallTool(t, httpClient, rt.BaseURL()+mcp.PathCoordinator, coordHeaders, "agent", map[string]any{
+		"action": "kill",
+		"name":   "w-kill",
+	})
+	if isErr {
+		t.Fatalf("主动 kill w-kill 失败: %s", errMsg)
+	}
+
+	// 2. 派生 w-stop 并通过 POST /v1/swarms/{id}/stop 停止整个蜂群。
+	_, isErr, errMsg = httpCallTool(t, httpClient, rt.BaseURL()+mcp.PathCoordinator, coordHeaders, "agent", map[string]any{
+		"action":    "spawn",
+		"name":      "w-stop",
+		"workspace": "inherit",
+		"brief":     "待随蜂群停止成员",
+	})
+	if isErr {
+		t.Fatalf("派生 w-stop 失败: %s", errMsg)
+	}
+	var stopped api.SwarmResponse
+	code, _, raw = doAPIJSON(t, httpClient, http.MethodPost, rt.BaseURL()+"/v1/swarms/"+swarmID+"/stop", "", nil, &stopped)
+	if code != http.StatusOK || stopped.Swarm.Status != core.SwarmStatusStopped {
+		t.Fatalf("停止蜂群失败: status=%d body=%s", code, string(raw))
+	}
+
+	// 给异步事件通道短暂窗口，确认零僵尸追踪复活、零误触发 Arbiter。
+	time.Sleep(80 * time.Millisecond)
+	if _, ok := rt.Arbiter().Monitor().AgentSnapshot(swarmID, "w-kill"); ok {
+		t.Fatal("主动 kill 的 w-kill 不得在 Monitor 中复活僵尸追踪")
+	}
+	if _, ok := rt.Arbiter().Monitor().AgentSnapshot(swarmID, "w-stop"); ok {
+		t.Fatal("随 StopSwarm 终止的 w-stop 不得在 Monitor 中复活僵尸追踪")
+	}
+	if invoked := arbiterInvoked.Load(); invoked != 0 {
+		t.Fatalf("主动 Kill/StopSwarm 严禁误触发 Fresh Arbiter，实际调用次数: %d", invoked)
+	}
+	if recs := rt.Arbiter().Records(swarmID); len(recs) != 0 {
+		t.Fatalf("主动 Kill/StopSwarm 不得产生裁决记录，实际: %+v", recs)
+	}
+}
+
+// TestBug3ExplicitNodeRoutingAndErrorContract 回归验证：
+// 1. 双节点同构 Harness（均具备 codex）下，MCP agent(spawn, node="node-leaf") 显式命中远端节点而非回落本机，且回包 node_id 如实返回；
+// 2. 传入离线/不存在节点 node="missing-node" 在多机与单机模式下均返回 ErrNotFound，绝不静默本机启动；
+// 3. fork_from 配合显式 node 同样尊重目标节点并如实回填 node_id。
+func TestBug3ExplicitNodeRoutingAndErrorContract(t *testing.T) {
+	httpClient := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	defer httpClient.CloseIdleConnections()
+
+	sameCodexCap := []core.HarnessCapability{
+		{Name: "codex", Available: true, NativeSteer: true, Models: []string{"gpt-5.3-codex"}},
+	}
+	hubRunner := driverbridge.NewMockBridgeRunner(driverbridge.WithMockHarnesses(sameCodexCap))
+	leafRunner := driverbridge.NewMockBridgeRunner(driverbridge.WithMockHarnesses(sameCodexCap))
+
+	hubRT, err := app.New(context.Background(), app.Config{
+		DataDir:              filepath.Join(t.TempDir(), "b3-hub"),
+		WorkDir:              t.TempDir(),
+		ListenAddr:           "127.0.0.1:0",
+		NodeID:               "node-hub",
+		DefaultHarness:       "codex",
+		Runner:               hubRunner,
+		PoolMode:             "hub",
+		LeafListenAddr:       "127.0.0.1:0",
+		PoolAnnounceInterval: 150 * time.Millisecond,
+		PoolNodeTTL:          3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("启动 Hub 失败: %v", err)
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = hubRT.Close(closeCtx)
+	}()
+
+	leafRT, err := app.New(context.Background(), app.Config{
+		DataDir:              filepath.Join(t.TempDir(), "b3-leaf"),
+		WorkDir:              t.TempDir(),
+		ListenAddr:           "127.0.0.1:0",
+		NodeID:               "node-leaf",
+		DefaultHarness:       "codex",
+		Runner:               leafRunner,
+		PoolMode:             "leaf",
+		HubURL:               hubRT.LeafURL(),
+		PoolAnnounceInterval: 150 * time.Millisecond,
+		PoolNodeTTL:          3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("启动 Leaf 失败: %v", err)
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = leafRT.Close(closeCtx)
+	}()
+
+	waitUntil(t, 5*time.Second, "等待同构双节点发现完成", func() bool {
+		nodes, err := hubRT.PoolNodes(context.Background())
+		if err != nil || len(nodes) < 2 {
+			return false
+		}
+		for _, n := range nodes {
+			if n.NodeID == "node-leaf" && n.Online {
+				return true
+			}
+		}
+		return false
+	})
+
+	var created api.SwarmResponse
+	code, _, raw := doAPIJSON(t, httpClient, http.MethodPost, hubRT.BaseURL()+"/v1/swarms", "", api.StartSwarmRequest{
+		Title: "同构双节点显式定向调度验证",
+	}, &created)
+	if code != http.StatusCreated {
+		t.Fatalf("创建蜂群失败: status=%d body=%s", code, string(raw))
+	}
+	swarmID := created.Swarm.ID
+	coordHeaders := map[string]string{
+		mcp.HeaderSwarm: swarmID,
+		mcp.HeaderAgent: "coordinator",
+		mcp.HeaderRole:  "coordinator",
+	}
+
+	// 1. 显式指定 node="node-leaf"：即使本机 node-hub 也支持 codex，仍必须精确落地在 node-leaf。
+	spawnRes, isErr, errMsg := httpCallTool(t, httpClient, hubRT.BaseURL()+mcp.PathCoordinator, coordHeaders, "agent", map[string]any{
+		"action":    "spawn",
+		"name":      "pinned-leaf",
+		"node":      "node-leaf",
+		"harness":   "codex",
+		"workspace": "inherit",
+		"brief":     "显式定向至 node-leaf 执行",
+	})
+	if isErr {
+		t.Fatalf("显式定向 spawn 到 node-leaf 失败: %s", errMsg)
+	}
+	spawnedList := spawnRes["agents"].([]any)
+	if len(spawnedList) != 1 || spawnedList[0].(map[string]any)["node_id"] != "node-leaf" {
+		t.Fatalf("显式定向 spawn 回包 node_id 必须为 node-leaf，实际: %+v", spawnRes)
+	}
+	if len(hubRunner.RecordedSpawns()) != 0 {
+		t.Fatalf("显式指定 node-leaf 时绝不应回落到本机 node-hub: %+v", hubRunner.RecordedSpawns())
+	}
+	if len(leafRunner.RecordedSpawns()) != 1 || leafRunner.RecordedSpawns()[0].AgentName != "pinned-leaf" {
+		t.Fatalf("pinned-leaf 必须落地在 node-leaf: %+v", leafRunner.RecordedSpawns())
+	}
+
+	// 2. 传入不存在/离线节点必须报错，不得静默在本机启动。
+	_, isErr, errMsg = httpCallTool(t, httpClient, hubRT.BaseURL()+mcp.PathCoordinator, coordHeaders, "agent", map[string]any{
+		"action":    "spawn",
+		"name":      "ghost-worker",
+		"node":      "missing-node",
+		"harness":   "codex",
+		"workspace": "inherit",
+		"brief":     "应因节点不存在报错",
+	})
+	if !isErr || !strings.Contains(errMsg, "missing-node") {
+		t.Fatalf("指定不存在节点应返回错误，实际 isErr=%v msg=%q", isErr, errMsg)
+	}
+	if len(hubRunner.RecordedSpawns()) != 0 || len(leafRunner.RecordedSpawns()) != 1 {
+		t.Fatalf("失败的离线节点请求不得启动任何底层会话: hub=%d leaf=%d", len(hubRunner.RecordedSpawns()), len(leafRunner.RecordedSpawns()))
+	}
+
+	// 3. fork_from 显式指定 node="node-hub" 必须精确落地在 node-hub 并如实回填 node_id。
+	forkRes, isErr, errMsg := httpCallTool(t, httpClient, hubRT.BaseURL()+mcp.PathCoordinator, coordHeaders, "agent", map[string]any{
+		"action":    "spawn",
+		"name":      "forked-hub",
+		"fork_from": "pinned-leaf",
+		"node":      "node-hub",
+		"harness":   "codex",
+		"workspace": "inherit",
+		"brief":     "从远端交接并显式落地至 node-hub",
+	})
+	if isErr {
+		t.Fatalf("显式定向 fork 到 node-hub 失败: %s", errMsg)
+	}
+	forkList := forkRes["agents"].([]any)
+	if len(forkList) != 1 || forkList[0].(map[string]any)["node_id"] != "node-hub" {
+		t.Fatalf("显式定向 fork 回包 node_id 必须为 node-hub，实际: %+v", forkRes)
+	}
+	if len(hubRunner.RecordedForks()) != 1 {
+		t.Fatalf("forked-hub 必须落地在 node-hub: forks=%d", len(hubRunner.RecordedForks()))
+	}
+
+	// 4. 单机模式下指定未知节点同样必须返回 ErrNotFound。
+	localRT, err := app.New(context.Background(), app.Config{
+		DataDir:    t.TempDir(),
+		WorkDir:    t.TempDir(),
+		ListenAddr: "127.0.0.1:0",
+		NodeID:     "solo-node",
+		Runner:     driverbridge.NewMockBridgeRunner(),
+	})
+	if err != nil {
+		t.Fatalf("启动单机 Runtime 失败: %v", err)
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = localRT.Close(closeCtx)
+	}()
+	var soloSwarm api.SwarmResponse
+	code, _, raw = doAPIJSON(t, httpClient, http.MethodPost, localRT.BaseURL()+"/v1/swarms", "", api.StartSwarmRequest{Title: "单机节点校验"}, &soloSwarm)
+	if code != http.StatusCreated {
+		t.Fatalf("单机创建蜂群失败: status=%d body=%s", code, string(raw))
+	}
+	soloHeaders := map[string]string{
+		mcp.HeaderSwarm: soloSwarm.Swarm.ID,
+		mcp.HeaderAgent: "coordinator",
+		mcp.HeaderRole:  "coordinator",
+	}
+	_, isErr, errMsg = httpCallTool(t, httpClient, localRT.BaseURL()+mcp.PathCoordinator, soloHeaders, "agent", map[string]any{
+		"action":    "spawn",
+		"name":      "solo-bad",
+		"node":      "missing-node",
+		"workspace": "inherit",
+		"brief":     "单机未知节点应报错",
+	})
+	if !isErr || !strings.Contains(errMsg, "missing-node") {
+		t.Fatalf("单机模式指定未知节点应返回错误，实际 isErr=%v msg=%q", isErr, errMsg)
 	}
 }
 

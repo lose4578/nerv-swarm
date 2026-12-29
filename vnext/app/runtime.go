@@ -868,10 +868,16 @@ type observingRunner struct {
 }
 
 func (o *observingRunner) Spawn(ctx context.Context, req core.SpawnRequest) (core.SessionHandle, error) {
+	if err := o.validateSingleNodeTarget(req.NodeID); err != nil {
+		return core.SessionHandle{}, err
+	}
 	req = o.attachAuthTokenEnv(req)
 	handle, err := o.Runner.Spawn(ctx, req)
 	if err != nil {
 		return core.SessionHandle{}, err
+	}
+	if strings.TrimSpace(handle.NodeID) == "" {
+		handle.NodeID = o.rt.nodeID
 	}
 	if req.Role == core.AgentRoleArbiter {
 		o.mu.Lock()
@@ -889,13 +895,30 @@ func (o *observingRunner) Spawn(ctx context.Context, req core.SpawnRequest) (cor
 }
 
 func (o *observingRunner) Fork(ctx context.Context, req core.ForkRequest) (core.SessionHandle, error) {
+	if err := o.validateSingleNodeTarget(req.Spawn.NodeID); err != nil {
+		return core.SessionHandle{}, err
+	}
 	req.Spawn = o.attachAuthTokenEnv(req.Spawn)
 	handle, err := o.Runner.Fork(ctx, req)
 	if err != nil {
 		return core.SessionHandle{}, err
 	}
+	if strings.TrimSpace(handle.NodeID) == "" {
+		handle.NodeID = o.rt.nodeID
+	}
 	o.startWatching(req.Spawn, handle)
 	return handle, nil
+}
+
+func (o *observingRunner) validateSingleNodeTarget(nodeID string) error {
+	if o.rt.meshPool != nil {
+		return nil
+	}
+	target := strings.TrimSpace(nodeID)
+	if target != "" && target != o.rt.nodeID {
+		return fmt.Errorf("%w: 目标节点 %q 不存在或已离线", core.ErrNotFound, target)
+	}
+	return nil
 }
 
 func (o *observingRunner) Kill(ctx context.Context, handle core.SessionHandle) error {
@@ -904,15 +927,16 @@ func (o *observingRunner) Kill(ctx context.Context, handle core.SessionHandle) e
 	delete(o.sessions, handle.AgentID)
 	o.mu.Unlock()
 
+	// 严格按「先取消 watcher -> 再注销 Arbiter 追踪 -> 最后 Kill 进程」顺序执行，
+	// 防止主动终止产生的非零退出事件穿透 watcher 复活僵尸追踪或误触发 SignalAbnormalExit。
+	if ok && ts.watchCancel != nil {
+		ts.watchCancel()
+	}
 	if ok && ts.role != core.AgentRoleArbiter && o.rt.arbiter != nil {
 		o.rt.arbiter.UntrackAgent(ts.swarmID, ts.agentName)
 	}
 
-	err := o.Runner.Kill(ctx, handle)
-	if ok && ts.watchCancel != nil {
-		ts.watchCancel()
-	}
-	return err
+	return o.Runner.Kill(ctx, handle)
 }
 
 func (o *observingRunner) sessionForAgent(agentID string) (core.SessionHandle, bool) {
@@ -1053,7 +1077,7 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 			case <-sessCtx.Done():
 				return
 			case ev, ok := <-evCh:
-				if !ok {
+				if !ok || sessCtx.Err() != nil {
 					return
 				}
 				diff := o.rt.tracker.applyEvent(sessCtx, req.SwarmID, req.AgentName, agentID, req.WorkDir, ev)

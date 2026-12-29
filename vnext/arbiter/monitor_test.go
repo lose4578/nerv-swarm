@@ -362,6 +362,20 @@ func TestMonitorHardTriggersAndIgnoreArbiterRole(t *testing.T) {
 		t.Fatalf("Arbiter 角色绝不应触发 Monitor 告警: %+v", alert)
 	}
 
+	// 未追踪或已主动注销的成员收到退出事件（含非零退出码）严禁复活僵尸轨迹或触发 SignalAbnormalExit。
+	if alert, triggered := mon.Observe("sw-1", "already-killed", core.RunnerEvent{
+		Kind:       core.RunnerEventExited,
+		AgentID:    "ag-killed",
+		ExitCode:   137,
+		Error:      "signal:killed",
+		ObservedAt: clk.Now(),
+	}); triggered || alert != nil {
+		t.Fatalf("未追踪成员的退出事件不得触发异常退出告警: %+v", alert)
+	}
+	if _, exists := mon.AgentSnapshot("sw-1", "already-killed"); exists {
+		t.Fatal("未追踪成员的退出事件不得在 Monitor 中复活僵尸轨迹")
+	}
+
 	// 硬触发：CONTEXT_OVERFLOW、LIMIT_REACHED 与异常退出必须标 Hard=true。
 	mon.RegisterAgent(AgentMeta{
 		SwarmID:   "sw-1",

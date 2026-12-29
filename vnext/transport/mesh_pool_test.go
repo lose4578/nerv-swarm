@@ -651,6 +651,21 @@ func TestPooledRunnerLoadBalancingAndSpawnOnNodeAndFork(t *testing.T) {
 	if nodeID, _ := pooled.NodeOf(hForked.AgentID); nodeID != "lb-leaf-1" {
 		t.Fatalf("Fork 结果应落在 lb-leaf-1，实际: %q", nodeID)
 	}
+	if hForked.NodeID != "lb-leaf-1" {
+		t.Fatalf("Fork 返回的 SessionHandle.NodeID 应为 lb-leaf-1，实际: %q", hForked.NodeID)
+	}
+
+	// 验证 SpawnRequest.NodeID 显式定向节点生效且回填 SessionHandle.NodeID
+	hByReq, err := pooled.Spawn(ctx, core.SpawnRequest{AgentID: "req-node-1", NodeID: "lb-leaf-2", Harness: "codex"})
+	if err != nil {
+		t.Fatalf("按 SpawnRequest.NodeID 定向启动失败: %v", err)
+	}
+	if hByReq.NodeID != "lb-leaf-2" {
+		t.Fatalf("SpawnRequest.NodeID 定向启动应回填 NodeID=lb-leaf-2，实际: %q", hByReq.NodeID)
+	}
+	if _, err := pooled.Spawn(ctx, core.SpawnRequest{NodeID: "offline-node", Harness: "codex"}); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("SpawnRequest.NodeID 指向离线节点应返回 core.ErrNotFound，实际: %v", err)
+	}
 
 	// 不存在的 Harness 或节点应显式报错
 	if _, err := pooled.Spawn(ctx, core.SpawnRequest{Harness: "nonexistent"}); !errors.Is(err, core.ErrUnsupported) {

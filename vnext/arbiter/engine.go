@@ -807,6 +807,7 @@ func (e *Engine) runArbiterViaRunner(ctx context.Context, req ArbiterRequest) (c
 		e.mu.Unlock()
 	}()
 
+	// 置空 InitialPrompt，先完成 Events 订阅再由下方 SendTurn 单次下发地面真相包，避免重复提交首回合。
 	handle, err := e.runner.Spawn(ctx, core.SpawnRequest{
 		SwarmID:        req.SwarmID,
 		AgentID:        req.ArbiterID,
@@ -818,7 +819,6 @@ func (e *Engine) runArbiterViaRunner(ctx context.Context, req ArbiterRequest) (c
 		WorkDir:        req.WorkDir,
 		MCPEndpointURL: req.MCPEndpoint,
 		SystemPrompt:   req.SystemPrompt,
-		InitialPrompt:  req.Prompt,
 		UseHolder:      false,
 		ReadOnly:       true,
 	})
@@ -1093,6 +1093,28 @@ func (e *Engine) executeReplaceWithGroundTruth(
 		workerMCPURL = e.mcpBaseURL + PathWorkerMCP
 	}
 
+	// 先绑定新成员至同一逻辑切片 SliceID 再派生进程，避免首回合事件抢跑在 RegisterAgent 之前按新名建轨。
+	e.monitor.RegisterAgent(AgentMeta{
+		SwarmID:        pack.SwarmID,
+		SliceID:        sliceID,
+		AgentID:        newAgentID,
+		AgentName:      newName,
+		Role:           oldAgent.Role,
+		Harness:        oldAgent.Harness,
+		WorkDir:        newWorkDir,
+		WorktreeBranch: newBranch,
+		BaseCommit:     firstNonEmpty(sliceBaseCommit, newBaseCommit),
+		OriginalBrief:  originalBrief,
+		StartedAt:      now,
+	})
+	if snapshotArtifactURI != "" {
+		e.monitor.RecordProgress(pack.SwarmID, newName, ProgressReport{
+			Kind:        "snapshot_handoff",
+			ArtifactURI: snapshotArtifactURI,
+			ObservedAt:  now,
+		})
+	}
+
 	var newHandle core.SessionHandle
 	if e.runner != nil {
 		var spawnErr error
@@ -1112,6 +1134,7 @@ func (e *Engine) executeReplaceWithGroundTruth(
 			ReadOnly:       oldAgent.Role == core.AgentRoleVerifier,
 		})
 		if spawnErr != nil {
+			e.monitor.UnregisterAgent(pack.SwarmID, newName)
 			if newWorkspace == core.WorkspaceModeWorktree && e.worktree != nil && newWorkDir != "" && newBranch != "" {
 				_ = e.worktree.Cleanup(ctx, repoDir, newWorkDir, newBranch, true)
 			}
@@ -1129,7 +1152,7 @@ func (e *Engine) executeReplaceWithGroundTruth(
 		ParentName:     oldAgent.ParentName,
 		Depth:          oldAgent.Depth,
 		OwnerID:        firstNonEmpty(oldAgent.OwnerID, swarm.OwnerID, core.DefaultOwnerID),
-		NodeID:         oldAgent.NodeID,
+		NodeID:         firstNonEmpty(newHandle.NodeID, oldAgent.NodeID),
 		Harness:        oldAgent.Harness,
 		Model:          oldAgent.Model,
 		Effort:         oldAgent.Effort,
@@ -1145,6 +1168,11 @@ func (e *Engine) executeReplaceWithGroundTruth(
 		UpdatedAt:      now,
 	}
 	if err := e.store.SaveAgent(ctx, newAgent); err != nil {
+		e.monitor.UnregisterAgent(pack.SwarmID, newName)
+		if e.runner != nil && (newHandle.AgentID != "" || newHandle.SessionID != "") {
+			e.deleteSession(pack.SwarmID, newName)
+			_ = e.runner.Kill(context.Background(), newHandle)
+		}
 		return core.AgentInfo{}, fmt.Errorf("保存换血新成员 %s 失败: %w", newName, err)
 	}
 	e.bus.Publish(core.BusEvent{
@@ -1154,28 +1182,6 @@ func (e *Engine) executeReplaceWithGroundTruth(
 		Agent:       &newAgent,
 		PublishedAt: now,
 	})
-
-	// 绑定新成员至同一逻辑切片 SliceID，保留初始 BaseCommit 与 OriginalBrief 供后续追踪与换血上限计次。
-	e.monitor.RegisterAgent(AgentMeta{
-		SwarmID:        pack.SwarmID,
-		SliceID:        sliceID,
-		AgentID:        newAgentID,
-		AgentName:      newName,
-		Role:           newAgent.Role,
-		Harness:        newAgent.Harness,
-		WorkDir:        newWorkDir,
-		WorktreeBranch: newBranch,
-		BaseCommit:     firstNonEmpty(sliceBaseCommit, newBaseCommit),
-		OriginalBrief:  originalBrief,
-		StartedAt:      now,
-	})
-	if snapshotArtifactURI != "" {
-		e.monitor.RecordProgress(pack.SwarmID, newName, ProgressReport{
-			Kind:        "snapshot_handoff",
-			ArtifactURI: snapshotArtifactURI,
-			ObservedAt:  now,
-		})
-	}
 
 	// 在群板发布清晰干净的交接 Brief（仅唤醒新成员）。
 	var refs []string

@@ -50,6 +50,7 @@ type mockSession struct {
 	history             []core.RunnerEvent
 	subs                map[*mockEventSub]struct{}
 	killed              bool
+	exited              bool
 	wg                  sync.WaitGroup
 }
 
@@ -65,6 +66,9 @@ func (s *mockSession) emit(ev core.RunnerEvent) {
 	}
 	s.mu.Lock()
 	s.history = append(s.history, ev)
+	if ev.Kind == core.RunnerEventExited {
+		s.exited = true
+	}
 	for sub := range s.subs {
 		select {
 		case sub.notify <- struct{}{}:
@@ -99,7 +103,7 @@ func (s *mockSession) subscribe(ctx context.Context) <-chan core.RunnerEvent {
 				batch = append(batch, s.history[cursor:]...)
 				cursor = len(s.history)
 			}
-			done := s.killed && cursor == len(s.history)
+			done := s.exited && cursor == len(s.history)
 			s.mu.Unlock()
 
 			for _, ev := range batch {

@@ -109,7 +109,8 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 	if callerFound && strings.TrimSpace(callerAgent.WorkDir) != "" {
 		inheritWorkDir = callerAgent.WorkDir
 	}
-	nodeID := firstNonEmpty(args.Node, callerAgent.NodeID, e.localNodeID)
+	explicitNode := strings.TrimSpace(args.Node)
+	nodeID := firstNonEmpty(explicitNode, callerAgent.NodeID, e.localNodeID)
 	harness := firstNonEmpty(args.Harness, callerAgent.Harness, e.resolveDefaultHarness(ctx))
 	model := firstNonEmpty(args.Model, callerAgent.Model, e.defaultModel)
 	effort := firstNonEmpty(args.Effort, callerAgent.Effort, e.defaultEffort)
@@ -189,6 +190,7 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 			AgentID:        agentID,
 			AgentName:      t.name,
 			Role:           targetRole,
+			NodeID:         explicitNode,
 			Harness:        harness,
 			Model:          model,
 			Effort:         effort,
@@ -238,6 +240,7 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 			e.setSession(swarm.ID, t.name, handle)
 		}
 
+		actualNodeID := firstNonEmpty(handle.NodeID, nodeID)
 		info := core.AgentInfo{
 			ID:             agentID,
 			SwarmID:        swarm.ID,
@@ -247,7 +250,7 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 			ParentName:     call.AgentName,
 			Depth:          childDepth,
 			OwnerID:        call.Actor.OwnerID,
-			NodeID:         nodeID,
+			NodeID:         actualNodeID,
 			Harness:        harness,
 			Model:          model,
 			Effort:         effort,

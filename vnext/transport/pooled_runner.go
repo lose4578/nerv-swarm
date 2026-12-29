@@ -88,9 +88,12 @@ func (r *PooledRunner) NodeOf(agentID string) (string, bool) {
 	return nodeID, ok
 }
 
-// Spawn 按上下文指定节点或 Harness 能力自动择优本机或负载最低的在线远端节点启动会话。
+// Spawn 按上下文/请求显式指定节点或 Harness 能力自动择优本机或负载最低的在线远端节点启动会话。
 func (r *PooledRunner) Spawn(ctx context.Context, req core.SpawnRequest) (core.SessionHandle, error) {
 	if nodeID, ok := TargetNodeFromContext(ctx); ok {
+		return r.SpawnOnNode(ctx, nodeID, req)
+	}
+	if nodeID := strings.TrimSpace(req.NodeID); nodeID != "" {
 		return r.SpawnOnNode(ctx, nodeID, req)
 	}
 	targetNode, err := r.selectTargetNode(ctx, req.Harness)
@@ -104,6 +107,7 @@ func (r *PooledRunner) Spawn(ctx context.Context, req core.SpawnRequest) (core.S
 func (r *PooledRunner) SpawnOnNode(ctx context.Context, nodeID string, req core.SpawnRequest) (core.SessionHandle, error) {
 	target := strings.TrimSpace(nodeID)
 	if target == "" {
+		req.NodeID = ""
 		return r.Spawn(ctx, req)
 	}
 	if target != r.pool.NodeID() {
@@ -120,6 +124,7 @@ func (r *PooledRunner) spawnOnResolvedNode(ctx context.Context, targetNode strin
 		if err != nil {
 			return core.SessionHandle{}, err
 		}
+		handle.NodeID = r.pool.NodeID()
 		r.recordLocalSpawn(handle.AgentID)
 		return handle, nil
 	}
@@ -151,10 +156,11 @@ func (r *PooledRunner) spawnOnResolvedNode(ctx context.Context, targetNode strin
 	if err := r.bindRemoteSession(targetNode, resp.Handle.AgentID, expectedID, preStream); err != nil {
 		return core.SessionHandle{}, err
 	}
+	resp.Handle.NodeID = targetNode
 	return resp.Handle, nil
 }
 
-// Fork 优先在持有源会话且支持目标驱动的在线节点执行原生分叉，否则按目标驱动自动择优调度。
+// Fork 优先按显式指定节点或持有源会话且支持目标驱动的在线节点执行原生分叉，否则按目标驱动自动择优调度。
 func (r *PooledRunner) Fork(ctx context.Context, req core.ForkRequest) (core.SessionHandle, error) {
 	targetHarness := strings.TrimSpace(req.Spawn.Harness)
 	if targetHarness == "" {
@@ -162,7 +168,14 @@ func (r *PooledRunner) Fork(ctx context.Context, req core.ForkRequest) (core.Ses
 	}
 
 	var targetNode string
-	if pinned, ok := TargetNodeFromContext(ctx); ok {
+	pinned, hasPinned := TargetNodeFromContext(ctx)
+	if !hasPinned {
+		if explicit := strings.TrimSpace(req.Spawn.NodeID); explicit != "" {
+			pinned = explicit
+			hasPinned = true
+		}
+	}
+	if hasPinned {
 		if pinned != r.pool.NodeID() {
 			if _, online := r.pool.isPeerOnline(pinned); !online {
 				return core.SessionHandle{}, fmt.Errorf("%w: 目标节点 %q 不存在或已离线", core.ErrNotFound, pinned)
@@ -189,6 +202,7 @@ func (r *PooledRunner) Fork(ctx context.Context, req core.ForkRequest) (core.Ses
 		if err != nil {
 			return core.SessionHandle{}, err
 		}
+		handle.NodeID = r.pool.NodeID()
 		r.recordLocalSpawn(handle.AgentID)
 		return handle, nil
 	}
@@ -220,6 +234,7 @@ func (r *PooledRunner) Fork(ctx context.Context, req core.ForkRequest) (core.Ses
 	if err := r.bindRemoteSession(targetNode, resp.Handle.AgentID, expectedID, preStream); err != nil {
 		return core.SessionHandle{}, err
 	}
+	resp.Handle.NodeID = targetNode
 	return resp.Handle, nil
 }
 
@@ -745,6 +760,7 @@ func (r *PooledRunner) handleRPCSpawn(ctx context.Context, msg *nats.Msg) {
 		respondJSON(msg, rpcHandleResp{Error: encodeRPCError(err)})
 		return
 	}
+	handle.NodeID = r.pool.NodeID()
 	r.addLocalActive(handle.AgentID)
 	if err := r.startHostedEventPump(handle); err != nil {
 		_ = r.pool.localRunner.Kill(context.Background(), handle)
@@ -766,6 +782,7 @@ func (r *PooledRunner) handleRPCFork(ctx context.Context, msg *nats.Msg) {
 		respondJSON(msg, rpcHandleResp{Error: encodeRPCError(err)})
 		return
 	}
+	handle.NodeID = r.pool.NodeID()
 	r.addLocalActive(handle.AgentID)
 	if err := r.startHostedEventPump(handle); err != nil {
 		_ = r.pool.localRunner.Kill(context.Background(), handle)
