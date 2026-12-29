@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nerv-project/nerv/vnext/mcp"
+	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
 // TestSchemaBudgetsToolCountsAndDeterminism 验证 1→5/6/2 工具数、L1 Token 预算、确定性字节序与 Golden SHA-256。

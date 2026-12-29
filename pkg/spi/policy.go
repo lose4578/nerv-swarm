@@ -3,7 +3,7 @@ package spi
 import (
 	"time"
 
-	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
 )
 
 // PolicyStateSnapshot 是由 M3 Home 定序器在内存中维护并传递给 M2 纯函数的不可变权威折叠快照。

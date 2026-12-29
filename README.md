@@ -1,182 +1,154 @@
-# nerv
+# nerv-swarm
 
-> **v3.2.1** ｜ **Go + TypeScript + Rust (Tauri v2)** ｜ **Apache 2.0**
+> **纯 Go 双二进制** ｜ **Apache 2.0** ｜ **Go 1.27+**
 
-**`nerv` 是面向异构编码 Agent 的分布式多节点协作系统**。通过单二进制守护进程 `nervd`（内置 Web Console 与物理隔离签字确认页）和统一命令行 `nervctl`，在同一协作网络中编排 `codex`、`claude`、`opencode`、`acp`、`antigravity`、`pi`、`dsh` 与原生 `sdk` Agent，坚持零行为套壳、不篡改用户全局配置。
-
-- **单二进制开箱即用**：`make build` 自动将 Web Console 与物理隔离签字页内嵌进 `nervd`，无需额外静态服务器。
-- **跨机协同与一键扩容**：中心 Hub 统一编排多台 Linux/macOS Worker 节点，一行 `nervctl node join` 完成入网。
-- **高保证安全边界**：关键主权操作在独立 Origin 签字确认页完成（支持 WebAuthn / Ed25519 设备签字），重启守护进程绝不误杀受管 Agent 进程树。
+**面向异构编码 Agent 的轻量级多机蜂群协作内核**——你只需与一个干净的主 Agent 对话，后台自动按需编排异构模型与多台机器并行拆解、盲评辩论、自监督交付。
 
 ---
 
-## 如何选择启动方式？
+## 核心特性
 
-| 使用场景 | 推荐方式 | 启动命令 |
-| :--- | :--- | :--- |
-| 本机快速体验 / 个人日常开发 | **单机一键启动** | `nervctl up` |
-| 固化端口、身份、代理等配置 | **声明式配置文件** | `nervctl init` → `nervd standalone --config ~/.config/nerv/nervd.toml` |
-| 多台机器协同运行异构 Agent | **多机 Hub + Node** | Hub 签发令牌 → Worker 执行 `nervctl node join --hub <url> --token <tok> --start` |
-| 长期后台常驻、开机自启 | **系统服务托管** | `nervd service install --role <standalone\|hub\|node>` |
-| 容器环境快速拉起 Hub + Node | **Docker Compose** | `docker compose up -d --build` |
+- **单窗口干净对话，后台自主蜂群**：不靠写死状态机，模型通过极简渐进式 MCP 原语（`1 → 6/5/2`）动态拉人、分工、并行与收口，主对话窗口始终清爽聚焦。
+- **异构多 Harness × 跨机协作，零行为干预**：原生驱动 8 套编码 Agent（`claude`、`codex`、`antigravity`、`opencode`、`acp`、`pi`、`dsh`、`sdk`），**尊重原生行为（绝不劫持个人 MCP、记忆、工具发现与原生 Auto-Compact）**；单机零额外开销，多机靠嵌入式 NATS LeafNode 一行 `join` 透明池化调度。
+- **Clean Context Economy（干净上下文经济）**：隔离 Git Worktree、超 4KB 自动 Spill-to-Artifact CAS 按需读取、项目级 CJK FTS5 活记忆与客观 `ContextFootprint` 画像，从源头保持每个 Agent 上下文干净低噪。
+- **Fresh Arbiter 自监督 + 逐级管理升格**：检测到异常退出、空转或上下文腐化时，按需拉起空白上下文的独立只读 `Fresh Arbiter`，基于 Git 客观快照裁决（继续 / 纠偏 / 带快照换人 / 按 `Helper → Parent → Coordinator` 逐级向上升格，不写死人工阻塞卡点）。
+- **异构盲评辩论（Blind Debate）+ 可选 3D 终端观察窗**：一键发起多模型/多 Harness 隔离上下文独立盲评对抗，打破单模型盲区；默认无头运行（可选轻鉴权，外层可配 Tailscale / WireGuard），附零内核耦合的 3D 分层终端玻璃窗 `nerv-board` 随时透视全局。
+
+---
+
+## 架构概览
+
+```text
+你 (单窗口主对话) ──▶ 主 Agent
+                         │ MCP (stdio: nerv-swarm mcp / HTTP: /mcp/coordinator)
+                         ▼
+             ┌───────────────────────────────────────────────┐
+             │            nerv-swarm 无头协作内核            │
+             │  Board · Spill CAS (>4KB) · CJK FTS5 活记忆   │
+             │  Git Worktree · Blind Debate · Fresh Arbiter  │
+             └────────┬─────────────────────────────┬────────┘
+       HTTP + SSE     │                             │ 驱动桥 / NATS LeafNode
+       (/v1/*)        ▼                             ▼
+          ┌──────────────────────┐     ┌────────────────────────────────┐
+          │  nerv-board (可选)   │     │   本地 & 跨机 8 套 Harness 池  │
+          │ 零耦合 3D 终端观察窗 │     │ claude · codex · antigravity   │
+          └──────────────────────┘     │ opencode · acp · pi · dsh · sdk│
+                                       └────────────────────────────────┘
+```
 
 ---
 
 ## 3 分钟快速开始
 
-### 前置：源码构建与安装
+### 1. 构建二进制（纯 Go，零前端 / Node / Rust 依赖）
 
 ```bash
-# 需 Go 1.27+、Node.js 22+ 与 pnpm
-pnpm install
-make build          # 构建前端并内嵌编译 bin/nervd、bin/nervhub、bin/nervctl
-# 可选：安装到 ~/.local/bin（或指定 PREFIX=/usr/local/bin）
-make install
+make build        # 编译 bin/nerv-swarm 与 bin/nerv-board
+make install      # 可选：安装到 ~/.local/bin（可通过 PREFIX 覆写）
 ```
 
-### 1. 单机一键启动（`nervctl up`）
+### 2. 环境体检与启动无头内核
 
 ```bash
-# 幂等拉起本机 standalone 守护进程（默认监听 127.0.0.1:7420、独立签字页 127.0.0.1:7421、UDS ~/.nerv/nervd.sock）
-nervctl up
-
-# 查看状态、实时日志与环境体检
-nervctl status
-nervctl logs -f
-nervctl doctor
-
-# 创建第一个 Swarm 并拉起 Agent
-nervctl swarm start --project demo --title "接口评审" --body "完成边界与测试核验"
-nervctl agent spawn --swarm <swarm_id> --harness codex --role worker --name worker-1
-
-# 停止本机守护进程
-nervctl down
+./bin/nerv-swarm doctor    # 探测本机 Harness、RLIMIT_AS、代理与 holder 套接字（支持 --json）
+./bin/nerv-swarm serve     # 默认监听 127.0.0.1:7620，并写入 ~/.nerv-swarm/serve.addr（可选 --auth-token）
+./bin/nerv-swarm status    # 查看当前运行中的蜂群、成员与节点状态快照
 ```
 
-启动后浏览器直接访问：
-- **Web Console 主控台**：`http://127.0.0.1:7420`（健康检查 `/healthz`）
-- **独立物理隔离签字页**：`http://127.0.0.1:7421/tcb/confirm`
+### 3. 接入你的主 Agent（标准 MCP）
 
-### 2. 使用声明式配置文件（`nervd.toml`）
+在支持 MCP 的主 Agent 中配置 `nerv-swarm mcp`（自动探测 `~/.nerv-swarm/serve.addr` 共享运行中控制面；未启动 `serve` 时自动回退为进程内独立运行时；亦可直连 HTTP `http://127.0.0.1:7620/mcp/coordinator`）：
+
+```json
+{
+  "mcpServers": {
+    "nerv-swarm": {
+      "command": "nerv-swarm",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### 4. 多机一键入网（可选，单机默认零 NATS 开销）
 
 ```bash
-# 交互或参数化生成配置文件（默认写入 ~/.config/nerv/nervd.toml）
-nervctl init
-# 非交互式生成 Hub 配置模板
-nervctl init --role hub --listen 0.0.0.0:7420 --leaf-listen 0.0.0.0:7422 --non-interactive -o ~/.config/nerv/hub.toml
+# Hub 节点（开启嵌入式 NATS LeafNode，推荐配合 Tailscale / WireGuard 组网）
+./bin/nerv-swarm serve --mode hub --leaf-listen 0.0.0.0:7422 --pool-token <token>
+
+# Worker 节点一行接入异构算力池
+./bin/nerv-swarm join --hub nats-leaf://<hub>:7422 --pool-token <token>
 ```
 
-`nervd` 启动时自动探测 `~/.config/nerv/{<role>,nervd}.toml`，也支持 `--config <path>` 或 `NERV_CONFIG` 显式指定；配置优先级固定为 **`CLI flag > 环境变量 (NERV_*) > TOML > 默认值`**：
-
-```toml
-authority_id = "hub-prod"
-authority_name = "My Nerv Authority"
-owner_id = "owner_alice"
-node_id = "hub-main"
-
-[server]
-listen = "127.0.0.1:7420"
-no_web = false
-
-[nats]
-listen = "127.0.0.1:4222"
-leaf_listen = "0.0.0.0:7422"
-```
-
-### 3. 多机 Hub + Node 与一行加节点（`nervctl node join`）
-
-**第一步：在 Hub 机器启动控制面**（仅承载编排与网关，不直接运行受管 Agent）：
+### 5. 可选 3D 终端观察窗 `nerv-board`
 
 ```bash
-nervd hub \
-  --authority-id hub-prod \
-  --owner-id owner_alice \
-  --listen 0.0.0.0:7420 \
-  --tcb-listen 0.0.0.0:7421 \
-  --leaf-listen 0.0.0.0:7422 \
-  --console-origin https://console.example.com \
-  --tcb-origin https://tcb.example.com
+./bin/nerv-board                # 自动发现 ~/.nerv-swarm/serve.addr 并接入实时 SSE
+./bin/nerv-board --demo         # 零服务离线一键预览 3D 分层玻璃观察窗
+./bin/nerv-board --json --watch # 非交互管道模式：按周期输出 NDJSON 快照
 ```
 
-**第二步：签发一次性入网令牌**：
-
-```bash
-export NERV_ENDPOINT=https://console.example.com
-nervctl node token create
-```
-
-**第三步：在任意 Worker 机器一行加入集群**（自动交换 LeafNode 凭据与 CA 并启动节点，重启免重配）：
-
-```bash
-nervctl node join --hub https://console.example.com --token <njt_...> --start
-```
-
-随后按需在 Hub 侧查看并审批节点：
-
-```bash
-nervctl node list
-nervctl node approve <node_id>
-```
-
-### 4. 系统服务托管（`nervd service install`）
-
-一键生成并注册 **Linux `systemd`**（`nervd-<role>.service`）或 **macOS `launchd`**（`dev.nerv.<role>.plist`）托管服务：
-
-```bash
-# 先预览生成的服务文件与待执行命令（不写盘、不改动宿主机服务）
-nervd service install --role standalone --scope user --dry-run
-
-# 安装并立即启动用户级服务（默认 --scope user）
-nervd service install --role standalone --config ~/.config/nerv/nervd.toml
-
-# 生产服务器安装系统级 Hub 服务（需 root 权限）
-sudo nervd service install --role hub --scope system --config /etc/nerv/hub.toml --data-dir /var/lib/nerv/hub
-
-# 查看运行状态与卸载
-nervd service status --role standalone
-nervd service uninstall --role standalone
-```
-
-> **保活隔离保障**：Linux unit 强制设置 `KillMode=process` 与 `Restart=on-failure`，macOS plist 设置 `AbandonProcessGroup=true`，重启或升级 `nervd` 不会误杀正在运行的受管 Agent 进程树。
-
-### 5. Docker Compose 一键启动（Hub + Node 双节点）
-
-仓库内置多阶段 `Dockerfile`（前端构建 + Go 静态内嵌 + 非 root 运行镜像）与开箱即用的 `docker-compose.yml`：
-
-```bash
-# 构建并后台拉起 nerv-hub + nerv-node（命名卷持久化 + /healthz 健康检查依赖）
-docker compose up -d --build
-
-# 检查容器健康状态与日志
-docker compose ps
-docker compose logs -f
-
-# 停止并清理容器（保留命名卷数据）
-docker compose down
-```
-
-默认暴露端口：`7420`（Web Console + ConnectRPC）、`7421`（独立 TCB 签字确认页）、`7422`（NATS LeafNode）。生产使用前请通过 `.env` 或环境变量覆写 `NERV_NATS_PASS`、`NERV_CONSOLE_ORIGIN` 与 `NERV_TCB_ORIGIN`。
+常用键位：
+- `1`~`4`：切换 成员画像 / 聊天 / 裁决与交付 / 盲评辩论
+- `v` / `d`：展开 `artifact://` 归档原文 / 查看成员 Worktree Unified Diff
+- `F` / `M` / `I`：项目 CJK FTS5 活记忆 / 全局拓扑与节点能力矩阵 / 待人工介入队列
+- `m` / `Space`：主对话直达 `@coordinator` / 打开中文操作菜单
 
 ---
 
-## 常用命令速查
+## 核心速查
 
-| 分类 | 命令 | 说明 |
+### 渐进式 MCP 原语（`1 → 6 / 5 / 2`）
+
+| 阶段 / 角色 | 工具数 | 暴露原语 | 职责与 L1 Schema 硬预算 |
+| :--- | :---: | :--- | :--- |
+| **未启群** (`pre_swarm`) | 1 | `nerv` | 启停/附着蜂群，`start`/`attach` 后动态解锁（≤ 250 tok） |
+| **Coordinator** | 6 | `agent` · `post` · `read` · `wait` · `recall` · `debate` | 动态拉人、发帖唤醒、游标读板、静默阻塞、召回与盲评（≤ 1200 tok） |
+| **Worker / Verifier** | 5 | `agent` · `post` · `read` · `wait` · `recall` | 专注交付，可拉 Helper（`depth < 2`），免疫编排重 Schema（≤ 900 tok） |
+| **Fresh Arbiter** | 2 | `recall` · `verdict` | 空白上下文只读裁判，基于客观快照提交四选一裁决（≤ 350 tok） |
+
+### 支持的 8 套原生 Harness 后端
+
+| Harness | 默认二进制 / 协议 | 关键能力 |
 | :--- | :--- | :--- |
-| **守护进程运维** | `nervctl up` / `down` / `status` / `logs [-f]` / `doctor` / `init` | 本机单机生命周期、日志追踪、环境自检与配置生成 |
-| **系统服务托管** | `nervd service install\|status\|uninstall [--role ...] [--scope user\|system] [--dry-run]` | 一键安装/查看/卸载 systemd 或 launchd 托管服务 |
-| **节点与入网** | `nervctl node list` / `token create\|list\|revoke` / `join` / `approve\|quarantine\|revoke` | 查看集群节点、签发入网令牌、一行加节点与节点审批 |
-| **协作空间** | `nervctl swarm start\|list` · `chat <swarm> post\|tail` · `room start\|list` · `forum browse\|search\|post\|promote` | 团队看板、自由/盲评会议室与全文检索论坛 |
-| **Agent 控制** | `nervctl agent spawn\|list\|explain\|steer\|cancel\|kill\|respawn` · `stop` · `resume` | 拉起异构 Agent、白盒归因、纠偏、急停与授权恢复 |
-| **签字与 Hook** | `nervctl inbox list\|show\|answer` · `device init\|sign` · `prepare` · `hooks install\|uninstall <harness>` | 无头收件箱、Ed25519 设备签字、SSH 短码与可逆托管 Hook |
-
-> 提示：所有 `nervctl` 命令在终端自动输出表格，在管道中自动输出 JSON（也可显式指定 `--json` / `--table`），支持通过 `--endpoint` / `NERV_ENDPOINT` 切换目标节点。
+| `claude` | `claude` (`stream-json`) | 支持原生会话分叉（`--resume --fork-session`）、推理强度与细粒度权限 |
+| `codex` | `codex` (`app-server`) | Worktree 沙箱隔离、自动检测并按需提升 `RLIMIT_AS` |
+| `antigravity` | `agy acp --stdio` | 隔离 `--gemini-dir` 零修改宿主配置、`session/new` 原生透传 MCP |
+| `opencode` | `opencode` (HTTP + SSE) | 支持原生会话分叉（`POST /session/{id}/fork`）与多模型切换 |
+| `acp` | 通用 Zed ACP (`--stdio`) | 适配任意标准 ACP 服务端 |
+| `pi` | `pi --mode rpc` | NDJSON RPC 与宿主扩展双形态，支持原生 `steer` / `abort` |
+| `dsh` | `dsh --profile acp` | ACP 托管与插件桥接双形态 |
+| `sdk` | 自定义 Worker 二进制 | 标准协议接口，便于接入自研或脚本化 Agent |
 
 ---
 
-## 多端生态与深入文档
+## 仓库结构与开发测试
 
-- **多端客户端**：统一 CLI（`clients/cli-tui`）、内嵌双主题 Web Console 与独立签字页（`clients/web-console`）、macOS 原生桌面端（`clients/app-tauri`）、宿主插件（`clients/plugin-{antigravity,claude,dsh,pi}`）。
-- **[架构设计、安全规范与测试门禁 (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — 模块分层详表、4 宫格与在场签字机制、完整目录树、架构守卫/混沌测试/跨机 E2E 门禁与全部 RFC 索引。
-- **[系统规范 (`SPEC.md`)](SPEC.md)** — 语言无关规范摘要、不变量真相源与实机探针定标基线。
-- **[开源协议 (`LICENSE`)](LICENSE)** — Apache License 2.0。
+```text
+cmd/
+  nerv-swarm/              # Headless 协作内核入口（serve | join | mcp | status | doctor | holder | version）
+  nerv-board/              # 零内核耦合 3D 分层终端观察窗入口
+vnext/
+  core/ worktree/ skills/  # 100% 纯 Go 标准库核心与唯一 Skill/角色卡真源
+  driverbridge/ storage/ transport/  # 严格三窄桥（8 驱动 / SQLite+FTS5 / 嵌入式 NATS）
+  mcp/ arbiter/ api/ app/  # 渐进式 MCP 内核、Fresh Arbiter、Headless REST+SSE 与组合根
+clients/cli-tui/           # 严格无头隔离的 3D 分层玻璃 TUI 实现（仅依赖 HTTP/JSON + SSE）
+internal/
+  drivers/                 # 8 套原生 Harness 驱动与跨重启保活 OS holder
+  platform/localstore/     # 零业务双 SQLite 底座
+  archtest/                # 静态架构守卫（纯标准库、三窄桥、无环 DAG、依赖闭包与反僵尸）
+```
+
+常用验证命令（协作铁尺与架构分层细则见 [AGENTS.md](AGENTS.md)）：
+
+```bash
+make test-arch    # 静态架构守卫（go test -v ./internal/archtest/...）
+make test         # 全仓竞态测试（go test -race -count=1 ./...）
+make build        # 构建 bin/nerv-swarm 与 bin/nerv-board
+```
+
+---
+
+## 开源协议
+
+本项目基于 [Apache License 2.0](LICENSE) 开源。

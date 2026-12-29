@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nerv-project/nerv/internal/drivers/claude"
-	"github.com/nerv-project/nerv/internal/drivers/shared/holder"
-	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
-	"github.com/nerv-project/nerv/pkg/spi"
+	"github.com/lose4578/nerv-swarm/internal/drivers/claude"
+	"github.com/lose4578/nerv-swarm/internal/drivers/shared/holder"
+	nervv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
+	"github.com/lose4578/nerv-swarm/pkg/spi"
 )
 
 func TestClaudeDriver_ReattachLiveAndDeadHolder(t *testing.T) {

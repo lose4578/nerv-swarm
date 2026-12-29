@@ -10,8 +10,8 @@ import (
 	"net/url"
 	"strings"
 
-	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
-	"github.com/nerv-project/nerv/pkg/spi"
+	nervv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
+	"github.com/lose4578/nerv-swarm/pkg/spi"
 )
 
 // httpStatusError 表示 opencode serve 返回的非预期 HTTP 状态码。

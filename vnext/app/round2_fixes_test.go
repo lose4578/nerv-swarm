@@ -15,12 +15,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nerv-project/nerv/vnext/api"
-	"github.com/nerv-project/nerv/vnext/app"
-	"github.com/nerv-project/nerv/vnext/arbiter"
-	"github.com/nerv-project/nerv/vnext/core"
-	"github.com/nerv-project/nerv/vnext/driverbridge"
-	"github.com/nerv-project/nerv/vnext/mcp"
+	"github.com/lose4578/nerv-swarm/vnext/api"
+	"github.com/lose4578/nerv-swarm/vnext/app"
+	"github.com/lose4578/nerv-swarm/vnext/arbiter"
+	"github.com/lose4578/nerv-swarm/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
+	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
 // liveSessionRunner 包装 MockBridgeRunner，模拟 claude Spawn 先返回占位 session_id、

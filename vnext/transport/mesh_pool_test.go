@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nerv-project/nerv/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/core"
 )
 
 // TestMeshPoolDualNodeIntegration 在单进程内真实拉起 2 个嵌入式 NATS 节点

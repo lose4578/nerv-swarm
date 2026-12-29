@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nerv-project/nerv/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/core"
 )
 
 // GroundTruthPack 承载仅由客观事实组装的一手地面真相包，严禁混入旧会话自由文本聊天史或自述总结。

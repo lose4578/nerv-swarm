@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nerv-project/nerv/vnext/api"
-	"github.com/nerv-project/nerv/vnext/app"
-	"github.com/nerv-project/nerv/vnext/core"
-	"github.com/nerv-project/nerv/vnext/driverbridge"
+	"github.com/lose4578/nerv-swarm/vnext/api"
+	"github.com/lose4578/nerv-swarm/vnext/app"
+	"github.com/lose4578/nerv-swarm/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
 )
 
 func TestCLISubcommands(t *testing.T) {

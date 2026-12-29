@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nerv-project/nerv/internal/platform/localstore"
-	"github.com/nerv-project/nerv/vnext/core"
+	"github.com/lose4578/nerv-swarm/internal/platform/localstore"
+	"github.com/lose4578/nerv-swarm/vnext/core"
 )
 
 // AppendMessage 在事务内按 swarm_id 分配严格单调递增 seq 并持久化完整消息记录。

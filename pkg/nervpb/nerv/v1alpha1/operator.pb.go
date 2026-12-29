@@ -7,7 +7,7 @@
 package nervv1alpha1
 
 import (
-	v1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	v1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -146,19 +146,17 @@ func (x *GetOperatorSessionResponse) GetRuntimeState() v1.RuntimeState {
 var File_nerv_v1alpha1_operator_proto protoreflect.FileDescriptor
 
 const file_nerv_v1alpha1_operator_proto_rawDesc = "" +
-	"\n" +
-	"\x1cnerv/v1alpha1/operator.proto\x12\rnerv.v1alpha1\x1a\x16nerv/v1/envelope.proto\"\x1b\n" +
-	"\x19GetOperatorSessionRequest\"\xdf\x01\n" +
-	"\x1aGetOperatorSessionResponse\x12\x18\n" +
-	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x19\n" +
-	"\bagent_id\x18\x02 \x01(\tR\aagentId\x12\x19\n" +
-	"\bswarm_id\x18\x03 \x01(\tR\aswarmId\x12\x1b\n" +
-	"\tscope_ref\x18\x04 \x01(\tR\bscopeRef\x12\x18\n" +
-	"\achannel\x18\x05 \x01(\tR\achannel\x12:\n" +
-	"\rruntime_state\x18\x06 \x01(\x0e2\x15.nerv.v1.RuntimeStateR\fruntimeState2|\n" +
-	"\x0fOperatorService\x12i\n" +
-	"\x12GetOperatorSession\x12(.nerv.v1alpha1.GetOperatorSessionRequest\x1a).nerv.v1alpha1.GetOperatorSessionResponseB\xbb\x01\n" +
-	"\x11com.nerv.v1alpha1B\rOperatorProtoP\x01ZBgithub.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
+	"\n\x1cnerv/v1alpha1/operator.proto\x12\rnerv.v1alpha1\x1a\x16nerv/v1/envelope." +
+	"proto\"\x1b\n\x19GetOperatorSessionRequest\"\xdf\x01\n\x1aGetOperatorSessionRespons" +
+	"e\x12\x18\n\x07enabled\x18\x01 \x01(\x08R\x07enabled\x12\x19\n\x08agent_id\x18\x02 \x01(\tR\x07agentId\x12\x19\n\x08swarm_" +
+	"id\x18\x03 \x01(\tR\x07swarmId\x12\x1b\n\tscope_ref\x18\x04 \x01(\tR\x08scopeRef\x12\x18\n\x07channel\x18\x05 \x01(\tR" +
+	"\x07channel\x12:\n\rruntime_state\x18\x06 \x01(\x0e2\x15.nerv.v1.RuntimeStateR\x0cruntimeS" +
+	"tate2|\n\x0fOperatorService\x12i\n\x12GetOperatorSession\x12(.nerv.v1alpha1.Ge" +
+	"tOperatorSessionRequest\x1a).nerv.v1alpha1.GetOperatorSessionRespon" +
+	"seB\xbd\x01\n\x11com.nerv.v1alpha1B\rOperatorProtoP\x01ZDgithub.com/lose4578/n" +
+	"erv-swarm/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1a" +
+	"lpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alph" +
+	"a1b\x06proto3"
 
 var (
 	file_nerv_v1alpha1_operator_proto_rawDescOnce sync.Once

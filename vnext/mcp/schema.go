@@ -11,8 +11,8 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/nerv-project/nerv/vnext/core"
-	"github.com/nerv-project/nerv/vnext/skills"
+	"github.com/lose4578/nerv-swarm/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/skills"
 )
 
 // EndpointRole 标识静态 MCP 端点或外部宿主当前所处的工具集角色视图。

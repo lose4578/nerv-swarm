@@ -7,7 +7,7 @@
 package nervv1alpha1
 
 import (
-	v1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	v1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
@@ -539,61 +539,40 @@ func (x *UpdateSurfaceInterestResponse) GetAcceptedInterestRev() uint64 {
 var File_nerv_v1alpha1_surface_detail_proto protoreflect.FileDescriptor
 
 const file_nerv_v1alpha1_surface_detail_proto_rawDesc = "" +
-	"\n" +
-	"\"nerv/v1alpha1/surface_detail.proto\x12\rnerv.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\x1a\x14nerv/v1/stream.proto\"\xfd\x02\n" +
-	"\x12SurfaceDetailChunk\x12\x1b\n" +
-	"\tscope_ref\x18\x01 \x01(\tR\bscopeRef\x12\x19\n" +
-	"\bagent_id\x18\x02 \x01(\tR\aagentId\x12\x1d\n" +
-	"\n" +
-	"chunk_kind\x18\x03 \x01(\tR\tchunkKind\x12\x18\n" +
-	"\apayload\x18\x04 \x01(\fR\apayload\x12#\n" +
-	"\rtransient_gap\x18\x05 \x01(\bR\ftransientGap\x12+\n" +
-	"\abarrier\x18\x06 \x01(\v2\x11.nerv.v1.EventRefR\abarrier\x129\n" +
-	"\n" +
-	"emitted_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\temittedAt\x12\x1b\n" +
-	"\tchunk_seq\x18\b \x01(\x04R\bchunkSeq\x123\n" +
-	"\x04kind\x18\t \x01(\x0e2\x1f.nerv.v1alpha1.SurfaceChunkKindR\x04kind\x12\x17\n" +
-	"\aturn_id\x18\n" +
-	" \x01(\tR\x06turnId\"\xe5\x01\n" +
-	"\x19WatchSurfaceDetailRequest\x12'\n" +
-	"\x0fsubscription_id\x18\x01 \x01(\tR\x0esubscriptionId\x12!\n" +
-	"\finterest_rev\x18\x02 \x01(\x04R\vinterestRev\x12\x1d\n" +
-	"\n" +
-	"scope_refs\x18\x03 \x03(\tR\tscopeRefs\x12\x1b\n" +
-	"\tagent_ids\x18\x04 \x03(\tR\bagentIds\x12#\n" +
-	"\rreplay_recent\x18\x05 \x01(\bR\freplayRecent\x12\x1b\n" +
-	"\tafter_seq\x18\x06 \x01(\x04R\bafterSeq\"\xa1\x02\n" +
-	"\x1aWatchSurfaceDetailResponse\x12'\n" +
-	"\x0fsubscription_id\x18\x01 \x01(\tR\x0esubscriptionId\x12!\n" +
-	"\finterest_rev\x18\x02 \x01(\x04R\vinterestRev\x12B\n" +
-	"\x10initial_barriers\x18\x03 \x01(\v2\x15.nerv.v1.MissedEventsH\x00R\x0finitialBarriers\x129\n" +
-	"\x05chunk\x18\x04 \x01(\v2!.nerv.v1alpha1.SurfaceDetailChunkH\x00R\x05chunk\x12/\n" +
-	"\x06missed\x18\x05 \x01(\v2\x15.nerv.v1.MissedEventsH\x00R\x06missedB\a\n" +
-	"\x05frame\"\xa6\x01\n" +
-	"\x1cUpdateSurfaceInterestRequest\x12'\n" +
-	"\x0fsubscription_id\x18\x01 \x01(\tR\x0esubscriptionId\x12!\n" +
-	"\finterest_rev\x18\x02 \x01(\x04R\vinterestRev\x12\x1d\n" +
-	"\n" +
-	"scope_refs\x18\x03 \x03(\tR\tscopeRefs\x12\x1b\n" +
-	"\tagent_ids\x18\x04 \x03(\tR\bagentIds\"|\n" +
-	"\x1dUpdateSurfaceInterestResponse\x12'\n" +
-	"\x0fsubscription_id\x18\x01 \x01(\tR\x0esubscriptionId\x122\n" +
-	"\x15accepted_interest_rev\x18\x02 \x01(\x04R\x13acceptedInterestRev*\xf6\x02\n" +
-	"\x10SurfaceChunkKind\x12\"\n" +
-	"\x1eSURFACE_CHUNK_KIND_UNSPECIFIED\x10\x00\x12\"\n" +
-	"\x1eSURFACE_CHUNK_KIND_TOKEN_DELTA\x10\x01\x12&\n" +
-	"\"SURFACE_CHUNK_KIND_REASONING_DELTA\x10\x02\x12 \n" +
-	"\x1cSURFACE_CHUNK_KIND_TOOL_DIFF\x10\x03\x12#\n" +
-	"\x1fSURFACE_CHUNK_KIND_PTY_VIEWPORT\x10\x04\x12$\n" +
-	" SURFACE_CHUNK_KIND_TRANSIENT_GAP\x10\x05\x12 \n" +
-	"\x1cSURFACE_CHUNK_KIND_TOOL_CALL\x10\x06\x12\"\n" +
-	"\x1eSURFACE_CHUNK_KIND_TOOL_RESULT\x10\a\x12!\n" +
-	"\x1dSURFACE_CHUNK_KIND_TURN_EVENT\x10\b\x12\x1c\n" +
-	"\x18SURFACE_CHUNK_KIND_ERROR\x10\t2\xf7\x01\n" +
-	"\x14SurfaceDetailService\x12k\n" +
-	"\x12WatchSurfaceDetail\x12(.nerv.v1alpha1.WatchSurfaceDetailRequest\x1a).nerv.v1alpha1.WatchSurfaceDetailResponse0\x01\x12r\n" +
-	"\x15UpdateSurfaceInterest\x12+.nerv.v1alpha1.UpdateSurfaceInterestRequest\x1a,.nerv.v1alpha1.UpdateSurfaceInterestResponseB\xc0\x01\n" +
-	"\x11com.nerv.v1alpha1B\x12SurfaceDetailProtoP\x01ZBgithub.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
+	"\n\"nerv/v1alpha1/surface_detail.proto\x12\rnerv.v1alpha1\x1a\x1fgoogle/prot" +
+	"obuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\x1a\x14nerv/v1/stream.pro" +
+	"to\"\xfd\x02\n\x12SurfaceDetailChunk\x12\x1b\n\tscope_ref\x18\x01 \x01(\tR\x08scopeRef\x12\x19\n\x08agent_" +
+	"id\x18\x02 \x01(\tR\x07agentId\x12\x1d\n\nchunk_kind\x18\x03 \x01(\tR\tchunkKind\x12\x18\n\x07payload\x18\x04 \x01(" +
+	"\x0cR\x07payload\x12#\n\rtransient_gap\x18\x05 \x01(\x08R\x0ctransientGap\x12+\n\x07barrier\x18\x06 \x01(\x0b" +
+	"2\x11.nerv.v1.EventRefR\x07barrier\x129\n\nemitted_at\x18\x07 \x01(\x0b2\x1a.google.protob" +
+	"uf.TimestampR\temittedAt\x12\x1b\n\tchunk_seq\x18\x08 \x01(\x04R\x08chunkSeq\x123\n\x04kind\x18\t \x01" +
+	"(\x0e2\x1f.nerv.v1alpha1.SurfaceChunkKindR\x04kind\x12\x17\n\x07turn_id\x18\n \x01(\tR\x06turn" +
+	"Id\"\xe5\x01\n\x19WatchSurfaceDetailRequest\x12'\n\x0fsubscription_id\x18\x01 \x01(\tR\x0esubsc" +
+	"riptionId\x12!\n\x0cinterest_rev\x18\x02 \x01(\x04R\x0binterestRev\x12\x1d\n\nscope_refs\x18\x03 \x03(\t" +
+	"R\tscopeRefs\x12\x1b\n\tagent_ids\x18\x04 \x03(\tR\x08agentIds\x12#\n\rreplay_recent\x18\x05 \x01(\x08R" +
+	"\x0creplayRecent\x12\x1b\n\tafter_seq\x18\x06 \x01(\x04R\x08afterSeq\"\xa1\x02\n\x1aWatchSurfaceDetai" +
+	"lResponse\x12'\n\x0fsubscription_id\x18\x01 \x01(\tR\x0esubscriptionId\x12!\n\x0cinterest_r" +
+	"ev\x18\x02 \x01(\x04R\x0binterestRev\x12B\n\x10initial_barriers\x18\x03 \x01(\x0b2\x15.nerv.v1.Missed" +
+	"EventsH\x00R\x0finitialBarriers\x129\n\x05chunk\x18\x04 \x01(\x0b2!.nerv.v1alpha1.Surface" +
+	"DetailChunkH\x00R\x05chunk\x12/\n\x06missed\x18\x05 \x01(\x0b2\x15.nerv.v1.MissedEventsH\x00R\x06m" +
+	"issedB\x07\n\x05frame\"\xa6\x01\n\x1cUpdateSurfaceInterestRequest\x12'\n\x0fsubscription_" +
+	"id\x18\x01 \x01(\tR\x0esubscriptionId\x12!\n\x0cinterest_rev\x18\x02 \x01(\x04R\x0binterestRev\x12\x1d\n\ns" +
+	"cope_refs\x18\x03 \x03(\tR\tscopeRefs\x12\x1b\n\tagent_ids\x18\x04 \x03(\tR\x08agentIds\"|\n\x1dUpdat" +
+	"eSurfaceInterestResponse\x12'\n\x0fsubscription_id\x18\x01 \x01(\tR\x0esubscriptionI" +
+	"d\x122\n\x15accepted_interest_rev\x18\x02 \x01(\x04R\x13acceptedInterestRev*\xf6\x02\n\x10Surfac" +
+	"eChunkKind\x12\"\n\x1eSURFACE_CHUNK_KIND_UNSPECIFIED\x10\x00\x12\"\n\x1eSURFACE_CHUNK_" +
+	"KIND_TOKEN_DELTA\x10\x01\x12&\n\"SURFACE_CHUNK_KIND_REASONING_DELTA\x10\x02\x12 \n\x1cSU" +
+	"RFACE_CHUNK_KIND_TOOL_DIFF\x10\x03\x12#\n\x1fSURFACE_CHUNK_KIND_PTY_VIEWPORT\x10" +
+	"\x04\x12$\n SURFACE_CHUNK_KIND_TRANSIENT_GAP\x10\x05\x12 \n\x1cSURFACE_CHUNK_KIND_TO" +
+	"OL_CALL\x10\x06\x12\"\n\x1eSURFACE_CHUNK_KIND_TOOL_RESULT\x10\x07\x12!\n\x1dSURFACE_CHUNK_K" +
+	"IND_TURN_EVENT\x10\x08\x12\x1c\n\x18SURFACE_CHUNK_KIND_ERROR\x10\t2\xf7\x01\n\x14SurfaceDetail" +
+	"Service\x12k\n\x12WatchSurfaceDetail\x12(.nerv.v1alpha1.WatchSurfaceDetail" +
+	"Request\x1a).nerv.v1alpha1.WatchSurfaceDetailResponse0\x01\x12r\n\x15UpdateSu" +
+	"rfaceInterest\x12+.nerv.v1alpha1.UpdateSurfaceInterestRequest\x1a,.ner" +
+	"v.v1alpha1.UpdateSurfaceInterestResponseB\xc2\x01\n\x11com.nerv.v1alpha1B\x12" +
+	"SurfaceDetailProtoP\x01ZDgithub.com/lose4578/nerv-swarm/pkg/nervpb/" +
+	"nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1" +
+	"\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
 
 var (
 	file_nerv_v1alpha1_surface_detail_proto_rawDescOnce sync.Once

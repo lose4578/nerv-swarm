@@ -12,7 +12,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/nerv-project/nerv/vnext/worktree"
+	"github.com/lose4578/nerv-swarm/vnext/worktree"
 )
 
 func mustRunGit(t *testing.T, dir string, args ...string) string {

@@ -19,12 +19,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nerv-project/nerv/vnext/app"
-	"github.com/nerv-project/nerv/vnext/core"
-	"github.com/nerv-project/nerv/vnext/driverbridge"
-	"github.com/nerv-project/nerv/vnext/mcp"
-	"github.com/nerv-project/nerv/vnext/skills"
-	"github.com/nerv-project/nerv/vnext/worktree"
+	"github.com/lose4578/nerv-swarm/vnext/app"
+	"github.com/lose4578/nerv-swarm/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
+	"github.com/lose4578/nerv-swarm/vnext/mcp"
+	"github.com/lose4578/nerv-swarm/vnext/skills"
+	"github.com/lose4578/nerv-swarm/vnext/worktree"
 )
 
 const envAppTestSDKWorker = "NERV_APP_E2E_SDK_WORKER"

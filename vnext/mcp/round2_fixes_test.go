@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nerv-project/nerv/vnext/core"
-	"github.com/nerv-project/nerv/vnext/mcp"
+	"github.com/lose4578/nerv-swarm/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
 // TestRound2SpawnBriefDoesNotExtractExternalMentions 验证 R2-3：

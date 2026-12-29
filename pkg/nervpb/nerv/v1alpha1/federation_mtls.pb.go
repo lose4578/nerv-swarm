@@ -7,7 +7,7 @@
 package nervv1alpha1
 
 import (
-	v1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	v1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -227,25 +227,22 @@ func (x *SyncAuthorizedStreamResponse) GetReceipt() *v1.Receipt {
 var File_nerv_v1alpha1_federation_mtls_proto protoreflect.FileDescriptor
 
 const file_nerv_v1alpha1_federation_mtls_proto_rawDesc = "" +
-	"\n" +
-	"#nerv/v1alpha1/federation_mtls.proto\x12\rnerv.v1alpha1\x1a\x16nerv/v1/envelope.proto\"J\n" +
-	"\x19SubmitSignedIntentRequest\x12-\n" +
-	"\x06intent\x18\x01 \x01(\v2\x15.nerv.v1.SignedIntentR\x06intent\"G\n" +
-	"\x1aSubmitSignedIntentResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"\x9f\x01\n" +
-	"\x1bSyncAuthorizedStreamRequest\x121\n" +
-	"\n" +
-	"stream_key\x18\x01 \x01(\v2\x12.nerv.v1.StreamKeyR\tstreamKey\x12.\n" +
-	"\tafter_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\bafterRef\x12\x1d\n" +
-	"\n" +
-	"auth_epoch\x18\x03 \x01(\x04R\tauthEpoch\"\x82\x01\n" +
-	"\x1cSyncAuthorizedStreamResponse\x126\n" +
-	"\benvelope\x18\x01 \x01(\v2\x1a.nerv.v1.CanonicalEnvelopeR\benvelope\x12*\n" +
-	"\areceipt\x18\x02 \x01(\v2\x10.nerv.v1.ReceiptR\areceipt2\xf5\x01\n" +
-	"\x15FederationMtlsService\x12i\n" +
-	"\x12SubmitSignedIntent\x12(.nerv.v1alpha1.SubmitSignedIntentRequest\x1a).nerv.v1alpha1.SubmitSignedIntentResponse\x12q\n" +
-	"\x14SyncAuthorizedStream\x12*.nerv.v1alpha1.SyncAuthorizedStreamRequest\x1a+.nerv.v1alpha1.SyncAuthorizedStreamResponse0\x01B\xc1\x01\n" +
-	"\x11com.nerv.v1alpha1B\x13FederationMtlsProtoP\x01ZBgithub.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
+	"\n#nerv/v1alpha1/federation_mtls.proto\x12\rnerv.v1alpha1\x1a\x16nerv/v1/en" +
+	"velope.proto\"J\n\x19SubmitSignedIntentRequest\x12-\n\x06intent\x18\x01 \x01(\x0b2\x15.nerv" +
+	".v1.SignedIntentR\x06intent\"G\n\x1aSubmitSignedIntentResponse\x12)\n\x06result" +
+	"\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\"\x9f\x01\n\x1bSyncAuthorizedStreamReques" +
+	"t\x121\n\nstream_key\x18\x01 \x01(\x0b2\x12.nerv.v1.StreamKeyR\tstreamKey\x12.\n\tafter_re" +
+	"f\x18\x02 \x01(\x0b2\x11.nerv.v1.EventRefR\x08afterRef\x12\x1d\n\nauth_epoch\x18\x03 \x01(\x04R\tauthEp" +
+	"och\"\x82\x01\n\x1cSyncAuthorizedStreamResponse\x126\n\x08envelope\x18\x01 \x01(\x0b2\x1a.nerv.v1" +
+	".CanonicalEnvelopeR\x08envelope\x12*\n\x07receipt\x18\x02 \x01(\x0b2\x10.nerv.v1.ReceiptR" +
+	"\x07receipt2\xf5\x01\n\x15FederationMtlsService\x12i\n\x12SubmitSignedIntent\x12(.nerv." +
+	"v1alpha1.SubmitSignedIntentRequest\x1a).nerv.v1alpha1.SubmitSignedI" +
+	"ntentResponse\x12q\n\x14SyncAuthorizedStream\x12*.nerv.v1alpha1.SyncAuthor" +
+	"izedStreamRequest\x1a+.nerv.v1alpha1.SyncAuthorizedStreamResponse0\x01" +
+	"B\xc3\x01\n\x11com.nerv.v1alpha1B\x13FederationMtlsProtoP\x01ZDgithub.com/lose45" +
+	"78/nerv-swarm/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv" +
+	".V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1" +
+	"alpha1b\x06proto3"
 
 var (
 	file_nerv_v1alpha1_federation_mtls_proto_rawDescOnce sync.Once

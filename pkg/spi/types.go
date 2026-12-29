@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
 )
 
 // PortKind 显式标明 SPI 端口的进程与通信边界（严格区分模块、存储与进程三界）。

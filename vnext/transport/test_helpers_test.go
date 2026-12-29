@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nerv-project/nerv/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/core"
 )
 
 // testMemStore 是在 vnext/transport 单测中使用的纯内存 core.Store 实现（不导入 vnext/storage，遵守架构守卫）。

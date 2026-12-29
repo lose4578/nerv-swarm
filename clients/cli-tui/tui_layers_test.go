@@ -12,7 +12,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	clitui "github.com/nerv-project/nerv/clients/cli-tui"
+	clitui "github.com/lose4578/nerv-swarm/clients/cli-tui"
 )
 
 var layerTestDims = [][2]int{

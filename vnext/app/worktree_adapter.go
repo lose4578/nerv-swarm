@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/nerv-project/nerv/vnext/core"
-	"github.com/nerv-project/nerv/vnext/worktree"
+	"github.com/lose4578/nerv-swarm/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/worktree"
 )
 
 // WorktreeAdapter 将 *worktree.Manager 适配为 core.WorktreeManager，

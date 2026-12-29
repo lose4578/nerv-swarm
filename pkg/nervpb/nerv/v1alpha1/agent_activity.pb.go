@@ -368,50 +368,30 @@ func (x *ListAgentActivityResponse) GetSource() string {
 var File_nerv_v1alpha1_agent_activity_proto protoreflect.FileDescriptor
 
 const file_nerv_v1alpha1_agent_activity_proto_rawDesc = "" +
-	"\n" +
-	"\"nerv/v1alpha1/agent_activity.proto\x12\rnerv.v1alpha1\"\xcc\x02\n" +
-	"\x11AgentActivityItem\x12!\n" +
-	"\factivity_seq\x18\x01 \x01(\x04R\vactivitySeq\x12\x19\n" +
-	"\bagent_id\x18\x02 \x01(\tR\aagentId\x12\x17\n" +
-	"\aturn_id\x18\x03 \x01(\tR\x06turnId\x124\n" +
-	"\x04kind\x18\x04 \x01(\x0e2 .nerv.v1alpha1.AgentActivityKindR\x04kind\x12\x14\n" +
-	"\x05title\x18\x05 \x01(\tR\x05title\x12\x18\n" +
-	"\asummary\x18\x06 \x01(\tR\asummary\x12\x16\n" +
-	"\x06detail\x18\a \x01(\tR\x06detail\x12\x16\n" +
-	"\x06status\x18\b \x01(\tR\x06status\x12\x1d\n" +
-	"\n" +
-	"source_ref\x18\t \x01(\tR\tsourceRef\x12+\n" +
-	"\x12created_at_unix_ns\x18\n" +
-	" \x01(\x03R\x0fcreatedAtUnixNs\"\x81\x01\n" +
-	"\x18ListAgentActivityRequest\x12\x19\n" +
-	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\x1b\n" +
-	"\tafter_seq\x18\x02 \x01(\x04R\bafterSeq\x12\x14\n" +
-	"\x05limit\x18\x03 \x01(\rR\x05limit\x12\x17\n" +
-	"\aturn_id\x18\x04 \x01(\tR\x06turnId\"\xa5\x01\n" +
-	"\x19ListAgentActivityResponse\x126\n" +
-	"\x05items\x18\x01 \x03(\v2 .nerv.v1alpha1.AgentActivityItemR\x05items\x12\x1d\n" +
-	"\n" +
-	"latest_seq\x18\x02 \x01(\x04R\tlatestSeq\x12\x19\n" +
-	"\bhas_more\x18\x03 \x01(\bR\ahasMore\x12\x16\n" +
-	"\x06source\x18\x04 \x01(\tR\x06source*\xdf\x03\n" +
-	"\x11AgentActivityKind\x12#\n" +
-	"\x1fAGENT_ACTIVITY_KIND_UNSPECIFIED\x10\x00\x12%\n" +
-	"!AGENT_ACTIVITY_KIND_TASK_RECEIVED\x10\x01\x12!\n" +
-	"\x1dAGENT_ACTIVITY_KIND_REASONING\x10\x02\x12!\n" +
-	"\x1dAGENT_ACTIVITY_KIND_TOOL_CALL\x10\x03\x12#\n" +
-	"\x1fAGENT_ACTIVITY_KIND_TOOL_RESULT\x10\x04\x12\x1f\n" +
-	"\x1bAGENT_ACTIVITY_KIND_COMMAND\x10\x05\x12#\n" +
-	"\x1fAGENT_ACTIVITY_KIND_FILE_CHANGE\x10\x06\x12\x1e\n" +
-	"\x1aAGENT_ACTIVITY_KIND_OUTPUT\x10\a\x12\"\n" +
-	"\x1eAGENT_ACTIVITY_KIND_BOARD_POST\x10\b\x12\x1d\n" +
-	"\x19AGENT_ACTIVITY_KIND_ERROR\x10\t\x12\"\n" +
-	"\x1eAGENT_ACTIVITY_KIND_TURN_START\x10\n" +
-	"\x12 \n" +
-	"\x1cAGENT_ACTIVITY_KIND_TURN_END\x10\v\x12$\n" +
-	" AGENT_ACTIVITY_KIND_STATE_CHANGE\x10\f2~\n" +
-	"\x14AgentActivityService\x12f\n" +
-	"\x11ListAgentActivity\x12'.nerv.v1alpha1.ListAgentActivityRequest\x1a(.nerv.v1alpha1.ListAgentActivityResponseB\xc0\x01\n" +
-	"\x11com.nerv.v1alpha1B\x12AgentActivityProtoP\x01ZBgithub.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
+	"\n\"nerv/v1alpha1/agent_activity.proto\x12\rnerv.v1alpha1\"\xcc\x02\n\x11AgentAct" +
+	"ivityItem\x12!\n\x0cactivity_seq\x18\x01 \x01(\x04R\x0bactivitySeq\x12\x19\n\x08agent_id\x18\x02 \x01(\tR\x07" +
+	"agentId\x12\x17\n\x07turn_id\x18\x03 \x01(\tR\x06turnId\x124\n\x04kind\x18\x04 \x01(\x0e2 .nerv.v1alpha1.A" +
+	"gentActivityKindR\x04kind\x12\x14\n\x05title\x18\x05 \x01(\tR\x05title\x12\x18\n\x07summary\x18\x06 \x01(\tR\x07s" +
+	"ummary\x12\x16\n\x06detail\x18\x07 \x01(\tR\x06detail\x12\x16\n\x06status\x18\x08 \x01(\tR\x06status\x12\x1d\n\nsource" +
+	"_ref\x18\t \x01(\tR\tsourceRef\x12+\n\x12created_at_unix_ns\x18\n \x01(\x03R\x0fcreatedAtUnix" +
+	"Ns\"\x81\x01\n\x18ListAgentActivityRequest\x12\x19\n\x08agent_id\x18\x01 \x01(\tR\x07agentId\x12\x1b\n\taf" +
+	"ter_seq\x18\x02 \x01(\x04R\x08afterSeq\x12\x14\n\x05limit\x18\x03 \x01(\rR\x05limit\x12\x17\n\x07turn_id\x18\x04 \x01(\tR\x06" +
+	"turnId\"\xa5\x01\n\x19ListAgentActivityResponse\x126\n\x05items\x18\x01 \x03(\x0b2 .nerv.v1alp" +
+	"ha1.AgentActivityItemR\x05items\x12\x1d\n\nlatest_seq\x18\x02 \x01(\x04R\tlatestSeq\x12\x19\n\x08h" +
+	"as_more\x18\x03 \x01(\x08R\x07hasMore\x12\x16\n\x06source\x18\x04 \x01(\tR\x06source*\xdf\x03\n\x11AgentActivity" +
+	"Kind\x12#\n\x1fAGENT_ACTIVITY_KIND_UNSPECIFIED\x10\x00\x12%\n!AGENT_ACTIVITY_KIND" +
+	"_TASK_RECEIVED\x10\x01\x12!\n\x1dAGENT_ACTIVITY_KIND_REASONING\x10\x02\x12!\n\x1dAGENT_ACT" +
+	"IVITY_KIND_TOOL_CALL\x10\x03\x12#\n\x1fAGENT_ACTIVITY_KIND_TOOL_RESULT\x10\x04\x12\x1f\n\x1bA" +
+	"GENT_ACTIVITY_KIND_COMMAND\x10\x05\x12#\n\x1fAGENT_ACTIVITY_KIND_FILE_CHANGE\x10" +
+	"\x06\x12\x1e\n\x1aAGENT_ACTIVITY_KIND_OUTPUT\x10\x07\x12\"\n\x1eAGENT_ACTIVITY_KIND_BOARD_P" +
+	"OST\x10\x08\x12\x1d\n\x19AGENT_ACTIVITY_KIND_ERROR\x10\t\x12\"\n\x1eAGENT_ACTIVITY_KIND_TURN" +
+	"_START\x10\n\x12 \n\x1cAGENT_ACTIVITY_KIND_TURN_END\x10\x0b\x12$\n AGENT_ACTIVITY_KIN" +
+	"D_STATE_CHANGE\x10\x0c2~\n\x14AgentActivityService\x12f\n\x11ListAgentActivity\x12'." +
+	"nerv.v1alpha1.ListAgentActivityRequest\x1a(.nerv.v1alpha1.ListAgent" +
+	"ActivityResponseB\xc2\x01\n\x11com.nerv.v1alpha1B\x12AgentActivityProtoP\x01ZDgi" +
+	"thub.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1alpha1;nervv1alph" +
+	"a1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMeta" +
+	"data\xea\x02\x0eNerv::V1alpha1b\x06proto3"
 
 var (
 	file_nerv_v1alpha1_agent_activity_proto_rawDescOnce sync.Once

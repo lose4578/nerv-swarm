@@ -22,7 +22,7 @@ import (
 	"testing"
 )
 
-const modulePath = "github.com/nerv-project/nerv"
+const modulePath = "github.com/lose4578/nerv-swarm"
 
 // violation 描述一条静态架构违规记录。
 type violation struct {
@@ -297,19 +297,6 @@ func checkImportRules(relFile, pkgDir string, fromRole pkgRole, imp string, isTe
 			return out
 		}
 
-		// clients/cli-tui 在并行分支完成瘦身前先强制隔离 vnext/**、internal/** 与 pkg/spi；
-		// Stage 2 合并 cleanup-tui 后将把 CLI_TUI 收紧至与 CMD_NERV_BOARD 一致的零 pkg/** 与零 connectrpc。
-		if fromRole.Kind == "CLI_TUI" {
-			if inDir(localSub, "vnext") || inDir(localSub, "internal") || inDir(localSub, "pkg/spi") {
-				out = append(out, violation{
-					Rule:   "HEADLESS_CLIENT_ISOLATION",
-					File:   relFile,
-					Detail: fmt.Sprintf("clients/cli-tui 必须保持 Headless 隔离，禁止导入 %s", imp),
-				})
-			}
-			return out
-		}
-
 		if rule, ok := checkLocalAllowMatrix(fromRole, toRole, isTest); !ok {
 			out = append(out, violation{
 				Rule:   rule,
@@ -414,12 +401,12 @@ func checkImportRules(relFile, pkgDir string, fromRole pkgRole, imp string, isTe
 		})
 	}
 
-	// cmd/nerv-board 严格零 ConnectRPC
-	if fromRole.Kind == "CMD_NERV_BOARD" && isConnectImport(imp) {
+	// clients/cli-tui 与 cmd/nerv-board 严格零 ConnectRPC
+	if isClientRole(fromRole) && isConnectImport(imp) {
 		out = append(out, violation{
 			Rule:   "HEADLESS_CLIENT_ISOLATION",
 			File:   relFile,
-			Detail: fmt.Sprintf("cmd/nerv-board 严禁导入 ConnectRPC (%s)", imp),
+			Detail: fmt.Sprintf("%s 严禁导入 ConnectRPC (%s)", pkgDir, imp),
 		})
 	}
 
@@ -531,6 +518,13 @@ func checkLocalAllowMatrix(from, to pkgRole, isTest bool) (string, bool) {
 			return "", true
 		}
 		return "CMD_SWARM_BOUNDARY", false
+
+	case "CLI_TUI":
+		// clients/cli-tui 严格 Headless：仅允许导入自身，严禁 vnext/**、internal/**、pkg/**
+		if to.Kind == "CLI_TUI" {
+			return "", true
+		}
+		return "HEADLESS_CLIENT_ISOLATION", false
 
 	case "CMD_NERV_BOARD":
 		// cmd/nerv-board 严格 Headless：仅允许导入自身与 clients/cli-tui，严禁 vnext/**、internal/**、pkg/**
@@ -754,13 +748,13 @@ func TestReleaseBinaryTransitiveClosure(t *testing.T) {
 		}
 	}
 
-	// 4. cmd/nerv-board 存在源码时，校验其传递依赖闭包严格 Headless（零 vnext/**、internal/**、pkg/**、connectrpc）
-	if matches, _ := filepath.Glob(filepath.Join(repoRoot, "cmd/nerv-board", "*.go")); len(matches) > 0 {
-		bcmd := exec.Command("go", "list", "-deps", "./cmd/nerv-board")
+	// 4. clients/cli-tui 与 cmd/nerv-board 传递依赖闭包严格 Headless（零 vnext/**、internal/**、pkg/**、connectrpc）
+	for _, clientPkg := range []string{"./clients/cli-tui/...", "./cmd/nerv-board"} {
+		bcmd := exec.Command("go", "list", "-deps", clientPkg)
 		bcmd.Dir = repoRoot
 		bout, berr := bcmd.CombinedOutput()
 		if berr != nil {
-			t.Fatalf("go list -deps ./cmd/nerv-board 失败: %v\n%s", berr, bout)
+			t.Fatalf("go list -deps %s 失败: %v\n%s", clientPkg, berr, bout)
 		}
 		for _, dep := range strings.Split(strings.TrimSpace(string(bout)), "\n") {
 			dep = strings.TrimSpace(dep)
@@ -771,7 +765,7 @@ func TestReleaseBinaryTransitiveClosure(t *testing.T) {
 				strings.HasPrefix(dep, modulePath+"/vnext/") ||
 				strings.HasPrefix(dep, modulePath+"/internal/") ||
 				strings.HasPrefix(dep, modulePath+"/pkg/") {
-				t.Fatalf("Headless 看板入口 cmd/nerv-board 传递依赖闭包禁止引入 %s", dep)
+				t.Fatalf("Headless 观察窗 %s 传递依赖闭包禁止引入 %s", clientPkg, dep)
 			}
 		}
 	}
@@ -794,7 +788,7 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 		{
 			name:     "vnext/core 禁止导入 pkg/spi",
 			relFile:  "vnext/core/bad_spi.go",
-			content:  "package core\nimport _ \"github.com/nerv-project/nerv/pkg/spi\"\n",
+			content:  "package core\nimport _ \"github.com/lose4578/nerv-swarm/pkg/spi\"\n",
 			wantRule: "VNEXT_CORE_PURE",
 		},
 		{
@@ -812,7 +806,7 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 		{
 			name:     "窄桥越界：vnext/driverbridge 禁止导入 localstore",
 			relFile:  "vnext/driverbridge/bad_ls.go",
-			content:  "package driverbridge\nimport _ \"github.com/nerv-project/nerv/internal/platform/localstore\"\n",
+			content:  "package driverbridge\nimport _ \"github.com/lose4578/nerv-swarm/internal/platform/localstore\"\n",
 			wantRule: "VNEXT_BRIDGE_BOUNDARY",
 		},
 		{
@@ -824,19 +818,19 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 		{
 			name:     "窄桥越界：vnext/storage 禁止导入 internal/drivers",
 			relFile:  "vnext/storage/bad_drv.go",
-			content:  "package storage\nimport _ \"github.com/nerv-project/nerv/internal/drivers/codex\"\n",
+			content:  "package storage\nimport _ \"github.com/lose4578/nerv-swarm/internal/drivers/codex\"\n",
 			wantRule: "VNEXT_BRIDGE_BOUNDARY",
 		},
 		{
 			name:     "窄桥越界：vnext/transport 禁止导入 localstore",
 			relFile:  "vnext/transport/bad_ls.go",
-			content:  "package transport\nimport _ \"github.com/nerv-project/nerv/internal/platform/localstore\"\n",
+			content:  "package transport\nimport _ \"github.com/lose4578/nerv-swarm/internal/platform/localstore\"\n",
 			wantRule: "VNEXT_BRIDGE_BOUNDARY",
 		},
 		{
 			name:     "vnext/mcp 禁止直接导入 internal/drivers",
 			relFile:  "vnext/mcp/bad_drv.go",
-			content:  "package mcp\nimport _ \"github.com/nerv-project/nerv/internal/drivers/codex\"\n",
+			content:  "package mcp\nimport _ \"github.com/lose4578/nerv-swarm/internal/drivers/codex\"\n",
 			wantRule: "VNEXT_INNER_BOUNDARY",
 		},
 		{
@@ -854,25 +848,25 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 		{
 			name:     "cmd/nerv-swarm 禁止导入 clients/cli-tui",
 			relFile:  "cmd/nerv-swarm/bad_tui.go",
-			content:  "package main\nimport _ \"github.com/nerv-project/nerv/clients/cli-tui\"\n",
+			content:  "package main\nimport _ \"github.com/lose4578/nerv-swarm/clients/cli-tui\"\n",
 			wantRule: "CMD_SWARM_BOUNDARY",
 		},
 		{
 			name:     "驱动隔离：internal/drivers/codex 禁止互导兄弟驱动 claude",
 			relFile:  "internal/drivers/codex/bad_peer.go",
-			content:  "package codex\nimport _ \"github.com/nerv-project/nerv/internal/drivers/claude\"\n",
+			content:  "package codex\nimport _ \"github.com/lose4578/nerv-swarm/internal/drivers/claude\"\n",
 			wantRule: "DRIVER_ISOLATION",
 		},
 		{
 			name:     "驱动隔离：internal/drivers/shared 禁止反向导入具体驱动 codex",
 			relFile:  "internal/drivers/shared/bad_rev.go",
-			content:  "package shared\nimport _ \"github.com/nerv-project/nerv/internal/drivers/codex\"\n",
+			content:  "package shared\nimport _ \"github.com/lose4578/nerv-swarm/internal/drivers/codex\"\n",
 			wantRule: "DRIVER_ISOLATION",
 		},
 		{
 			name:     "驱动零存储：internal/drivers/codex 禁止导入 localstore",
 			relFile:  "internal/drivers/codex/bad_ls.go",
-			content:  "package codex\nimport _ \"github.com/nerv-project/nerv/internal/platform/localstore\"\n",
+			content:  "package codex\nimport _ \"github.com/lose4578/nerv-swarm/internal/platform/localstore\"\n",
 			wantRule: "DRIVER_NO_STORAGE",
 		},
 		{
@@ -890,13 +884,13 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 		{
 			name:     "生产代码禁止导入驱动合规测试辅助包",
 			relFile:  "internal/drivers/codex/bad_comp.go",
-			content:  "package codex\nimport _ \"github.com/nerv-project/nerv/internal/drivers/shared/compliance\"\n",
+			content:  "package codex\nimport _ \"github.com/lose4578/nerv-swarm/internal/drivers/shared/compliance\"\n",
 			wantRule: "PROD_NO_TEST_HELPER",
 		},
 		{
 			name:     "单向隔离：internal/platform/localstore 禁止反向导入 vnext/core",
 			relFile:  "internal/platform/localstore/bad_vnext.go",
-			content:  "package localstore\nimport _ \"github.com/nerv-project/nerv/vnext/core\"\n",
+			content:  "package localstore\nimport _ \"github.com/lose4578/nerv-swarm/vnext/core\"\n",
 			wantRule: "ONE_WAY_ISOLATION",
 		},
 		{
@@ -908,25 +902,43 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 		{
 			name:     "pkg/spi 禁止导入 internal/drivers",
 			relFile:  "pkg/spi/bad.go",
-			content:  "package spi\nimport _ \"github.com/nerv-project/nerv/internal/drivers/codex\"\n",
+			content:  "package spi\nimport _ \"github.com/lose4578/nerv-swarm/internal/drivers/codex\"\n",
 			wantRule: "PKG_SPI_PURE",
 		},
 		{
 			name:     "Headless 隔离：clients/cli-tui 禁止导入 vnext/core",
 			relFile:  "clients/cli-tui/bad_vnext.go",
-			content:  "package clitui\nimport _ \"github.com/nerv-project/nerv/vnext/core\"\n",
+			content:  "package clitui\nimport _ \"github.com/lose4578/nerv-swarm/vnext/core\"\n",
+			wantRule: "HEADLESS_CLIENT_ISOLATION",
+		},
+		{
+			name:     "Headless 隔离：clients/cli-tui 禁止导入 internal/drivers",
+			relFile:  "clients/cli-tui/bad_internal.go",
+			content:  "package clitui\nimport _ \"github.com/lose4578/nerv-swarm/internal/drivers/codex\"\n",
 			wantRule: "HEADLESS_CLIENT_ISOLATION",
 		},
 		{
 			name:     "Headless 隔离：clients/cli-tui 禁止导入 pkg/spi",
 			relFile:  "clients/cli-tui/bad_spi.go",
-			content:  "package clitui\nimport _ \"github.com/nerv-project/nerv/pkg/spi\"\n",
+			content:  "package clitui\nimport _ \"github.com/lose4578/nerv-swarm/pkg/spi\"\n",
+			wantRule: "HEADLESS_CLIENT_ISOLATION",
+		},
+		{
+			name:     "Headless 隔离：clients/cli-tui 禁止导入 pkg/nervpb",
+			relFile:  "clients/cli-tui/bad_pb.go",
+			content:  "package clitui\nimport _ \"github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1\"\n",
+			wantRule: "HEADLESS_CLIENT_ISOLATION",
+		},
+		{
+			name:     "Headless 隔离：clients/cli-tui 禁止导入 connectrpc",
+			relFile:  "clients/cli-tui/bad_connect.go",
+			content:  "package clitui\nimport _ \"connectrpc.com/connect\"\n",
 			wantRule: "HEADLESS_CLIENT_ISOLATION",
 		},
 		{
 			name:     "Headless 隔离：cmd/nerv-board 禁止导入 pkg/nervpb",
 			relFile:  "cmd/nerv-board/bad_pb.go",
-			content:  "package main\nimport _ \"github.com/nerv-project/nerv/pkg/nervpb/nerv/v1\"\n",
+			content:  "package main\nimport _ \"github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1\"\n",
 			wantRule: "HEADLESS_CLIENT_ISOLATION",
 		},
 		{
@@ -988,18 +1000,18 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 		tmp := t.TempDir()
 		files := map[string]string{
 			"vnext/core/a.go":         "package core\nimport _ \"context\"\n",
-			"vnext/worktree/a.go":     "package worktree\nimport _ \"github.com/nerv-project/nerv/vnext/core\"\n",
+			"vnext/worktree/a.go":     "package worktree\nimport _ \"github.com/lose4578/nerv-swarm/vnext/core\"\n",
 			"vnext/skills/a.go":       "package skills\nimport _ \"embed\"\n",
-			"vnext/driverbridge/a.go": "package driverbridge\nimport (\n\t_ \"github.com/nerv-project/nerv/vnext/core\"\n\t_ \"github.com/nerv-project/nerv/internal/drivers/codex\"\n\t_ \"github.com/nerv-project/nerv/pkg/spi\"\n\t_ \"github.com/nerv-project/nerv/pkg/nervpb/nerv/v1\"\n)\n",
-			"vnext/storage/a.go":      "package storage\nimport (\n\t_ \"github.com/nerv-project/nerv/vnext/core\"\n\t_ \"github.com/nerv-project/nerv/internal/platform/localstore\"\n)\n",
-			"vnext/transport/a.go":    "package transport\nimport (\n\t_ \"github.com/nerv-project/nerv/vnext/core\"\n\t_ \"github.com/nats-io/nats.go\"\n)\n",
-			"vnext/mcp/a.go":          "package mcp\nimport _ \"github.com/nerv-project/nerv/vnext/core\"\n",
-			"vnext/arbiter/a.go":      "package arbiter\nimport _ \"github.com/nerv-project/nerv/vnext/core\"\n",
-			"vnext/api/a.go":          "package api\nimport _ \"github.com/nerv-project/nerv/vnext/core\"\n",
-			"vnext/app/a.go":          "package app\nimport (\n\t_ \"github.com/nerv-project/nerv/vnext/core\"\n\t_ \"github.com/nerv-project/nerv/vnext/driverbridge\"\n\t_ \"github.com/nerv-project/nerv/vnext/storage\"\n\t_ \"github.com/nerv-project/nerv/vnext/transport\"\n\t_ \"github.com/nerv-project/nerv/vnext/worktree\"\n\t_ \"github.com/nerv-project/nerv/vnext/skills\"\n\t_ \"github.com/nerv-project/nerv/vnext/mcp\"\n\t_ \"github.com/nerv-project/nerv/vnext/arbiter\"\n\t_ \"github.com/nerv-project/nerv/vnext/api\"\n)\n",
-			"cmd/nerv-swarm/main.go":  "package main\nimport _ \"github.com/nerv-project/nerv/vnext/app\"\n",
+			"vnext/driverbridge/a.go": "package driverbridge\nimport (\n\t_ \"github.com/lose4578/nerv-swarm/vnext/core\"\n\t_ \"github.com/lose4578/nerv-swarm/internal/drivers/codex\"\n\t_ \"github.com/lose4578/nerv-swarm/pkg/spi\"\n\t_ \"github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1\"\n)\n",
+			"vnext/storage/a.go":      "package storage\nimport (\n\t_ \"github.com/lose4578/nerv-swarm/vnext/core\"\n\t_ \"github.com/lose4578/nerv-swarm/internal/platform/localstore\"\n)\n",
+			"vnext/transport/a.go":    "package transport\nimport (\n\t_ \"github.com/lose4578/nerv-swarm/vnext/core\"\n\t_ \"github.com/nats-io/nats.go\"\n)\n",
+			"vnext/mcp/a.go":          "package mcp\nimport _ \"github.com/lose4578/nerv-swarm/vnext/core\"\n",
+			"vnext/arbiter/a.go":      "package arbiter\nimport _ \"github.com/lose4578/nerv-swarm/vnext/core\"\n",
+			"vnext/api/a.go":          "package api\nimport _ \"github.com/lose4578/nerv-swarm/vnext/core\"\n",
+			"vnext/app/a.go":          "package app\nimport (\n\t_ \"github.com/lose4578/nerv-swarm/vnext/core\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/driverbridge\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/storage\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/transport\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/worktree\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/skills\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/mcp\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/arbiter\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/api\"\n)\n",
+			"cmd/nerv-swarm/main.go":  "package main\nimport _ \"github.com/lose4578/nerv-swarm/vnext/app\"\n",
 			"clients/cli-tui/tui.go":  "package clitui\nimport _ \"net/http\"\n",
-			"cmd/nerv-board/main.go":  "package main\nimport _ \"github.com/nerv-project/nerv/clients/cli-tui\"\n",
+			"cmd/nerv-board/main.go":  "package main\nimport _ \"github.com/lose4578/nerv-swarm/clients/cli-tui\"\n",
 		}
 		for rel, content := range files {
 			full := filepath.Join(tmp, filepath.FromSlash(rel))
@@ -1023,8 +1035,8 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 	t.Run("DAG_Cycle_Detection", func(t *testing.T) {
 		tmp := t.TempDir()
 		files := map[string]string{
-			"vnext/mcp/a.go":     "package mcp\nimport _ \"github.com/nerv-project/nerv/vnext/arbiter\"\n",
-			"vnext/arbiter/b.go": "package arbiter\nimport _ \"github.com/nerv-project/nerv/vnext/mcp\"\n",
+			"vnext/mcp/a.go":     "package mcp\nimport _ \"github.com/lose4578/nerv-swarm/vnext/arbiter\"\n",
+			"vnext/arbiter/b.go": "package arbiter\nimport _ \"github.com/lose4578/nerv-swarm/vnext/mcp\"\n",
 		}
 		for rel, content := range files {
 			full := filepath.Join(tmp, filepath.FromSlash(rel))

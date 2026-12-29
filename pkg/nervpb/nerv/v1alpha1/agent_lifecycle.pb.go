@@ -7,7 +7,7 @@
 package nervv1alpha1
 
 import (
-	v1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	v1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
@@ -1178,113 +1178,67 @@ func (x *ListNodeHarnessModelsResponse) GetHarnesses() []*HarnessModelCatalog {
 var File_nerv_v1alpha1_agent_lifecycle_proto protoreflect.FileDescriptor
 
 const file_nerv_v1alpha1_agent_lifecycle_proto_rawDesc = "" +
-	"\n" +
-	"#nerv/v1alpha1/agent_lifecycle.proto\x12\rnerv.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\x1a\x13nerv/v1/swarm.proto\"\xad\x05\n" +
-	"\x11StartAgentRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n" +
-	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12\x17\n" +
-	"\anode_id\x18\x03 \x01(\tR\x06nodeId\x12\x18\n" +
-	"\aharness\x18\x04 \x01(\tR\aharness\x12\x14\n" +
-	"\x05model\x18\x05 \x01(\tR\x05model\x12\x12\n" +
-	"\x04role\x18\x06 \x01(\tR\x04role\x12\x1d\n" +
-	"\n" +
-	"role_flags\x18\a \x03(\tR\troleFlags\x12!\n" +
-	"\fprofile_name\x18\b \x01(\tR\vprofileName\x124\n" +
-	"\vprompt_mode\x18\t \x01(\x0e2\x13.nerv.v1.PromptModeR\n" +
-	"promptMode\x12F\n" +
-	"\x11workspace_binding\x18\n" +
-	" \x01(\v2\x19.nerv.v1.WorkspaceBindingR\x10workspaceBinding\x12\x12\n" +
-	"\x04name\x18\v \x01(\tR\x04name\x12*\n" +
-	"\x11initial_task_body\x18\f \x01(\tR\x0finitialTaskBody\x12\x19\n" +
-	"\bref_uris\x18\r \x03(\tR\arefUris\x12+\n" +
-	"\x11required_features\x18\x0e \x03(\tR\x10requiredFeatures\x126\n" +
-	"\x17expected_profile_digest\x18\x0f \x01(\tR\x15expectedProfileDigest\x12\x19\n" +
-	"\bwork_dir\x18\x10 \x01(\tR\aworkDir\x12F\n" +
-	"\x0fpermission_mode\x18\x11 \x01(\x0e2\x1d.nerv.v1alpha1.PermissionModeR\x0epermissionMode\x12\x16\n" +
-	"\x06effort\x18\x12 \x01(\tR\x06effort\"\xc1\x01\n" +
-	"\x12StartAgentResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12$\n" +
-	"\x05agent\x18\x02 \x01(\v2\x0e.nerv.v1.AgentR\x05agent\x12&\n" +
-	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\x122\n" +
-	"\x15effective_plan_digest\x18\x04 \x01(\fR\x13effectivePlanDigest\"\xae\x01\n" +
-	"\fRoleTemplate\x12\x12\n" +
-	"\x04role\x18\x01 \x01(\tR\x04role\x12\x1d\n" +
-	"\n" +
-	"role_flags\x18\x02 \x03(\tR\troleFlags\x12\x18\n" +
-	"\aharness\x18\x03 \x01(\tR\aharness\x12\x14\n" +
-	"\x05model\x18\x04 \x01(\tR\x05model\x12#\n" +
-	"\rnode_selector\x18\x05 \x01(\tR\fnodeSelector\x12\x16\n" +
-	"\x06effort\x18\x06 \x01(\tR\x06effort\"\xdd\x01\n" +
-	"\x0eProfileSummary\x12!\n" +
-	"\fprofile_name\x18\x01 \x01(\tR\vprofileName\x12%\n" +
-	"\x0eprofile_digest\x18\x02 \x01(\tR\rprofileDigest\x124\n" +
-	"\vprompt_mode\x18\x03 \x01(\x0e2\x13.nerv.v1.PromptModeR\n" +
-	"promptMode\x121\n" +
-	"\x05roles\x18\x04 \x03(\v2\x1b.nerv.v1alpha1.RoleTemplateR\x05roles\x12\x18\n" +
-	"\abuiltin\x18\x05 \x01(\bR\abuiltin\"\x15\n" +
-	"\x13ListProfilesRequest\"Q\n" +
-	"\x14ListProfilesResponse\x129\n" +
-	"\bprofiles\x18\x01 \x03(\v2\x1d.nerv.v1alpha1.ProfileSummaryR\bprofiles\"X\n" +
-	"\x0eDirectoryEntry\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
-	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1e\n" +
-	"\vis_git_repo\x18\x03 \x01(\bR\tisGitRepo\"l\n" +
-	"\x1cBrowseNodeDirectoriesRequest\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x12\n" +
-	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1f\n" +
-	"\vshow_hidden\x18\x03 \x01(\bR\n" +
-	"showHidden\"\xb1\x02\n" +
-	"\x1dBrowseNodeDirectoriesResponse\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x19\n" +
-	"\bhome_dir\x18\x02 \x01(\tR\ahomeDir\x12#\n" +
-	"\rresolved_path\x18\x03 \x01(\tR\fresolvedPath\x12\x1f\n" +
-	"\vparent_path\x18\x04 \x01(\tR\n" +
-	"parentPath\x12?\n" +
-	"\vrecommended\x18\x05 \x03(\v2\x1d.nerv.v1alpha1.DirectoryEntryR\vrecommended\x127\n" +
-	"\aentries\x18\x06 \x03(\v2\x1d.nerv.v1alpha1.DirectoryEntryR\aentries\x12\x1c\n" +
-	"\ttruncated\x18\a \x01(\bR\ttruncated\"j\n" +
-	"\x1aCreateNodeDirectoryRequest\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n" +
-	"\vparent_path\x18\x02 \x01(\tR\n" +
-	"parentPath\x12\x12\n" +
-	"\x04name\x18\x03 \x01(\tR\x04name\"u\n" +
-	"\x1bCreateNodeDirectoryResponse\x12!\n" +
-	"\fcreated_path\x18\x01 \x01(\tR\vcreatedPath\x123\n" +
-	"\x05entry\x18\x02 \x01(\v2\x1d.nerv.v1alpha1.DirectoryEntryR\x05entry\"\xa8\x01\n" +
-	"\vModelOption\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\x12!\n" +
-	"\fdisplay_name\x18\x02 \x01(\tR\vdisplayName\x12\x1a\n" +
-	"\bprovider\x18\x03 \x01(\tR\bprovider\x12#\n" +
-	"\reffort_levels\x18\x04 \x03(\tR\feffortLevels\x12%\n" +
-	"\x0edefault_effort\x18\x05 \x01(\tR\rdefaultEffort\"\xa0\x02\n" +
-	"\x13HarnessModelCatalog\x12\x18\n" +
-	"\aharness\x18\x01 \x01(\tR\aharness\x12\x1c\n" +
-	"\tinstalled\x18\x02 \x01(\bR\tinstalled\x12\x18\n" +
-	"\aversion\x18\x03 \x01(\tR\aversion\x12#\n" +
-	"\rdefault_model\x18\x04 \x01(\tR\fdefaultModel\x12%\n" +
-	"\x0edefault_effort\x18\x05 \x01(\tR\rdefaultEffort\x122\n" +
-	"\x06models\x18\x06 \x03(\v2\x1a.nerv.v1alpha1.ModelOptionR\x06models\x127\n" +
-	"\tprobed_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\bprobedAt\"Q\n" +
-	"\x1cListNodeHarnessModelsRequest\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
-	"\arefresh\x18\x02 \x01(\bR\arefresh\"z\n" +
-	"\x1dListNodeHarnessModelsResponse\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12@\n" +
-	"\tharnesses\x18\x02 \x03(\v2\".nerv.v1alpha1.HarnessModelCatalogR\tharnesses*\xac\x01\n" +
-	"\x0ePermissionMode\x12\x1f\n" +
-	"\x1bPERMISSION_MODE_UNSPECIFIED\x10\x00\x12\x1d\n" +
-	"\x19PERMISSION_MODE_READ_ONLY\x10\x01\x12\x17\n" +
-	"\x13PERMISSION_MODE_ASK\x10\x02\x12\"\n" +
-	"\x1ePERMISSION_MODE_AUTO_WORKSPACE\x10\x03\x12\x1d\n" +
-	"\x19PERMISSION_MODE_FULL_AUTO\x10\x042\x99\x04\n" +
-	"\x15AgentLifecycleService\x12Q\n" +
-	"\n" +
-	"StartAgent\x12 .nerv.v1alpha1.StartAgentRequest\x1a!.nerv.v1alpha1.StartAgentResponse\x12W\n" +
-	"\fListProfiles\x12\".nerv.v1alpha1.ListProfilesRequest\x1a#.nerv.v1alpha1.ListProfilesResponse\x12r\n" +
-	"\x15BrowseNodeDirectories\x12+.nerv.v1alpha1.BrowseNodeDirectoriesRequest\x1a,.nerv.v1alpha1.BrowseNodeDirectoriesResponse\x12l\n" +
-	"\x13CreateNodeDirectory\x12).nerv.v1alpha1.CreateNodeDirectoryRequest\x1a*.nerv.v1alpha1.CreateNodeDirectoryResponse\x12r\n" +
-	"\x15ListNodeHarnessModels\x12+.nerv.v1alpha1.ListNodeHarnessModelsRequest\x1a,.nerv.v1alpha1.ListNodeHarnessModelsResponseB\xc1\x01\n" +
-	"\x11com.nerv.v1alpha1B\x13AgentLifecycleProtoP\x01ZBgithub.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
+	"\n#nerv/v1alpha1/agent_lifecycle.proto\x12\rnerv.v1alpha1\x1a\x1fgoogle/pro" +
+	"tobuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\x1a\x13nerv/v1/swarm.pro" +
+	"to\"\xad\x05\n\x11StartAgentRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12" +
+	"\x19\n\x08swarm_id\x18\x02 \x01(\tR\x07swarmId\x12\x17\n\x07node_id\x18\x03 \x01(\tR\x06nodeId\x12\x18\n\x07harness\x18\x04" +
+	" \x01(\tR\x07harness\x12\x14\n\x05model\x18\x05 \x01(\tR\x05model\x12\x12\n\x04role\x18\x06 \x01(\tR\x04role\x12\x1d\n\nrole_" +
+	"flags\x18\x07 \x03(\tR\troleFlags\x12!\n\x0cprofile_name\x18\x08 \x01(\tR\x0bprofileName\x124\n\x0bpro" +
+	"mpt_mode\x18\t \x01(\x0e2\x13.nerv.v1.PromptModeR\npromptMode\x12F\n\x11workspace_bin" +
+	"ding\x18\n \x01(\x0b2\x19.nerv.v1.WorkspaceBindingR\x10workspaceBinding\x12\x12\n\x04name\x18" +
+	"\x0b \x01(\tR\x04name\x12*\n\x11initial_task_body\x18\x0c \x01(\tR\x0finitialTaskBody\x12\x19\n\x08ref_u" +
+	"ris\x18\r \x03(\tR\x07refUris\x12+\n\x11required_features\x18\x0e \x03(\tR\x10requiredFeatures\x12" +
+	"6\n\x17expected_profile_digest\x18\x0f \x01(\tR\x15expectedProfileDigest\x12\x19\n\x08work_" +
+	"dir\x18\x10 \x01(\tR\x07workDir\x12F\n\x0fpermission_mode\x18\x11 \x01(\x0e2\x1d.nerv.v1alpha1.Perm" +
+	"issionModeR\x0epermissionMode\x12\x16\n\x06effort\x18\x12 \x01(\tR\x06effort\"\xc1\x01\n\x12StartAgen" +
+	"tResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x12$\n\x05agent\x18\x02 " +
+	"\x01(\x0b2\x0e.nerv.v1.AgentR\x05agent\x12&\n\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCard" +
+	"Id\x122\n\x15effective_plan_digest\x18\x04 \x01(\x0cR\x13effectivePlanDigest\"\xae\x01\n\x0cRoleT" +
+	"emplate\x12\x12\n\x04role\x18\x01 \x01(\tR\x04role\x12\x1d\n\nrole_flags\x18\x02 \x03(\tR\troleFlags\x12\x18\n\x07ha" +
+	"rness\x18\x03 \x01(\tR\x07harness\x12\x14\n\x05model\x18\x04 \x01(\tR\x05model\x12#\n\rnode_selector\x18\x05 \x01(" +
+	"\tR\x0cnodeSelector\x12\x16\n\x06effort\x18\x06 \x01(\tR\x06effort\"\xdd\x01\n\x0eProfileSummary\x12!\n\x0cpr" +
+	"ofile_name\x18\x01 \x01(\tR\x0bprofileName\x12%\n\x0eprofile_digest\x18\x02 \x01(\tR\rprofileDi" +
+	"gest\x124\n\x0bprompt_mode\x18\x03 \x01(\x0e2\x13.nerv.v1.PromptModeR\npromptMode\x121\n\x05ro" +
+	"les\x18\x04 \x03(\x0b2\x1b.nerv.v1alpha1.RoleTemplateR\x05roles\x12\x18\n\x07builtin\x18\x05 \x01(\x08R\x07" +
+	"builtin\"\x15\n\x13ListProfilesRequest\"Q\n\x14ListProfilesResponse\x129\n\x08profil" +
+	"es\x18\x01 \x03(\x0b2\x1d.nerv.v1alpha1.ProfileSummaryR\x08profiles\"X\n\x0eDirectoryEn" +
+	"try\x12\x12\n\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n\x04path\x18\x02 \x01(\tR\x04path\x12\x1e\n\x0bis_git_repo\x18\x03 \x01(\x08" +
+	"R\tisGitRepo\"l\n\x1cBrowseNodeDirectoriesRequest\x12\x17\n\x07node_id\x18\x01 \x01(\tR\x06no" +
+	"deId\x12\x12\n\x04path\x18\x02 \x01(\tR\x04path\x12\x1f\n\x0bshow_hidden\x18\x03 \x01(\x08R\nshowHidden\"\xb1\x02\n\x1dBr" +
+	"owseNodeDirectoriesResponse\x12\x17\n\x07node_id\x18\x01 \x01(\tR\x06nodeId\x12\x19\n\x08home_dir" +
+	"\x18\x02 \x01(\tR\x07homeDir\x12#\n\rresolved_path\x18\x03 \x01(\tR\x0cresolvedPath\x12\x1f\n\x0bparent_p" +
+	"ath\x18\x04 \x01(\tR\nparentPath\x12?\n\x0brecommended\x18\x05 \x03(\x0b2\x1d.nerv.v1alpha1.Direc" +
+	"toryEntryR\x0brecommended\x127\n\x07entries\x18\x06 \x03(\x0b2\x1d.nerv.v1alpha1.Director" +
+	"yEntryR\x07entries\x12\x1c\n\ttruncated\x18\x07 \x01(\x08R\ttruncated\"j\n\x1aCreateNodeDirec" +
+	"toryRequest\x12\x17\n\x07node_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n\x0bparent_path\x18\x02 \x01(\tR\nparen" +
+	"tPath\x12\x12\n\x04name\x18\x03 \x01(\tR\x04name\"u\n\x1bCreateNodeDirectoryResponse\x12!\n\x0ccrea" +
+	"ted_path\x18\x01 \x01(\tR\x0bcreatedPath\x123\n\x05entry\x18\x02 \x01(\x0b2\x1d.nerv.v1alpha1.Direc" +
+	"toryEntryR\x05entry\"\xa8\x01\n\x0bModelOption\x12\x0e\n\x02id\x18\x01 \x01(\tR\x02id\x12!\n\x0cdisplay_name" +
+	"\x18\x02 \x01(\tR\x0bdisplayName\x12\x1a\n\x08provider\x18\x03 \x01(\tR\x08provider\x12#\n\reffort_levels" +
+	"\x18\x04 \x03(\tR\x0ceffortLevels\x12%\n\x0edefault_effort\x18\x05 \x01(\tR\rdefaultEffort\"\xa0\x02\n\x13" +
+	"HarnessModelCatalog\x12\x18\n\x07harness\x18\x01 \x01(\tR\x07harness\x12\x1c\n\tinstalled\x18\x02 \x01(\x08" +
+	"R\tinstalled\x12\x18\n\x07version\x18\x03 \x01(\tR\x07version\x12#\n\rdefault_model\x18\x04 \x01(\tR\x0cde" +
+	"faultModel\x12%\n\x0edefault_effort\x18\x05 \x01(\tR\rdefaultEffort\x122\n\x06models\x18\x06 \x03(" +
+	"\x0b2\x1a.nerv.v1alpha1.ModelOptionR\x06models\x127\n\tprobed_at\x18\x07 \x01(\x0b2\x1a.googl" +
+	"e.protobuf.TimestampR\x08probedAt\"Q\n\x1cListNodeHarnessModelsRequest\x12\x17" +
+	"\n\x07node_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n\x07refresh\x18\x02 \x01(\x08R\x07refresh\"z\n\x1dListNodeHar" +
+	"nessModelsResponse\x12\x17\n\x07node_id\x18\x01 \x01(\tR\x06nodeId\x12@\n\tharnesses\x18\x02 \x03(\x0b2\"" +
+	".nerv.v1alpha1.HarnessModelCatalogR\tharnesses*\xac\x01\n\x0ePermissionMode" +
+	"\x12\x1f\n\x1bPERMISSION_MODE_UNSPECIFIED\x10\x00\x12\x1d\n\x19PERMISSION_MODE_READ_ONLY\x10\x01" +
+	"\x12\x17\n\x13PERMISSION_MODE_ASK\x10\x02\x12\"\n\x1ePERMISSION_MODE_AUTO_WORKSPACE\x10\x03\x12\x1d\n" +
+	"\x19PERMISSION_MODE_FULL_AUTO\x10\x042\x99\x04\n\x15AgentLifecycleService\x12Q\n\nStartA" +
+	"gent\x12 .nerv.v1alpha1.StartAgentRequest\x1a!.nerv.v1alpha1.StartAgen" +
+	"tResponse\x12W\n\x0cListProfiles\x12\".nerv.v1alpha1.ListProfilesRequest\x1a#." +
+	"nerv.v1alpha1.ListProfilesResponse\x12r\n\x15BrowseNodeDirectories\x12+.ne" +
+	"rv.v1alpha1.BrowseNodeDirectoriesRequest\x1a,.nerv.v1alpha1.BrowseN" +
+	"odeDirectoriesResponse\x12l\n\x13CreateNodeDirectory\x12).nerv.v1alpha1.Cr" +
+	"eateNodeDirectoryRequest\x1a*.nerv.v1alpha1.CreateNodeDirectoryResp" +
+	"onse\x12r\n\x15ListNodeHarnessModels\x12+.nerv.v1alpha1.ListNodeHarnessMod" +
+	"elsRequest\x1a,.nerv.v1alpha1.ListNodeHarnessModelsResponseB\xc3\x01\n\x11com" +
+	".nerv.v1alpha1B\x13AgentLifecycleProtoP\x01ZDgithub.com/lose4578/nerv-" +
+	"swarm/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha" +
+	"1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06" +
+	"proto3"
 
 var (
 	file_nerv_v1alpha1_agent_lifecycle_proto_rawDescOnce sync.Once

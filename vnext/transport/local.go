@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nerv-project/nerv/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/core"
 )
 
 // Pool 抽象单机 LocalPool 与多机 MeshPool 的统一资源池门面。

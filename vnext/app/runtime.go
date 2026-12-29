@@ -21,14 +21,14 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/nerv-project/nerv/vnext/api"
-	"github.com/nerv-project/nerv/vnext/arbiter"
-	"github.com/nerv-project/nerv/vnext/core"
-	"github.com/nerv-project/nerv/vnext/driverbridge"
-	"github.com/nerv-project/nerv/vnext/mcp"
-	"github.com/nerv-project/nerv/vnext/storage"
-	"github.com/nerv-project/nerv/vnext/transport"
-	"github.com/nerv-project/nerv/vnext/worktree"
+	"github.com/lose4578/nerv-swarm/vnext/api"
+	"github.com/lose4578/nerv-swarm/vnext/arbiter"
+	"github.com/lose4578/nerv-swarm/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
+	"github.com/lose4578/nerv-swarm/vnext/mcp"
+	"github.com/lose4578/nerv-swarm/vnext/storage"
+	"github.com/lose4578/nerv-swarm/vnext/transport"
+	"github.com/lose4578/nerv-swarm/vnext/worktree"
 )
 
 // Version 为 nerv-swarm 单二进制与 Headless 运行时版本号。

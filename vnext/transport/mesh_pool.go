@@ -17,7 +17,7 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
-	"github.com/nerv-project/nerv/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/core"
 )
 
 // Mode 标识 MeshPool 节点的嵌入式 NATS 拓扑启动模式。

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nerv-project/nerv/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/core"
 )
 
 // TestRound2GroundTruthIsolatesArtifactRefsBySlice 验证 R2-7：

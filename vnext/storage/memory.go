@@ -11,8 +11,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/nerv-project/nerv/internal/platform/localstore"
-	"github.com/nerv-project/nerv/vnext/core"
+	"github.com/lose4578/nerv-swarm/internal/platform/localstore"
+	"github.com/lose4578/nerv-swarm/vnext/core"
 )
 
 // AddMemory 新增项目隔离的活记忆条目，持久化 source_refs、actor_id/owner_id 溯源并同步写入 CJK FTS5 trigram 索引。

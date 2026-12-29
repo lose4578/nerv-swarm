@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	clitui "github.com/nerv-project/nerv/clients/cli-tui"
+	clitui "github.com/lose4578/nerv-swarm/clients/cli-tui"
 )
 
 // TestNervBoardEntrySmoke 验证独立入口 nerv-board 的 --version、--help 与 --demo --json 零依赖端到端运行。

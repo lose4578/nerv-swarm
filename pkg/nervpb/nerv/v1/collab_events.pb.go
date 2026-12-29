@@ -1234,115 +1234,58 @@ func (x *RefPublishedEvent) GetVerificationRef() *EventRef {
 var File_nerv_v1_collab_events_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_collab_events_proto_rawDesc = "" +
-	"\n" +
-	"\x1bnerv/v1/collab_events.proto\x12\anerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x14nerv/v1/collab.proto\x1a\x16nerv/v1/envelope.proto\"\xc8\x01\n" +
-	"\x12MessagePostedEvent\x12+\n" +
-	"\x06intent\x18\x01 \x01(\x0e2\x13.nerv.v1.IntentKindR\x06intent\x12\x14\n" +
-	"\x05title\x18\x02 \x01(\tR\x05title\x12\x12\n" +
-	"\x04body\x18\x03 \x01(\tR\x04body\x12\x14\n" +
-	"\x05round\x18\x04 \x01(\rR\x05round\x12E\n" +
-	"\x0ffanout_decision\x18\x05 \x01(\v2\x1c.nerv.v1.FanoutDecisionEventR\x0efanoutDecision\"E\n" +
-	"\x16DirectMessageSentEvent\x12\x17\n" +
-	"\apair_id\x18\x01 \x01(\tR\x06pairId\x12\x12\n" +
-	"\x04body\x18\x02 \x01(\tR\x04body\"|\n" +
-	"\x13ChannelChangedEvent\x12\x18\n" +
-	"\achannel\x18\x01 \x01(\tR\achannel\x12.\n" +
-	"\x06action\x18\x02 \x01(\x0e2\x16.nerv.v1.ChannelActionR\x06action\x12\x1b\n" +
-	"\tmember_id\x18\x03 \x01(\tR\bmemberId\"_\n" +
-	"\x10RoomCreatedEvent\x12,\n" +
-	"\x06config\x18\x01 \x01(\v2\x14.nerv.v1.ScopeConfigR\x06config\x12\x1d\n" +
-	"\n" +
-	"project_id\x18\x02 \x01(\tR\tprojectId\"G\n" +
-	"\x14RoomRoundOpenedEvent\x12/\n" +
-	"\x04spec\x18\x01 \x01(\v2\x1b.nerv.v1.BlindRoundOpenSpecR\x04spec\"\x98\x01\n" +
-	"\x0fRoomCommitEvent\x12\x14\n" +
-	"\x05round\x18\x01 \x01(\rR\x05round\x12%\n" +
-	"\x0eparticipant_id\x18\x02 \x01(\tR\rparticipantId\x12\x1e\n" +
-	"\n" +
-	"commitment\x18\x03 \x01(\fR\n" +
-	"commitment\x12(\n" +
-	"\x10opaque_commit_id\x18\x04 \x01(\tR\x0eopaqueCommitId\"\xa2\x02\n" +
-	"\x0fRoomEscrowEntry\x12\x14\n" +
-	"\x05round\x18\x01 \x01(\rR\x05round\x12%\n" +
-	"\x0eparticipant_id\x18\x02 \x01(\tR\rparticipantId\x12\x12\n" +
-	"\x04salt\x18\x03 \x01(\fR\x04salt\x12\x12\n" +
-	"\x04body\x18\x04 \x01(\tR\x04body\x12!\n" +
-	"\fartifact_uri\x18\x05 \x01(\tR\vartifactUri\x12\x1e\n" +
-	"\n" +
-	"commitment\x18\x06 \x01(\fR\n" +
-	"commitment\x12(\n" +
-	"\x10opaque_commit_id\x18\a \x01(\tR\x0eopaqueCommitId\x12=\n" +
-	"\fcommitted_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\vcommittedAt\"\xcf\x01\n" +
-	"\x13RoomRevealBodyEvent\x12\x14\n" +
-	"\x05round\x18\x01 \x01(\rR\x05round\x12%\n" +
-	"\x0eparticipant_id\x18\x02 \x01(\tR\rparticipantId\x120\n" +
-	"\n" +
-	"commit_ref\x18\x03 \x01(\v2\x11.nerv.v1.EventRefR\tcommitRef\x12\x12\n" +
-	"\x04salt\x18\x04 \x01(\fR\x04salt\x12\x12\n" +
-	"\x04body\x18\x05 \x01(\tR\x04body\x12!\n" +
-	"\fartifact_uri\x18\x06 \x01(\tR\vartifactUri\"\xa5\x01\n" +
-	"\x16RoomRoundRevealedEvent\x12\x14\n" +
-	"\x05round\x18\x01 \x01(\rR\x05round\x126\n" +
-	"\rincluded_refs\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\fincludedRefs\x12%\n" +
-	"\x0emissing_voters\x18\x03 \x03(\tR\rmissingVoters\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason\"\xb3\x01\n" +
-	"\x14RoomRoundVoidedEvent\x12\x14\n" +
-	"\x05round\x18\x01 \x01(\rR\x05round\x12)\n" +
-	"\x10committed_voters\x18\x02 \x03(\tR\x0fcommittedVoters\x12%\n" +
-	"\x0emissing_voters\x18\x03 \x03(\tR\rmissingVoters\x123\n" +
-	"\vreason_code\x18\x04 \x01(\x0e2\x12.nerv.v1.ErrorCodeR\n" +
-	"reasonCode\"\xfb\x01\n" +
-	"\x12RoomGraduatedEvent\x12(\n" +
-	"\x10target_scope_ref\x18\x01 \x01(\tR\x0etargetScopeRef\x12;\n" +
-	"\x10target_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\x0etargetEventRef\x12#\n" +
-	"\rsummary_title\x18\x03 \x01(\tR\fsummaryTitle\x12!\n" +
-	"\fsummary_body\x18\x04 \x01(\tR\vsummaryBody\x126\n" +
-	"\rincluded_refs\x18\x05 \x03(\v2\x11.nerv.v1.EventRefR\fincludedRefs\"+\n" +
-	"\x11RoomArchivedEvent\x12\x16\n" +
-	"\x06reason\x18\x01 \x01(\tR\x06reason\"\xe2\x01\n" +
-	"\x13FanoutDecisionEvent\x120\n" +
-	"\n" +
-	"source_ref\x18\x01 \x01(\v2\x11.nerv.v1.EventRefR\tsourceRef\x12+\n" +
-	"\x11resolved_mentions\x18\x02 \x03(\tR\x10resolvedMentions\x12!\n" +
-	"\fwake_granted\x18\x03 \x03(\tR\vwakeGranted\x12\x1e\n" +
-	"\n" +
-	"suppressed\x18\x04 \x03(\tR\n" +
-	"suppressed\x12)\n" +
-	"\x10remaining_budget\x18\x05 \x01(\rR\x0fremainingBudget\"\xb4\x02\n" +
-	"\x11TriggerFiredEvent\x12*\n" +
-	"\x11home_authority_id\x18\x01 \x01(\tR\x0fhomeAuthorityId\x12\x17\n" +
-	"\arule_id\x18\x02 \x01(\tR\x06ruleId\x12\x19\n" +
-	"\brule_rev\x18\x03 \x01(\x04R\aruleRev\x120\n" +
-	"\n" +
-	"source_ref\x18\x04 \x01(\v2\x11.nerv.v1.EventRefR\tsourceRef\x12%\n" +
-	"\x0escheduled_slot\x18\x05 \x01(\tR\rscheduledSlot\x12\"\n" +
-	"\rderived_op_id\x18\x06 \x01(\tR\vderivedOpId\x12\x1f\n" +
-	"\vtarget_role\x18\a \x01(\tR\n" +
-	"targetRole\x12!\n" +
-	"\fartifact_uri\x18\b \x01(\tR\vartifactUri\"\xb7\x01\n" +
-	"\x0fHomeSealedEvent\x12\x1d\n" +
-	"\n" +
-	"home_epoch\x18\x01 \x01(\x04R\thomeEpoch\x12\x1b\n" +
-	"\tdata_tail\x18\x02 \x01(\x04R\bdataTail\x12\x19\n" +
-	"\bseal_seq\x18\x03 \x01(\x04R\asealSeq\x12#\n" +
-	"\rprefix_digest\x18\x04 \x01(\fR\fprefixDigest\x12(\n" +
-	"\x10new_authority_id\x18\x05 \x01(\tR\x0enewAuthorityId\"m\n" +
-	"\x11LeaseChangedEvent\x12,\n" +
-	"\x06action\x18\x01 \x01(\x0e2\x14.nerv.v1.LeaseActionR\x06action\x12*\n" +
-	"\x05lease\x18\x02 \x01(\v2\x14.nerv.v1.LeaseRecordR\x05lease\"\x8f\x02\n" +
-	"\x11RefPublishedEvent\x12\x17\n" +
-	"\arepo_id\x18\x01 \x01(\tR\x06repoId\x12\x1d\n" +
-	"\n" +
-	"target_ref\x18\x02 \x01(\tR\ttargetRef\x12#\n" +
-	"\rprevious_head\x18\x03 \x01(\tR\fpreviousHead\x12\x1d\n" +
-	"\n" +
-	"new_commit\x18\x04 \x01(\tR\tnewCommit\x12\x1f\n" +
-	"\vtree_digest\x18\x05 \x01(\tR\n" +
-	"treeDigest\x12\x1f\n" +
-	"\vgrant_epoch\x18\x06 \x01(\x04R\n" +
-	"grantEpoch\x12<\n" +
-	"\x10verification_ref\x18\a \x01(\v2\x11.nerv.v1.EventRefR\x0fverificationRefB\x95\x01\n" +
-	"\vcom.nerv.v1B\x11CollabEventsProtoP\x01Z6github.com/nerv-project/nerv/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\aNerv.V1\xca\x02\aNerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\bNerv::V1b\x06proto3"
+	"\n\x1bnerv/v1/collab_events.proto\x12\x07nerv.v1\x1a\x1fgoogle/protobuf/timestam" +
+	"p.proto\x1a\x14nerv/v1/collab.proto\x1a\x16nerv/v1/envelope.proto\"\xc8\x01\n\x12Messag" +
+	"ePostedEvent\x12+\n\x06intent\x18\x01 \x01(\x0e2\x13.nerv.v1.IntentKindR\x06intent\x12\x14\n\x05tit" +
+	"le\x18\x02 \x01(\tR\x05title\x12\x12\n\x04body\x18\x03 \x01(\tR\x04body\x12\x14\n\x05round\x18\x04 \x01(\rR\x05round\x12E\n\x0ffan" +
+	"out_decision\x18\x05 \x01(\x0b2\x1c.nerv.v1.FanoutDecisionEventR\x0efanoutDecision" +
+	"\"E\n\x16DirectMessageSentEvent\x12\x17\n\x07pair_id\x18\x01 \x01(\tR\x06pairId\x12\x12\n\x04body\x18\x02 \x01(" +
+	"\tR\x04body\"|\n\x13ChannelChangedEvent\x12\x18\n\x07channel\x18\x01 \x01(\tR\x07channel\x12.\n\x06acti" +
+	"on\x18\x02 \x01(\x0e2\x16.nerv.v1.ChannelActionR\x06action\x12\x1b\n\tmember_id\x18\x03 \x01(\tR\x08mem" +
+	"berId\"_\n\x10RoomCreatedEvent\x12,\n\x06config\x18\x01 \x01(\x0b2\x14.nerv.v1.ScopeConfigR" +
+	"\x06config\x12\x1d\n\nproject_id\x18\x02 \x01(\tR\tprojectId\"G\n\x14RoomRoundOpenedEvent\x12/" +
+	"\n\x04spec\x18\x01 \x01(\x0b2\x1b.nerv.v1.BlindRoundOpenSpecR\x04spec\"\x98\x01\n\x0fRoomCommitEv" +
+	"ent\x12\x14\n\x05round\x18\x01 \x01(\rR\x05round\x12%\n\x0eparticipant_id\x18\x02 \x01(\tR\rparticipantId" +
+	"\x12\x1e\n\ncommitment\x18\x03 \x01(\x0cR\ncommitment\x12(\n\x10opaque_commit_id\x18\x04 \x01(\tR\x0eopaq" +
+	"ueCommitId\"\xa2\x02\n\x0fRoomEscrowEntry\x12\x14\n\x05round\x18\x01 \x01(\rR\x05round\x12%\n\x0eparticip" +
+	"ant_id\x18\x02 \x01(\tR\rparticipantId\x12\x12\n\x04salt\x18\x03 \x01(\x0cR\x04salt\x12\x12\n\x04body\x18\x04 \x01(\tR\x04b" +
+	"ody\x12!\n\x0cartifact_uri\x18\x05 \x01(\tR\x0bartifactUri\x12\x1e\n\ncommitment\x18\x06 \x01(\x0cR\ncomm" +
+	"itment\x12(\n\x10opaque_commit_id\x18\x07 \x01(\tR\x0eopaqueCommitId\x12=\n\x0ccommitted_at" +
+	"\x18\x08 \x01(\x0b2\x1a.google.protobuf.TimestampR\x0bcommittedAt\"\xcf\x01\n\x13RoomRevealBo" +
+	"dyEvent\x12\x14\n\x05round\x18\x01 \x01(\rR\x05round\x12%\n\x0eparticipant_id\x18\x02 \x01(\tR\rparticipa" +
+	"ntId\x120\n\ncommit_ref\x18\x03 \x01(\x0b2\x11.nerv.v1.EventRefR\tcommitRef\x12\x12\n\x04salt\x18\x04" +
+	" \x01(\x0cR\x04salt\x12\x12\n\x04body\x18\x05 \x01(\tR\x04body\x12!\n\x0cartifact_uri\x18\x06 \x01(\tR\x0bartifactUr" +
+	"i\"\xa5\x01\n\x16RoomRoundRevealedEvent\x12\x14\n\x05round\x18\x01 \x01(\rR\x05round\x126\n\rincluded_r" +
+	"efs\x18\x02 \x03(\x0b2\x11.nerv.v1.EventRefR\x0cincludedRefs\x12%\n\x0emissing_voters\x18\x03 \x03" +
+	"(\tR\rmissingVoters\x12\x16\n\x06reason\x18\x04 \x01(\tR\x06reason\"\xb3\x01\n\x14RoomRoundVoidedEve" +
+	"nt\x12\x14\n\x05round\x18\x01 \x01(\rR\x05round\x12)\n\x10committed_voters\x18\x02 \x03(\tR\x0fcommittedVot" +
+	"ers\x12%\n\x0emissing_voters\x18\x03 \x03(\tR\rmissingVoters\x123\n\x0breason_code\x18\x04 \x01(\x0e2" +
+	"\x12.nerv.v1.ErrorCodeR\nreasonCode\"\xfb\x01\n\x12RoomGraduatedEvent\x12(\n\x10target" +
+	"_scope_ref\x18\x01 \x01(\tR\x0etargetScopeRef\x12;\n\x10target_event_ref\x18\x02 \x01(\x0b2\x11.ner" +
+	"v.v1.EventRefR\x0etargetEventRef\x12#\n\rsummary_title\x18\x03 \x01(\tR\x0csummaryTit" +
+	"le\x12!\n\x0csummary_body\x18\x04 \x01(\tR\x0bsummaryBody\x126\n\rincluded_refs\x18\x05 \x03(\x0b2\x11.n" +
+	"erv.v1.EventRefR\x0cincludedRefs\"+\n\x11RoomArchivedEvent\x12\x16\n\x06reason\x18\x01 \x01" +
+	"(\tR\x06reason\"\xe2\x01\n\x13FanoutDecisionEvent\x120\n\nsource_ref\x18\x01 \x01(\x0b2\x11.nerv.v1" +
+	".EventRefR\tsourceRef\x12+\n\x11resolved_mentions\x18\x02 \x03(\tR\x10resolvedMention" +
+	"s\x12!\n\x0cwake_granted\x18\x03 \x03(\tR\x0bwakeGranted\x12\x1e\n\nsuppressed\x18\x04 \x03(\tR\nsuppre" +
+	"ssed\x12)\n\x10remaining_budget\x18\x05 \x01(\rR\x0fremainingBudget\"\xb4\x02\n\x11TriggerFired" +
+	"Event\x12*\n\x11home_authority_id\x18\x01 \x01(\tR\x0fhomeAuthorityId\x12\x17\n\x07rule_id\x18\x02 \x01" +
+	"(\tR\x06ruleId\x12\x19\n\x08rule_rev\x18\x03 \x01(\x04R\x07ruleRev\x120\n\nsource_ref\x18\x04 \x01(\x0b2\x11.nerv" +
+	".v1.EventRefR\tsourceRef\x12%\n\x0escheduled_slot\x18\x05 \x01(\tR\rscheduledSlot\x12\"" +
+	"\n\rderived_op_id\x18\x06 \x01(\tR\x0bderivedOpId\x12\x1f\n\x0btarget_role\x18\x07 \x01(\tR\ntargetR" +
+	"ole\x12!\n\x0cartifact_uri\x18\x08 \x01(\tR\x0bartifactUri\"\xb7\x01\n\x0fHomeSealedEvent\x12\x1d\n\nho" +
+	"me_epoch\x18\x01 \x01(\x04R\thomeEpoch\x12\x1b\n\tdata_tail\x18\x02 \x01(\x04R\x08dataTail\x12\x19\n\x08seal_s" +
+	"eq\x18\x03 \x01(\x04R\x07sealSeq\x12#\n\rprefix_digest\x18\x04 \x01(\x0cR\x0cprefixDigest\x12(\n\x10new_au" +
+	"thority_id\x18\x05 \x01(\tR\x0enewAuthorityId\"m\n\x11LeaseChangedEvent\x12,\n\x06action\x18" +
+	"\x01 \x01(\x0e2\x14.nerv.v1.LeaseActionR\x06action\x12*\n\x05lease\x18\x02 \x01(\x0b2\x14.nerv.v1.Lea" +
+	"seRecordR\x05lease\"\x8f\x02\n\x11RefPublishedEvent\x12\x17\n\x07repo_id\x18\x01 \x01(\tR\x06repoId\x12\x1d" +
+	"\n\ntarget_ref\x18\x02 \x01(\tR\ttargetRef\x12#\n\rprevious_head\x18\x03 \x01(\tR\x0cpreviousHe" +
+	"ad\x12\x1d\n\nnew_commit\x18\x04 \x01(\tR\tnewCommit\x12\x1f\n\x0btree_digest\x18\x05 \x01(\tR\ntreeDige" +
+	"st\x12\x1f\n\x0bgrant_epoch\x18\x06 \x01(\x04R\ngrantEpoch\x12<\n\x10verification_ref\x18\x07 \x01(\x0b2\x11." +
+	"nerv.v1.EventRefR\x0fverificationRefB\x97\x01\n\x0bcom.nerv.v1B\x11CollabEventsP" +
+	"rotoP\x01Z8github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1;nervv1" +
+	"\xa2\x02\x03NXX\xaa\x02\x07Nerv.V1\xca\x02\x07Nerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\x08Nerv::V1b\x06pro" +
+	"to3"
 
 var (
 	file_nerv_v1_collab_events_proto_rawDescOnce sync.Once

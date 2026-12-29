@@ -7,7 +7,7 @@
 package nervv1alpha1
 
 import (
-	v1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	v1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
@@ -322,36 +322,26 @@ func (x *ListPeersResponse) GetPeers() []*PeerStatus {
 var File_nerv_v1alpha1_federation_admin_proto protoreflect.FileDescriptor
 
 const file_nerv_v1alpha1_federation_admin_proto_rawDesc = "" +
-	"\n" +
-	"$nerv/v1alpha1/federation_admin.proto\x12\rnerv.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x18nerv/v1/federation.proto\"\x9c\x02\n" +
-	"\x0eMtlsLinkStatus\x122\n" +
-	"\x05state\x18\x01 \x01(\x0e2\x1c.nerv.v1alpha1.MtlsLinkStateR\x05state\x126\n" +
-	"\x17cert_fingerprint_sha256\x18\x02 \x01(\tR\x15certFingerprintSha256\x127\n" +
-	"\tnot_after\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\bnotAfter\x12F\n" +
-	"\x11last_handshake_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\x0flastHandshakeAt\x12\x1d\n" +
-	"\n" +
-	"last_error\x18\x05 \x01(\tR\tlastError\"\x98\x02\n" +
-	"\n" +
-	"PeerStatus\x12\"\n" +
-	"\rpeer_owner_id\x18\x01 \x01(\tR\vpeerOwnerId\x12*\n" +
-	"\x11peer_authority_id\x18\x02 \x01(\tR\x0fpeerAuthorityId\x12\x1d\n" +
-	"\n" +
-	"auth_epoch\x18\x03 \x01(\x04R\tauthEpoch\x12C\n" +
-	"\x10revocation_phase\x18\x04 \x01(\x0e2\x18.nerv.v1.RevocationPhaseR\x0frevocationPhase\x12#\n" +
-	"\rpairing_epoch\x18\x05 \x01(\x04R\fpairingEpoch\x121\n" +
-	"\x04mtls\x18\x06 \x01(\v2\x1d.nerv.v1alpha1.MtlsLinkStatusR\x04mtls\"\x12\n" +
-	"\x10ListPeersRequest\"D\n" +
-	"\x11ListPeersResponse\x12/\n" +
-	"\x05peers\x18\x01 \x03(\v2\x19.nerv.v1alpha1.PeerStatusR\x05peers*\x9d\x01\n" +
-	"\rMtlsLinkState\x12\x1f\n" +
-	"\x1bMTLS_LINK_STATE_UNSPECIFIED\x10\x00\x12\x16\n" +
-	"\x12MTLS_LINK_STATE_UP\x10\x01\x12\x1c\n" +
-	"\x18MTLS_LINK_STATE_DEGRADED\x10\x02\x12\x18\n" +
-	"\x14MTLS_LINK_STATE_DOWN\x10\x03\x12\x1b\n" +
-	"\x17MTLS_LINK_STATE_REVOKED\x10\x042h\n" +
-	"\x16FederationAdminService\x12N\n" +
-	"\tListPeers\x12\x1f.nerv.v1alpha1.ListPeersRequest\x1a .nerv.v1alpha1.ListPeersResponseB\xc2\x01\n" +
-	"\x11com.nerv.v1alpha1B\x14FederationAdminProtoP\x01ZBgithub.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
+	"\n$nerv/v1alpha1/federation_admin.proto\x12\rnerv.v1alpha1\x1a\x1fgoogle/pr" +
+	"otobuf/timestamp.proto\x1a\x18nerv/v1/federation.proto\"\x9c\x02\n\x0eMtlsLinkSta" +
+	"tus\x122\n\x05state\x18\x01 \x01(\x0e2\x1c.nerv.v1alpha1.MtlsLinkStateR\x05state\x126\n\x17cert_" +
+	"fingerprint_sha256\x18\x02 \x01(\tR\x15certFingerprintSha256\x127\n\tnot_after\x18\x03 \x01" +
+	"(\x0b2\x1a.google.protobuf.TimestampR\x08notAfter\x12F\n\x11last_handshake_at\x18\x04 " +
+	"\x01(\x0b2\x1a.google.protobuf.TimestampR\x0flastHandshakeAt\x12\x1d\n\nlast_error\x18\x05" +
+	" \x01(\tR\tlastError\"\x98\x02\n\nPeerStatus\x12\"\n\rpeer_owner_id\x18\x01 \x01(\tR\x0bpeerOwner" +
+	"Id\x12*\n\x11peer_authority_id\x18\x02 \x01(\tR\x0fpeerAuthorityId\x12\x1d\n\nauth_epoch\x18\x03 \x01" +
+	"(\x04R\tauthEpoch\x12C\n\x10revocation_phase\x18\x04 \x01(\x0e2\x18.nerv.v1.RevocationPhas" +
+	"eR\x0frevocationPhase\x12#\n\rpairing_epoch\x18\x05 \x01(\x04R\x0cpairingEpoch\x121\n\x04mtls\x18" +
+	"\x06 \x01(\x0b2\x1d.nerv.v1alpha1.MtlsLinkStatusR\x04mtls\"\x12\n\x10ListPeersRequest\"D" +
+	"\n\x11ListPeersResponse\x12/\n\x05peers\x18\x01 \x03(\x0b2\x19.nerv.v1alpha1.PeerStatusR\x05p" +
+	"eers*\x9d\x01\n\rMtlsLinkState\x12\x1f\n\x1bMTLS_LINK_STATE_UNSPECIFIED\x10\x00\x12\x16\n\x12MTLS_" +
+	"LINK_STATE_UP\x10\x01\x12\x1c\n\x18MTLS_LINK_STATE_DEGRADED\x10\x02\x12\x18\n\x14MTLS_LINK_STATE" +
+	"_DOWN\x10\x03\x12\x1b\n\x17MTLS_LINK_STATE_REVOKED\x10\x042h\n\x16FederationAdminService\x12N" +
+	"\n\tListPeers\x12\x1f.nerv.v1alpha1.ListPeersRequest\x1a .nerv.v1alpha1.Lis" +
+	"tPeersResponseB\xc4\x01\n\x11com.nerv.v1alpha1B\x14FederationAdminProtoP\x01ZDgi" +
+	"thub.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1alpha1;nervv1alph" +
+	"a1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMeta" +
+	"data\xea\x02\x0eNerv::V1alpha1b\x06proto3"
 
 var (
 	file_nerv_v1alpha1_federation_admin_proto_rawDescOnce sync.Once

@@ -7,7 +7,7 @@ import (
 	"hash"
 	"slices"
 
-	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
 )
 
 const (

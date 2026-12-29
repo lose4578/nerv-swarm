@@ -312,32 +312,25 @@ func (x *PutUserPreferenceDocResponse) GetDoc() *UserPreferenceDoc {
 var File_nerv_v1alpha1_preference_proto protoreflect.FileDescriptor
 
 const file_nerv_v1alpha1_preference_proto_rawDesc = "" +
-	"\n" +
-	"\x1enerv/v1alpha1/preference.proto\x12\rnerv.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xe5\x01\n" +
-	"\x11UserPreferenceDoc\x12\x19\n" +
-	"\bowner_id\x18\x01 \x01(\tR\aownerId\x12\x1c\n" +
-	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12\x1f\n" +
-	"\vkv_revision\x18\x03 \x01(\x04R\n" +
-	"kvRevision\x12!\n" +
-	"\fcontent_type\x18\x04 \x01(\tR\vcontentType\x12\x18\n" +
-	"\apayload\x18\x05 \x01(\fR\apayload\x129\n" +
-	"\n" +
-	"updated_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\";\n" +
-	"\x1bGetUserPreferenceDocRequest\x12\x1c\n" +
-	"\tnamespace\x18\x01 \x01(\tR\tnamespace\"R\n" +
-	"\x1cGetUserPreferenceDocResponse\x122\n" +
-	"\x03doc\x18\x01 \x01(\v2 .nerv.v1alpha1.UserPreferenceDocR\x03doc\"\xaa\x01\n" +
-	"\x1bPutUserPreferenceDocRequest\x12\x1c\n" +
-	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x120\n" +
-	"\x14expected_kv_revision\x18\x02 \x01(\x04R\x12expectedKvRevision\x12!\n" +
-	"\fcontent_type\x18\x03 \x01(\tR\vcontentType\x12\x18\n" +
-	"\apayload\x18\x04 \x01(\fR\apayload\"R\n" +
-	"\x1cPutUserPreferenceDocResponse\x122\n" +
-	"\x03doc\x18\x01 \x01(\v2 .nerv.v1alpha1.UserPreferenceDocR\x03doc2\xf5\x01\n" +
-	"\x11PreferenceService\x12o\n" +
-	"\x14GetUserPreferenceDoc\x12*.nerv.v1alpha1.GetUserPreferenceDocRequest\x1a+.nerv.v1alpha1.GetUserPreferenceDocResponse\x12o\n" +
-	"\x14PutUserPreferenceDoc\x12*.nerv.v1alpha1.PutUserPreferenceDocRequest\x1a+.nerv.v1alpha1.PutUserPreferenceDocResponseB\xbd\x01\n" +
-	"\x11com.nerv.v1alpha1B\x0fPreferenceProtoP\x01ZBgithub.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
+	"\n\x1enerv/v1alpha1/preference.proto\x12\rnerv.v1alpha1\x1a\x1fgoogle/protobuf" +
+	"/timestamp.proto\"\xe5\x01\n\x11UserPreferenceDoc\x12\x19\n\x08owner_id\x18\x01 \x01(\tR\x07ownerI" +
+	"d\x12\x1c\n\tnamespace\x18\x02 \x01(\tR\tnamespace\x12\x1f\n\x0bkv_revision\x18\x03 \x01(\x04R\nkvRevision" +
+	"\x12!\n\x0ccontent_type\x18\x04 \x01(\tR\x0bcontentType\x12\x18\n\x07payload\x18\x05 \x01(\x0cR\x07payload\x129\n" +
+	"\nupdated_at\x18\x06 \x01(\x0b2\x1a.google.protobuf.TimestampR\tupdatedAt\";\n\x1bGetU" +
+	"serPreferenceDocRequest\x12\x1c\n\tnamespace\x18\x01 \x01(\tR\tnamespace\"R\n\x1cGetUser" +
+	"PreferenceDocResponse\x122\n\x03doc\x18\x01 \x01(\x0b2 .nerv.v1alpha1.UserPreferenc" +
+	"eDocR\x03doc\"\xaa\x01\n\x1bPutUserPreferenceDocRequest\x12\x1c\n\tnamespace\x18\x01 \x01(\tR\tna" +
+	"mespace\x120\n\x14expected_kv_revision\x18\x02 \x01(\x04R\x12expectedKvRevision\x12!\n\x0ccon" +
+	"tent_type\x18\x03 \x01(\tR\x0bcontentType\x12\x18\n\x07payload\x18\x04 \x01(\x0cR\x07payload\"R\n\x1cPutUse" +
+	"rPreferenceDocResponse\x122\n\x03doc\x18\x01 \x01(\x0b2 .nerv.v1alpha1.UserPreferen" +
+	"ceDocR\x03doc2\xf5\x01\n\x11PreferenceService\x12o\n\x14GetUserPreferenceDoc\x12*.nerv." +
+	"v1alpha1.GetUserPreferenceDocRequest\x1a+.nerv.v1alpha1.GetUserPref" +
+	"erenceDocResponse\x12o\n\x14PutUserPreferenceDoc\x12*.nerv.v1alpha1.PutUse" +
+	"rPreferenceDocRequest\x1a+.nerv.v1alpha1.PutUserPreferenceDocRespon" +
+	"seB\xbf\x01\n\x11com.nerv.v1alpha1B\x0fPreferenceProtoP\x01ZDgithub.com/lose4578" +
+	"/nerv-swarm/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V" +
+	"1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1al" +
+	"pha1b\x06proto3"
 
 var (
 	file_nerv_v1alpha1_preference_proto_rawDescOnce sync.Once

@@ -4,8 +4,8 @@ import (
 	"sync"
 	"time"
 
-	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
-	"github.com/nerv-project/nerv/pkg/spi"
+	holderv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/holder/v1"
+	"github.com/lose4578/nerv-swarm/pkg/spi"
 )
 
 // MaxSurfacePayloadBytes 限定单条 L2 FactSurfaceChunk 遥测载荷上限（64 KiB），避免大报文拖垮流扇出。

@@ -263,32 +263,22 @@ func (x *ListSwarmHomesResponse) GetHomes() []*SwarmHome {
 var File_nerv_v1alpha1_home_placement_proto protoreflect.FileDescriptor
 
 const file_nerv_v1alpha1_home_placement_proto_rawDesc = "" +
-	"\n" +
-	"\"nerv/v1alpha1/home_placement.proto\x12\rnerv.v1alpha1\"\x84\x02\n" +
-	"\tSwarmHome\x12\x19\n" +
-	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x12*\n" +
-	"\x11home_authority_id\x18\x02 \x01(\tR\x0fhomeAuthorityId\x12 \n" +
-	"\fhome_node_id\x18\x03 \x01(\tR\n" +
-	"homeNodeId\x12\x1d\n" +
-	"\n" +
-	"home_epoch\x18\x04 \x01(\x04R\thomeEpoch\x127\n" +
-	"\x05phase\x18\x05 \x01(\x0e2!.nerv.v1alpha1.HomeMigrationPhaseR\x05phase\x12\x1b\n" +
-	"\tdata_tail\x18\x06 \x01(\x04R\bdataTail\x12\x19\n" +
-	"\bseal_seq\x18\a \x01(\x04R\asealSeq\"0\n" +
-	"\x15ListSwarmHomesRequest\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\"H\n" +
-	"\x16ListSwarmHomesResponse\x12.\n" +
-	"\x05homes\x18\x01 \x03(\v2\x18.nerv.v1alpha1.SwarmHomeR\x05homes*\xe6\x01\n" +
-	"\x12HomeMigrationPhase\x12$\n" +
-	" HOME_MIGRATION_PHASE_UNSPECIFIED\x10\x00\x12\x1e\n" +
-	"\x1aHOME_MIGRATION_PHASE_FIXED\x10\x01\x12$\n" +
-	" HOME_MIGRATION_PHASE_FORK_SHARED\x10\x02\x12 \n" +
-	"\x1cHOME_MIGRATION_PHASE_SEALING\x10\x03\x12\x1f\n" +
-	"\x1bHOME_MIGRATION_PHASE_SEALED\x10\x04\x12!\n" +
-	"\x1dHOME_MIGRATION_PHASE_PROMOTED\x10\x052u\n" +
-	"\x14HomePlacementService\x12]\n" +
-	"\x0eListSwarmHomes\x12$.nerv.v1alpha1.ListSwarmHomesRequest\x1a%.nerv.v1alpha1.ListSwarmHomesResponseB\xc0\x01\n" +
-	"\x11com.nerv.v1alpha1B\x12HomePlacementProtoP\x01ZBgithub.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
+	"\n\"nerv/v1alpha1/home_placement.proto\x12\rnerv.v1alpha1\"\x84\x02\n\tSwarmHom" +
+	"e\x12\x19\n\x08swarm_id\x18\x01 \x01(\tR\x07swarmId\x12*\n\x11home_authority_id\x18\x02 \x01(\tR\x0fhomeAut" +
+	"horityId\x12 \n\x0chome_node_id\x18\x03 \x01(\tR\nhomeNodeId\x12\x1d\n\nhome_epoch\x18\x04 \x01(\x04R\t" +
+	"homeEpoch\x127\n\x05phase\x18\x05 \x01(\x0e2!.nerv.v1alpha1.HomeMigrationPhaseR\x05pha" +
+	"se\x12\x1b\n\tdata_tail\x18\x06 \x01(\x04R\x08dataTail\x12\x19\n\x08seal_seq\x18\x07 \x01(\x04R\x07sealSeq\"0\n\x15Li" +
+	"stSwarmHomesRequest\x12\x17\n\x07node_id\x18\x01 \x01(\tR\x06nodeId\"H\n\x16ListSwarmHomesRe" +
+	"sponse\x12.\n\x05homes\x18\x01 \x03(\x0b2\x18.nerv.v1alpha1.SwarmHomeR\x05homes*\xe6\x01\n\x12HomeM" +
+	"igrationPhase\x12$\n HOME_MIGRATION_PHASE_UNSPECIFIED\x10\x00\x12\x1e\n\x1aHOME_MIGR" +
+	"ATION_PHASE_FIXED\x10\x01\x12$\n HOME_MIGRATION_PHASE_FORK_SHARED\x10\x02\x12 \n\x1cHOM" +
+	"E_MIGRATION_PHASE_SEALING\x10\x03\x12\x1f\n\x1bHOME_MIGRATION_PHASE_SEALED\x10\x04\x12!\n\x1d" +
+	"HOME_MIGRATION_PHASE_PROMOTED\x10\x052u\n\x14HomePlacementService\x12]\n\x0eListS" +
+	"warmHomes\x12$.nerv.v1alpha1.ListSwarmHomesRequest\x1a%.nerv.v1alpha1." +
+	"ListSwarmHomesResponseB\xc2\x01\n\x11com.nerv.v1alpha1B\x12HomePlacementProto" +
+	"P\x01ZDgithub.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1alpha1;nerv" +
+	"v1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\G" +
+	"PBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
 
 var (
 	file_nerv_v1alpha1_home_placement_proto_rawDescOnce sync.Once

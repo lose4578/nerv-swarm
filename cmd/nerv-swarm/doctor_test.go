@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nerv-project/nerv/vnext/driverbridge"
+	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
 )
 
 func createShortRuntimeDir(t *testing.T) string {

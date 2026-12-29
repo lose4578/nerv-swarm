@@ -7,7 +7,7 @@
 package holderv1
 
 import (
-	v1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	v1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -1962,183 +1962,105 @@ func (*HolderFrame_Heartbeat) isHolderFrame_Body() {}
 var File_nerv_holder_v1_holder_proto protoreflect.FileDescriptor
 
 const file_nerv_holder_v1_holder_proto_rawDesc = "" +
-	"\n" +
-	"\x1bnerv/holder/v1/holder.proto\x12\x0enerv.holder.v1\x1a\x16nerv/v1/envelope.proto\"\xac\x05\n" +
-	"\x0fHolderSpawnSpec\x12\x1f\n" +
-	"\vinstance_id\x18\x01 \x01(\tR\n" +
-	"instanceId\x12\x1b\n" +
-	"\trun_epoch\x18\x02 \x01(\x04R\brunEpoch\x12\x1d\n" +
-	"\n" +
-	"conn_epoch\x18\x03 \x01(\x04R\tconnEpoch\x12>\n" +
-	"\fframing_mode\x18\x04 \x01(\x0e2\x1b.nerv.holder.v1.FramingModeR\vframingMode\x12.\n" +
-	"\x13ring_capacity_bytes\x18\x05 \x01(\x04R\x11ringCapacityBytes\x122\n" +
-	"\x15stderr_capacity_bytes\x18\x06 \x01(\x04R\x13stderrCapacityBytes\x12&\n" +
-	"\x0fmax_frame_bytes\x18\a \x01(\rR\rmaxFrameBytes\x12Q\n" +
-	"\x13orphan_grace_policy\x18\b \x01(\x0e2!.nerv.holder.v1.OrphanGracePolicyR\x11orphanGracePolicy\x12&\n" +
-	"\x0forphan_grace_ms\x18\t \x01(\x04R\rorphanGraceMs\x12\x18\n" +
-	"\acommand\x18\n" +
-	" \x01(\tR\acommand\x12\x12\n" +
-	"\x04args\x18\v \x03(\tR\x04args\x12\x19\n" +
-	"\bwork_dir\x18\f \x01(\tR\aworkDir\x12S\n" +
-	"\finjected_env\x18\r \x03(\v20.nerv.holder.v1.HolderSpawnSpec.InjectedEnvEntryR\vinjectedEnv\x12\x17\n" +
-	"\ause_pty\x18\x0e \x01(\bR\x06usePty\x1a>\n" +
-	"\x10InjectedEnvEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf3\x02\n" +
-	"\x16StartupSelfCheckReport\x12\x1b\n" +
-	"\tsetsid_ok\x18\x01 \x01(\bR\bsetsidOk\x12)\n" +
-	"\x10stdio_redirected\x18\x02 \x01(\bR\x0fstdioRedirected\x12'\n" +
-	"\x0fsigpipe_ignored\x18\x03 \x01(\bR\x0esigpipeIgnored\x12%\n" +
-	"\x0esighup_ignored\x18\x04 \x01(\bR\rsighupIgnored\x12%\n" +
-	"\x0ecgroup_escaped\x18\x05 \x01(\bR\rcgroupEscaped\x12\x1d\n" +
-	"\n" +
-	"holder_pid\x18\x06 \x01(\x05R\tholderPid\x12\x1b\n" +
-	"\tchild_pid\x18\a \x01(\x05R\bchildPid\x12\x1d\n" +
-	"\n" +
-	"child_pgid\x18\b \x01(\x05R\tchildPgid\x12%\n" +
-	"\x0eholder_version\x18\t \x01(\tR\rholderVersion\x12\x18\n" +
-	"\acurrent\x18\n" +
-	" \x01(\bR\acurrent\"\xf0\x01\n" +
-	"\x14DownstreamEventFrame\x12\x16\n" +
-	"\x06offset\x18\x01 \x01(\x04R\x06offset\x127\n" +
-	"\achannel\x18\x02 \x01(\x0e2\x1d.nerv.holder.v1.OutputChannelR\achannel\x12>\n" +
-	"\fframing_mode\x18\x03 \x01(\x0e2\x1b.nerv.holder.v1.FramingModeR\vframingMode\x12\x18\n" +
-	"\apayload\x18\x04 \x01(\fR\apayload\x12-\n" +
-	"\x13recorded_at_unix_ns\x18\x05 \x01(\x03R\x10recordedAtUnixNs\"\x84\x01\n" +
-	"\tGapNotice\x12)\n" +
-	"\x10requested_offset\x18\x01 \x01(\x04R\x0frequestedOffset\x124\n" +
-	"\x16first_available_offset\x18\x02 \x01(\x04R\x14firstAvailableOffset\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\"\xab\x01\n" +
-	"\rAttachRequest\x12\x1f\n" +
-	"\vinstance_id\x18\x01 \x01(\tR\n" +
-	"instanceId\x120\n" +
-	"\x14expected_control_rev\x18\x02 \x01(\x04R\x12expectedControlRev\x12*\n" +
-	"\x11last_event_offset\x18\x03 \x01(\x04R\x0flastEventOffset\x12\x1b\n" +
-	"\tcaller_id\x18\x04 \x01(\tR\bcallerId\"\x94\x02\n" +
-	"\x0eAttachResponse\x12.\n" +
-	"\x13granted_control_rev\x18\x01 \x01(\x04R\x11grantedControlRev\x12\x1d\n" +
-	"\n" +
-	"conn_epoch\x18\x02 \x01(\x04R\tconnEpoch\x12E\n" +
-	"\n" +
-	"self_check\x18\x03 \x01(\v2&.nerv.holder.v1.StartupSelfCheckReportR\tselfCheck\x12+\n" +
-	"\x03gap\x18\x04 \x01(\v2\x19.nerv.holder.v1.GapNoticeR\x03gap\x12\x1a\n" +
-	"\baccepted\x18\x05 \x01(\bR\baccepted\x12#\n" +
-	"\rreject_reason\x18\x06 \x01(\tR\frejectReason\"Z\n" +
-	"\x14AckDownstreamRequest\x12\x1f\n" +
-	"\vcontrol_rev\x18\x01 \x01(\x04R\n" +
-	"controlRev\x12!\n" +
-	"\facked_offset\x18\x02 \x01(\x04R\vackedOffset\"\x8e\x01\n" +
-	"\x15AckDownstreamResponse\x12\x1a\n" +
-	"\baccepted\x18\x01 \x01(\bR\baccepted\x124\n" +
-	"\x16effective_acked_offset\x18\x02 \x01(\x04R\x14effectiveAckedOffset\x12#\n" +
-	"\rreject_reason\x18\x03 \x01(\tR\frejectReason\"\x9b\x01\n" +
-	"\x14UpstreamWriteRequest\x12\x1f\n" +
-	"\vcontrol_rev\x18\x01 \x01(\x04R\n" +
-	"controlRev\x12%\n" +
-	"\x06op_key\x18\x02 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12!\n" +
-	"\fframe_digest\x18\x03 \x01(\fR\vframeDigest\x12\x18\n" +
-	"\apayload\x18\x04 \x01(\fR\apayload\"\x9f\x02\n" +
-	"\x15UpstreamWriteResponse\x128\n" +
-	"\x05state\x18\x01 \x01(\x0e2\".nerv.holder.v1.UpstreamWriteStateR\x05state\x12\x1b\n" +
-	"\tup_offset\x18\x02 \x01(\x04R\bupOffset\x12'\n" +
-	"\x0fstream_isolated\x18\x03 \x01(\bR\x0estreamIsolated\x12#\n" +
-	"\rerror_message\x18\x04 \x01(\tR\ferrorMessage\x121\n" +
-	"\n" +
-	"error_code\x18\x05 \x01(\x0e2\x12.nerv.v1.ErrorCodeR\terrorCode\x12.\n" +
-	"\top_result\x18\x06 \x01(\v2\x11.nerv.v1.OpResultR\bopResult\">\n" +
-	"\x15LookupUpstreamRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\"\xfb\x02\n" +
-	"\x16LookupUpstreamResponse\x128\n" +
-	"\x05state\x18\x01 \x01(\x0e2\".nerv.holder.v1.UpstreamWriteStateR\x05state\x12\x1b\n" +
-	"\tup_offset\x18\x02 \x01(\x04R\bupOffset\x12!\n" +
-	"\fframe_digest\x18\x03 \x01(\fR\vframeDigest\x12=\n" +
-	"\x1bold_control_rev_invalidated\x18\x04 \x01(\bR\x18oldControlRevInvalidated\x12-\n" +
-	"\x13recorded_at_unix_ns\x18\x05 \x01(\x03R\x10recordedAtUnixNs\x12\x16\n" +
-	"\x06detail\x18\x06 \x01(\tR\x06detail\x121\n" +
-	"\n" +
-	"error_code\x18\a \x01(\x0e2\x12.nerv.v1.ErrorCodeR\terrorCode\x12.\n" +
-	"\top_result\x18\b \x01(\v2\x11.nerv.v1.OpResultR\bopResult\"\x8b\x01\n" +
-	"\x19SignalProcessGroupRequest\x12\x1f\n" +
-	"\vcontrol_rev\x18\x01 \x01(\x04R\n" +
-	"controlRev\x122\n" +
-	"\x06signal\x18\x02 \x01(\x0e2\x1a.nerv.holder.v1.SignalKindR\x06signal\x12\x19\n" +
-	"\bgrace_ms\x18\x03 \x01(\rR\agraceMs\"\xae\x01\n" +
-	"\x1aSignalProcessGroupResponse\x12\x1a\n" +
-	"\baccepted\x18\x01 \x01(\bR\baccepted\x120\n" +
-	"\x14remaining_child_pids\x18\x02 \x03(\x05R\x12remainingChildPids\x12\x1d\n" +
-	"\n" +
-	"all_exited\x18\x03 \x01(\bR\tallExited\x12#\n" +
-	"\rerror_message\x18\x04 \x01(\tR\ferrorMessage\";\n" +
-	"\x18QueryProcessGroupRequest\x12\x1f\n" +
-	"\vcontrol_rev\x18\x01 \x01(\x04R\n" +
-	"controlRev\"\x8f\x01\n" +
-	"\x19QueryProcessGroupResponse\x12\x12\n" +
-	"\x04pgid\x18\x01 \x01(\x05R\x04pgid\x12&\n" +
-	"\x0flive_child_pids\x18\x02 \x03(\x05R\rliveChildPids\x12\x1e\n" +
-	"\n" +
-	"observable\x18\x03 \x01(\bR\n" +
-	"observable\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason\"~\n" +
-	"\x13ProcessExitedNotice\x12\x1b\n" +
-	"\texit_code\x18\x01 \x01(\x05R\bexitCode\x12\x1f\n" +
-	"\vsignal_name\x18\x02 \x01(\tR\n" +
-	"signalName\x12)\n" +
-	"\x11exited_at_unix_ns\x18\x03 \x01(\x03R\x0eexitedAtUnixNs\"X\n" +
-	"\x0eHeartbeatFrame\x12\x1f\n" +
-	"\vcontrol_rev\x18\x01 \x01(\x04R\n" +
-	"controlRev\x12%\n" +
-	"\x0fsent_at_unix_ns\x18\x02 \x01(\x03R\fsentAtUnixNs\"\xfe\v\n" +
-	"\vHolderFrame\x12\x1b\n" +
-	"\tframe_seq\x18\x01 \x01(\x04R\bframeSeq\x12\x1f\n" +
-	"\vcontrol_rev\x18\x02 \x01(\x04R\n" +
-	"controlRev\x12F\n" +
-	"\x0eattach_request\x18\n" +
-	" \x01(\v2\x1d.nerv.holder.v1.AttachRequestH\x00R\rattachRequest\x12I\n" +
-	"\x0fattach_response\x18\v \x01(\v2\x1e.nerv.holder.v1.AttachResponseH\x00R\x0eattachResponse\x12\\\n" +
-	"\x16ack_downstream_request\x18\f \x01(\v2$.nerv.holder.v1.AckDownstreamRequestH\x00R\x14ackDownstreamRequest\x12_\n" +
-	"\x17ack_downstream_response\x18\r \x01(\v2%.nerv.holder.v1.AckDownstreamResponseH\x00R\x15ackDownstreamResponse\x12\\\n" +
-	"\x16upstream_write_request\x18\x0e \x01(\v2$.nerv.holder.v1.UpstreamWriteRequestH\x00R\x14upstreamWriteRequest\x12_\n" +
-	"\x17upstream_write_response\x18\x0f \x01(\v2%.nerv.holder.v1.UpstreamWriteResponseH\x00R\x15upstreamWriteResponse\x12_\n" +
-	"\x17lookup_upstream_request\x18\x10 \x01(\v2%.nerv.holder.v1.LookupUpstreamRequestH\x00R\x15lookupUpstreamRequest\x12b\n" +
-	"\x18lookup_upstream_response\x18\x11 \x01(\v2&.nerv.holder.v1.LookupUpstreamResponseH\x00R\x16lookupUpstreamResponse\x12l\n" +
-	"\x1csignal_process_group_request\x18\x12 \x01(\v2).nerv.holder.v1.SignalProcessGroupRequestH\x00R\x19signalProcessGroupRequest\x12o\n" +
-	"\x1dsignal_process_group_response\x18\x13 \x01(\v2*.nerv.holder.v1.SignalProcessGroupResponseH\x00R\x1asignalProcessGroupResponse\x12i\n" +
-	"\x1bquery_process_group_request\x18\x14 \x01(\v2(.nerv.holder.v1.QueryProcessGroupRequestH\x00R\x18queryProcessGroupRequest\x12l\n" +
-	"\x1cquery_process_group_response\x18\x15 \x01(\v2).nerv.holder.v1.QueryProcessGroupResponseH\x00R\x19queryProcessGroupResponse\x12Q\n" +
-	"\x10downstream_event\x18\x16 \x01(\v2$.nerv.holder.v1.DownstreamEventFrameH\x00R\x0fdownstreamEvent\x12:\n" +
-	"\n" +
-	"gap_notice\x18\x17 \x01(\v2\x19.nerv.holder.v1.GapNoticeH\x00R\tgapNotice\x12L\n" +
-	"\x0eprocess_exited\x18\x18 \x01(\v2#.nerv.holder.v1.ProcessExitedNoticeH\x00R\rprocessExited\x12>\n" +
-	"\theartbeat\x18\x19 \x01(\v2\x1e.nerv.holder.v1.HeartbeatFrameH\x00R\theartbeatB\x06\n" +
-	"\x04body*{\n" +
-	"\vFramingMode\x12\x1c\n" +
-	"\x18FRAMING_MODE_UNSPECIFIED\x10\x00\x12\x17\n" +
-	"\x13FRAMING_MODE_NDJSON\x10\x01\x12\x1f\n" +
-	"\x1bFRAMING_MODE_CONTENT_LENGTH\x10\x02\x12\x14\n" +
-	"\x10FRAMING_MODE_RAW\x10\x03*e\n" +
-	"\rOutputChannel\x12\x1e\n" +
-	"\x1aOUTPUT_CHANNEL_UNSPECIFIED\x10\x00\x12\x19\n" +
-	"\x15OUTPUT_CHANNEL_STDOUT\x10\x01\x12\x19\n" +
-	"\x15OUTPUT_CHANNEL_STDERR\x10\x02*\x98\x01\n" +
-	"\x11OrphanGracePolicy\x12#\n" +
-	"\x1fORPHAN_GRACE_POLICY_UNSPECIFIED\x10\x00\x12\x1c\n" +
-	"\x18ORPHAN_GRACE_POLICY_KEEP\x10\x01\x12\x1f\n" +
-	"\x1bORPHAN_GRACE_POLICY_SIGSTOP\x10\x02\x12\x1f\n" +
-	"\x1bORPHAN_GRACE_POLICY_SIGTERM\x10\x03*\x8c\x01\n" +
-	"\n" +
-	"SignalKind\x12\x1b\n" +
-	"\x17SIGNAL_KIND_UNSPECIFIED\x10\x00\x12\x17\n" +
-	"\x13SIGNAL_KIND_SIGTERM\x10\x01\x12\x17\n" +
-	"\x13SIGNAL_KIND_SIGKILL\x10\x02\x12\x17\n" +
-	"\x13SIGNAL_KIND_SIGSTOP\x10\x03\x12\x16\n" +
-	"\x12SIGNAL_KIND_SIGINT\x10\x04*\xd5\x01\n" +
-	"\x12UpstreamWriteState\x12$\n" +
-	" UPSTREAM_WRITE_STATE_UNSPECIFIED\x10\x00\x12#\n" +
-	"\x1fUPSTREAM_WRITE_STATE_NEVER_SEEN\x10\x01\x12 \n" +
-	"\x1cUPSTREAM_WRITE_STATE_WRITTEN\x10\x02\x120\n" +
-	",UPSTREAM_WRITE_STATE_PARTIAL_STREAM_ISOLATED\x10\x03\x12 \n" +
-	"\x1cUPSTREAM_WRITE_STATE_UNKNOWN\x10\x04B\xbc\x01\n" +
-	"\x12com.nerv.holder.v1B\vHolderProtoP\x01Z?github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1;holderv1\xa2\x02\x03NHX\xaa\x02\x0eNerv.Holder.V1\xca\x02\x0eNerv\\Holder\\V1\xe2\x02\x1aNerv\\Holder\\V1\\GPBMetadata\xea\x02\x10Nerv::Holder::V1b\x06proto3"
+	"\n\x1bnerv/holder/v1/holder.proto\x12\x0enerv.holder.v1\x1a\x16nerv/v1/envelope." +
+	"proto\"\xac\x05\n\x0fHolderSpawnSpec\x12\x1f\n\x0binstance_id\x18\x01 \x01(\tR\ninstanceId\x12\x1b\n\tru" +
+	"n_epoch\x18\x02 \x01(\x04R\x08runEpoch\x12\x1d\n\nconn_epoch\x18\x03 \x01(\x04R\tconnEpoch\x12>\n\x0cframin" +
+	"g_mode\x18\x04 \x01(\x0e2\x1b.nerv.holder.v1.FramingModeR\x0bframingMode\x12.\n\x13ring_c" +
+	"apacity_bytes\x18\x05 \x01(\x04R\x11ringCapacityBytes\x122\n\x15stderr_capacity_bytes\x18" +
+	"\x06 \x01(\x04R\x13stderrCapacityBytes\x12&\n\x0fmax_frame_bytes\x18\x07 \x01(\rR\rmaxFrameByt" +
+	"es\x12Q\n\x13orphan_grace_policy\x18\x08 \x01(\x0e2!.nerv.holder.v1.OrphanGracePoli" +
+	"cyR\x11orphanGracePolicy\x12&\n\x0forphan_grace_ms\x18\t \x01(\x04R\rorphanGraceMs\x12\x18\n" +
+	"\x07command\x18\n \x01(\tR\x07command\x12\x12\n\x04args\x18\x0b \x03(\tR\x04args\x12\x19\n\x08work_dir\x18\x0c \x01(\tR\x07w" +
+	"orkDir\x12S\n\x0cinjected_env\x18\r \x03(\x0b20.nerv.holder.v1.HolderSpawnSpec.In" +
+	"jectedEnvEntryR\x0binjectedEnv\x12\x17\n\x07use_pty\x18\x0e \x01(\x08R\x06usePty\x1a>\n\x10Injected" +
+	"EnvEntry\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf3\x02\n\x16Startup" +
+	"SelfCheckReport\x12\x1b\n\tsetsid_ok\x18\x01 \x01(\x08R\x08setsidOk\x12)\n\x10stdio_redirected" +
+	"\x18\x02 \x01(\x08R\x0fstdioRedirected\x12'\n\x0fsigpipe_ignored\x18\x03 \x01(\x08R\x0esigpipeIgnored" +
+	"\x12%\n\x0esighup_ignored\x18\x04 \x01(\x08R\rsighupIgnored\x12%\n\x0ecgroup_escaped\x18\x05 \x01(\x08R" +
+	"\rcgroupEscaped\x12\x1d\n\nholder_pid\x18\x06 \x01(\x05R\tholderPid\x12\x1b\n\tchild_pid\x18\x07 \x01(\x05" +
+	"R\x08childPid\x12\x1d\n\nchild_pgid\x18\x08 \x01(\x05R\tchildPgid\x12%\n\x0eholder_version\x18\t \x01(" +
+	"\tR\rholderVersion\x12\x18\n\x07current\x18\n \x01(\x08R\x07current\"\xf0\x01\n\x14DownstreamEventFr" +
+	"ame\x12\x16\n\x06offset\x18\x01 \x01(\x04R\x06offset\x127\n\x07channel\x18\x02 \x01(\x0e2\x1d.nerv.holder.v1.Ou" +
+	"tputChannelR\x07channel\x12>\n\x0cframing_mode\x18\x03 \x01(\x0e2\x1b.nerv.holder.v1.Fram" +
+	"ingModeR\x0bframingMode\x12\x18\n\x07payload\x18\x04 \x01(\x0cR\x07payload\x12-\n\x13recorded_at_un" +
+	"ix_ns\x18\x05 \x01(\x03R\x10recordedAtUnixNs\"\x84\x01\n\tGapNotice\x12)\n\x10requested_offset\x18" +
+	"\x01 \x01(\x04R\x0frequestedOffset\x124\n\x16first_available_offset\x18\x02 \x01(\x04R\x14firstAva" +
+	"ilableOffset\x12\x16\n\x06reason\x18\x03 \x01(\tR\x06reason\"\xab\x01\n\rAttachRequest\x12\x1f\n\x0binstan" +
+	"ce_id\x18\x01 \x01(\tR\ninstanceId\x120\n\x14expected_control_rev\x18\x02 \x01(\x04R\x12expectedC" +
+	"ontrolRev\x12*\n\x11last_event_offset\x18\x03 \x01(\x04R\x0flastEventOffset\x12\x1b\n\tcaller_" +
+	"id\x18\x04 \x01(\tR\x08callerId\"\x94\x02\n\x0eAttachResponse\x12.\n\x13granted_control_rev\x18\x01 \x01" +
+	"(\x04R\x11grantedControlRev\x12\x1d\n\nconn_epoch\x18\x02 \x01(\x04R\tconnEpoch\x12E\n\nself_che" +
+	"ck\x18\x03 \x01(\x0b2&.nerv.holder.v1.StartupSelfCheckReportR\tselfCheck\x12+\n\x03g" +
+	"ap\x18\x04 \x01(\x0b2\x19.nerv.holder.v1.GapNoticeR\x03gap\x12\x1a\n\x08accepted\x18\x05 \x01(\x08R\x08acce" +
+	"pted\x12#\n\rreject_reason\x18\x06 \x01(\tR\x0crejectReason\"Z\n\x14AckDownstreamReques" +
+	"t\x12\x1f\n\x0bcontrol_rev\x18\x01 \x01(\x04R\ncontrolRev\x12!\n\x0cacked_offset\x18\x02 \x01(\x04R\x0backedO" +
+	"ffset\"\x8e\x01\n\x15AckDownstreamResponse\x12\x1a\n\x08accepted\x18\x01 \x01(\x08R\x08accepted\x124\n\x16e" +
+	"ffective_acked_offset\x18\x02 \x01(\x04R\x14effectiveAckedOffset\x12#\n\rreject_reas" +
+	"on\x18\x03 \x01(\tR\x0crejectReason\"\x9b\x01\n\x14UpstreamWriteRequest\x12\x1f\n\x0bcontrol_rev\x18\x01" +
+	" \x01(\x04R\ncontrolRev\x12%\n\x06op_key\x18\x02 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12!\n\x0cframe" +
+	"_digest\x18\x03 \x01(\x0cR\x0bframeDigest\x12\x18\n\x07payload\x18\x04 \x01(\x0cR\x07payload\"\x9f\x02\n\x15Upstrea" +
+	"mWriteResponse\x128\n\x05state\x18\x01 \x01(\x0e2\".nerv.holder.v1.UpstreamWriteStat" +
+	"eR\x05state\x12\x1b\n\tup_offset\x18\x02 \x01(\x04R\x08upOffset\x12'\n\x0fstream_isolated\x18\x03 \x01(\x08R\x0e" +
+	"streamIsolated\x12#\n\rerror_message\x18\x04 \x01(\tR\x0cerrorMessage\x121\n\nerror_cod" +
+	"e\x18\x05 \x01(\x0e2\x12.nerv.v1.ErrorCodeR\terrorCode\x12.\n\top_result\x18\x06 \x01(\x0b2\x11.nerv" +
+	".v1.OpResultR\x08opResult\">\n\x15LookupUpstreamRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2" +
+	"\x0e.nerv.v1.OpKeyR\x05opKey\"\xfb\x02\n\x16LookupUpstreamResponse\x128\n\x05state\x18\x01 \x01(\x0e" +
+	"2\".nerv.holder.v1.UpstreamWriteStateR\x05state\x12\x1b\n\tup_offset\x18\x02 \x01(\x04R\x08" +
+	"upOffset\x12!\n\x0cframe_digest\x18\x03 \x01(\x0cR\x0bframeDigest\x12=\n\x1bold_control_rev_i" +
+	"nvalidated\x18\x04 \x01(\x08R\x18oldControlRevInvalidated\x12-\n\x13recorded_at_unix_n" +
+	"s\x18\x05 \x01(\x03R\x10recordedAtUnixNs\x12\x16\n\x06detail\x18\x06 \x01(\tR\x06detail\x121\n\nerror_code\x18" +
+	"\x07 \x01(\x0e2\x12.nerv.v1.ErrorCodeR\terrorCode\x12.\n\top_result\x18\x08 \x01(\x0b2\x11.nerv.v" +
+	"1.OpResultR\x08opResult\"\x8b\x01\n\x19SignalProcessGroupRequest\x12\x1f\n\x0bcontrol_re" +
+	"v\x18\x01 \x01(\x04R\ncontrolRev\x122\n\x06signal\x18\x02 \x01(\x0e2\x1a.nerv.holder.v1.SignalKindR" +
+	"\x06signal\x12\x19\n\x08grace_ms\x18\x03 \x01(\rR\x07graceMs\"\xae\x01\n\x1aSignalProcessGroupRespons" +
+	"e\x12\x1a\n\x08accepted\x18\x01 \x01(\x08R\x08accepted\x120\n\x14remaining_child_pids\x18\x02 \x03(\x05R\x12rem" +
+	"ainingChildPids\x12\x1d\n\nall_exited\x18\x03 \x01(\x08R\tallExited\x12#\n\rerror_message\x18" +
+	"\x04 \x01(\tR\x0cerrorMessage\";\n\x18QueryProcessGroupRequest\x12\x1f\n\x0bcontrol_rev\x18\x01" +
+	" \x01(\x04R\ncontrolRev\"\x8f\x01\n\x19QueryProcessGroupResponse\x12\x12\n\x04pgid\x18\x01 \x01(\x05R\x04pg" +
+	"id\x12&\n\x0flive_child_pids\x18\x02 \x03(\x05R\rliveChildPids\x12\x1e\n\nobservable\x18\x03 \x01(\x08R\n" +
+	"observable\x12\x16\n\x06reason\x18\x04 \x01(\tR\x06reason\"~\n\x13ProcessExitedNotice\x12\x1b\n\texi" +
+	"t_code\x18\x01 \x01(\x05R\x08exitCode\x12\x1f\n\x0bsignal_name\x18\x02 \x01(\tR\nsignalName\x12)\n\x11exite" +
+	"d_at_unix_ns\x18\x03 \x01(\x03R\x0eexitedAtUnixNs\"X\n\x0eHeartbeatFrame\x12\x1f\n\x0bcontrol_" +
+	"rev\x18\x01 \x01(\x04R\ncontrolRev\x12%\n\x0fsent_at_unix_ns\x18\x02 \x01(\x03R\x0csentAtUnixNs\"\xfe\x0b\n" +
+	"\x0bHolderFrame\x12\x1b\n\tframe_seq\x18\x01 \x01(\x04R\x08frameSeq\x12\x1f\n\x0bcontrol_rev\x18\x02 \x01(\x04R\n" +
+	"controlRev\x12F\n\x0eattach_request\x18\n \x01(\x0b2\x1d.nerv.holder.v1.AttachReques" +
+	"tH\x00R\rattachRequest\x12I\n\x0fattach_response\x18\x0b \x01(\x0b2\x1e.nerv.holder.v1.Att" +
+	"achResponseH\x00R\x0eattachResponse\x12\\\n\x16ack_downstream_request\x18\x0c \x01(\x0b2$." +
+	"nerv.holder.v1.AckDownstreamRequestH\x00R\x14ackDownstreamRequest\x12_\n\x17a" +
+	"ck_downstream_response\x18\r \x01(\x0b2%.nerv.holder.v1.AckDownstreamRespo" +
+	"nseH\x00R\x15ackDownstreamResponse\x12\\\n\x16upstream_write_request\x18\x0e \x01(\x0b2$.n" +
+	"erv.holder.v1.UpstreamWriteRequestH\x00R\x14upstreamWriteRequest\x12_\n\x17up" +
+	"stream_write_response\x18\x0f \x01(\x0b2%.nerv.holder.v1.UpstreamWriteRespon" +
+	"seH\x00R\x15upstreamWriteResponse\x12_\n\x17lookup_upstream_request\x18\x10 \x01(\x0b2%.n" +
+	"erv.holder.v1.LookupUpstreamRequestH\x00R\x15lookupUpstreamRequest\x12b\n\x18" +
+	"lookup_upstream_response\x18\x11 \x01(\x0b2&.nerv.holder.v1.LookupUpstreamRe" +
+	"sponseH\x00R\x16lookupUpstreamResponse\x12l\n\x1csignal_process_group_request" +
+	"\x18\x12 \x01(\x0b2).nerv.holder.v1.SignalProcessGroupRequestH\x00R\x19signalProce" +
+	"ssGroupRequest\x12o\n\x1dsignal_process_group_response\x18\x13 \x01(\x0b2*.nerv.hol" +
+	"der.v1.SignalProcessGroupResponseH\x00R\x1asignalProcessGroupResponse\x12" +
+	"i\n\x1bquery_process_group_request\x18\x14 \x01(\x0b2(.nerv.holder.v1.QueryProce" +
+	"ssGroupRequestH\x00R\x18queryProcessGroupRequest\x12l\n\x1cquery_process_grou" +
+	"p_response\x18\x15 \x01(\x0b2).nerv.holder.v1.QueryProcessGroupResponseH\x00R\x19q" +
+	"ueryProcessGroupResponse\x12Q\n\x10downstream_event\x18\x16 \x01(\x0b2$.nerv.holder" +
+	".v1.DownstreamEventFrameH\x00R\x0fdownstreamEvent\x12:\n\ngap_notice\x18\x17 \x01(\x0b2" +
+	"\x19.nerv.holder.v1.GapNoticeH\x00R\tgapNotice\x12L\n\x0eprocess_exited\x18\x18 \x01(\x0b2" +
+	"#.nerv.holder.v1.ProcessExitedNoticeH\x00R\rprocessExited\x12>\n\theartbe" +
+	"at\x18\x19 \x01(\x0b2\x1e.nerv.holder.v1.HeartbeatFrameH\x00R\theartbeatB\x06\n\x04body*{\n" +
+	"\x0bFramingMode\x12\x1c\n\x18FRAMING_MODE_UNSPECIFIED\x10\x00\x12\x17\n\x13FRAMING_MODE_NDJSO" +
+	"N\x10\x01\x12\x1f\n\x1bFRAMING_MODE_CONTENT_LENGTH\x10\x02\x12\x14\n\x10FRAMING_MODE_RAW\x10\x03*e\n\rOu" +
+	"tputChannel\x12\x1e\n\x1aOUTPUT_CHANNEL_UNSPECIFIED\x10\x00\x12\x19\n\x15OUTPUT_CHANNEL_ST" +
+	"DOUT\x10\x01\x12\x19\n\x15OUTPUT_CHANNEL_STDERR\x10\x02*\x98\x01\n\x11OrphanGracePolicy\x12#\n\x1fORPHA" +
+	"N_GRACE_POLICY_UNSPECIFIED\x10\x00\x12\x1c\n\x18ORPHAN_GRACE_POLICY_KEEP\x10\x01\x12\x1f\n\x1bOR" +
+	"PHAN_GRACE_POLICY_SIGSTOP\x10\x02\x12\x1f\n\x1bORPHAN_GRACE_POLICY_SIGTERM\x10\x03*\x8c\x01\n" +
+	"\nSignalKind\x12\x1b\n\x17SIGNAL_KIND_UNSPECIFIED\x10\x00\x12\x17\n\x13SIGNAL_KIND_SIGTERM\x10" +
+	"\x01\x12\x17\n\x13SIGNAL_KIND_SIGKILL\x10\x02\x12\x17\n\x13SIGNAL_KIND_SIGSTOP\x10\x03\x12\x16\n\x12SIGNAL_KI" +
+	"ND_SIGINT\x10\x04*\xd5\x01\n\x12UpstreamWriteState\x12$\n UPSTREAM_WRITE_STATE_UNSPE" +
+	"CIFIED\x10\x00\x12#\n\x1fUPSTREAM_WRITE_STATE_NEVER_SEEN\x10\x01\x12 \n\x1cUPSTREAM_WRITE_" +
+	"STATE_WRITTEN\x10\x02\x120\n,UPSTREAM_WRITE_STATE_PARTIAL_STREAM_ISOLATED\x10" +
+	"\x03\x12 \n\x1cUPSTREAM_WRITE_STATE_UNKNOWN\x10\x04B\xbe\x01\n\x12com.nerv.holder.v1B\x0bHold" +
+	"erProtoP\x01ZAgithub.com/lose4578/nerv-swarm/pkg/nervpb/nerv/holder" +
+	"/v1;holderv1\xa2\x02\x03NHX\xaa\x02\x0eNerv.Holder.V1\xca\x02\x0eNerv\\Holder\\V1\xe2\x02\x1aNerv\\Hold" +
+	"er\\V1\\GPBMetadata\xea\x02\x10Nerv::Holder::V1b\x06proto3"
 
 var (
 	file_nerv_holder_v1_holder_proto_rawDescOnce sync.Once

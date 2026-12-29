@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
+	holderv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/holder/v1"
 )
 
 // TestDarwinSignalTree_ReparentedGrandchildNeverReportsFalseAllExited 回归验证 Stage-1 S1-P1-07：

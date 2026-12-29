@@ -13,8 +13,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/nerv-project/nerv/internal/platform/localstore"
-	"github.com/nerv-project/nerv/vnext/core"
+	"github.com/lose4578/nerv-swarm/internal/platform/localstore"
+	"github.com/lose4578/nerv-swarm/vnext/core"
 )
 
 const artifactPreviewMaxBytes = 256

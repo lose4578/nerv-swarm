@@ -16,7 +16,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	clitui "github.com/nerv-project/nerv/clients/cli-tui"
+	clitui "github.com/lose4578/nerv-swarm/clients/cli-tui"
 )
 
 // vnextAPIStub 用真实 httptest.Server 模拟完整的 vnext/api HTTP/JSON + 双路 SSE 契约。

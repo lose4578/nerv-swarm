@@ -7,10 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/nerv-project/nerv/internal/drivers/shared"
-	"github.com/nerv-project/nerv/internal/drivers/shared/acpclient"
-	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
-	"github.com/nerv-project/nerv/pkg/spi"
+	"github.com/lose4578/nerv-swarm/internal/drivers/shared"
+	"github.com/lose4578/nerv-swarm/internal/drivers/shared/acpclient"
+	nervv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
+	"github.com/lose4578/nerv-swarm/pkg/spi"
 )
 
 const driverName = "acp"

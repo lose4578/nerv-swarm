@@ -16,7 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/nerv-project/nerv/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/core"
 )
 
 // DefaultStdioMaxFrameBytes 为 Stdio JSON-RPC 单行帧上限（4 MiB，采用有界流读取，严禁使用 64KB 截断的 bufio.Scanner）。

@@ -893,86 +893,56 @@ func (x *UpdateDraftResponse) GetState() *DraftState {
 var File_nerv_v1_stream_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_stream_proto_rawDesc = "" +
-	"\n" +
-	"\x14nerv/v1/stream.proto\x12\anerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x14nerv/v1/collab.proto\x1a\x16nerv/v1/envelope.proto\x1a\x13nerv/v1/inbox.proto\x1a\x13nerv/v1/swarm.proto\"\x94\x02\n" +
-	"\fMissedEvents\x12'\n" +
-	"\x0fsubscription_id\x18\x01 \x01(\tR\x0esubscriptionId\x128\n" +
-	"\x0escope_barriers\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\rscopeBarriers\x12I\n" +
-	"\fcontrol_revs\x18\x03 \x03(\v2&.nerv.v1.MissedEvents.ControlRevsEntryR\vcontrolRevs\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason\x1a>\n" +
-	"\x10ControlRevsEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xb0\x03\n" +
-	"\x10MeshSummaryEvent\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x19\n" +
-	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12M\n" +
-	"\finbox_counts\x18\x03 \x03(\v2*.nerv.v1.MeshSummaryEvent.InboxCountsEntryR\vinboxCounts\x125\n" +
-	"\x14estimated_usd_micros\x18\x04 \x01(\x03H\x00R\x12estimatedUsdMicros\x88\x01\x01\x12!\n" +
-	"\fstatus_badge\x18\x05 \x01(\tR\vstatusBadge\x12+\n" +
-	"\abarrier\x18\x06 \x01(\v2\x11.nerv.v1.EventRefR\abarrier\x129\n" +
-	"\n" +
-	"emitted_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\temittedAt\x1a>\n" +
-	"\x10InboxCountsEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\rR\x05value:\x028\x01B\x17\n" +
-	"\x15_estimated_usd_micros\"\xff\x01\n" +
-	"\n" +
-	"DraftState\x12\x19\n" +
-	"\bowner_id\x18\x01 \x01(\tR\aownerId\x12(\n" +
-	"\x10target_scope_ref\x18\x02 \x01(\tR\x0etargetScopeRef\x12&\n" +
-	"\x0ftarget_agent_id\x18\x03 \x01(\tR\rtargetAgentId\x12\x1b\n" +
-	"\tclient_id\x18\x04 \x01(\tR\bclientId\x12\x16\n" +
-	"\x06active\x18\x05 \x01(\bR\x06active\x121\n" +
-	"\x15hard_cap_remaining_ms\x18\x06 \x01(\rR\x12hardCapRemainingMs\x12\x1c\n" +
-	"\tdeferring\x18\a \x01(\bR\tdeferring\"p\n" +
-	"\x17WatchMeshSummaryRequest\x12\x1b\n" +
-	"\tclient_id\x18\x01 \x01(\tR\bclientId\x128\n" +
-	"\x0eafter_barriers\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\rafterBarriers\"\xb1\x02\n" +
-	"\x18WatchMeshSummaryResponse\x12'\n" +
-	"\x0fsubscription_id\x18\x01 \x01(\tR\x0esubscriptionId\x12B\n" +
-	"\x10initial_barriers\x18\x02 \x01(\v2\x15.nerv.v1.MissedEventsH\x00R\x0finitialBarriers\x125\n" +
-	"\asummary\x18\x03 \x01(\v2\x19.nerv.v1.MeshSummaryEventH\x00R\asummary\x127\n" +
-	"\finbox_update\x18\x04 \x01(\v2\x12.nerv.v1.InboxItemH\x00R\vinboxUpdate\x12/\n" +
-	"\x06missed\x18\x05 \x01(\v2\x15.nerv.v1.MissedEventsH\x00R\x06missedB\a\n" +
-	"\x05frame\"\xa3\x01\n" +
-	"\x10TailScopeRequest\x12\x1b\n" +
-	"\tscope_ref\x18\x01 \x01(\tR\bscopeRef\x12\x18\n" +
-	"\achannel\x18\x02 \x01(\tR\achannel\x12.\n" +
-	"\tafter_ref\x18\x03 \x01(\v2\x11.nerv.v1.EventRefR\bafterRef\x12(\n" +
-	"\x10max_buffer_items\x18\x04 \x01(\rR\x0emaxBufferItems\"\xfb\x02\n" +
-	"\rAgentPresence\x12\x19\n" +
-	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12:\n" +
-	"\rruntime_state\x18\x02 \x01(\x0e2\x15.nerv.v1.RuntimeStateR\fruntimeState\x12\x1b\n" +
-	"\tturn_open\x18\x03 \x01(\bR\bturnOpen\x12:\n" +
-	"\rquiesce_state\x18\x04 \x01(\x0e2\x15.nerv.v1.QuiesceStateR\fquiesceState\x127\n" +
-	"\fblocked_kind\x18\x05 \x01(\x0e2\x14.nerv.v1.BlockedKindR\vblockedKind\x12\x19\n" +
-	"\bowner_id\x18\x06 \x01(\tR\aownerId\x12+\n" +
-	"\abarrier\x18\a \x01(\v2\x11.nerv.v1.EventRefR\abarrier\x129\n" +
-	"\n" +
-	"emitted_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\temittedAt\"\xa1\x03\n" +
-	"\x11TailScopeResponse\x12'\n" +
-	"\x0fsubscription_id\x18\x01 \x01(\tR\x0esubscriptionId\x12B\n" +
-	"\x10initial_barriers\x18\x02 \x01(\v2\x15.nerv.v1.MissedEventsH\x00R\x0finitialBarriers\x121\n" +
-	"\amessage\x18\x03 \x01(\v2\x15.nerv.v1.BoardMessageH\x00R\amessage\x129\n" +
-	"\n" +
-	"room_state\x18\x04 \x01(\v2\x18.nerv.v1.RoomStateHeaderH\x00R\troomState\x12/\n" +
-	"\x06missed\x18\x05 \x01(\v2\x15.nerv.v1.MissedEventsH\x00R\x06missed\x12?\n" +
-	"\x0eagent_presence\x18\x06 \x01(\v2\x16.nerv.v1.AgentPresenceH\x00R\ragentPresence\x126\n" +
-	"\vdraft_state\x18\a \x01(\v2\x13.nerv.v1.DraftStateH\x00R\n" +
-	"draftStateB\a\n" +
-	"\x05frame\"\x9b\x01\n" +
-	"\x12UpdateDraftRequest\x12\x1b\n" +
-	"\tclient_id\x18\x01 \x01(\tR\bclientId\x12(\n" +
-	"\x10target_scope_ref\x18\x02 \x01(\tR\x0etargetScopeRef\x12&\n" +
-	"\x0ftarget_agent_id\x18\x03 \x01(\tR\rtargetAgentId\x12\x16\n" +
-	"\x06active\x18\x04 \x01(\bR\x06active\"@\n" +
-	"\x13UpdateDraftResponse\x12)\n" +
-	"\x05state\x18\x01 \x01(\v2\x13.nerv.v1.DraftStateR\x05state2\xfa\x01\n" +
-	"\rStreamService\x12Y\n" +
-	"\x10WatchMeshSummary\x12 .nerv.v1.WatchMeshSummaryRequest\x1a!.nerv.v1.WatchMeshSummaryResponse0\x01\x12D\n" +
-	"\tTailScope\x12\x19.nerv.v1.TailScopeRequest\x1a\x1a.nerv.v1.TailScopeResponse0\x01\x12H\n" +
-	"\vUpdateDraft\x12\x1b.nerv.v1.UpdateDraftRequest\x1a\x1c.nerv.v1.UpdateDraftResponseB\x8f\x01\n" +
-	"\vcom.nerv.v1B\vStreamProtoP\x01Z6github.com/nerv-project/nerv/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\aNerv.V1\xca\x02\aNerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\bNerv::V1b\x06proto3"
+	"\n\x14nerv/v1/stream.proto\x12\x07nerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto" +
+	"\x1a\x14nerv/v1/collab.proto\x1a\x16nerv/v1/envelope.proto\x1a\x13nerv/v1/inbox.pr" +
+	"oto\x1a\x13nerv/v1/swarm.proto\"\x94\x02\n\x0cMissedEvents\x12'\n\x0fsubscription_id\x18\x01 \x01" +
+	"(\tR\x0esubscriptionId\x128\n\x0escope_barriers\x18\x02 \x03(\x0b2\x11.nerv.v1.EventRefR\rs" +
+	"copeBarriers\x12I\n\x0ccontrol_revs\x18\x03 \x03(\x0b2&.nerv.v1.MissedEvents.Contro" +
+	"lRevsEntryR\x0bcontrolRevs\x12\x16\n\x06reason\x18\x04 \x01(\tR\x06reason\x1a>\n\x10ControlRevsEn" +
+	"try\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xb0\x03\n\x10MeshSummaryE" +
+	"vent\x12\x17\n\x07node_id\x18\x01 \x01(\tR\x06nodeId\x12\x19\n\x08swarm_id\x18\x02 \x01(\tR\x07swarmId\x12M\n\x0cinbo" +
+	"x_counts\x18\x03 \x03(\x0b2*.nerv.v1.MeshSummaryEvent.InboxCountsEntryR\x0binbo" +
+	"xCounts\x125\n\x14estimated_usd_micros\x18\x04 \x01(\x03H\x00R\x12estimatedUsdMicros\x88\x01\x01\x12!" +
+	"\n\x0cstatus_badge\x18\x05 \x01(\tR\x0bstatusBadge\x12+\n\x07barrier\x18\x06 \x01(\x0b2\x11.nerv.v1.Eve" +
+	"ntRefR\x07barrier\x129\n\nemitted_at\x18\x07 \x01(\x0b2\x1a.google.protobuf.TimestampR\t" +
+	"emittedAt\x1a>\n\x10InboxCountsEntry\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(\rR\x05" +
+	"value:\x028\x01B\x17\n\x15_estimated_usd_micros\"\xff\x01\n\nDraftState\x12\x19\n\x08owner_id\x18\x01 " +
+	"\x01(\tR\x07ownerId\x12(\n\x10target_scope_ref\x18\x02 \x01(\tR\x0etargetScopeRef\x12&\n\x0ftarget" +
+	"_agent_id\x18\x03 \x01(\tR\rtargetAgentId\x12\x1b\n\tclient_id\x18\x04 \x01(\tR\x08clientId\x12\x16\n\x06a" +
+	"ctive\x18\x05 \x01(\x08R\x06active\x121\n\x15hard_cap_remaining_ms\x18\x06 \x01(\rR\x12hardCapRemai" +
+	"ningMs\x12\x1c\n\tdeferring\x18\x07 \x01(\x08R\tdeferring\"p\n\x17WatchMeshSummaryRequest\x12" +
+	"\x1b\n\tclient_id\x18\x01 \x01(\tR\x08clientId\x128\n\x0eafter_barriers\x18\x02 \x03(\x0b2\x11.nerv.v1.E" +
+	"ventRefR\rafterBarriers\"\xb1\x02\n\x18WatchMeshSummaryResponse\x12'\n\x0fsubscript" +
+	"ion_id\x18\x01 \x01(\tR\x0esubscriptionId\x12B\n\x10initial_barriers\x18\x02 \x01(\x0b2\x15.nerv.v1" +
+	".MissedEventsH\x00R\x0finitialBarriers\x125\n\x07summary\x18\x03 \x01(\x0b2\x19.nerv.v1.Mesh" +
+	"SummaryEventH\x00R\x07summary\x127\n\x0cinbox_update\x18\x04 \x01(\x0b2\x12.nerv.v1.InboxIte" +
+	"mH\x00R\x0binboxUpdate\x12/\n\x06missed\x18\x05 \x01(\x0b2\x15.nerv.v1.MissedEventsH\x00R\x06misse" +
+	"dB\x07\n\x05frame\"\xa3\x01\n\x10TailScopeRequest\x12\x1b\n\tscope_ref\x18\x01 \x01(\tR\x08scopeRef\x12\x18\n\x07" +
+	"channel\x18\x02 \x01(\tR\x07channel\x12.\n\tafter_ref\x18\x03 \x01(\x0b2\x11.nerv.v1.EventRefR\x08af" +
+	"terRef\x12(\n\x10max_buffer_items\x18\x04 \x01(\rR\x0emaxBufferItems\"\xfb\x02\n\rAgentPresen" +
+	"ce\x12\x19\n\x08agent_id\x18\x01 \x01(\tR\x07agentId\x12:\n\rruntime_state\x18\x02 \x01(\x0e2\x15.nerv.v1.R" +
+	"untimeStateR\x0cruntimeState\x12\x1b\n\tturn_open\x18\x03 \x01(\x08R\x08turnOpen\x12:\n\rquiesc" +
+	"e_state\x18\x04 \x01(\x0e2\x15.nerv.v1.QuiesceStateR\x0cquiesceState\x127\n\x0cblocked_ki" +
+	"nd\x18\x05 \x01(\x0e2\x14.nerv.v1.BlockedKindR\x0bblockedKind\x12\x19\n\x08owner_id\x18\x06 \x01(\tR\x07o" +
+	"wnerId\x12+\n\x07barrier\x18\x07 \x01(\x0b2\x11.nerv.v1.EventRefR\x07barrier\x129\n\nemitted_a" +
+	"t\x18\x08 \x01(\x0b2\x1a.google.protobuf.TimestampR\temittedAt\"\xa1\x03\n\x11TailScopeResp" +
+	"onse\x12'\n\x0fsubscription_id\x18\x01 \x01(\tR\x0esubscriptionId\x12B\n\x10initial_barrier" +
+	"s\x18\x02 \x01(\x0b2\x15.nerv.v1.MissedEventsH\x00R\x0finitialBarriers\x121\n\x07message\x18\x03 \x01" +
+	"(\x0b2\x15.nerv.v1.BoardMessageH\x00R\x07message\x129\n\nroom_state\x18\x04 \x01(\x0b2\x18.nerv." +
+	"v1.RoomStateHeaderH\x00R\troomState\x12/\n\x06missed\x18\x05 \x01(\x0b2\x15.nerv.v1.Missed" +
+	"EventsH\x00R\x06missed\x12?\n\x0eagent_presence\x18\x06 \x01(\x0b2\x16.nerv.v1.AgentPresence" +
+	"H\x00R\ragentPresence\x126\n\x0bdraft_state\x18\x07 \x01(\x0b2\x13.nerv.v1.DraftStateH\x00R\nd" +
+	"raftStateB\x07\n\x05frame\"\x9b\x01\n\x12UpdateDraftRequest\x12\x1b\n\tclient_id\x18\x01 \x01(\tR\x08cl" +
+	"ientId\x12(\n\x10target_scope_ref\x18\x02 \x01(\tR\x0etargetScopeRef\x12&\n\x0ftarget_agent" +
+	"_id\x18\x03 \x01(\tR\rtargetAgentId\x12\x16\n\x06active\x18\x04 \x01(\x08R\x06active\"@\n\x13UpdateDraftR" +
+	"esponse\x12)\n\x05state\x18\x01 \x01(\x0b2\x13.nerv.v1.DraftStateR\x05state2\xfa\x01\n\rStreamSer" +
+	"vice\x12Y\n\x10WatchMeshSummary\x12 .nerv.v1.WatchMeshSummaryRequest\x1a!.ner" +
+	"v.v1.WatchMeshSummaryResponse0\x01\x12D\n\tTailScope\x12\x19.nerv.v1.TailScope" +
+	"Request\x1a\x1a.nerv.v1.TailScopeResponse0\x01\x12H\n\x0bUpdateDraft\x12\x1b.nerv.v1.U" +
+	"pdateDraftRequest\x1a\x1c.nerv.v1.UpdateDraftResponseB\x91\x01\n\x0bcom.nerv.v1B" +
+	"\x0bStreamProtoP\x01Z8github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v" +
+	"1;nervv1\xa2\x02\x03NXX\xaa\x02\x07Nerv.V1\xca\x02\x07Nerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\x08Nerv:" +
+	":V1b\x06proto3"
 
 var (
 	file_nerv_v1_stream_proto_rawDescOnce sync.Once

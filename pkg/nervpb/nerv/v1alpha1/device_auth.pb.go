@@ -7,7 +7,7 @@
 package nervv1alpha1
 
 import (
-	v1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	v1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
@@ -1167,113 +1167,70 @@ func (x *RevokeWebAuthnCredentialResponse) GetCredential() *WebAuthnCredentialRe
 var File_nerv_v1alpha1_device_auth_proto protoreflect.FileDescriptor
 
 const file_nerv_v1alpha1_device_auth_proto_rawDesc = "" +
-	"\n" +
-	"\x1fnerv/v1alpha1/device_auth.proto\x12\rnerv.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\"\x89\x03\n" +
-	"\x14EnrolledDeviceRecord\x12\x1b\n" +
-	"\tdevice_id\x18\x01 \x01(\tR\bdeviceId\x12\x19\n" +
-	"\bowner_id\x18\x02 \x01(\tR\aownerId\x12\x17\n" +
-	"\anode_id\x18\x03 \x01(\tR\x06nodeId\x12\x1d\n" +
-	"\n" +
-	"public_key\x18\x04 \x01(\fR\tpublicKey\x124\n" +
-	"\x16public_key_fingerprint\x18\x05 \x01(\tR\x14publicKeyFingerprint\x12\x14\n" +
-	"\x05label\x18\x06 \x01(\tR\x05label\x12\x18\n" +
-	"\arevoked\x18\a \x01(\bR\arevoked\x12#\n" +
-	"\rstatic_config\x18\b \x01(\bR\fstaticConfig\x12;\n" +
-	"\venrolled_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"enrolledAt\x129\n" +
-	"\n" +
-	"revoked_at\x18\n" +
-	" \x01(\v2\x1a.google.protobuf.TimestampR\trevokedAt\"\xc3\x03\n" +
-	"\x18WebAuthnCredentialRecord\x12#\n" +
-	"\rcredential_id\x18\x01 \x01(\tR\fcredentialId\x12\x19\n" +
-	"\bowner_id\x18\x02 \x01(\tR\aownerId\x12\x13\n" +
-	"\x05rp_id\x18\x03 \x01(\tR\x04rpId\x12-\n" +
-	"\x13public_key_spki_der\x18\x04 \x01(\fR\x10publicKeySpkiDer\x12\x1c\n" +
-	"\talgorithm\x18\x05 \x01(\tR\talgorithm\x124\n" +
-	"\x16public_key_fingerprint\x18\x06 \x01(\tR\x14publicKeyFingerprint\x12\x14\n" +
-	"\x05label\x18\a \x01(\tR\x05label\x12\x18\n" +
-	"\arevoked\x18\b \x01(\bR\arevoked\x12#\n" +
-	"\rstatic_config\x18\t \x01(\bR\fstaticConfig\x12?\n" +
-	"\rregistered_at\x18\n" +
-	" \x01(\v2\x1a.google.protobuf.TimestampR\fregisteredAt\x129\n" +
-	"\n" +
-	"revoked_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\trevokedAt\"\xc2\x01\n" +
-	"\x13EnrollDeviceRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1b\n" +
-	"\tdevice_id\x18\x02 \x01(\tR\bdeviceId\x12\x19\n" +
-	"\bowner_id\x18\x03 \x01(\tR\aownerId\x12\x17\n" +
-	"\anode_id\x18\x04 \x01(\tR\x06nodeId\x12\x1d\n" +
-	"\n" +
-	"public_key\x18\x05 \x01(\fR\tpublicKey\x12\x14\n" +
-	"\x05label\x18\x06 \x01(\tR\x05label\"~\n" +
-	"\x14EnrollDeviceResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12;\n" +
-	"\x06device\x18\x02 \x01(\v2#.nerv.v1alpha1.EnrolledDeviceRecordR\x06device\"X\n" +
-	"\x12ListDevicesRequest\x12\x19\n" +
-	"\bowner_id\x18\x01 \x01(\tR\aownerId\x12'\n" +
-	"\x0finclude_revoked\x18\x02 \x01(\bR\x0eincludeRevoked\"T\n" +
-	"\x13ListDevicesResponse\x12=\n" +
-	"\adevices\x18\x01 \x03(\v2#.nerv.v1alpha1.EnrolledDeviceRecordR\adevices\"q\n" +
-	"\x13RevokeDeviceRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1b\n" +
-	"\tdevice_id\x18\x02 \x01(\tR\bdeviceId\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\"~\n" +
-	"\x14RevokeDeviceResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12;\n" +
-	"\x06device\x18\x02 \x01(\v2#.nerv.v1alpha1.EnrolledDeviceRecordR\x06device\"g\n" +
-	"\x1cBeginWebAuthnRegisterRequest\x12\x19\n" +
-	"\bowner_id\x18\x01 \x01(\tR\aownerId\x12\x16\n" +
-	"\x06origin\x18\x02 \x01(\tR\x06origin\x12\x14\n" +
-	"\x05label\x18\x03 \x01(\tR\x05label\"\xfc\x02\n" +
-	"\x1dBeginWebAuthnRegisterResponse\x12!\n" +
-	"\fchallenge_id\x18\x01 \x01(\tR\vchallengeId\x12\x1c\n" +
-	"\tchallenge\x18\x02 \x01(\fR\tchallenge\x12\x13\n" +
-	"\x05rp_id\x18\x03 \x01(\tR\x04rpId\x12\x17\n" +
-	"\arp_name\x18\x04 \x01(\tR\x06rpName\x12\x17\n" +
-	"\auser_id\x18\x05 \x01(\fR\x06userId\x12\x1b\n" +
-	"\tuser_name\x18\x06 \x01(\tR\buserName\x12\x16\n" +
-	"\x06origin\x18\a \x01(\tR\x06origin\x12-\n" +
-	"\x13pub_key_cred_params\x18\b \x03(\x05R\x10pubKeyCredParams\x124\n" +
-	"\x16exclude_credential_ids\x18\t \x03(\tR\x14excludeCredentialIds\x129\n" +
-	"\n" +
-	"expires_at\x18\n" +
-	" \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"\x95\x02\n" +
-	"\x1dFinishWebAuthnRegisterRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12!\n" +
-	"\fchallenge_id\x18\x02 \x01(\tR\vchallengeId\x12#\n" +
-	"\rcredential_id\x18\x03 \x01(\tR\fcredentialId\x12-\n" +
-	"\x13public_key_spki_der\x18\x04 \x01(\fR\x10publicKeySpkiDer\x12(\n" +
-	"\x10client_data_json\x18\x05 \x01(\fR\x0eclientDataJson\x12\x14\n" +
-	"\x05label\x18\x06 \x01(\tR\x05label\x12\x16\n" +
-	"\x06origin\x18\a \x01(\tR\x06origin\"\x94\x01\n" +
-	"\x1eFinishWebAuthnRegisterResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12G\n" +
-	"\n" +
-	"credential\x18\x02 \x01(\v2'.nerv.v1alpha1.WebAuthnCredentialRecordR\n" +
-	"credential\"d\n" +
-	"\x1eListWebAuthnCredentialsRequest\x12\x19\n" +
-	"\bowner_id\x18\x01 \x01(\tR\aownerId\x12'\n" +
-	"\x0finclude_revoked\x18\x02 \x01(\bR\x0eincludeRevoked\"l\n" +
-	"\x1fListWebAuthnCredentialsResponse\x12I\n" +
-	"\vcredentials\x18\x01 \x03(\v2'.nerv.v1alpha1.WebAuthnCredentialRecordR\vcredentials\"\x85\x01\n" +
-	"\x1fRevokeWebAuthnCredentialRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12#\n" +
-	"\rcredential_id\x18\x02 \x01(\tR\fcredentialId\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\"\x96\x01\n" +
-	" RevokeWebAuthnCredentialResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12G\n" +
-	"\n" +
-	"credential\x18\x02 \x01(\v2'.nerv.v1alpha1.WebAuthnCredentialRecordR\n" +
-	"credential2\xfd\x05\n" +
-	"\x11DeviceAuthService\x12W\n" +
-	"\fEnrollDevice\x12\".nerv.v1alpha1.EnrollDeviceRequest\x1a#.nerv.v1alpha1.EnrollDeviceResponse\x12T\n" +
-	"\vListDevices\x12!.nerv.v1alpha1.ListDevicesRequest\x1a\".nerv.v1alpha1.ListDevicesResponse\x12W\n" +
-	"\fRevokeDevice\x12\".nerv.v1alpha1.RevokeDeviceRequest\x1a#.nerv.v1alpha1.RevokeDeviceResponse\x12r\n" +
-	"\x15BeginWebAuthnRegister\x12+.nerv.v1alpha1.BeginWebAuthnRegisterRequest\x1a,.nerv.v1alpha1.BeginWebAuthnRegisterResponse\x12u\n" +
-	"\x16FinishWebAuthnRegister\x12,.nerv.v1alpha1.FinishWebAuthnRegisterRequest\x1a-.nerv.v1alpha1.FinishWebAuthnRegisterResponse\x12x\n" +
-	"\x17ListWebAuthnCredentials\x12-.nerv.v1alpha1.ListWebAuthnCredentialsRequest\x1a..nerv.v1alpha1.ListWebAuthnCredentialsResponse\x12{\n" +
-	"\x18RevokeWebAuthnCredential\x12..nerv.v1alpha1.RevokeWebAuthnCredentialRequest\x1a/.nerv.v1alpha1.RevokeWebAuthnCredentialResponseB\xbd\x01\n" +
-	"\x11com.nerv.v1alpha1B\x0fDeviceAuthProtoP\x01ZBgithub.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
+	"\n\x1fnerv/v1alpha1/device_auth.proto\x12\rnerv.v1alpha1\x1a\x1fgoogle/protobu" +
+	"f/timestamp.proto\x1a\x16nerv/v1/envelope.proto\"\x89\x03\n\x14EnrolledDeviceReco" +
+	"rd\x12\x1b\n\tdevice_id\x18\x01 \x01(\tR\x08deviceId\x12\x19\n\x08owner_id\x18\x02 \x01(\tR\x07ownerId\x12\x17\n\x07no" +
+	"de_id\x18\x03 \x01(\tR\x06nodeId\x12\x1d\n\npublic_key\x18\x04 \x01(\x0cR\tpublicKey\x124\n\x16public_key" +
+	"_fingerprint\x18\x05 \x01(\tR\x14publicKeyFingerprint\x12\x14\n\x05label\x18\x06 \x01(\tR\x05label\x12\x18" +
+	"\n\x07revoked\x18\x07 \x01(\x08R\x07revoked\x12#\n\rstatic_config\x18\x08 \x01(\x08R\x0cstaticConfig\x12;\n" +
+	"\x0benrolled_at\x18\t \x01(\x0b2\x1a.google.protobuf.TimestampR\nenrolledAt\x129\n\nre" +
+	"voked_at\x18\n \x01(\x0b2\x1a.google.protobuf.TimestampR\trevokedAt\"\xc3\x03\n\x18WebAut" +
+	"hnCredentialRecord\x12#\n\rcredential_id\x18\x01 \x01(\tR\x0ccredentialId\x12\x19\n\x08owner" +
+	"_id\x18\x02 \x01(\tR\x07ownerId\x12\x13\n\x05rp_id\x18\x03 \x01(\tR\x04rpId\x12-\n\x13public_key_spki_der\x18\x04" +
+	" \x01(\x0cR\x10publicKeySpkiDer\x12\x1c\n\talgorithm\x18\x05 \x01(\tR\talgorithm\x124\n\x16public_k" +
+	"ey_fingerprint\x18\x06 \x01(\tR\x14publicKeyFingerprint\x12\x14\n\x05label\x18\x07 \x01(\tR\x05label" +
+	"\x12\x18\n\x07revoked\x18\x08 \x01(\x08R\x07revoked\x12#\n\rstatic_config\x18\t \x01(\x08R\x0cstaticConfig\x12" +
+	"?\n\rregistered_at\x18\n \x01(\x0b2\x1a.google.protobuf.TimestampR\x0cregisteredAt" +
+	"\x129\n\nrevoked_at\x18\x0b \x01(\x0b2\x1a.google.protobuf.TimestampR\trevokedAt\"\xc2\x01\n\x13" +
+	"EnrollDeviceRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1b\n\tde" +
+	"vice_id\x18\x02 \x01(\tR\x08deviceId\x12\x19\n\x08owner_id\x18\x03 \x01(\tR\x07ownerId\x12\x17\n\x07node_id\x18\x04 " +
+	"\x01(\tR\x06nodeId\x12\x1d\n\npublic_key\x18\x05 \x01(\x0cR\tpublicKey\x12\x14\n\x05label\x18\x06 \x01(\tR\x05label" +
+	"\"~\n\x14EnrollDeviceResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06res" +
+	"ult\x12;\n\x06device\x18\x02 \x01(\x0b2#.nerv.v1alpha1.EnrolledDeviceRecordR\x06device" +
+	"\"X\n\x12ListDevicesRequest\x12\x19\n\x08owner_id\x18\x01 \x01(\tR\x07ownerId\x12'\n\x0finclude_rev" +
+	"oked\x18\x02 \x01(\x08R\x0eincludeRevoked\"T\n\x13ListDevicesResponse\x12=\n\x07devices\x18\x01 \x03" +
+	"(\x0b2#.nerv.v1alpha1.EnrolledDeviceRecordR\x07devices\"q\n\x13RevokeDevice" +
+	"Request\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1b\n\tdevice_id\x18\x02 \x01(" +
+	"\tR\x08deviceId\x12\x16\n\x06reason\x18\x03 \x01(\tR\x06reason\"~\n\x14RevokeDeviceResponse\x12)\n\x06r" +
+	"esult\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x12;\n\x06device\x18\x02 \x01(\x0b2#.nerv.v1" +
+	"alpha1.EnrolledDeviceRecordR\x06device\"g\n\x1cBeginWebAuthnRegisterRequ" +
+	"est\x12\x19\n\x08owner_id\x18\x01 \x01(\tR\x07ownerId\x12\x16\n\x06origin\x18\x02 \x01(\tR\x06origin\x12\x14\n\x05label\x18" +
+	"\x03 \x01(\tR\x05label\"\xfc\x02\n\x1dBeginWebAuthnRegisterResponse\x12!\n\x0cchallenge_id\x18\x01" +
+	" \x01(\tR\x0bchallengeId\x12\x1c\n\tchallenge\x18\x02 \x01(\x0cR\tchallenge\x12\x13\n\x05rp_id\x18\x03 \x01(\tR\x04" +
+	"rpId\x12\x17\n\x07rp_name\x18\x04 \x01(\tR\x06rpName\x12\x17\n\x07user_id\x18\x05 \x01(\x0cR\x06userId\x12\x1b\n\tuser_n" +
+	"ame\x18\x06 \x01(\tR\x08userName\x12\x16\n\x06origin\x18\x07 \x01(\tR\x06origin\x12-\n\x13pub_key_cred_para" +
+	"ms\x18\x08 \x03(\x05R\x10pubKeyCredParams\x124\n\x16exclude_credential_ids\x18\t \x03(\tR\x14excl" +
+	"udeCredentialIds\x129\n\nexpires_at\x18\n \x01(\x0b2\x1a.google.protobuf.Timestamp" +
+	"R\texpiresAt\"\x95\x02\n\x1dFinishWebAuthnRegisterRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e." +
+	"nerv.v1.OpKeyR\x05opKey\x12!\n\x0cchallenge_id\x18\x02 \x01(\tR\x0bchallengeId\x12#\n\rcrede" +
+	"ntial_id\x18\x03 \x01(\tR\x0ccredentialId\x12-\n\x13public_key_spki_der\x18\x04 \x01(\x0cR\x10publi" +
+	"cKeySpkiDer\x12(\n\x10client_data_json\x18\x05 \x01(\x0cR\x0eclientDataJson\x12\x14\n\x05label\x18\x06" +
+	" \x01(\tR\x05label\x12\x16\n\x06origin\x18\x07 \x01(\tR\x06origin\"\x94\x01\n\x1eFinishWebAuthnRegisterRe" +
+	"sponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x12G\n\ncredential\x18" +
+	"\x02 \x01(\x0b2'.nerv.v1alpha1.WebAuthnCredentialRecordR\ncredential\"d\n\x1eLi" +
+	"stWebAuthnCredentialsRequest\x12\x19\n\x08owner_id\x18\x01 \x01(\tR\x07ownerId\x12'\n\x0finclu" +
+	"de_revoked\x18\x02 \x01(\x08R\x0eincludeRevoked\"l\n\x1fListWebAuthnCredentialsRespo" +
+	"nse\x12I\n\x0bcredentials\x18\x01 \x03(\x0b2'.nerv.v1alpha1.WebAuthnCredentialRecor" +
+	"dR\x0bcredentials\"\x85\x01\n\x1fRevokeWebAuthnCredentialRequest\x12%\n\x06op_key\x18\x01 \x01" +
+	"(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12#\n\rcredential_id\x18\x02 \x01(\tR\x0ccredentialId\x12\x16" +
+	"\n\x06reason\x18\x03 \x01(\tR\x06reason\"\x96\x01\n RevokeWebAuthnCredentialResponse\x12)\n\x06r" +
+	"esult\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x12G\n\ncredential\x18\x02 \x01(\x0b2'.ner" +
+	"v.v1alpha1.WebAuthnCredentialRecordR\ncredential2\xfd\x05\n\x11DeviceAuthSe" +
+	"rvice\x12W\n\x0cEnrollDevice\x12\".nerv.v1alpha1.EnrollDeviceRequest\x1a#.nerv" +
+	".v1alpha1.EnrollDeviceResponse\x12T\n\x0bListDevices\x12!.nerv.v1alpha1.Li" +
+	"stDevicesRequest\x1a\".nerv.v1alpha1.ListDevicesResponse\x12W\n\x0cRevokeDe" +
+	"vice\x12\".nerv.v1alpha1.RevokeDeviceRequest\x1a#.nerv.v1alpha1.RevokeD" +
+	"eviceResponse\x12r\n\x15BeginWebAuthnRegister\x12+.nerv.v1alpha1.BeginWebA" +
+	"uthnRegisterRequest\x1a,.nerv.v1alpha1.BeginWebAuthnRegisterRespons" +
+	"e\x12u\n\x16FinishWebAuthnRegister\x12,.nerv.v1alpha1.FinishWebAuthnRegist" +
+	"erRequest\x1a-.nerv.v1alpha1.FinishWebAuthnRegisterResponse\x12x\n\x17List" +
+	"WebAuthnCredentials\x12-.nerv.v1alpha1.ListWebAuthnCredentialsReque" +
+	"st\x1a..nerv.v1alpha1.ListWebAuthnCredentialsResponse\x12{\n\x18RevokeWebA" +
+	"uthnCredential\x12..nerv.v1alpha1.RevokeWebAuthnCredentialRequest\x1a/" +
+	".nerv.v1alpha1.RevokeWebAuthnCredentialResponseB\xbf\x01\n\x11com.nerv.v1a" +
+	"lpha1B\x0fDeviceAuthProtoP\x01ZDgithub.com/lose4578/nerv-swarm/pkg/ner" +
+	"vpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1al" +
+	"pha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
 
 var (
 	file_nerv_v1alpha1_device_auth_proto_rawDescOnce sync.Once

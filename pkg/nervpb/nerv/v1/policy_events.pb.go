@@ -1404,155 +1404,81 @@ func (x *EmergencyStopIssuedEvent) GetIssuedAt() *timestamppb.Timestamp {
 var File_nerv_v1_policy_events_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_policy_events_proto_rawDesc = "" +
-	"\n" +
-	"\x1bnerv/v1/policy_events.proto\x12\anerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\x1a\x12nerv/v1/mesh.proto\"\xe3\x05\n" +
-	"\x0fCardOpenedEvent\x12\x17\n" +
-	"\acard_id\x18\x01 \x01(\tR\x06cardId\x12\x19\n" +
-	"\bcard_rev\x18\x02 \x01(\x04R\acardRev\x12(\n" +
-	"\x04kind\x18\x03 \x01(\x0e2\x14.nerv.v1.BlockedKindR\x04kind\x12\x19\n" +
-	"\bowner_id\x18\x04 \x01(\tR\aownerId\x12!\n" +
-	"\fauthority_id\x18\x05 \x01(\tR\vauthorityId\x12\x1d\n" +
-	"\n" +
-	"short_code\x18\x06 \x01(\tR\tshortCode\x124\n" +
-	"\vrequest_key\x18\a \x01(\v2\x13.nerv.v1.RequestKeyR\n" +
-	"requestKey\x12\x1f\n" +
-	"\vaction_type\x18\b \x01(\tR\n" +
-	"actionType\x12#\n" +
-	"\raction_digest\x18\t \x01(\fR\factionDigest\x12%\n" +
-	"\x0erequest_digest\x18\n" +
-	" \x01(\fR\rrequestDigest\x12%\n" +
-	"\x0eoptions_digest\x18\v \x01(\fR\roptionsDigest\x12!\n" +
-	"\fresource_rev\x18\f \x01(\x04R\vresourceRev\x12\x1d\n" +
-	"\n" +
-	"policy_rev\x18\r \x01(\x04R\tpolicyRev\x12#\n" +
-	"\rpairing_epoch\x18\x0e \x01(\x04R\fpairingEpoch\x12\x14\n" +
-	"\x05nonce\x18\x0f \x01(\fR\x05nonce\x12B\n" +
-	"\x11required_presence\x18\x10 \x01(\x0e2\x15.nerv.v1.PresenceTierR\x10requiredPresence\x12)\n" +
-	"\x10required_signers\x18\x11 \x03(\tR\x0frequiredSigners\x129\n" +
-	"\n" +
-	"expires_at\x18\x12 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12$\n" +
-	"\x0etarget_node_id\x18\x13 \x01(\tR\ftargetNodeId\"\xda\x05\n" +
-	"\x10CardDecidedEvent\x12\x17\n" +
-	"\acard_id\x18\x01 \x01(\tR\x06cardId\x12\x19\n" +
-	"\bcard_rev\x18\x02 \x01(\x04R\acardRev\x12\x19\n" +
-	"\bowner_id\x18\x03 \x01(\tR\aownerId\x12$\n" +
-	"\x0etarget_node_id\x18\x04 \x01(\tR\ftargetNodeId\x124\n" +
-	"\vrequest_key\x18\x05 \x01(\v2\x13.nerv.v1.RequestKeyR\n" +
-	"requestKey\x12#\n" +
-	"\raction_digest\x18\x06 \x01(\fR\factionDigest\x12,\n" +
-	"\x12decision_option_id\x18\a \x01(\tR\x10decisionOptionId\x12B\n" +
-	"\x11verified_presence\x18\b \x01(\x0e2\x15.nerv.v1.PresenceTierR\x10verifiedPresence\x12*\n" +
-	"\x11signer_subject_id\x18\t \x01(\tR\x0fsignerSubjectId\x129\n" +
-	"\n" +
-	"decided_at\x18\n" +
-	" \x01(\v2\x1a.google.protobuf.TimestampR\tdecidedAt\x129\n" +
-	"\n" +
-	"expires_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12\"\n" +
-	"\ropen_card_rev\x18\f \x01(\x04R\vopenCardRev\x12!\n" +
-	"\fresource_rev\x18\r \x01(\x04R\vresourceRev\x12\x1d\n" +
-	"\n" +
-	"policy_rev\x18\x0e \x01(\x04R\tpolicyRev\x12#\n" +
-	"\rpairing_epoch\x18\x0f \x01(\x04R\fpairingEpoch\x126\n" +
-	"\rauthority_ref\x18\x10 \x01(\v2\x11.nerv.v1.EventRefR\fauthorityRef\x12\x1f\n" +
-	"\vanswer_text\x18\x11 \x01(\tR\n" +
-	"answerText\"\xdb\x02\n" +
-	"\x17CardResultReportedEvent\x12\x17\n" +
-	"\acard_id\x18\x01 \x01(\tR\x06cardId\x12\x19\n" +
-	"\bcard_rev\x18\x02 \x01(\x04R\acardRev\x12\x17\n" +
-	"\anode_id\x18\x03 \x01(\tR\x06nodeId\x126\n" +
-	"\x0fdispatch_op_key\x18\x04 \x01(\v2\x0e.nerv.v1.OpKeyR\rdispatchOpKey\x123\n" +
-	"\vfinal_state\x18\x05 \x01(\x0e2\x12.nerv.v1.CardStateR\n" +
-	"finalState\x121\n" +
-	"\n" +
-	"error_code\x18\x06 \x01(\x0e2\x12.nerv.v1.ErrorCodeR\terrorCode\x12\x16\n" +
-	"\x06detail\x18\a \x01(\tR\x06detail\x12;\n" +
-	"\vreported_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"reportedAt\"\x92\x01\n" +
-	"\x0fCardClosedEvent\x12\x17\n" +
-	"\acard_id\x18\x01 \x01(\tR\x06cardId\x12\x19\n" +
-	"\bcard_rev\x18\x02 \x01(\x04R\acardRev\x123\n" +
-	"\vfinal_state\x18\x03 \x01(\x0e2\x12.nerv.v1.CardStateR\n" +
-	"finalState\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason\"\x9c\x03\n" +
-	"\x14ProposalCreatedEvent\x12\x1b\n" +
-	"\tchange_id\x18\x01 \x01(\tR\bchangeId\x12!\n" +
-	"\fresource_key\x18\x02 \x01(\tR\vresourceKey\x12\x19\n" +
-	"\bbase_rev\x18\x03 \x01(\x04R\abaseRev\x12\x1f\n" +
-	"\vtyped_delta\x18\x04 \x01(\fR\n" +
-	"typedDelta\x12#\n" +
-	"\rchange_digest\x18\x05 \x01(\fR\fchangeDigest\x12%\n" +
-	"\x0egovernance_rev\x18\x06 \x01(\x04R\rgovernanceRev\x12$\n" +
-	"\x0esigner_set_rev\x18\a \x01(\x04R\fsignerSetRev\x120\n" +
-	"\x14approval_rule_digest\x18\b \x01(\fR\x12approvalRuleDigest\x12)\n" +
-	"\x10required_signers\x18\t \x03(\tR\x0frequiredSigners\x129\n" +
-	"\n" +
-	"expires_at\x18\n" +
-	" \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"\x8f\x02\n" +
-	"\x13ProposalSignedEvent\x12\x1b\n" +
-	"\tchange_id\x18\x01 \x01(\tR\bchangeId\x12*\n" +
-	"\x11signer_subject_id\x18\x02 \x01(\tR\x0fsignerSubjectId\x12\x17\n" +
-	"\acard_id\x18\x03 \x01(\tR\x06cardId\x12\x19\n" +
-	"\bcard_rev\x18\x04 \x01(\x04R\acardRev\x12B\n" +
-	"\x11verified_presence\x18\x05 \x01(\x0e2\x15.nerv.v1.PresenceTierR\x10verifiedPresence\x127\n" +
-	"\tsigned_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\bsignedAt\"\xcb\x01\n" +
-	"\x16ProposalCommittedEvent\x12\x1b\n" +
-	"\tchange_id\x18\x01 \x01(\tR\bchangeId\x12!\n" +
-	"\fresource_key\x18\x02 \x01(\tR\vresourceKey\x12\x19\n" +
-	"\bbase_rev\x18\x03 \x01(\x04R\abaseRev\x12\x17\n" +
-	"\anew_rev\x18\x04 \x01(\x04R\x06newRev\x12#\n" +
-	"\rchange_digest\x18\x05 \x01(\fR\fchangeDigest\x12\x18\n" +
-	"\asigners\x18\x06 \x03(\tR\asigners\"\xad\x01\n" +
-	"\x13ProposalClosedEvent\x12\x1b\n" +
-	"\tchange_id\x18\x01 \x01(\tR\bchangeId\x127\n" +
-	"\vfinal_state\x18\x02 \x01(\x0e2\x16.nerv.v1.ProposalStateR\n" +
-	"finalState\x12(\n" +
-	"\x10winner_change_id\x18\x03 \x01(\tR\x0ewinnerChangeId\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason\"w\n" +
-	"\x16DelegationGrantedEvent\x123\n" +
-	"\n" +
-	"delegation\x18\x01 \x01(\v2\x13.nerv.v1.DelegationR\n" +
-	"delegation\x12(\n" +
-	"\x10approval_card_id\x18\x02 \x01(\tR\x0eapprovalCardId\"p\n" +
-	"\x16DelegationRevokedEvent\x12#\n" +
-	"\rdelegation_id\x18\x01 \x01(\tR\fdelegationId\x12\x19\n" +
-	"\bowner_id\x18\x02 \x01(\tR\aownerId\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\"\x98\x02\n" +
-	"\x1cPeerRevocationCommittedEvent\x12!\n" +
-	"\fauthority_id\x18\x01 \x01(\tR\vauthorityId\x12\"\n" +
-	"\rpeer_owner_id\x18\x02 \x01(\tR\vpeerOwnerId\x12.\n" +
-	"\x13previous_auth_epoch\x18\x03 \x01(\x04R\x11previousAuthEpoch\x12*\n" +
-	"\x11denied_auth_epoch\x18\x04 \x01(\x04R\x0fdeniedAuthEpoch\x12\x16\n" +
-	"\x06reason\x18\x05 \x01(\tR\x06reason\x12=\n" +
-	"\fcommitted_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\vcommittedAt\"\xca\x02\n" +
-	"\x1dPeerCleanupPointReportedEvent\x12!\n" +
-	"\fauthority_id\x18\x01 \x01(\tR\vauthorityId\x12\"\n" +
-	"\rpeer_owner_id\x18\x02 \x01(\tR\vpeerOwnerId\x12\x1d\n" +
-	"\n" +
-	"auth_epoch\x18\x03 \x01(\x04R\tauthEpoch\x12\x1c\n" +
-	"\tcomponent\x18\x04 \x01(\tR\tcomponent\x12%\n" +
-	"\x0eobserved_state\x18\x05 \x01(\tR\robservedState\x12\x1c\n" +
-	"\tconfirmed\x18\x06 \x01(\bR\tconfirmed\x12#\n" +
-	"\rerror_message\x18\a \x01(\tR\ferrorMessage\x12;\n" +
-	"\vreported_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"reportedAt\"\xcb\x02\n" +
-	"\x15NodeStateChangedEvent\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12B\n" +
-	"\x0eprevious_state\x18\x02 \x01(\x0e2\x1b.nerv.v1.NodeLifecycleStateR\rpreviousState\x128\n" +
-	"\tnew_state\x18\x03 \x01(\x0e2\x1b.nerv.v1.NodeLifecycleStateR\bnewState\x12(\n" +
-	"\x10node_state_epoch\x18\x04 \x01(\x04R\x0enodeStateEpoch\x12%\n" +
-	"\x0eallowed_swarms\x18\x05 \x03(\tR\rallowedSwarms\x12%\n" +
-	"\x0eresource_owner\x18\x06 \x01(\tR\rresourceOwner\x12#\n" +
-	"\rbilling_payer\x18\a \x01(\tR\fbillingPayer\"\x9d\x02\n" +
-	"\x18EmergencyStopIssuedEvent\x12\x1d\n" +
-	"\n" +
-	"stop_epoch\x18\x01 \x01(\x04R\tstopEpoch\x12$\n" +
-	"\x0etarget_node_id\x18\x02 \x01(\tR\ftargetNodeId\x12&\n" +
-	"\x0ftarget_swarm_id\x18\x03 \x01(\tR\rtargetSwarmId\x12&\n" +
-	"\x0ftarget_agent_id\x18\x04 \x01(\tR\rtargetAgentId\x12\x1b\n" +
-	"\tissued_by\x18\x05 \x01(\tR\bissuedBy\x12\x16\n" +
-	"\x06reason\x18\x06 \x01(\tR\x06reason\x127\n" +
-	"\tissued_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\bissuedAtB\x95\x01\n" +
-	"\vcom.nerv.v1B\x11PolicyEventsProtoP\x01Z6github.com/nerv-project/nerv/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\aNerv.V1\xca\x02\aNerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\bNerv::V1b\x06proto3"
+	"\n\x1bnerv/v1/policy_events.proto\x12\x07nerv.v1\x1a\x1fgoogle/protobuf/timestam" +
+	"p.proto\x1a\x16nerv/v1/envelope.proto\x1a\x12nerv/v1/mesh.proto\"\xe3\x05\n\x0fCardOpen" +
+	"edEvent\x12\x17\n\x07card_id\x18\x01 \x01(\tR\x06cardId\x12\x19\n\x08card_rev\x18\x02 \x01(\x04R\x07cardRev\x12(\n\x04k" +
+	"ind\x18\x03 \x01(\x0e2\x14.nerv.v1.BlockedKindR\x04kind\x12\x19\n\x08owner_id\x18\x04 \x01(\tR\x07ownerId" +
+	"\x12!\n\x0cauthority_id\x18\x05 \x01(\tR\x0bauthorityId\x12\x1d\n\nshort_code\x18\x06 \x01(\tR\tshortCo" +
+	"de\x124\n\x0brequest_key\x18\x07 \x01(\x0b2\x13.nerv.v1.RequestKeyR\nrequestKey\x12\x1f\n\x0bacti" +
+	"on_type\x18\x08 \x01(\tR\nactionType\x12#\n\raction_digest\x18\t \x01(\x0cR\x0cactionDigest\x12%" +
+	"\n\x0erequest_digest\x18\n \x01(\x0cR\rrequestDigest\x12%\n\x0eoptions_digest\x18\x0b \x01(\x0cR\ro" +
+	"ptionsDigest\x12!\n\x0cresource_rev\x18\x0c \x01(\x04R\x0bresourceRev\x12\x1d\n\npolicy_rev\x18\r " +
+	"\x01(\x04R\tpolicyRev\x12#\n\rpairing_epoch\x18\x0e \x01(\x04R\x0cpairingEpoch\x12\x14\n\x05nonce\x18\x0f \x01" +
+	"(\x0cR\x05nonce\x12B\n\x11required_presence\x18\x10 \x01(\x0e2\x15.nerv.v1.PresenceTierR\x10req" +
+	"uiredPresence\x12)\n\x10required_signers\x18\x11 \x03(\tR\x0frequiredSigners\x129\n\nexpi" +
+	"res_at\x18\x12 \x01(\x0b2\x1a.google.protobuf.TimestampR\texpiresAt\x12$\n\x0etarget_no" +
+	"de_id\x18\x13 \x01(\tR\x0ctargetNodeId\"\xda\x05\n\x10CardDecidedEvent\x12\x17\n\x07card_id\x18\x01 \x01(\tR" +
+	"\x06cardId\x12\x19\n\x08card_rev\x18\x02 \x01(\x04R\x07cardRev\x12\x19\n\x08owner_id\x18\x03 \x01(\tR\x07ownerId\x12$\n" +
+	"\x0etarget_node_id\x18\x04 \x01(\tR\x0ctargetNodeId\x124\n\x0brequest_key\x18\x05 \x01(\x0b2\x13.nerv." +
+	"v1.RequestKeyR\nrequestKey\x12#\n\raction_digest\x18\x06 \x01(\x0cR\x0cactionDigest\x12," +
+	"\n\x12decision_option_id\x18\x07 \x01(\tR\x10decisionOptionId\x12B\n\x11verified_presenc" +
+	"e\x18\x08 \x01(\x0e2\x15.nerv.v1.PresenceTierR\x10verifiedPresence\x12*\n\x11signer_subje" +
+	"ct_id\x18\t \x01(\tR\x0fsignerSubjectId\x129\n\ndecided_at\x18\n \x01(\x0b2\x1a.google.protob" +
+	"uf.TimestampR\tdecidedAt\x129\n\nexpires_at\x18\x0b \x01(\x0b2\x1a.google.protobuf.Ti" +
+	"mestampR\texpiresAt\x12\"\n\ropen_card_rev\x18\x0c \x01(\x04R\x0bopenCardRev\x12!\n\x0cresour" +
+	"ce_rev\x18\r \x01(\x04R\x0bresourceRev\x12\x1d\n\npolicy_rev\x18\x0e \x01(\x04R\tpolicyRev\x12#\n\rpair" +
+	"ing_epoch\x18\x0f \x01(\x04R\x0cpairingEpoch\x126\n\rauthority_ref\x18\x10 \x01(\x0b2\x11.nerv.v1.E" +
+	"ventRefR\x0cauthorityRef\x12\x1f\n\x0banswer_text\x18\x11 \x01(\tR\nanswerText\"\xdb\x02\n\x17CardR" +
+	"esultReportedEvent\x12\x17\n\x07card_id\x18\x01 \x01(\tR\x06cardId\x12\x19\n\x08card_rev\x18\x02 \x01(\x04R\x07c" +
+	"ardRev\x12\x17\n\x07node_id\x18\x03 \x01(\tR\x06nodeId\x126\n\x0fdispatch_op_key\x18\x04 \x01(\x0b2\x0e.nerv." +
+	"v1.OpKeyR\rdispatchOpKey\x123\n\x0bfinal_state\x18\x05 \x01(\x0e2\x12.nerv.v1.CardState" +
+	"R\nfinalState\x121\n\nerror_code\x18\x06 \x01(\x0e2\x12.nerv.v1.ErrorCodeR\terrorCode\x12" +
+	"\x16\n\x06detail\x18\x07 \x01(\tR\x06detail\x12;\n\x0breported_at\x18\x08 \x01(\x0b2\x1a.google.protobuf.T" +
+	"imestampR\nreportedAt\"\x92\x01\n\x0fCardClosedEvent\x12\x17\n\x07card_id\x18\x01 \x01(\tR\x06cardI" +
+	"d\x12\x19\n\x08card_rev\x18\x02 \x01(\x04R\x07cardRev\x123\n\x0bfinal_state\x18\x03 \x01(\x0e2\x12.nerv.v1.Card" +
+	"StateR\nfinalState\x12\x16\n\x06reason\x18\x04 \x01(\tR\x06reason\"\x9c\x03\n\x14ProposalCreatedEve" +
+	"nt\x12\x1b\n\tchange_id\x18\x01 \x01(\tR\x08changeId\x12!\n\x0cresource_key\x18\x02 \x01(\tR\x0bresourceK" +
+	"ey\x12\x19\n\x08base_rev\x18\x03 \x01(\x04R\x07baseRev\x12\x1f\n\x0btyped_delta\x18\x04 \x01(\x0cR\ntypedDelta\x12#" +
+	"\n\rchange_digest\x18\x05 \x01(\x0cR\x0cchangeDigest\x12%\n\x0egovernance_rev\x18\x06 \x01(\x04R\rgov" +
+	"ernanceRev\x12$\n\x0esigner_set_rev\x18\x07 \x01(\x04R\x0csignerSetRev\x120\n\x14approval_rul" +
+	"e_digest\x18\x08 \x01(\x0cR\x12approvalRuleDigest\x12)\n\x10required_signers\x18\t \x03(\tR\x0fre" +
+	"quiredSigners\x129\n\nexpires_at\x18\n \x01(\x0b2\x1a.google.protobuf.TimestampR\te" +
+	"xpiresAt\"\x8f\x02\n\x13ProposalSignedEvent\x12\x1b\n\tchange_id\x18\x01 \x01(\tR\x08changeId\x12*\n" +
+	"\x11signer_subject_id\x18\x02 \x01(\tR\x0fsignerSubjectId\x12\x17\n\x07card_id\x18\x03 \x01(\tR\x06card" +
+	"Id\x12\x19\n\x08card_rev\x18\x04 \x01(\x04R\x07cardRev\x12B\n\x11verified_presence\x18\x05 \x01(\x0e2\x15.nerv." +
+	"v1.PresenceTierR\x10verifiedPresence\x127\n\tsigned_at\x18\x06 \x01(\x0b2\x1a.google.pr" +
+	"otobuf.TimestampR\x08signedAt\"\xcb\x01\n\x16ProposalCommittedEvent\x12\x1b\n\tchange_" +
+	"id\x18\x01 \x01(\tR\x08changeId\x12!\n\x0cresource_key\x18\x02 \x01(\tR\x0bresourceKey\x12\x19\n\x08base_re" +
+	"v\x18\x03 \x01(\x04R\x07baseRev\x12\x17\n\x07new_rev\x18\x04 \x01(\x04R\x06newRev\x12#\n\rchange_digest\x18\x05 \x01(\x0c" +
+	"R\x0cchangeDigest\x12\x18\n\x07signers\x18\x06 \x03(\tR\x07signers\"\xad\x01\n\x13ProposalClosedEvent" +
+	"\x12\x1b\n\tchange_id\x18\x01 \x01(\tR\x08changeId\x127\n\x0bfinal_state\x18\x02 \x01(\x0e2\x16.nerv.v1.Pro" +
+	"posalStateR\nfinalState\x12(\n\x10winner_change_id\x18\x03 \x01(\tR\x0ewinnerChangeId" +
+	"\x12\x16\n\x06reason\x18\x04 \x01(\tR\x06reason\"w\n\x16DelegationGrantedEvent\x123\n\ndelegation" +
+	"\x18\x01 \x01(\x0b2\x13.nerv.v1.DelegationR\ndelegation\x12(\n\x10approval_card_id\x18\x02 \x01(" +
+	"\tR\x0eapprovalCardId\"p\n\x16DelegationRevokedEvent\x12#\n\rdelegation_id\x18\x01 \x01" +
+	"(\tR\x0cdelegationId\x12\x19\n\x08owner_id\x18\x02 \x01(\tR\x07ownerId\x12\x16\n\x06reason\x18\x03 \x01(\tR\x06rea" +
+	"son\"\x98\x02\n\x1cPeerRevocationCommittedEvent\x12!\n\x0cauthority_id\x18\x01 \x01(\tR\x0bauth" +
+	"orityId\x12\"\n\rpeer_owner_id\x18\x02 \x01(\tR\x0bpeerOwnerId\x12.\n\x13previous_auth_epo" +
+	"ch\x18\x03 \x01(\x04R\x11previousAuthEpoch\x12*\n\x11denied_auth_epoch\x18\x04 \x01(\x04R\x0fdeniedAu" +
+	"thEpoch\x12\x16\n\x06reason\x18\x05 \x01(\tR\x06reason\x12=\n\x0ccommitted_at\x18\x06 \x01(\x0b2\x1a.google.p" +
+	"rotobuf.TimestampR\x0bcommittedAt\"\xca\x02\n\x1dPeerCleanupPointReportedEvent" +
+	"\x12!\n\x0cauthority_id\x18\x01 \x01(\tR\x0bauthorityId\x12\"\n\rpeer_owner_id\x18\x02 \x01(\tR\x0bpeer" +
+	"OwnerId\x12\x1d\n\nauth_epoch\x18\x03 \x01(\x04R\tauthEpoch\x12\x1c\n\tcomponent\x18\x04 \x01(\tR\tcompo" +
+	"nent\x12%\n\x0eobserved_state\x18\x05 \x01(\tR\robservedState\x12\x1c\n\tconfirmed\x18\x06 \x01(\x08R\t" +
+	"confirmed\x12#\n\rerror_message\x18\x07 \x01(\tR\x0cerrorMessage\x12;\n\x0breported_at\x18\x08 " +
+	"\x01(\x0b2\x1a.google.protobuf.TimestampR\nreportedAt\"\xcb\x02\n\x15NodeStateChanged" +
+	"Event\x12\x17\n\x07node_id\x18\x01 \x01(\tR\x06nodeId\x12B\n\x0eprevious_state\x18\x02 \x01(\x0e2\x1b.nerv.v1" +
+	".NodeLifecycleStateR\rpreviousState\x128\n\tnew_state\x18\x03 \x01(\x0e2\x1b.nerv.v1." +
+	"NodeLifecycleStateR\x08newState\x12(\n\x10node_state_epoch\x18\x04 \x01(\x04R\x0enodeStat" +
+	"eEpoch\x12%\n\x0eallowed_swarms\x18\x05 \x03(\tR\rallowedSwarms\x12%\n\x0eresource_owner\x18" +
+	"\x06 \x01(\tR\rresourceOwner\x12#\n\rbilling_payer\x18\x07 \x01(\tR\x0cbillingPayer\"\x9d\x02\n\x18Em" +
+	"ergencyStopIssuedEvent\x12\x1d\n\nstop_epoch\x18\x01 \x01(\x04R\tstopEpoch\x12$\n\x0etarget_" +
+	"node_id\x18\x02 \x01(\tR\x0ctargetNodeId\x12&\n\x0ftarget_swarm_id\x18\x03 \x01(\tR\rtargetSwar" +
+	"mId\x12&\n\x0ftarget_agent_id\x18\x04 \x01(\tR\rtargetAgentId\x12\x1b\n\tissued_by\x18\x05 \x01(\tR\x08" +
+	"issuedBy\x12\x16\n\x06reason\x18\x06 \x01(\tR\x06reason\x127\n\tissued_at\x18\x07 \x01(\x0b2\x1a.google.pro" +
+	"tobuf.TimestampR\x08issuedAtB\x97\x01\n\x0bcom.nerv.v1B\x11PolicyEventsProtoP\x01Z8" +
+	"github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02" +
+	"\x07Nerv.V1\xca\x02\x07Nerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\x08Nerv::V1b\x06proto3"
 
 var (
 	file_nerv_v1_policy_events_proto_rawDescOnce sync.Once

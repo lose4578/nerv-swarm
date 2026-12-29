@@ -4,7 +4,7 @@ import (
 	"slices"
 	"strings"
 
-	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
+	nervv1alpha1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1alpha1"
 )
 
 // PermissionModeName 将 PermissionMode 枚举转为稳定的环境变量/协议小写标识；UNSPECIFIED 返回空串以保持驱动原行为。

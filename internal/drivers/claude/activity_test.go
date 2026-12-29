@@ -4,9 +4,9 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/nerv-project/nerv/internal/drivers/shared"
-	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
-	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
+	"github.com/lose4578/nerv-swarm/internal/drivers/shared"
+	holderv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/holder/v1"
+	nervv1alpha1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1alpha1"
 )
 
 // TestClaudeStructuredActivityExtraction 验证 Claude assistant/user 帧提取 thinking、tool_use（含 Bash 命令与文件修改）与 tool_result。

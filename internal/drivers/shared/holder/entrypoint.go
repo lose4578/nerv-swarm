@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
-	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
+	holderv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/holder/v1"
 	"google.golang.org/protobuf/proto"
 )
 

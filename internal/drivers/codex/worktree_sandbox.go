@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
+	nervv1alpha1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1alpha1"
 )
 
 // codexWorkspaceWritableRoots 返回在当前权限档位与工作目录下需要额外放行写入的根目录列表。

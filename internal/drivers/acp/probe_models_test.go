@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nerv-project/nerv/internal/drivers/acp"
+	"github.com/lose4578/nerv-swarm/internal/drivers/acp"
 )
 
 func TestACP_ProbeModelsAgyAndCustom(t *testing.T) {

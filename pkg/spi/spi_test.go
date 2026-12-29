@@ -9,8 +9,8 @@ import (
 	"slices"
 	"testing"
 
-	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
-	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
+	nervv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1alpha1"
 )
 
 // TestHarnessDriverExact16Methods 验证 HarnessDriver 严格拥有 16 个规范方法且绝无已删旧方法。

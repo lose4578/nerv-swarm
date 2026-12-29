@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nerv-project/nerv/internal/drivers/shared"
-	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
+	"github.com/lose4578/nerv-swarm/internal/drivers/shared"
+	holderv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/holder/v1"
 )
 
 // PermissionReply 表示经驱动回送至 Worker 的结构化权限或提问自由文本决议。

@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
-	"github.com/nerv-project/nerv/pkg/spi"
+	nervv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
+	"github.com/lose4578/nerv-swarm/pkg/spi"
 )
 
 // DriverComplianceConfig 描述待测 HarnessDriver 的实测模式与能力边界（绝不逼迫不支持项造假）。

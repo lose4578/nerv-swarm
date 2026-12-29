@@ -7,7 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	clitui "github.com/nerv-project/nerv/clients/cli-tui"
+	clitui "github.com/lose4578/nerv-swarm/clients/cli-tui"
 )
 
 func main() {

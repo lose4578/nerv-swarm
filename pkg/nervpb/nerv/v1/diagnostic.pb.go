@@ -1478,149 +1478,92 @@ func (x *ListOperationsResponse) GetNextPageToken() string {
 var File_nerv_v1_diagnostic_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_diagnostic_proto_rawDesc = "" +
-	"\n" +
-	"\x18nerv/v1/diagnostic.proto\x12\anerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\x1a\x13nerv/v1/swarm.proto\"\xa6\x01\n" +
-	"\x0fCapabilityEntry\x12\x1e\n" +
-	"\n" +
-	"capability\x18\x01 \x01(\tR\n" +
-	"capability\x121\n" +
-	"\x06status\x18\x02 \x01(\x0e2\x19.nerv.v1.CapabilityStatusR\x06status\x12,\n" +
-	"\x12evidence_trace_ref\x18\x03 \x01(\tR\x10evidenceTraceRef\x12\x12\n" +
-	"\x04note\x18\x04 \x01(\tR\x04note\"\x8a\x02\n" +
-	"\x12CapabilityEvidence\x12\x16\n" +
-	"\x06binary\x18\x01 \x01(\tR\x06binary\x12\x18\n" +
-	"\aversion\x18\x02 \x01(\tR\aversion\x12\x12\n" +
-	"\x04mode\x18\x03 \x01(\tR\x04mode\x12\x16\n" +
-	"\x06bridge\x18\x04 \x01(\tR\x06bridge\x12)\n" +
-	"\x10security_profile\x18\x05 \x01(\tR\x0fsecurityProfile\x122\n" +
-	"\aentries\x18\x06 \x03(\v2\x18.nerv.v1.CapabilityEntryR\aentries\x127\n" +
-	"\tprobed_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\bprobedAt\"\x85\x02\n" +
-	"\fCoverageView\x12\x1b\n" +
-	"\tscope_ref\x18\x01 \x01(\tR\bscopeRef\x12#\n" +
-	"\roffered_range\x18\x02 \x01(\tR\fofferedRange\x122\n" +
-	"\x15driver_accepted_range\x18\x03 \x01(\tR\x13driverAcceptedRange\x12>\n" +
-	"\x1backnowledged_coverage_range\x18\x04 \x01(\tR\x19acknowledgedCoverageRange\x12?\n" +
-	"\x1cdiscarded_by_authority_range\x18\x05 \x01(\tR\x19discardedByAuthorityRange\"\xcd\r\n" +
-	"\x10AgentExplanation\x12\x19\n" +
-	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\x19\n" +
-	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12\x17\n" +
-	"\anode_id\x18\x03 \x01(\tR\x06nodeId\x12\x1f\n" +
-	"\vinstance_id\x18\x04 \x01(\tR\n" +
-	"instanceId\x12\x1b\n" +
-	"\trun_epoch\x18\x05 \x01(\x04R\brunEpoch\x124\n" +
-	"\townership\x18\x06 \x01(\x0e2\x16.nerv.v1.OwnershipModeR\townership\x12%\n" +
-	"\x0eholder_version\x18\a \x01(\tR\rholderVersion\x12'\n" +
-	"\x0fholder_draining\x18\b \x01(\bR\x0eholderDraining\x12\x1f\n" +
-	"\vcontrol_rev\x18\t \x01(\x04R\n" +
-	"controlRev\x12\x1d\n" +
-	"\n" +
-	"conn_epoch\x18\n" +
-	" \x01(\x04R\tconnEpoch\x12(\n" +
-	"\x10process_group_id\x18\v \x01(\x05R\x0eprocessGroupId\x12&\n" +
-	"\x0flive_child_pids\x18\f \x03(\x05R\rliveChildPids\x12L\n" +
-	"\x13capability_evidence\x18\r \x01(\v2\x1b.nerv.v1.CapabilityEvidenceR\x12capabilityEvidence\x12:\n" +
-	"\rruntime_state\x18\x0e \x01(\x0e2\x15.nerv.v1.RuntimeStateR\fruntimeState\x12\x1b\n" +
-	"\tturn_open\x18\x0f \x01(\bR\bturnOpen\x12:\n" +
-	"\rquiesce_state\x18\x10 \x01(\x0e2\x15.nerv.v1.QuiesceStateR\fquiesceState\x12'\n" +
-	"\x0fwait_generation\x18\x11 \x01(\x04R\x0ewaitGeneration\x12\x1d\n" +
-	"\n" +
-	"stop_epoch\x18\x12 \x01(\x04R\tstopEpoch\x12*\n" +
-	"\x11draft_wait_active\x18\x13 \x01(\bR\x0fdraftWaitActive\x125\n" +
-	"\x17draft_wait_remaining_ms\x18\x14 \x01(\rR\x14draftWaitRemainingMs\x12M\n" +
-	"\x16last_turn_close_reason\x18\x15 \x01(\x0e2\x18.nerv.v1.TurnCloseReasonR\x13lastTurnCloseReason\x127\n" +
-	"\fblocked_kind\x18\x16 \x01(\x0e2\x14.nerv.v1.BlockedKindR\vblockedKind\x12%\n" +
-	"\x0eblocked_reason\x18\x17 \x01(\tR\rblockedReason\x123\n" +
-	"\tcoverages\x18\x18 \x03(\v2\x15.nerv.v1.CoverageViewR\tcoverages\x12?\n" +
-	"\x12pending_event_refs\x18\x19 \x03(\v2\x11.nerv.v1.EventRefR\x10pendingEventRefs\x126\n" +
-	"\x0fpending_op_keys\x18\x1a \x03(\v2\x0e.nerv.v1.OpKeyR\rpendingOpKeys\x121\n" +
-	"\n" +
-	"trust_tier\x18\x1b \x01(\x0e2\x12.nerv.v1.TrustTierR\ttrustTier\x12\x12\n" +
-	"\x04role\x18\x1c \x01(\tR\x04role\x124\n" +
-	"\vprompt_mode\x18\x1d \x01(\x0e2\x13.nerv.v1.PromptModeR\n" +
-	"promptMode\x12!\n" +
-	"\fbaseline_rev\x18\x1e \x01(\x04R\vbaselineRev\x12*\n" +
-	"\x11mcp_endpoint_path\x18\x1f \x01(\tR\x0fmcpEndpointPath\x12*\n" +
-	"\x11tools_list_sha256\x18  \x01(\tR\x0ftoolsListSha256\x120\n" +
-	"\x14matched_policy_rules\x18! \x03(\tR\x12matchedPolicyRules\x128\n" +
-	"\x18remaining_window_wakeups\x18\" \x01(\rR\x16remainingWindowWakeups\x125\n" +
-	"\x14remaining_usd_micros\x18# \x01(\x03H\x00R\x12remainingUsdMicros\x88\x01\x01\x12K\n" +
-	"\x17pending_native_requests\x18$ \x03(\v2\x13.nerv.v1.RequestKeyR\x15pendingNativeRequests\x12(\n" +
-	"\x10pending_card_ids\x18% \x03(\tR\x0ependingCardIdsB\x17\n" +
-	"\x15_remaining_usd_micros\"\xe7\x04\n" +
-	"\x14BucketedCacheMetrics\x12\x16\n" +
-	"\x06bucket\x18\x01 \x01(\tR\x06bucket\x12\x19\n" +
-	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12\x19\n" +
-	"\bagent_id\x18\x03 \x01(\tR\aagentId\x12*\n" +
-	"\x0econtext_tokens\x18\x04 \x01(\x04H\x00R\rcontextTokens\x88\x01\x01\x12&\n" +
-	"\finput_tokens\x18\x05 \x01(\x04H\x01R\vinputTokens\x88\x01\x01\x12:\n" +
-	"\x17cache_read_input_tokens\x18\x06 \x01(\x04H\x02R\x14cacheReadInputTokens\x88\x01\x01\x125\n" +
-	"\x14estimated_usd_micros\x18\a \x01(\x03H\x03R\x12estimatedUsdMicros\x88\x01\x01\x12-\n" +
-	"\x12observation_source\x18\b \x01(\tR\x11observationSource\x120\n" +
-	"\x14instruction_file_rev\x18\t \x01(\tR\x12instructionFileRev\x12C\n" +
-	"\x10last_turn_end_at\x18\n" +
-	" \x01(\v2\x1a.google.protobuf.TimestampR\rlastTurnEndAt\x12;\n" +
-	"\vobserved_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"observedAtB\x11\n" +
-	"\x0f_context_tokensB\x0f\n" +
-	"\r_input_tokensB\x1a\n" +
-	"\x18_cache_read_input_tokensB\x17\n" +
-	"\x15_estimated_usd_micros\":\n" +
-	"\x16LookupOperationRequest\x12 \n" +
-	"\x03key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x03key\"D\n" +
-	"\x17LookupOperationResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"0\n" +
-	"\x13ExplainAgentRequest\x12\x19\n" +
-	"\bagent_id\x18\x01 \x01(\tR\aagentId\"S\n" +
-	"\x14ExplainAgentResponse\x12;\n" +
-	"\vexplanation\x18\x01 \x01(\v2\x19.nerv.v1.AgentExplanationR\vexplanation\"\x80\x01\n" +
-	"\x16GetCacheMetricsRequest\x12\x19\n" +
-	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x12\x19\n" +
-	"\bagent_id\x18\x02 \x01(\tR\aagentId\x120\n" +
-	"\x05since\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\x05since\"R\n" +
-	"\x17GetCacheMetricsResponse\x127\n" +
-	"\ametrics\x18\x01 \x03(\v2\x1d.nerv.v1.BucketedCacheMetricsR\ametrics\"\x18\n" +
-	"\x16GetCapabilitiesRequest\"\xd4\x02\n" +
-	"\x17GetCapabilitiesResponse\x12)\n" +
-	"\x10protocol_version\x18\x01 \x01(\tR\x0fprotocolVersion\x12-\n" +
-	"\x12supported_features\x18\x02 \x03(\tR\x11supportedFeatures\x12\x1a\n" +
-	"\bservices\x18\x03 \x03(\tR\bservices\x12(\n" +
-	"\x10local_trust_only\x18\x04 \x01(\bR\x0elocalTrustOnly\x120\n" +
-	"\tprincipal\x18\x05 \x01(\v2\x12.nerv.v1.PrincipalR\tprincipal\x12!\n" +
-	"\fauthority_id\x18\x06 \x01(\tR\vauthorityId\x12%\n" +
-	"\x0eauthority_name\x18\a \x01(\tR\rauthorityName\x12\x1d\n" +
-	"\n" +
-	"tcb_origin\x18\b \x01(\tR\ttcbOrigin\"j\n" +
-	"\x16NodeCapabilityEvidence\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x127\n" +
-	"\bevidence\x18\x02 \x01(\v2\x1b.nerv.v1.CapabilityEvidenceR\bevidence\"P\n" +
-	"\x1dListCapabilityEvidenceRequest\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x16\n" +
-	"\x06binary\x18\x02 \x01(\tR\x06binary\"W\n" +
-	"\x1eListCapabilityEvidenceResponse\x125\n" +
-	"\x05items\x18\x01 \x03(\v2\x1f.nerv.v1.NodeCapabilityEvidenceR\x05items\"\xdc\x01\n" +
-	"\x15ListOperationsRequest\x12!\n" +
-	"\ftarget_scope\x18\x01 \x01(\tR\vtargetScope\x122\n" +
-	"\bstatuses\x18\x02 \x03(\x0e2\x16.nerv.v1.OutcomeStatusR\bstatuses\x120\n" +
-	"\x05since\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\x05since\x12\x1b\n" +
-	"\tpage_size\x18\x04 \x01(\rR\bpageSize\x12\x1d\n" +
-	"\n" +
-	"page_token\x18\x05 \x01(\tR\tpageToken\"m\n" +
-	"\x16ListOperationsResponse\x12+\n" +
-	"\aresults\x18\x01 \x03(\v2\x11.nerv.v1.OpResultR\aresults\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken*\x9a\x01\n" +
-	"\x10CapabilityStatus\x12!\n" +
-	"\x1dCAPABILITY_STATUS_UNSPECIFIED\x10\x00\x12\x1e\n" +
-	"\x1aCAPABILITY_STATUS_VERIFIED\x10\x01\x12!\n" +
-	"\x1dCAPABILITY_STATUS_UNSUPPORTED\x10\x02\x12 \n" +
-	"\x1cCAPABILITY_STATUS_UNVERIFIED\x10\x032\xa0\x04\n" +
-	"\x11DiagnosticService\x12T\n" +
-	"\x0fLookupOperation\x12\x1f.nerv.v1.LookupOperationRequest\x1a .nerv.v1.LookupOperationResponse\x12K\n" +
-	"\fExplainAgent\x12\x1c.nerv.v1.ExplainAgentRequest\x1a\x1d.nerv.v1.ExplainAgentResponse\x12T\n" +
-	"\x0fGetCacheMetrics\x12\x1f.nerv.v1.GetCacheMetricsRequest\x1a .nerv.v1.GetCacheMetricsResponse\x12T\n" +
-	"\x0fGetCapabilities\x12\x1f.nerv.v1.GetCapabilitiesRequest\x1a .nerv.v1.GetCapabilitiesResponse\x12i\n" +
-	"\x16ListCapabilityEvidence\x12&.nerv.v1.ListCapabilityEvidenceRequest\x1a'.nerv.v1.ListCapabilityEvidenceResponse\x12Q\n" +
-	"\x0eListOperations\x12\x1e.nerv.v1.ListOperationsRequest\x1a\x1f.nerv.v1.ListOperationsResponseB\x93\x01\n" +
-	"\vcom.nerv.v1B\x0fDiagnosticProtoP\x01Z6github.com/nerv-project/nerv/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\aNerv.V1\xca\x02\aNerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\bNerv::V1b\x06proto3"
+	"\n\x18nerv/v1/diagnostic.proto\x12\x07nerv.v1\x1a\x1fgoogle/protobuf/timestamp.p" +
+	"roto\x1a\x16nerv/v1/envelope.proto\x1a\x13nerv/v1/swarm.proto\"\xa6\x01\n\x0fCapability" +
+	"Entry\x12\x1e\n\ncapability\x18\x01 \x01(\tR\ncapability\x121\n\x06status\x18\x02 \x01(\x0e2\x19.nerv.v1." +
+	"CapabilityStatusR\x06status\x12,\n\x12evidence_trace_ref\x18\x03 \x01(\tR\x10evidenceTr" +
+	"aceRef\x12\x12\n\x04note\x18\x04 \x01(\tR\x04note\"\x8a\x02\n\x12CapabilityEvidence\x12\x16\n\x06binary\x18\x01 \x01(" +
+	"\tR\x06binary\x12\x18\n\x07version\x18\x02 \x01(\tR\x07version\x12\x12\n\x04mode\x18\x03 \x01(\tR\x04mode\x12\x16\n\x06bridg" +
+	"e\x18\x04 \x01(\tR\x06bridge\x12)\n\x10security_profile\x18\x05 \x01(\tR\x0fsecurityProfile\x122\n\x07en" +
+	"tries\x18\x06 \x03(\x0b2\x18.nerv.v1.CapabilityEntryR\x07entries\x127\n\tprobed_at\x18\x07 \x01(" +
+	"\x0b2\x1a.google.protobuf.TimestampR\x08probedAt\"\x85\x02\n\x0cCoverageView\x12\x1b\n\tscop" +
+	"e_ref\x18\x01 \x01(\tR\x08scopeRef\x12#\n\roffered_range\x18\x02 \x01(\tR\x0cofferedRange\x122\n\x15dr" +
+	"iver_accepted_range\x18\x03 \x01(\tR\x13driverAcceptedRange\x12>\n\x1backnowledged_c" +
+	"overage_range\x18\x04 \x01(\tR\x19acknowledgedCoverageRange\x12?\n\x1cdiscarded_by_a" +
+	"uthority_range\x18\x05 \x01(\tR\x19discardedByAuthorityRange\"\xcd\r\n\x10AgentExplana" +
+	"tion\x12\x19\n\x08agent_id\x18\x01 \x01(\tR\x07agentId\x12\x19\n\x08swarm_id\x18\x02 \x01(\tR\x07swarmId\x12\x17\n\x07no" +
+	"de_id\x18\x03 \x01(\tR\x06nodeId\x12\x1f\n\x0binstance_id\x18\x04 \x01(\tR\ninstanceId\x12\x1b\n\trun_epoc" +
+	"h\x18\x05 \x01(\x04R\x08runEpoch\x124\n\townership\x18\x06 \x01(\x0e2\x16.nerv.v1.OwnershipModeR\tow" +
+	"nership\x12%\n\x0eholder_version\x18\x07 \x01(\tR\rholderVersion\x12'\n\x0fholder_drainin" +
+	"g\x18\x08 \x01(\x08R\x0eholderDraining\x12\x1f\n\x0bcontrol_rev\x18\t \x01(\x04R\ncontrolRev\x12\x1d\n\nconn" +
+	"_epoch\x18\n \x01(\x04R\tconnEpoch\x12(\n\x10process_group_id\x18\x0b \x01(\x05R\x0eprocessGroupI" +
+	"d\x12&\n\x0flive_child_pids\x18\x0c \x03(\x05R\rliveChildPids\x12L\n\x13capability_evidence" +
+	"\x18\r \x01(\x0b2\x1b.nerv.v1.CapabilityEvidenceR\x12capabilityEvidence\x12:\n\rrunti" +
+	"me_state\x18\x0e \x01(\x0e2\x15.nerv.v1.RuntimeStateR\x0cruntimeState\x12\x1b\n\tturn_open" +
+	"\x18\x0f \x01(\x08R\x08turnOpen\x12:\n\rquiesce_state\x18\x10 \x01(\x0e2\x15.nerv.v1.QuiesceStateR\x0c" +
+	"quiesceState\x12'\n\x0fwait_generation\x18\x11 \x01(\x04R\x0ewaitGeneration\x12\x1d\n\nstop_ep" +
+	"och\x18\x12 \x01(\x04R\tstopEpoch\x12*\n\x11draft_wait_active\x18\x13 \x01(\x08R\x0fdraftWaitActive" +
+	"\x125\n\x17draft_wait_remaining_ms\x18\x14 \x01(\rR\x14draftWaitRemainingMs\x12M\n\x16last_" +
+	"turn_close_reason\x18\x15 \x01(\x0e2\x18.nerv.v1.TurnCloseReasonR\x13lastTurnClose" +
+	"Reason\x127\n\x0cblocked_kind\x18\x16 \x01(\x0e2\x14.nerv.v1.BlockedKindR\x0bblockedKind\x12" +
+	"%\n\x0eblocked_reason\x18\x17 \x01(\tR\rblockedReason\x123\n\tcoverages\x18\x18 \x03(\x0b2\x15.nerv" +
+	".v1.CoverageViewR\tcoverages\x12?\n\x12pending_event_refs\x18\x19 \x03(\x0b2\x11.nerv.v" +
+	"1.EventRefR\x10pendingEventRefs\x126\n\x0fpending_op_keys\x18\x1a \x03(\x0b2\x0e.nerv.v1." +
+	"OpKeyR\rpendingOpKeys\x121\n\ntrust_tier\x18\x1b \x01(\x0e2\x12.nerv.v1.TrustTierR\ttr" +
+	"ustTier\x12\x12\n\x04role\x18\x1c \x01(\tR\x04role\x124\n\x0bprompt_mode\x18\x1d \x01(\x0e2\x13.nerv.v1.Promp" +
+	"tModeR\npromptMode\x12!\n\x0cbaseline_rev\x18\x1e \x01(\x04R\x0bbaselineRev\x12*\n\x11mcp_endp" +
+	"oint_path\x18\x1f \x01(\tR\x0fmcpEndpointPath\x12*\n\x11tools_list_sha256\x18  \x01(\tR\x0ftoo" +
+	"lsListSha256\x120\n\x14matched_policy_rules\x18! \x03(\tR\x12matchedPolicyRules\x128" +
+	"\n\x18remaining_window_wakeups\x18\" \x01(\rR\x16remainingWindowWakeups\x125\n\x14rema" +
+	"ining_usd_micros\x18# \x01(\x03H\x00R\x12remainingUsdMicros\x88\x01\x01\x12K\n\x17pending_nativ" +
+	"e_requests\x18$ \x03(\x0b2\x13.nerv.v1.RequestKeyR\x15pendingNativeRequests\x12(\n\x10" +
+	"pending_card_ids\x18% \x03(\tR\x0ependingCardIdsB\x17\n\x15_remaining_usd_micros\"" +
+	"\xe7\x04\n\x14BucketedCacheMetrics\x12\x16\n\x06bucket\x18\x01 \x01(\tR\x06bucket\x12\x19\n\x08swarm_id\x18\x02 \x01" +
+	"(\tR\x07swarmId\x12\x19\n\x08agent_id\x18\x03 \x01(\tR\x07agentId\x12*\n\x0econtext_tokens\x18\x04 \x01(\x04H\x00" +
+	"R\rcontextTokens\x88\x01\x01\x12&\n\x0cinput_tokens\x18\x05 \x01(\x04H\x01R\x0binputTokens\x88\x01\x01\x12:\n\x17ca" +
+	"che_read_input_tokens\x18\x06 \x01(\x04H\x02R\x14cacheReadInputTokens\x88\x01\x01\x125\n\x14estima" +
+	"ted_usd_micros\x18\x07 \x01(\x03H\x03R\x12estimatedUsdMicros\x88\x01\x01\x12-\n\x12observation_sou" +
+	"rce\x18\x08 \x01(\tR\x11observationSource\x120\n\x14instruction_file_rev\x18\t \x01(\tR\x12inst" +
+	"ructionFileRev\x12C\n\x10last_turn_end_at\x18\n \x01(\x0b2\x1a.google.protobuf.Times" +
+	"tampR\rlastTurnEndAt\x12;\n\x0bobserved_at\x18\x0b \x01(\x0b2\x1a.google.protobuf.Times" +
+	"tampR\nobservedAtB\x11\n\x0f_context_tokensB\x0f\n\r_input_tokensB\x1a\n\x18_cache_r" +
+	"ead_input_tokensB\x17\n\x15_estimated_usd_micros\":\n\x16LookupOperationRequ" +
+	"est\x12 \n\x03key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x03key\"D\n\x17LookupOperationResponse" +
+	"\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\"0\n\x13ExplainAgentReque" +
+	"st\x12\x19\n\x08agent_id\x18\x01 \x01(\tR\x07agentId\"S\n\x14ExplainAgentResponse\x12;\n\x0bexplana" +
+	"tion\x18\x01 \x01(\x0b2\x19.nerv.v1.AgentExplanationR\x0bexplanation\"\x80\x01\n\x16GetCacheM" +
+	"etricsRequest\x12\x19\n\x08swarm_id\x18\x01 \x01(\tR\x07swarmId\x12\x19\n\x08agent_id\x18\x02 \x01(\tR\x07agen" +
+	"tId\x120\n\x05since\x18\x03 \x01(\x0b2\x1a.google.protobuf.TimestampR\x05since\"R\n\x17GetCach" +
+	"eMetricsResponse\x127\n\x07metrics\x18\x01 \x03(\x0b2\x1d.nerv.v1.BucketedCacheMetrics" +
+	"R\x07metrics\"\x18\n\x16GetCapabilitiesRequest\"\xd4\x02\n\x17GetCapabilitiesResponse\x12" +
+	")\n\x10protocol_version\x18\x01 \x01(\tR\x0fprotocolVersion\x12-\n\x12supported_features" +
+	"\x18\x02 \x03(\tR\x11supportedFeatures\x12\x1a\n\x08services\x18\x03 \x03(\tR\x08services\x12(\n\x10local_t" +
+	"rust_only\x18\x04 \x01(\x08R\x0elocalTrustOnly\x120\n\tprincipal\x18\x05 \x01(\x0b2\x12.nerv.v1.Pri" +
+	"ncipalR\tprincipal\x12!\n\x0cauthority_id\x18\x06 \x01(\tR\x0bauthorityId\x12%\n\x0eauthorit" +
+	"y_name\x18\x07 \x01(\tR\rauthorityName\x12\x1d\n\ntcb_origin\x18\x08 \x01(\tR\ttcbOrigin\"j\n\x16No" +
+	"deCapabilityEvidence\x12\x17\n\x07node_id\x18\x01 \x01(\tR\x06nodeId\x127\n\x08evidence\x18\x02 \x01(\x0b2" +
+	"\x1b.nerv.v1.CapabilityEvidenceR\x08evidence\"P\n\x1dListCapabilityEvidence" +
+	"Request\x12\x17\n\x07node_id\x18\x01 \x01(\tR\x06nodeId\x12\x16\n\x06binary\x18\x02 \x01(\tR\x06binary\"W\n\x1eList" +
+	"CapabilityEvidenceResponse\x125\n\x05items\x18\x01 \x03(\x0b2\x1f.nerv.v1.NodeCapabili" +
+	"tyEvidenceR\x05items\"\xdc\x01\n\x15ListOperationsRequest\x12!\n\x0ctarget_scope\x18\x01 \x01(" +
+	"\tR\x0btargetScope\x122\n\x08statuses\x18\x02 \x03(\x0e2\x16.nerv.v1.OutcomeStatusR\x08status" +
+	"es\x120\n\x05since\x18\x03 \x01(\x0b2\x1a.google.protobuf.TimestampR\x05since\x12\x1b\n\tpage_siz" +
+	"e\x18\x04 \x01(\rR\x08pageSize\x12\x1d\n\npage_token\x18\x05 \x01(\tR\tpageToken\"m\n\x16ListOperatio" +
+	"nsResponse\x12+\n\x07results\x18\x01 \x03(\x0b2\x11.nerv.v1.OpResultR\x07results\x12&\n\x0fnext_" +
+	"page_token\x18\x02 \x01(\tR\rnextPageToken*\x9a\x01\n\x10CapabilityStatus\x12!\n\x1dCAPABILI" +
+	"TY_STATUS_UNSPECIFIED\x10\x00\x12\x1e\n\x1aCAPABILITY_STATUS_VERIFIED\x10\x01\x12!\n\x1dCAPAB" +
+	"ILITY_STATUS_UNSUPPORTED\x10\x02\x12 \n\x1cCAPABILITY_STATUS_UNVERIFIED\x10\x032\xa0\x04\n" +
+	"\x11DiagnosticService\x12T\n\x0fLookupOperation\x12\x1f.nerv.v1.LookupOperationR" +
+	"equest\x1a .nerv.v1.LookupOperationResponse\x12K\n\x0cExplainAgent\x12\x1c.nerv." +
+	"v1.ExplainAgentRequest\x1a\x1d.nerv.v1.ExplainAgentResponse\x12T\n\x0fGetCach" +
+	"eMetrics\x12\x1f.nerv.v1.GetCacheMetricsRequest\x1a .nerv.v1.GetCacheMetr" +
+	"icsResponse\x12T\n\x0fGetCapabilities\x12\x1f.nerv.v1.GetCapabilitiesRequest\x1a" +
+	" .nerv.v1.GetCapabilitiesResponse\x12i\n\x16ListCapabilityEvidence\x12&.ne" +
+	"rv.v1.ListCapabilityEvidenceRequest\x1a'.nerv.v1.ListCapabilityEvid" +
+	"enceResponse\x12Q\n\x0eListOperations\x12\x1e.nerv.v1.ListOperationsRequest\x1a\x1f" +
+	".nerv.v1.ListOperationsResponseB\x95\x01\n\x0bcom.nerv.v1B\x0fDiagnosticProto" +
+	"P\x01Z8github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03N" +
+	"XX\xaa\x02\x07Nerv.V1\xca\x02\x07Nerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\x08Nerv::V1b\x06proto3"
 
 var (
 	file_nerv_v1_diagnostic_proto_rawDescOnce sync.Once

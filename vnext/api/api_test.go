@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nerv-project/nerv/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/core"
 )
 
 // memStore 是仅依赖 Go 标准库与 vnext/core 的并发安全内存 core.Store 测试替身。

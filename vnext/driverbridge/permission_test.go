@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 
-	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
-	"github.com/nerv-project/nerv/pkg/spi"
+	nervv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
+	"github.com/lose4578/nerv-swarm/pkg/spi"
 )
 
 func TestReadOnlySafeCommandAllowlist(t *testing.T) {

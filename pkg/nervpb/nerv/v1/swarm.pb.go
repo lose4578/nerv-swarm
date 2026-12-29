@@ -3286,349 +3286,184 @@ func (x *ResumeAfterStopResponse) GetPendingCardId() string {
 var File_nerv_v1_swarm_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_swarm_proto_rawDesc = "" +
-	"\n" +
-	"\x13nerv/v1/swarm.proto\x12\anerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\x1a\x12nerv/v1/mesh.proto\"\xd5\x01\n" +
-	"\aProject\x12\x1d\n" +
-	"\n" +
-	"project_id\x18\x01 \x01(\tR\tprojectId\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\x12\x19\n" +
-	"\bowner_id\x18\x03 \x01(\tR\aownerId\x12\x19\n" +
-	"\brepo_ids\x18\x04 \x03(\tR\arepoIds\x12&\n" +
-	"\x0fforum_scope_ref\x18\x05 \x01(\tR\rforumScopeRef\x129\n" +
-	"\n" +
-	"created_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\xc5\x02\n" +
-	"\n" +
-	"SwarmBrief\x12\x19\n" +
-	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x12\x10\n" +
-	"\x03rev\x18\x02 \x01(\x04R\x03rev\x12\x14\n" +
-	"\x05title\x18\x03 \x01(\tR\x05title\x12\x12\n" +
-	"\x04body\x18\x04 \x01(\tR\x04body\x12 \n" +
-	"\vconstraints\x18\x05 \x03(\tR\vconstraints\x12%\n" +
-	"\x0egovernance_rev\x18\x06 \x01(\x04R\rgovernanceRev\x12$\n" +
-	"\x0esigner_set_rev\x18\a \x01(\x04R\fsignerSetRev\x126\n" +
-	"\rcommitted_ref\x18\b \x01(\v2\x11.nerv.v1.EventRefR\fcommittedRef\x129\n" +
-	"\n" +
-	"updated_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"\xcd\x03\n" +
-	"\x05Swarm\x12\x19\n" +
-	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x12\x1d\n" +
-	"\n" +
-	"project_id\x18\x02 \x01(\tR\tprojectId\x12!\n" +
-	"\fauthority_id\x18\x03 \x01(\tR\vauthorityId\x123\n" +
-	"\vhome_stream\x18\x04 \x01(\v2\x12.nerv.v1.StreamKeyR\n" +
-	"homeStream\x12)\n" +
-	"\x05brief\x18\x05 \x01(\v2\x13.nerv.v1.SwarmBriefR\x05brief\x12%\n" +
-	"\x0emembership_rev\x18\x06 \x01(\x04R\rmembershipRev\x12$\n" +
-	"\x0esigner_set_rev\x18\a \x01(\x04R\fsignerSetRev\x12%\n" +
-	"\x0egovernance_rev\x18\b \x01(\x04R\rgovernanceRev\x121\n" +
-	"\n" +
-	"trust_mode\x18\t \x01(\x0e2\x12.nerv.v1.TrustModeR\ttrustMode\x12%\n" +
-	"\x0eenvoy_isolated\x18\n" +
-	" \x01(\bR\renvoyIsolated\x129\n" +
-	"\n" +
-	"created_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\xf7\x01\n" +
-	"\x10AgentDisplayMeta\x12#\n" +
-	"\rdisplay_title\x18\x01 \x01(\tR\fdisplayTitle\x12#\n" +
-	"\rdisplay_agent\x18\x02 \x01(\tR\fdisplayAgent\x12\x1f\n" +
-	"\vstate_label\x18\x03 \x01(\tR\n" +
-	"stateLabel\x12=\n" +
-	"\x06tokens\x18\x04 \x03(\v2%.nerv.v1.AgentDisplayMeta.TokensEntryR\x06tokens\x1a9\n" +
-	"\vTokensEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd3\a\n" +
-	"\x05Agent\x12\x19\n" +
-	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\x19\n" +
-	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12\x12\n" +
-	"\x04name\x18\x03 \x01(\tR\x04name\x12\x12\n" +
-	"\x04role\x18\x04 \x01(\tR\x04role\x12\x1d\n" +
-	"\n" +
-	"role_flags\x18\x05 \x03(\tR\troleFlags\x12\x18\n" +
-	"\aharness\x18\x06 \x01(\tR\aharness\x12\x14\n" +
-	"\x05model\x18\a \x01(\tR\x05model\x12\x19\n" +
-	"\bowner_id\x18\b \x01(\tR\aownerId\x12\x17\n" +
-	"\anode_id\x18\t \x01(\tR\x06nodeId\x12\x1f\n" +
-	"\vinstance_id\x18\n" +
-	" \x01(\tR\n" +
-	"instanceId\x12\x1b\n" +
-	"\trun_epoch\x18\v \x01(\x04R\brunEpoch\x124\n" +
-	"\townership\x18\f \x01(\x0e2\x16.nerv.v1.OwnershipModeR\townership\x121\n" +
-	"\n" +
-	"trust_tier\x18\r \x01(\x0e2\x12.nerv.v1.TrustTierR\ttrustTier\x123\n" +
-	"\bmcp_role\x18\x0e \x01(\x0e2\x18.nerv.v1.McpEndpointRoleR\amcpRole\x124\n" +
-	"\vprompt_mode\x18\x0f \x01(\x0e2\x13.nerv.v1.PromptModeR\n" +
-	"promptMode\x12!\n" +
-	"\fbaseline_rev\x18\x10 \x01(\x04R\vbaselineRev\x12F\n" +
-	"\x11workspace_binding\x18\x11 \x01(\v2\x19.nerv.v1.WorkspaceBindingR\x10workspaceBinding\x12:\n" +
-	"\rruntime_state\x18\x12 \x01(\x0e2\x15.nerv.v1.RuntimeStateR\fruntimeState\x12\x1b\n" +
-	"\tturn_open\x18\x13 \x01(\bR\bturnOpen\x12:\n" +
-	"\rquiesce_state\x18\x14 \x01(\x0e2\x15.nerv.v1.QuiesceStateR\fquiesceState\x127\n" +
-	"\fblocked_kind\x18\x15 \x01(\x0e2\x14.nerv.v1.BlockedKindR\vblockedKind\x12%\n" +
-	"\x0eblocked_reason\x18\x16 \x01(\tR\rblockedReason\x12\x1d\n" +
-	"\n" +
-	"stop_epoch\x18\x17 \x01(\x04R\tstopEpoch\x12<\n" +
-	"\fdisplay_meta\x18\x18 \x01(\v2\x19.nerv.v1.AgentDisplayMetaR\vdisplayMeta\x12\x1a\n" +
-	"\bredacted\x18\x19 \x01(\bR\bredacted\"\x8e\a\n" +
-	"\x0fHandoffSnapshot\x12%\n" +
-	"\x0eschema_version\x18\x01 \x01(\tR\rschemaVersion\x12\x1d\n" +
-	"\n" +
-	"handoff_id\x18\x02 \x01(\tR\thandoffId\x129\n" +
-	"\n" +
-	"created_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x12&\n" +
-	"\x0fsource_agent_id\x18\x04 \x01(\tR\rsourceAgentId\x12\x12\n" +
-	"\x04role\x18\x05 \x01(\tR\x04role\x124\n" +
-	"\vprompt_mode\x18\x06 \x01(\x0e2\x13.nerv.v1.PromptModeR\n" +
-	"promptMode\x12!\n" +
-	"\fbaseline_rev\x18\a \x01(\x04R\vbaselineRev\x12\x18\n" +
-	"\aharness\x18\b \x01(\tR\aharness\x12\x14\n" +
-	"\x05model\x18\t \x01(\tR\x05model\x12\x17\n" +
-	"\anode_id\x18\n" +
-	" \x01(\tR\x06nodeId\x121\n" +
-	"\n" +
-	"trust_tier\x18\v \x01(\x0e2\x12.nerv.v1.TrustTierR\ttrustTier\x12F\n" +
-	"\x11workspace_binding\x18\f \x01(\v2\x19.nerv.v1.WorkspaceBindingR\x10workspaceBinding\x12\x1b\n" +
-	"\tbrief_ref\x18\r \x01(\tR\bbriefRef\x12C\n" +
-	"\x1euncommitted_patch_artifact_uri\x18\x0e \x01(\tR\x1buncommittedPatchArtifactUri\x12#\n" +
-	"\ractive_leases\x18\x0f \x03(\tR\factiveLeases\x12&\n" +
-	"\x0frecent_key_refs\x18\x10 \x03(\tR\rrecentKeyRefs\x12\x19\n" +
-	"\bref_uris\x18\x11 \x03(\tR\arefUris\x12g\n" +
-	"\x15acknowledged_coverage\x18\x12 \x03(\v22.nerv.v1.HandoffSnapshot.AcknowledgedCoverageEntryR\x14acknowledgedCoverage\x12%\n" +
-	"\x0eoptional_notes\x18\x13 \x01(\tR\roptionalNotes\x1aG\n" +
-	"\x19AcknowledgedCoverageEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x96\x03\n" +
-	"\fSwarmSummary\x12\x19\n" +
-	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x12\x1d\n" +
-	"\n" +
-	"project_id\x18\x02 \x01(\tR\tprojectId\x12!\n" +
-	"\fstatus_badge\x18\x03 \x01(\tR\vstatusBadge\x12%\n" +
-	"\x0eworking_agents\x18\x04 \x01(\rR\rworkingAgents\x12%\n" +
-	"\x0ewaiting_agents\x18\x05 \x01(\rR\rwaitingAgents\x12%\n" +
-	"\x0eblocked_agents\x18\x06 \x01(\rR\rblockedAgents\x12,\n" +
-	"\x12unread_inbox_count\x18\a \x01(\rR\x10unreadInboxCount\x126\n" +
-	"\x17pending_sovereign_cards\x18\b \x01(\rR\x15pendingSovereignCards\x125\n" +
-	"\x14estimated_usd_micros\x18\t \x01(\x03H\x00R\x12estimatedUsdMicros\x88\x01\x01B\x17\n" +
-	"\x15_estimated_usd_micros\"\x99\x01\n" +
-	"\x14CreateProjectRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\x12\x19\n" +
-	"\brepo_ids\x18\x03 \x03(\tR\arepoIds\x12+\n" +
-	"\x11required_features\x18\x04 \x03(\tR\x10requiredFeatures\"n\n" +
-	"\x15CreateProjectResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12*\n" +
-	"\aproject\x18\x02 \x01(\v2\x10.nerv.v1.ProjectR\aproject\"L\n" +
-	"\x13ListProjectsRequest\x125\n" +
-	"\rmin_event_ref\x18\x01 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\x80\x01\n" +
-	"\x14ListProjectsResponse\x12,\n" +
-	"\bprojects\x18\x01 \x03(\v2\x10.nerv.v1.ProjectR\bprojects\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xfa\x02\n" +
-	"\x11StartSwarmRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1d\n" +
-	"\n" +
-	"project_id\x18\x02 \x01(\tR\tprojectId\x12!\n" +
-	"\fprofile_name\x18\x03 \x01(\tR\vprofileName\x12*\n" +
-	"\x11no_default_prompt\x18\x04 \x01(\bR\x0fnoDefaultPrompt\x12.\n" +
-	"\x13initial_brief_title\x18\x05 \x01(\tR\x11initialBriefTitle\x12,\n" +
-	"\x12initial_brief_body\x18\x06 \x01(\tR\x10initialBriefBody\x12(\n" +
-	"\x10repo_config_path\x18\a \x01(\tR\x0erepoConfigPath\x12\x1b\n" +
-	"\trepo_less\x18\b \x01(\bR\brepoLess\x12+\n" +
-	"\x11required_features\x18\t \x03(\tR\x10requiredFeatures\"\x8d\x01\n" +
-	"\x12StartSwarmResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12$\n" +
-	"\x05swarm\x18\x02 \x01(\v2\x0e.nerv.v1.SwarmR\x05swarm\x12&\n" +
-	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\"\xf2\x02\n" +
-	"\x15PromoteSessionRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1d\n" +
-	"\n" +
-	"project_id\x18\x02 \x01(\tR\tprojectId\x12!\n" +
-	"\fprofile_name\x18\x03 \x01(\tR\vprofileName\x122\n" +
-	"\ahandoff\x18\x04 \x01(\v2\x18.nerv.v1.HandoffSnapshotR\ahandoff\x12\x14\n" +
-	"\x05adopt\x18\x05 \x01(\bR\x05adopt\x12%\n" +
-	"\x0eadopt_endpoint\x18\x06 \x01(\tR\radoptEndpoint\x12*\n" +
-	"\x11no_default_prompt\x18\a \x01(\bR\x0fnoDefaultPrompt\x12+\n" +
-	"\x11required_features\x18\b \x03(\tR\x10requiredFeatures\x12&\n" +
-	"\x0fsource_agent_id\x18\t \x01(\tR\rsourceAgentId\"\x98\x02\n" +
-	"\x16PromoteSessionResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12$\n" +
-	"\x05swarm\x18\x02 \x01(\v2\x0e.nerv.v1.SwarmR\x05swarm\x120\n" +
-	"\vcoordinator\x18\x03 \x01(\v2\x0e.nerv.v1.AgentR\vcoordinator\x126\n" +
-	"\x17original_session_linked\x18\x04 \x01(\bR\x15originalSessionLinked\x12\x1b\n" +
-	"\tlink_note\x18\x05 \x01(\tR\blinkNote\x12&\n" +
-	"\x0fpending_card_id\x18\x06 \x01(\tR\rpendingCardId\"\xbd\x02\n" +
-	"\x13ControlAgentRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n" +
-	"\bagent_id\x18\x02 \x01(\tR\aagentId\x123\n" +
-	"\x06action\x18\x03 \x01(\x0e2\x1b.nerv.v1.AgentControlActionR\x06action\x12\x17\n" +
-	"\aturn_id\x18\x04 \x01(\tR\x06turnId\x12\x1d\n" +
-	"\n" +
-	"steer_body\x18\x05 \x01(\tR\tsteerBody\x122\n" +
-	"\ahandoff\x18\x06 \x01(\v2\x18.nerv.v1.HandoffSnapshotR\ahandoff\x12\x16\n" +
-	"\x06reason\x18\a \x01(\tR\x06reason\x12+\n" +
-	"\x11required_features\x18\b \x03(\tR\x10requiredFeatures\"\x8f\x01\n" +
-	"\x14ControlAgentResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12$\n" +
-	"\x05agent\x18\x02 \x01(\v2\x0e.nerv.v1.AgentR\x05agent\x12&\n" +
-	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\"\xb3\x01\n" +
-	"\x11CancelTurnRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n" +
-	"\bagent_id\x18\x02 \x01(\tR\aagentId\x12\x17\n" +
-	"\aturn_id\x18\x03 \x01(\tR\x06turnId\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason\x12+\n" +
-	"\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"?\n" +
-	"\x12CancelTurnResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"\xe4\x01\n" +
-	"\x11StopTargetOutcome\x12\x1b\n" +
-	"\ttarget_id\x18\x01 \x01(\tR\btargetId\x12(\n" +
-	"\x05phase\x18\x02 \x01(\x0e2\x12.nerv.v1.StopPhaseR\x05phase\x120\n" +
-	"\x14remaining_child_pids\x18\x03 \x03(\x05R\x12remainingChildPids\x12\x16\n" +
-	"\x06detail\x18\x04 \x01(\tR\x06detail\x12\x1d\n" +
-	"\n" +
-	"stop_epoch\x18\x05 \x01(\x04R\tstopEpoch\x12\x1f\n" +
-	"\vtarget_kind\x18\x06 \x01(\tR\n" +
-	"targetKind\"\xf9\x01\n" +
-	"\x14EmergencyStopRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x17\n" +
-	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x19\n" +
-	"\bswarm_id\x18\x03 \x01(\tR\aswarmId\x12\x19\n" +
-	"\bagent_id\x18\x04 \x01(\tR\aagentId\x12\x16\n" +
-	"\x06reason\x18\x05 \x01(\tR\x06reason\x12+\n" +
-	"\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\x12&\n" +
-	"\x0fall_owned_nodes\x18\a \x01(\bR\rallOwnedNodes\"\xd0\x01\n" +
-	"\x15EmergencyStopResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x127\n" +
-	"\roverall_phase\x18\x02 \x01(\x0e2\x12.nerv.v1.StopPhaseR\foverallPhase\x12\x1d\n" +
-	"\n" +
-	"stop_epoch\x18\x03 \x01(\x04R\tstopEpoch\x124\n" +
-	"\atargets\x18\x04 \x03(\v2\x1a.nerv.v1.StopTargetOutcomeR\atargets\"\x8b\x01\n" +
-	"\x16GetMeshOverviewRequest\x125\n" +
-	"\rmin_event_ref\x18\x01 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x1b\n" +
-	"\tpage_size\x18\x02 \x01(\rR\bpageSize\x12\x1d\n" +
-	"\n" +
-	"page_token\x18\x03 \x01(\tR\tpageToken\"\xaf\x02\n" +
-	"\x17GetMeshOverviewResponse\x12-\n" +
-	"\x06swarms\x18\x01 \x03(\v2\x15.nerv.v1.SwarmSummaryR\x06swarms\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12'\n" +
-	"\x0ftruncated_count\x18\x03 \x01(\rR\x0etruncatedCount\x12.\n" +
-	"\x13pending_cards_total\x18\x04 \x01(\rR\x11pendingCardsTotal\x12(\n" +
-	"\x10local_trust_only\x18\x05 \x01(\bR\x0elocalTrustOnly\x12:\n" +
-	"\x0fapplied_through\x18\x06 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"k\n" +
-	"\x17GetSwarmSnapshotRequest\x12\x19\n" +
-	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x125\n" +
-	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\xa4\x01\n" +
-	"\x18GetSwarmSnapshotResponse\x12$\n" +
-	"\x05swarm\x18\x01 \x01(\v2\x0e.nerv.v1.SwarmR\x05swarm\x12&\n" +
-	"\x06agents\x18\x02 \x03(\v2\x0e.nerv.v1.AgentR\x06agents\x12:\n" +
-	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xb9\x01\n" +
-	"\x11NotifySelfRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1f\n" +
-	"\vinstance_id\x18\x02 \x01(\tR\n" +
-	"instanceId\x12\x1b\n" +
-	"\trun_epoch\x18\x03 \x01(\x04R\brunEpoch\x12\x12\n" +
-	"\x04note\x18\x04 \x01(\tR\x04note\x12+\n" +
-	"\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"?\n" +
-	"\x12NotifySelfResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"\xa7\x02\n" +
-	"\x11ListAgentsRequest\x12\x19\n" +
-	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x12\x17\n" +
-	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x12\n" +
-	"\x04role\x18\x03 \x01(\tR\x04role\x12<\n" +
-	"\x0eruntime_states\x18\x04 \x03(\x0e2\x15.nerv.v1.RuntimeStateR\rruntimeStates\x12\x19\n" +
-	"\bowner_id\x18\x05 \x01(\tR\aownerId\x125\n" +
-	"\rmin_event_ref\x18\x06 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x1b\n" +
-	"\tpage_size\x18\a \x01(\rR\bpageSize\x12\x1d\n" +
-	"\n" +
-	"page_token\x18\b \x01(\tR\tpageToken\"\xa0\x01\n" +
-	"\x12ListAgentsResponse\x12&\n" +
-	"\x06agents\x18\x01 \x03(\v2\x0e.nerv.v1.AgentR\x06agents\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12:\n" +
-	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xa5\x01\n" +
-	"\x11ListSwarmsRequest\x12\x1d\n" +
-	"\n" +
-	"project_id\x18\x01 \x01(\tR\tprojectId\x125\n" +
-	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x1b\n" +
-	"\tpage_size\x18\x03 \x01(\rR\bpageSize\x12\x1d\n" +
-	"\n" +
-	"page_token\x18\x04 \x01(\tR\tpageToken\"\xa0\x01\n" +
-	"\x12ListSwarmsResponse\x12&\n" +
-	"\x06swarms\x18\x01 \x03(\v2\x0e.nerv.v1.SwarmR\x06swarms\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12:\n" +
-	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x83\x02\n" +
-	"\x16ResumeAfterStopRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x17\n" +
-	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x19\n" +
-	"\bswarm_id\x18\x03 \x01(\tR\aswarmId\x12\x19\n" +
-	"\bagent_id\x18\x04 \x01(\tR\aagentId\x12.\n" +
-	"\x13expected_stop_epoch\x18\x05 \x01(\x04R\x11expectedStopEpoch\x12\x16\n" +
-	"\x06reason\x18\x06 \x01(\tR\x06reason\x12+\n" +
-	"\x11required_features\x18\a \x03(\tR\x10requiredFeatures\"\xa5\x01\n" +
-	"\x17ResumeAfterStopResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x127\n" +
-	"\roverall_phase\x18\x02 \x01(\x0e2\x12.nerv.v1.StopPhaseR\foverallPhase\x12&\n" +
-	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId*\x83\x01\n" +
-	"\rOwnershipMode\x12\x1e\n" +
-	"\x1aOWNERSHIP_MODE_UNSPECIFIED\x10\x00\x12\x1a\n" +
-	"\x16OWNERSHIP_MODE_SPAWNED\x10\x01\x12\x1a\n" +
-	"\x16OWNERSHIP_MODE_ADOPTED\x10\x02\x12\x1a\n" +
-	"\x16OWNERSHIP_MODE_BRIDGED\x10\x03*{\n" +
-	"\tTrustTier\x12\x1a\n" +
-	"\x16TRUST_TIER_UNSPECIFIED\x10\x00\x12\x1e\n" +
-	"\x1aTRUST_TIER_SAME_OWNER_OPEN\x10\x01\x12\x16\n" +
-	"\x12TRUST_TIER_GUARDED\x10\x02\x12\x1a\n" +
-	"\x16TRUST_TIER_QUARANTINED\x10\x03*p\n" +
-	"\n" +
-	"PromptMode\x12\x1b\n" +
-	"\x17PROMPT_MODE_UNSPECIFIED\x10\x00\x12\x17\n" +
-	"\x13PROMPT_MODE_DEFAULT\x10\x01\x12\x16\n" +
-	"\x12PROMPT_MODE_CUSTOM\x10\x02\x12\x14\n" +
-	"\x10PROMPT_MODE_NONE\x10\x03*\x8f\x01\n" +
-	"\fQuiesceState\x12\x1d\n" +
-	"\x19QUIESCE_STATE_UNSPECIFIED\x10\x00\x12\x1b\n" +
-	"\x17QUIESCE_STATE_QUIESCENT\x10\x01\x12#\n" +
-	"\x1fQUIESCE_STATE_BACKGROUND_ACTIVE\x10\x02\x12\x1e\n" +
-	"\x1aQUIESCE_STATE_UNOBSERVABLE\x10\x03*\xe6\x01\n" +
-	"\tStopPhase\x12\x1a\n" +
-	"\x16STOP_PHASE_UNSPECIFIED\x10\x00\x12\x16\n" +
-	"\x12STOP_PHASE_RUNNING\x10\x01\x12\x1d\n" +
-	"\x19STOP_PHASE_STOP_REQUESTED\x10\x02\x12%\n" +
-	"!STOP_PHASE_LOCAL_ADMISSION_CLOSED\x10\x03\x12\x17\n" +
-	"\x13STOP_PHASE_STOPPING\x10\x04\x12\x16\n" +
-	"\x12STOP_PHASE_STOPPED\x10\x05\x12\x16\n" +
-	"\x12STOP_PHASE_PARTIAL\x10\x06\x12\x16\n" +
-	"\x12STOP_PHASE_UNKNOWN\x10\a*\xb0\x02\n" +
-	"\x12AgentControlAction\x12$\n" +
-	" AGENT_CONTROL_ACTION_UNSPECIFIED\x10\x00\x12\x1e\n" +
-	"\x1aAGENT_CONTROL_ACTION_SPAWN\x10\x01\x12$\n" +
-	" AGENT_CONTROL_ACTION_CANCEL_TURN\x10\x02\x12\x1e\n" +
-	"\x1aAGENT_CONTROL_ACTION_STEER\x10\x03\x12\x1d\n" +
-	"\x19AGENT_CONTROL_ACTION_KILL\x10\x04\x12-\n" +
-	")AGENT_CONTROL_ACTION_RESPAWN_FROM_HANDOFF\x10\x05\x12\x1f\n" +
-	"\x1bAGENT_CONTROL_ACTION_RETIRE\x10\x06\x12\x1f\n" +
-	"\x1bAGENT_CONTROL_ACTION_DETACH\x10\a*\xb9\x01\n" +
-	"\x0fMcpEndpointRole\x12!\n" +
-	"\x1dMCP_ENDPOINT_ROLE_UNSPECIFIED\x10\x00\x12\x1c\n" +
-	"\x18MCP_ENDPOINT_ROLE_WORKER\x10\x01\x12#\n" +
-	"\x1fMCP_ENDPOINT_ROLE_WORKER_SEARCH\x10\x02\x12\x1e\n" +
-	"\x1aMCP_ENDPOINT_ROLE_GARDENER\x10\x03\x12 \n" +
-	"\x1cMCP_ENDPOINT_ROLE_GATEKEEPER\x10\x042\x83\b\n" +
-	"\fSwarmService\x12N\n" +
-	"\rCreateProject\x12\x1d.nerv.v1.CreateProjectRequest\x1a\x1e.nerv.v1.CreateProjectResponse\x12K\n" +
-	"\fListProjects\x12\x1c.nerv.v1.ListProjectsRequest\x1a\x1d.nerv.v1.ListProjectsResponse\x12E\n" +
-	"\n" +
-	"StartSwarm\x12\x1a.nerv.v1.StartSwarmRequest\x1a\x1b.nerv.v1.StartSwarmResponse\x12Q\n" +
-	"\x0ePromoteSession\x12\x1e.nerv.v1.PromoteSessionRequest\x1a\x1f.nerv.v1.PromoteSessionResponse\x12K\n" +
-	"\fControlAgent\x12\x1c.nerv.v1.ControlAgentRequest\x1a\x1d.nerv.v1.ControlAgentResponse\x12E\n" +
-	"\n" +
-	"CancelTurn\x12\x1a.nerv.v1.CancelTurnRequest\x1a\x1b.nerv.v1.CancelTurnResponse\x12N\n" +
-	"\rEmergencyStop\x12\x1d.nerv.v1.EmergencyStopRequest\x1a\x1e.nerv.v1.EmergencyStopResponse\x12T\n" +
-	"\x0fGetMeshOverview\x12\x1f.nerv.v1.GetMeshOverviewRequest\x1a .nerv.v1.GetMeshOverviewResponse\x12W\n" +
-	"\x10GetSwarmSnapshot\x12 .nerv.v1.GetSwarmSnapshotRequest\x1a!.nerv.v1.GetSwarmSnapshotResponse\x12E\n" +
-	"\n" +
-	"NotifySelf\x12\x1a.nerv.v1.NotifySelfRequest\x1a\x1b.nerv.v1.NotifySelfResponse\x12E\n" +
-	"\n" +
-	"ListAgents\x12\x1a.nerv.v1.ListAgentsRequest\x1a\x1b.nerv.v1.ListAgentsResponse\x12E\n" +
-	"\n" +
-	"ListSwarms\x12\x1a.nerv.v1.ListSwarmsRequest\x1a\x1b.nerv.v1.ListSwarmsResponse\x12T\n" +
-	"\x0fResumeAfterStop\x12\x1f.nerv.v1.ResumeAfterStopRequest\x1a .nerv.v1.ResumeAfterStopResponseB\x8e\x01\n" +
-	"\vcom.nerv.v1B\n" +
-	"SwarmProtoP\x01Z6github.com/nerv-project/nerv/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\aNerv.V1\xca\x02\aNerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\bNerv::V1b\x06proto3"
+	"\n\x13nerv/v1/swarm.proto\x12\x07nerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a" +
+	"\x16nerv/v1/envelope.proto\x1a\x12nerv/v1/mesh.proto\"\xd5\x01\n\x07Project\x12\x1d\n\nproje" +
+	"ct_id\x18\x01 \x01(\tR\tprojectId\x12\x12\n\x04name\x18\x02 \x01(\tR\x04name\x12\x19\n\x08owner_id\x18\x03 \x01(\tR\x07ow" +
+	"nerId\x12\x19\n\x08repo_ids\x18\x04 \x03(\tR\x07repoIds\x12&\n\x0fforum_scope_ref\x18\x05 \x01(\tR\rforum" +
+	"ScopeRef\x129\n\ncreated_at\x18\x06 \x01(\x0b2\x1a.google.protobuf.TimestampR\tcreate" +
+	"dAt\"\xc5\x02\n\nSwarmBrief\x12\x19\n\x08swarm_id\x18\x01 \x01(\tR\x07swarmId\x12\x10\n\x03rev\x18\x02 \x01(\x04R\x03rev\x12" +
+	"\x14\n\x05title\x18\x03 \x01(\tR\x05title\x12\x12\n\x04body\x18\x04 \x01(\tR\x04body\x12 \n\x0bconstraints\x18\x05 \x03(\tR\x0b" +
+	"constraints\x12%\n\x0egovernance_rev\x18\x06 \x01(\x04R\rgovernanceRev\x12$\n\x0esigner_set" +
+	"_rev\x18\x07 \x01(\x04R\x0csignerSetRev\x126\n\rcommitted_ref\x18\x08 \x01(\x0b2\x11.nerv.v1.EventR" +
+	"efR\x0ccommittedRef\x129\n\nupdated_at\x18\t \x01(\x0b2\x1a.google.protobuf.Timestamp" +
+	"R\tupdatedAt\"\xcd\x03\n\x05Swarm\x12\x19\n\x08swarm_id\x18\x01 \x01(\tR\x07swarmId\x12\x1d\n\nproject_id\x18\x02" +
+	" \x01(\tR\tprojectId\x12!\n\x0cauthority_id\x18\x03 \x01(\tR\x0bauthorityId\x123\n\x0bhome_strea" +
+	"m\x18\x04 \x01(\x0b2\x12.nerv.v1.StreamKeyR\nhomeStream\x12)\n\x05brief\x18\x05 \x01(\x0b2\x13.nerv.v1" +
+	".SwarmBriefR\x05brief\x12%\n\x0emembership_rev\x18\x06 \x01(\x04R\rmembershipRev\x12$\n\x0esig" +
+	"ner_set_rev\x18\x07 \x01(\x04R\x0csignerSetRev\x12%\n\x0egovernance_rev\x18\x08 \x01(\x04R\rgoverna" +
+	"nceRev\x121\n\ntrust_mode\x18\t \x01(\x0e2\x12.nerv.v1.TrustModeR\ttrustMode\x12%\n\x0eenv" +
+	"oy_isolated\x18\n \x01(\x08R\renvoyIsolated\x129\n\ncreated_at\x18\x0b \x01(\x0b2\x1a.google.pr" +
+	"otobuf.TimestampR\tcreatedAt\"\xf7\x01\n\x10AgentDisplayMeta\x12#\n\rdisplay_titl" +
+	"e\x18\x01 \x01(\tR\x0cdisplayTitle\x12#\n\rdisplay_agent\x18\x02 \x01(\tR\x0cdisplayAgent\x12\x1f\n\x0bst" +
+	"ate_label\x18\x03 \x01(\tR\nstateLabel\x12=\n\x06tokens\x18\x04 \x03(\x0b2%.nerv.v1.AgentDispl" +
+	"ayMeta.TokensEntryR\x06tokens\x1a9\n\x0bTokensEntry\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05v" +
+	"alue\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd3\x07\n\x05Agent\x12\x19\n\x08agent_id\x18\x01 \x01(\tR\x07agentId\x12\x19\n\x08sw" +
+	"arm_id\x18\x02 \x01(\tR\x07swarmId\x12\x12\n\x04name\x18\x03 \x01(\tR\x04name\x12\x12\n\x04role\x18\x04 \x01(\tR\x04role\x12\x1d\n" +
+	"\nrole_flags\x18\x05 \x03(\tR\troleFlags\x12\x18\n\x07harness\x18\x06 \x01(\tR\x07harness\x12\x14\n\x05model\x18" +
+	"\x07 \x01(\tR\x05model\x12\x19\n\x08owner_id\x18\x08 \x01(\tR\x07ownerId\x12\x17\n\x07node_id\x18\t \x01(\tR\x06nodeId" +
+	"\x12\x1f\n\x0binstance_id\x18\n \x01(\tR\ninstanceId\x12\x1b\n\trun_epoch\x18\x0b \x01(\x04R\x08runEpoch\x124" +
+	"\n\townership\x18\x0c \x01(\x0e2\x16.nerv.v1.OwnershipModeR\townership\x121\n\ntrust_ti" +
+	"er\x18\r \x01(\x0e2\x12.nerv.v1.TrustTierR\ttrustTier\x123\n\x08mcp_role\x18\x0e \x01(\x0e2\x18.nerv" +
+	".v1.McpEndpointRoleR\x07mcpRole\x124\n\x0bprompt_mode\x18\x0f \x01(\x0e2\x13.nerv.v1.Prom" +
+	"ptModeR\npromptMode\x12!\n\x0cbaseline_rev\x18\x10 \x01(\x04R\x0bbaselineRev\x12F\n\x11workspa" +
+	"ce_binding\x18\x11 \x01(\x0b2\x19.nerv.v1.WorkspaceBindingR\x10workspaceBinding\x12:\n" +
+	"\rruntime_state\x18\x12 \x01(\x0e2\x15.nerv.v1.RuntimeStateR\x0cruntimeState\x12\x1b\n\ttur" +
+	"n_open\x18\x13 \x01(\x08R\x08turnOpen\x12:\n\rquiesce_state\x18\x14 \x01(\x0e2\x15.nerv.v1.QuiesceS" +
+	"tateR\x0cquiesceState\x127\n\x0cblocked_kind\x18\x15 \x01(\x0e2\x14.nerv.v1.BlockedKindR\x0b" +
+	"blockedKind\x12%\n\x0eblocked_reason\x18\x16 \x01(\tR\rblockedReason\x12\x1d\n\nstop_epoch" +
+	"\x18\x17 \x01(\x04R\tstopEpoch\x12<\n\x0cdisplay_meta\x18\x18 \x01(\x0b2\x19.nerv.v1.AgentDisplayMe" +
+	"taR\x0bdisplayMeta\x12\x1a\n\x08redacted\x18\x19 \x01(\x08R\x08redacted\"\x8e\x07\n\x0fHandoffSnapshot\x12" +
+	"%\n\x0eschema_version\x18\x01 \x01(\tR\rschemaVersion\x12\x1d\n\nhandoff_id\x18\x02 \x01(\tR\thand" +
+	"offId\x129\n\ncreated_at\x18\x03 \x01(\x0b2\x1a.google.protobuf.TimestampR\tcreatedAt" +
+	"\x12&\n\x0fsource_agent_id\x18\x04 \x01(\tR\rsourceAgentId\x12\x12\n\x04role\x18\x05 \x01(\tR\x04role\x124\n\x0b" +
+	"prompt_mode\x18\x06 \x01(\x0e2\x13.nerv.v1.PromptModeR\npromptMode\x12!\n\x0cbaseline_r" +
+	"ev\x18\x07 \x01(\x04R\x0bbaselineRev\x12\x18\n\x07harness\x18\x08 \x01(\tR\x07harness\x12\x14\n\x05model\x18\t \x01(\tR\x05" +
+	"model\x12\x17\n\x07node_id\x18\n \x01(\tR\x06nodeId\x121\n\ntrust_tier\x18\x0b \x01(\x0e2\x12.nerv.v1.Tru" +
+	"stTierR\ttrustTier\x12F\n\x11workspace_binding\x18\x0c \x01(\x0b2\x19.nerv.v1.Workspace" +
+	"BindingR\x10workspaceBinding\x12\x1b\n\tbrief_ref\x18\r \x01(\tR\x08briefRef\x12C\n\x1euncomm" +
+	"itted_patch_artifact_uri\x18\x0e \x01(\tR\x1buncommittedPatchArtifactUri\x12#\n\ra" +
+	"ctive_leases\x18\x0f \x03(\tR\x0cactiveLeases\x12&\n\x0frecent_key_refs\x18\x10 \x03(\tR\rrecen" +
+	"tKeyRefs\x12\x19\n\x08ref_uris\x18\x11 \x03(\tR\x07refUris\x12g\n\x15acknowledged_coverage\x18\x12 \x03" +
+	"(\x0b22.nerv.v1.HandoffSnapshot.AcknowledgedCoverageEntryR\x14acknowle" +
+	"dgedCoverage\x12%\n\x0eoptional_notes\x18\x13 \x01(\tR\roptionalNotes\x1aG\n\x19Acknowled" +
+	"gedCoverageEntry\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x96\x03\n" +
+	"\x0cSwarmSummary\x12\x19\n\x08swarm_id\x18\x01 \x01(\tR\x07swarmId\x12\x1d\n\nproject_id\x18\x02 \x01(\tR\tpr" +
+	"ojectId\x12!\n\x0cstatus_badge\x18\x03 \x01(\tR\x0bstatusBadge\x12%\n\x0eworking_agents\x18\x04 \x01" +
+	"(\rR\rworkingAgents\x12%\n\x0ewaiting_agents\x18\x05 \x01(\rR\rwaitingAgents\x12%\n\x0ebloc" +
+	"ked_agents\x18\x06 \x01(\rR\rblockedAgents\x12,\n\x12unread_inbox_count\x18\x07 \x01(\rR\x10unr" +
+	"eadInboxCount\x126\n\x17pending_sovereign_cards\x18\x08 \x01(\rR\x15pendingSovereign" +
+	"Cards\x125\n\x14estimated_usd_micros\x18\t \x01(\x03H\x00R\x12estimatedUsdMicros\x88\x01\x01B\x17\n\x15" +
+	"_estimated_usd_micros\"\x99\x01\n\x14CreateProjectRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e" +
+	".nerv.v1.OpKeyR\x05opKey\x12\x12\n\x04name\x18\x02 \x01(\tR\x04name\x12\x19\n\x08repo_ids\x18\x03 \x03(\tR\x07rep" +
+	"oIds\x12+\n\x11required_features\x18\x04 \x03(\tR\x10requiredFeatures\"n\n\x15CreateProje" +
+	"ctResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x12*\n\x07project" +
+	"\x18\x02 \x01(\x0b2\x10.nerv.v1.ProjectR\x07project\"L\n\x13ListProjectsRequest\x125\n\rmin_" +
+	"event_ref\x18\x01 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminEventRef\"\x80\x01\n\x14ListProjects" +
+	"Response\x12,\n\x08projects\x18\x01 \x03(\x0b2\x10.nerv.v1.ProjectR\x08projects\x12:\n\x0fapplie" +
+	"d_through\x18\x02 \x03(\x0b2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xfa\x02\n\x11StartSwar" +
+	"mRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1d\n\nproject_id\x18\x02 " +
+	"\x01(\tR\tprojectId\x12!\n\x0cprofile_name\x18\x03 \x01(\tR\x0bprofileName\x12*\n\x11no_default_" +
+	"prompt\x18\x04 \x01(\x08R\x0fnoDefaultPrompt\x12.\n\x13initial_brief_title\x18\x05 \x01(\tR\x11init" +
+	"ialBriefTitle\x12,\n\x12initial_brief_body\x18\x06 \x01(\tR\x10initialBriefBody\x12(\n\x10r" +
+	"epo_config_path\x18\x07 \x01(\tR\x0erepoConfigPath\x12\x1b\n\trepo_less\x18\x08 \x01(\x08R\x08repoLe" +
+	"ss\x12+\n\x11required_features\x18\t \x03(\tR\x10requiredFeatures\"\x8d\x01\n\x12StartSwarmRe" +
+	"sponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x12$\n\x05swarm\x18\x02 \x01(\x0b" +
+	"2\x0e.nerv.v1.SwarmR\x05swarm\x12&\n\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\"" +
+	"\xf2\x02\n\x15PromoteSessionRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey" +
+	"\x12\x1d\n\nproject_id\x18\x02 \x01(\tR\tprojectId\x12!\n\x0cprofile_name\x18\x03 \x01(\tR\x0bprofileNa" +
+	"me\x122\n\x07handoff\x18\x04 \x01(\x0b2\x18.nerv.v1.HandoffSnapshotR\x07handoff\x12\x14\n\x05adopt\x18" +
+	"\x05 \x01(\x08R\x05adopt\x12%\n\x0eadopt_endpoint\x18\x06 \x01(\tR\radoptEndpoint\x12*\n\x11no_defaul" +
+	"t_prompt\x18\x07 \x01(\x08R\x0fnoDefaultPrompt\x12+\n\x11required_features\x18\x08 \x03(\tR\x10requ" +
+	"iredFeatures\x12&\n\x0fsource_agent_id\x18\t \x01(\tR\rsourceAgentId\"\x98\x02\n\x16Promote" +
+	"SessionResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x12$\n\x05sw" +
+	"arm\x18\x02 \x01(\x0b2\x0e.nerv.v1.SwarmR\x05swarm\x120\n\x0bcoordinator\x18\x03 \x01(\x0b2\x0e.nerv.v1." +
+	"AgentR\x0bcoordinator\x126\n\x17original_session_linked\x18\x04 \x01(\x08R\x15originalSes" +
+	"sionLinked\x12\x1b\n\tlink_note\x18\x05 \x01(\tR\x08linkNote\x12&\n\x0fpending_card_id\x18\x06 \x01(\t" +
+	"R\rpendingCardId\"\xbd\x02\n\x13ControlAgentRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v" +
+	"1.OpKeyR\x05opKey\x12\x19\n\x08agent_id\x18\x02 \x01(\tR\x07agentId\x123\n\x06action\x18\x03 \x01(\x0e2\x1b.nerv" +
+	".v1.AgentControlActionR\x06action\x12\x17\n\x07turn_id\x18\x04 \x01(\tR\x06turnId\x12\x1d\n\nsteer" +
+	"_body\x18\x05 \x01(\tR\tsteerBody\x122\n\x07handoff\x18\x06 \x01(\x0b2\x18.nerv.v1.HandoffSnapsho" +
+	"tR\x07handoff\x12\x16\n\x06reason\x18\x07 \x01(\tR\x06reason\x12+\n\x11required_features\x18\x08 \x03(\tR\x10r" +
+	"equiredFeatures\"\x8f\x01\n\x14ControlAgentResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv." +
+	"v1.OpResultR\x06result\x12$\n\x05agent\x18\x02 \x01(\x0b2\x0e.nerv.v1.AgentR\x05agent\x12&\n\x0fpen" +
+	"ding_card_id\x18\x03 \x01(\tR\rpendingCardId\"\xb3\x01\n\x11CancelTurnRequest\x12%\n\x06op_ke" +
+	"y\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n\x08agent_id\x18\x02 \x01(\tR\x07agentId\x12\x17\n\x07tur" +
+	"n_id\x18\x03 \x01(\tR\x06turnId\x12\x16\n\x06reason\x18\x04 \x01(\tR\x06reason\x12+\n\x11required_features\x18" +
+	"\x05 \x03(\tR\x10requiredFeatures\"?\n\x12CancelTurnResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11." +
+	"nerv.v1.OpResultR\x06result\"\xe4\x01\n\x11StopTargetOutcome\x12\x1b\n\ttarget_id\x18\x01 \x01(" +
+	"\tR\x08targetId\x12(\n\x05phase\x18\x02 \x01(\x0e2\x12.nerv.v1.StopPhaseR\x05phase\x120\n\x14remaini" +
+	"ng_child_pids\x18\x03 \x03(\x05R\x12remainingChildPids\x12\x16\n\x06detail\x18\x04 \x01(\tR\x06detail\x12" +
+	"\x1d\n\nstop_epoch\x18\x05 \x01(\x04R\tstopEpoch\x12\x1f\n\x0btarget_kind\x18\x06 \x01(\tR\ntargetKind\"" +
+	"\xf9\x01\n\x14EmergencyStopRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12" +
+	"\x17\n\x07node_id\x18\x02 \x01(\tR\x06nodeId\x12\x19\n\x08swarm_id\x18\x03 \x01(\tR\x07swarmId\x12\x19\n\x08agent_id\x18" +
+	"\x04 \x01(\tR\x07agentId\x12\x16\n\x06reason\x18\x05 \x01(\tR\x06reason\x12+\n\x11required_features\x18\x06 \x03(" +
+	"\tR\x10requiredFeatures\x12&\n\x0fall_owned_nodes\x18\x07 \x01(\x08R\rallOwnedNodes\"\xd0\x01\n\x15" +
+	"EmergencyStopResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result" +
+	"\x127\n\roverall_phase\x18\x02 \x01(\x0e2\x12.nerv.v1.StopPhaseR\x0coverallPhase\x12\x1d\n\nsto" +
+	"p_epoch\x18\x03 \x01(\x04R\tstopEpoch\x124\n\x07targets\x18\x04 \x03(\x0b2\x1a.nerv.v1.StopTargetOu" +
+	"tcomeR\x07targets\"\x8b\x01\n\x16GetMeshOverviewRequest\x125\n\rmin_event_ref\x18\x01 \x01(\x0b" +
+	"2\x11.nerv.v1.EventRefR\x0bminEventRef\x12\x1b\n\tpage_size\x18\x02 \x01(\rR\x08pageSize\x12\x1d\n" +
+	"\npage_token\x18\x03 \x01(\tR\tpageToken\"\xaf\x02\n\x17GetMeshOverviewResponse\x12-\n\x06swar" +
+	"ms\x18\x01 \x03(\x0b2\x15.nerv.v1.SwarmSummaryR\x06swarms\x12&\n\x0fnext_page_token\x18\x02 \x01(\t" +
+	"R\rnextPageToken\x12'\n\x0ftruncated_count\x18\x03 \x01(\rR\x0etruncatedCount\x12.\n\x13pend" +
+	"ing_cards_total\x18\x04 \x01(\rR\x11pendingCardsTotal\x12(\n\x10local_trust_only\x18\x05 \x01" +
+	"(\x08R\x0elocalTrustOnly\x12:\n\x0fapplied_through\x18\x06 \x03(\x0b2\x11.nerv.v1.EventRefR\x0e" +
+	"appliedThrough\"k\n\x17GetSwarmSnapshotRequest\x12\x19\n\x08swarm_id\x18\x01 \x01(\tR\x07swa" +
+	"rmId\x125\n\rmin_event_ref\x18\x02 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminEventRef\"\xa4\x01\n\x18" +
+	"GetSwarmSnapshotResponse\x12$\n\x05swarm\x18\x01 \x01(\x0b2\x0e.nerv.v1.SwarmR\x05swarm\x12&" +
+	"\n\x06agents\x18\x02 \x03(\x0b2\x0e.nerv.v1.AgentR\x06agents\x12:\n\x0fapplied_through\x18\x03 \x03(\x0b2" +
+	"\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xb9\x01\n\x11NotifySelfRequest\x12%\n\x06op_k" +
+	"ey\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1f\n\x0binstance_id\x18\x02 \x01(\tR\ninstanceId" +
+	"\x12\x1b\n\trun_epoch\x18\x03 \x01(\x04R\x08runEpoch\x12\x12\n\x04note\x18\x04 \x01(\tR\x04note\x12+\n\x11required_fe" +
+	"atures\x18\x05 \x03(\tR\x10requiredFeatures\"?\n\x12NotifySelfResponse\x12)\n\x06result\x18\x01" +
+	" \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\"\xa7\x02\n\x11ListAgentsRequest\x12\x19\n\x08swarm_i" +
+	"d\x18\x01 \x01(\tR\x07swarmId\x12\x17\n\x07node_id\x18\x02 \x01(\tR\x06nodeId\x12\x12\n\x04role\x18\x03 \x01(\tR\x04role\x12<\n" +
+	"\x0eruntime_states\x18\x04 \x03(\x0e2\x15.nerv.v1.RuntimeStateR\rruntimeStates\x12\x19\n\x08o" +
+	"wner_id\x18\x05 \x01(\tR\x07ownerId\x125\n\rmin_event_ref\x18\x06 \x01(\x0b2\x11.nerv.v1.EventRef" +
+	"R\x0bminEventRef\x12\x1b\n\tpage_size\x18\x07 \x01(\rR\x08pageSize\x12\x1d\n\npage_token\x18\x08 \x01(\tR\t" +
+	"pageToken\"\xa0\x01\n\x12ListAgentsResponse\x12&\n\x06agents\x18\x01 \x03(\x0b2\x0e.nerv.v1.Agent" +
+	"R\x06agents\x12&\n\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12:\n\x0fapplied_thro" +
+	"ugh\x18\x03 \x03(\x0b2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xa5\x01\n\x11ListSwarmsReque" +
+	"st\x12\x1d\n\nproject_id\x18\x01 \x01(\tR\tprojectId\x125\n\rmin_event_ref\x18\x02 \x01(\x0b2\x11.nerv." +
+	"v1.EventRefR\x0bminEventRef\x12\x1b\n\tpage_size\x18\x03 \x01(\rR\x08pageSize\x12\x1d\n\npage_to" +
+	"ken\x18\x04 \x01(\tR\tpageToken\"\xa0\x01\n\x12ListSwarmsResponse\x12&\n\x06swarms\x18\x01 \x03(\x0b2\x0e.ne" +
+	"rv.v1.SwarmR\x06swarms\x12&\n\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12:\n\x0fa" +
+	"pplied_through\x18\x03 \x03(\x0b2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x83\x02\n\x16Resu" +
+	"meAfterStopRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x17\n\x07nod" +
+	"e_id\x18\x02 \x01(\tR\x06nodeId\x12\x19\n\x08swarm_id\x18\x03 \x01(\tR\x07swarmId\x12\x19\n\x08agent_id\x18\x04 \x01(\tR" +
+	"\x07agentId\x12.\n\x13expected_stop_epoch\x18\x05 \x01(\x04R\x11expectedStopEpoch\x12\x16\n\x06reas" +
+	"on\x18\x06 \x01(\tR\x06reason\x12+\n\x11required_features\x18\x07 \x03(\tR\x10requiredFeatures\"\xa5\x01" +
+	"\n\x17ResumeAfterStopResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06re" +
+	"sult\x127\n\roverall_phase\x18\x02 \x01(\x0e2\x12.nerv.v1.StopPhaseR\x0coverallPhase\x12&\n" +
+	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId*\x83\x01\n\rOwnershipMode\x12\x1e\n\x1aOWNER" +
+	"SHIP_MODE_UNSPECIFIED\x10\x00\x12\x1a\n\x16OWNERSHIP_MODE_SPAWNED\x10\x01\x12\x1a\n\x16OWNERSHIP" +
+	"_MODE_ADOPTED\x10\x02\x12\x1a\n\x16OWNERSHIP_MODE_BRIDGED\x10\x03*{\n\tTrustTier\x12\x1a\n\x16TRUS" +
+	"T_TIER_UNSPECIFIED\x10\x00\x12\x1e\n\x1aTRUST_TIER_SAME_OWNER_OPEN\x10\x01\x12\x16\n\x12TRUST_TI" +
+	"ER_GUARDED\x10\x02\x12\x1a\n\x16TRUST_TIER_QUARANTINED\x10\x03*p\n\nPromptMode\x12\x1b\n\x17PROMPT" +
+	"_MODE_UNSPECIFIED\x10\x00\x12\x17\n\x13PROMPT_MODE_DEFAULT\x10\x01\x12\x16\n\x12PROMPT_MODE_CUST" +
+	"OM\x10\x02\x12\x14\n\x10PROMPT_MODE_NONE\x10\x03*\x8f\x01\n\x0cQuiesceState\x12\x1d\n\x19QUIESCE_STATE_UNS" +
+	"PECIFIED\x10\x00\x12\x1b\n\x17QUIESCE_STATE_QUIESCENT\x10\x01\x12#\n\x1fQUIESCE_STATE_BACKGRO" +
+	"UND_ACTIVE\x10\x02\x12\x1e\n\x1aQUIESCE_STATE_UNOBSERVABLE\x10\x03*\xe6\x01\n\tStopPhase\x12\x1a\n\x16ST" +
+	"OP_PHASE_UNSPECIFIED\x10\x00\x12\x16\n\x12STOP_PHASE_RUNNING\x10\x01\x12\x1d\n\x19STOP_PHASE_STO" +
+	"P_REQUESTED\x10\x02\x12%\n!STOP_PHASE_LOCAL_ADMISSION_CLOSED\x10\x03\x12\x17\n\x13STOP_PHA" +
+	"SE_STOPPING\x10\x04\x12\x16\n\x12STOP_PHASE_STOPPED\x10\x05\x12\x16\n\x12STOP_PHASE_PARTIAL\x10\x06\x12\x16\n" +
+	"\x12STOP_PHASE_UNKNOWN\x10\x07*\xb0\x02\n\x12AgentControlAction\x12$\n AGENT_CONTROL_AC" +
+	"TION_UNSPECIFIED\x10\x00\x12\x1e\n\x1aAGENT_CONTROL_ACTION_SPAWN\x10\x01\x12$\n AGENT_CONT" +
+	"ROL_ACTION_CANCEL_TURN\x10\x02\x12\x1e\n\x1aAGENT_CONTROL_ACTION_STEER\x10\x03\x12\x1d\n\x19AGEN" +
+	"T_CONTROL_ACTION_KILL\x10\x04\x12-\n)AGENT_CONTROL_ACTION_RESPAWN_FROM_HAN" +
+	"DOFF\x10\x05\x12\x1f\n\x1bAGENT_CONTROL_ACTION_RETIRE\x10\x06\x12\x1f\n\x1bAGENT_CONTROL_ACTION_" +
+	"DETACH\x10\x07*\xb9\x01\n\x0fMcpEndpointRole\x12!\n\x1dMCP_ENDPOINT_ROLE_UNSPECIFIED\x10\x00\x12" +
+	"\x1c\n\x18MCP_ENDPOINT_ROLE_WORKER\x10\x01\x12#\n\x1fMCP_ENDPOINT_ROLE_WORKER_SEARCH" +
+	"\x10\x02\x12\x1e\n\x1aMCP_ENDPOINT_ROLE_GARDENER\x10\x03\x12 \n\x1cMCP_ENDPOINT_ROLE_GATEKEEP" +
+	"ER\x10\x042\x83\x08\n\x0cSwarmService\x12N\n\rCreateProject\x12\x1d.nerv.v1.CreateProjectRe" +
+	"quest\x1a\x1e.nerv.v1.CreateProjectResponse\x12K\n\x0cListProjects\x12\x1c.nerv.v1." +
+	"ListProjectsRequest\x1a\x1d.nerv.v1.ListProjectsResponse\x12E\n\nStartSwarm" +
+	"\x12\x1a.nerv.v1.StartSwarmRequest\x1a\x1b.nerv.v1.StartSwarmResponse\x12Q\n\x0ePro" +
+	"moteSession\x12\x1e.nerv.v1.PromoteSessionRequest\x1a\x1f.nerv.v1.PromoteSes" +
+	"sionResponse\x12K\n\x0cControlAgent\x12\x1c.nerv.v1.ControlAgentRequest\x1a\x1d.ner" +
+	"v.v1.ControlAgentResponse\x12E\n\nCancelTurn\x12\x1a.nerv.v1.CancelTurnRequ" +
+	"est\x1a\x1b.nerv.v1.CancelTurnResponse\x12N\n\rEmergencyStop\x12\x1d.nerv.v1.Emer" +
+	"gencyStopRequest\x1a\x1e.nerv.v1.EmergencyStopResponse\x12T\n\x0fGetMeshOverv" +
+	"iew\x12\x1f.nerv.v1.GetMeshOverviewRequest\x1a .nerv.v1.GetMeshOverviewRe" +
+	"sponse\x12W\n\x10GetSwarmSnapshot\x12 .nerv.v1.GetSwarmSnapshotRequest\x1a!.n" +
+	"erv.v1.GetSwarmSnapshotResponse\x12E\n\nNotifySelf\x12\x1a.nerv.v1.NotifySe" +
+	"lfRequest\x1a\x1b.nerv.v1.NotifySelfResponse\x12E\n\nListAgents\x12\x1a.nerv.v1.L" +
+	"istAgentsRequest\x1a\x1b.nerv.v1.ListAgentsResponse\x12E\n\nListSwarms\x12\x1a.ne" +
+	"rv.v1.ListSwarmsRequest\x1a\x1b.nerv.v1.ListSwarmsResponse\x12T\n\x0fResumeAf" +
+	"terStop\x12\x1f.nerv.v1.ResumeAfterStopRequest\x1a .nerv.v1.ResumeAfterSt" +
+	"opResponseB\x90\x01\n\x0bcom.nerv.v1B\nSwarmProtoP\x01Z8github.com/lose4578/ne" +
+	"rv-swarm/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\x07Nerv.V1\xca\x02\x07Nerv\\V1\xe2\x02\x13N" +
+	"erv\\V1\\GPBMetadata\xea\x02\x08Nerv::V1b\x06proto3"
 
 var (
 	file_nerv_v1_swarm_proto_rawDescOnce sync.Once

@@ -11,12 +11,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	clitui "github.com/nerv-project/nerv/clients/cli-tui"
+	clitui "github.com/lose4578/nerv-swarm/clients/cli-tui"
 )
 
 // TestVNextLiveServeE2E 通过环境变量 NERV_LIVE_VNEXT_ADDR 驱动真实的 VNextBackend
@@ -29,7 +31,7 @@ func TestVNextLiveServeE2E(t *testing.T) {
 	}
 	repoDir := strings.TrimSpace(os.Getenv("NERV_LIVE_VNEXT_REPO"))
 	if repoDir == "" {
-		t.Fatal("联调必须设置 NERV_LIVE_VNEXT_REPO 指向真实临时 Git 仓库")
+		repoDir = initLiveTempGitRepo(t)
 	}
 	token := strings.TrimSpace(os.Getenv("NERV_LIVE_VNEXT_TOKEN"))
 	preSeededSwarmID := strings.TrimSpace(os.Getenv("NERV_LIVE_VNEXT_SWARM"))
@@ -452,7 +454,32 @@ func TestVNextLiveServeE2E(t *testing.T) {
 		t.Fatalf("[6. GetArtifact ?meta=1] 不应返回 data 原文字段: %s", string(metaRaw))
 	}
 
-	// 中文 FTS5 活记忆检索（含 3+ 字 trigram 与 2 字短词）
+	// 中文 FTS5 活记忆检索（含 3+ 字 trigram 与 2 字短词）；未预置时通过真实 HTTP MCP /mcp/coordinator 写入一条活记忆
+	if preSeededSwarmID == "" {
+		mcpReq, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "post",
+				"arguments": map[string]any{
+					"text":        "真进程联调写入项目活记忆",
+					"memory_note": "真进程联调回环免代理与中文短词检索验证",
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("[6. SeedMemory] 序列化 MCP 请求失败: %v", err)
+		}
+		mcpResp, mcpRaw := doRaw(http.MethodPost, "/mcp/coordinator", mcpReq, map[string]string{
+			"X-Nerv-Swarm": targetSwarmID,
+			"X-Nerv-Agent": "coordinator",
+			"X-Nerv-Role":  "coordinator",
+		})
+		if mcpResp.StatusCode != http.StatusOK || strings.Contains(string(mcpRaw), `"isError":true`) || strings.Contains(string(mcpRaw), `"error":`) {
+			t.Fatalf("[6. SeedMemory] 通过 /mcp/coordinator 写入活记忆失败: status=%d body=%s", mcpResp.StatusCode, string(mcpRaw))
+		}
+	}
 	var targetProjectID string
 	for _, sw := range snap.Swarms {
 		if sw.SwarmID == targetSwarmID {
@@ -553,6 +580,28 @@ func TestVNextLiveServeE2E(t *testing.T) {
 			t.Fatalf("[8. StopSwarm] 期望状态 stopped，实际 %q", sw.Status)
 		}
 	}
+}
+
+func initLiveTempGitRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("初始化临时联调 Git 仓库失败 (git %v): %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-q")
+	runGit("config", "user.email", "live-test@example.com")
+	runGit("config", "user.name", "Live Test")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# live-test\n"), 0o644); err != nil {
+		t.Fatalf("写入临时仓库 README.md 失败: %v", err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-q", "-m", "init")
+	return dir
 }
 
 func newLiveLoopbackClient(timeout time.Duration) *http.Client {

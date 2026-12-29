@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/nerv-project/nerv/pkg/spi"
+	"github.com/lose4578/nerv-swarm/pkg/spi"
 )
 
 // InspectClient 提取存活 holder.Client 的版本、进程组 PGID、存活子进程列表及状态目录元信息。

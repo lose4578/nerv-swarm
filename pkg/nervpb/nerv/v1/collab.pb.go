@@ -4647,474 +4647,248 @@ func (x *ReadDirectMessagesResponse) GetAppliedThrough() []*EventRef {
 var File_nerv_v1_collab_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_collab_proto_rawDesc = "" +
-	"\n" +
-	"\x14nerv/v1/collab.proto\x12\anerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\"\x91\x01\n" +
-	"\x0fRoomParticipant\x12%\n" +
-	"\x0eparticipant_id\x18\x01 \x01(\tR\rparticipantId\x120\n" +
-	"\tprincipal\x18\x02 \x01(\v2\x12.nerv.v1.PrincipalR\tprincipal\x12%\n" +
-	"\x04role\x18\x03 \x01(\x0e2\x11.nerv.v1.RoomRoleR\x04role\"\xf6\x03\n" +
-	"\vScopeConfig\x12\x16\n" +
-	"\x06preset\x18\x01 \x01(\tR\x06preset\x121\n" +
-	"\n" +
-	"scope_kind\x18\x02 \x01(\x0e2\x12.nerv.v1.ScopeKindR\tscopeKind\x12\x19\n" +
-	"\bscope_id\x18\x03 \x01(\tR\ascopeId\x12\x14\n" +
-	"\x05topic\x18\x04 \x01(\tR\x05topic\x12@\n" +
-	"\x0fmembership_mode\x18\x05 \x01(\x0e2\x17.nerv.v1.MembershipModeR\x0emembershipMode\x124\n" +
-	"\vwake_policy\x18\x06 \x01(\x0e2\x13.nerv.v1.WakePolicyR\n" +
-	"wakePolicy\x12+\n" +
-	"\x06rhythm\x18\a \x01(\x0e2\x13.nerv.v1.RoomRhythmR\x06rhythm\x12<\n" +
-	"\fparticipants\x18\b \x03(\v2\x18.nerv.v1.RoomParticipantR\fparticipants\x12%\n" +
-	"\x0eescrow_enabled\x18\t \x01(\bR\rescrowEnabled\x12\x19\n" +
-	"\bmax_msgs\x18\n" +
-	" \x01(\rR\amaxMsgs\x12\x1f\n" +
-	"\vttl_seconds\x18\v \x01(\x04R\n" +
-	"ttlSeconds\x12%\n" +
-	"\x0ereadonly_share\x18\f \x01(\bR\rreadonlyShare\"\xd1\x02\n" +
-	"\x12BlindRoundOpenSpec\x12\x14\n" +
-	"\x05round\x18\x01 \x01(\rR\x05round\x12\x1b\n" +
-	"\tphase_rev\x18\x02 \x01(\x04R\bphaseRev\x12\x1d\n" +
-	"\n" +
-	"prompt_ref\x18\x03 \x01(\tR\tpromptRef\x12\x16\n" +
-	"\x06voters\x18\x04 \x03(\tR\x06voters\x12\x1d\n" +
-	"\n" +
-	"min_quorum\x18\x05 \x01(\rR\tminQuorum\x126\n" +
-	"\bdeadline\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\bdeadline\x12;\n" +
-	"\fon_shortfall\x18\a \x01(\x0e2\x18.nerv.v1.ShortfallPolicyR\vonShortfall\x12=\n" +
-	"\fearly_reveal\x18\b \x01(\x0e2\x1a.nerv.v1.EarlyRevealPolicyR\vearlyReveal\"\xb7\x04\n" +
-	"\x0fRoomStateHeader\x12+\n" +
-	"\x06rhythm\x18\x01 \x01(\x0e2\x13.nerv.v1.RoomRhythmR\x06rhythm\x12\x14\n" +
-	"\x05round\x18\x02 \x01(\rR\x05round\x12.\n" +
-	"\x05phase\x18\x03 \x01(\x0e2\x18.nerv.v1.BlindRoundPhaseR\x05phase\x12'\n" +
-	"\x0fcommitted_count\x18\x04 \x01(\rR\x0ecommittedCount\x126\n" +
-	"\bdeadline\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\bdeadline\x12*\n" +
-	"\amy_role\x18\x06 \x01(\x0e2\x11.nerv.v1.RoomRoleR\x06myRole\x12\"\n" +
-	"\rmy_commit_ref\x18\a \x01(\tR\vmyCommitRef\x12'\n" +
-	"\x0fallowed_actions\x18\b \x03(\tR\x0eallowedActions\x12\x1d\n" +
-	"\n" +
-	"min_quorum\x18\t \x01(\rR\tminQuorum\x12\x1f\n" +
-	"\vvoter_count\x18\n" +
-	" \x01(\rR\n" +
-	"voterCount\x12\x1b\n" +
-	"\tphase_rev\x18\v \x01(\x04R\bphaseRev\x12;\n" +
-	"\fon_shortfall\x18\f \x01(\x0e2\x18.nerv.v1.ShortfallPolicyR\vonShortfall\x12=\n" +
-	"\fearly_reveal\x18\r \x01(\x0e2\x1a.nerv.v1.EarlyRevealPolicyR\vearlyReveal\"\xc0\x04\n" +
-	"\fBoardMessage\x12#\n" +
-	"\x03ref\x18\x01 \x01(\v2\x11.nerv.v1.EventRefR\x03ref\x12\x1b\n" +
-	"\tscope_ref\x18\x02 \x01(\tR\bscopeRef\x12\x1b\n" +
-	"\tevent_uri\x18\x03 \x01(\tR\beventUri\x12\x18\n" +
-	"\achannel\x18\x04 \x01(\tR\achannel\x12\x12\n" +
-	"\x04from\x18\x05 \x01(\tR\x04from\x120\n" +
-	"\tprincipal\x18\x06 \x01(\v2\x12.nerv.v1.PrincipalR\tprincipal\x12+\n" +
-	"\x06intent\x18\a \x01(\x0e2\x13.nerv.v1.IntentKindR\x06intent\x12\x14\n" +
-	"\x05title\x18\b \x01(\tR\x05title\x12\x12\n" +
-	"\x04body\x18\t \x01(\tR\x04body\x12+\n" +
-	"\x11explicit_mentions\x18\n" +
-	" \x03(\tR\x10explicitMentions\x12+\n" +
-	"\x11resolved_mentions\x18\v \x03(\tR\x10resolvedMentions\x12+\n" +
-	"\aparents\x18\f \x03(\v2\x11.nerv.v1.EventRefR\aparents\x12'\n" +
-	"\x05basis\x18\r \x03(\v2\x11.nerv.v1.EventRefR\x05basis\x12\x19\n" +
-	"\bref_uris\x18\x0e \x03(\tR\arefUris\x12\x14\n" +
-	"\x05round\x18\x0f \x01(\rR\x05round\x129\n" +
-	"\n" +
-	"created_at\x18\x10 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\xca\x02\n" +
-	"\x12ArtifactDescriptor\x12\x10\n" +
-	"\x03uri\x18\x01 \x01(\tR\x03uri\x12\x16\n" +
-	"\x06sha256\x18\x02 \x01(\tR\x06sha256\x12\x1d\n" +
-	"\n" +
-	"size_bytes\x18\x03 \x01(\x04R\tsizeBytes\x12\x1d\n" +
-	"\n" +
-	"media_type\x18\x04 \x01(\tR\tmediaType\x12F\n" +
-	"\x11workspace_binding\x18\x05 \x01(\v2\x19.nerv.v1.WorkspaceBindingR\x10workspaceBinding\x12\x1d\n" +
-	"\n" +
-	"local_only\x18\x06 \x01(\bR\tlocalOnly\x12*\n" +
-	"\x11provider_node_ids\x18\a \x03(\tR\x0fproviderNodeIds\x129\n" +
-	"\n" +
-	"created_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\xf2\x01\n" +
-	"\vLeaseRecord\x12\x17\n" +
-	"\arepo_id\x18\x01 \x01(\tR\x06repoId\x12\x1d\n" +
-	"\n" +
-	"target_ref\x18\x02 \x01(\tR\ttargetRef\x12*\n" +
-	"\x06holder\x18\x03 \x01(\v2\x12.nerv.v1.PrincipalR\x06holder\x12\x1f\n" +
-	"\vgrant_epoch\x18\x04 \x01(\x04R\n" +
-	"grantEpoch\x12#\n" +
-	"\radvisory_only\x18\x05 \x01(\bR\fadvisoryOnly\x129\n" +
-	"\n" +
-	"expires_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"\xad\x03\n" +
-	"\vTriggerRule\x12\x17\n" +
-	"\arule_id\x18\x01 \x01(\tR\x06ruleId\x12\x19\n" +
-	"\brule_rev\x18\x02 \x01(\x04R\aruleRev\x12*\n" +
-	"\x11home_authority_id\x18\x03 \x01(\tR\x0fhomeAuthorityId\x12\x1b\n" +
-	"\tscope_ref\x18\x04 \x01(\tR\bscopeRef\x12(\n" +
-	"\x04kind\x18\x05 \x01(\x0e2\x14.nerv.v1.TriggerKindR\x04kind\x12\x1b\n" +
-	"\tcron_expr\x18\x06 \x01(\tR\bcronExpr\x12!\n" +
-	"\fevent_filter\x18\a \x01(\tR\veventFilter\x12=\n" +
-	"\x0emisfire_policy\x18\b \x01(\x0e2\x16.nerv.v1.MisfirePolicyR\rmisfirePolicy\x12=\n" +
-	"\vconcurrency\x18\t \x01(\x0e2\x1b.nerv.v1.TriggerConcurrencyR\vconcurrency\x12\x1f\n" +
-	"\vtarget_role\x18\n" +
-	" \x01(\tR\n" +
-	"targetRole\x12\x18\n" +
-	"\aenabled\x18\v \x01(\bR\aenabled\"\xfd\x03\n" +
-	"\x12PostMessageRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1b\n" +
-	"\tscope_ref\x18\x02 \x01(\tR\bscopeRef\x12\x18\n" +
-	"\achannel\x18\x03 \x01(\tR\achannel\x12+\n" +
-	"\x06intent\x18\x04 \x01(\x0e2\x13.nerv.v1.IntentKindR\x06intent\x12\x14\n" +
-	"\x05title\x18\x05 \x01(\tR\x05title\x12\x12\n" +
-	"\x04body\x18\x06 \x01(\tR\x04body\x12+\n" +
-	"\x11explicit_mentions\x18\a \x03(\tR\x10explicitMentions\x12+\n" +
-	"\aparents\x18\b \x03(\v2\x11.nerv.v1.EventRefR\aparents\x12'\n" +
-	"\x05basis\x18\t \x03(\v2\x11.nerv.v1.EventRefR\x05basis\x12\x19\n" +
-	"\bref_uris\x18\n" +
-	" \x03(\tR\arefUris\x127\n" +
-	"\x15expected_resource_rev\x18\v \x01(\x04H\x00R\x13expectedResourceRev\x88\x01\x01\x12\x14\n" +
-	"\x05round\x18\f \x01(\rR\x05round\x12+\n" +
-	"\x11required_features\x18\r \x03(\tR\x10requiredFeaturesB\x18\n" +
-	"\x16_expected_resource_rev\"q\n" +
-	"\x13PostMessageResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12/\n" +
-	"\amessage\x18\x02 \x01(\v2\x15.nerv.v1.BoardMessageR\amessage\"\xa7\x02\n" +
-	"\x13ReadMessagesRequest\x12\x1b\n" +
-	"\tscope_ref\x18\x01 \x01(\tR\bscopeRef\x12\x18\n" +
-	"\achannel\x18\x02 \x01(\tR\achannel\x12\x12\n" +
-	"\x04seqs\x18\x03 \x03(\x04R\x04seqs\x12.\n" +
-	"\tafter_ref\x18\x04 \x01(\v2\x11.nerv.v1.EventRefR\bafterRef\x125\n" +
-	"\rmin_event_ref\x18\x05 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x14\n" +
-	"\x05limit\x18\x06 \x01(\rR\x05limit\x120\n" +
-	"\n" +
-	"before_ref\x18\a \x01(\v2\x11.nerv.v1.EventRefR\tbeforeRef\x12\x16\n" +
-	"\x06latest\x18\b \x01(\bR\x06latest\"\xbe\x01\n" +
-	"\x14ReadMessagesResponse\x121\n" +
-	"\bmessages\x18\x01 \x03(\v2\x15.nerv.v1.BoardMessageR\bmessages\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\x127\n" +
-	"\n" +
-	"room_state\x18\x03 \x01(\v2\x18.nerv.v1.RoomStateHeaderR\troomState\"\xc8\x01\n" +
-	"\x18SendDirectMessageRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n" +
-	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12\x0e\n" +
-	"\x02to\x18\x03 \x01(\tR\x02to\x12\x12\n" +
-	"\x04body\x18\x04 \x01(\tR\x04body\x12\x19\n" +
-	"\bref_uris\x18\x05 \x03(\tR\arefUris\x12+\n" +
-	"\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\"w\n" +
-	"\x19SendDirectMessageResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12/\n" +
-	"\amessage\x18\x02 \x01(\v2\x15.nerv.v1.BoardMessageR\amessage\"\xec\x01\n" +
-	"\x14ManageChannelRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n" +
-	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12\x18\n" +
-	"\achannel\x18\x03 \x01(\tR\achannel\x12.\n" +
-	"\x06action\x18\x04 \x01(\x0e2\x16.nerv.v1.ChannelActionR\x06action\x12\x1b\n" +
-	"\tmember_id\x18\x05 \x01(\tR\bmemberId\x12+\n" +
-	"\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\"B\n" +
-	"\x15ManageChannelResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"\xb4\x01\n" +
-	"\x11CreateRoomRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12,\n" +
-	"\x06config\x18\x02 \x01(\v2\x14.nerv.v1.ScopeConfigR\x06config\x12\x1d\n" +
-	"\n" +
-	"project_id\x18\x03 \x01(\tR\tprojectId\x12+\n" +
-	"\x11required_features\x18\x04 \x03(\tR\x10requiredFeatures\"\xbb\x01\n" +
-	"\x12CreateRoomResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12$\n" +
-	"\x0eroom_scope_ref\x18\x02 \x01(\tR\froomScopeRef\x12,\n" +
-	"\x06config\x18\x03 \x01(\v2\x14.nerv.v1.ScopeConfigR\x06config\x12&\n" +
-	"\x0fpending_card_id\x18\x04 \x01(\tR\rpendingCardId\"\xfc\x03\n" +
-	"\x12ControlRoomRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12$\n" +
-	"\x0eroom_scope_ref\x18\x02 \x01(\tR\froomScopeRef\x122\n" +
-	"\x06action\x18\x03 \x01(\x0e2\x1a.nerv.v1.RoomControlActionR\x06action\x12<\n" +
-	"\fparticipants\x18\x04 \x03(\v2\x18.nerv.v1.RoomParticipantR\fparticipants\x12:\n" +
-	"\n" +
-	"round_spec\x18\x05 \x01(\v2\x1b.nerv.v1.BlindRoundOpenSpecR\troundSpec\x12\x14\n" +
-	"\x05round\x18\x06 \x01(\rR\x05round\x12(\n" +
-	"\x10target_scope_ref\x18\a \x01(\tR\x0etargetScopeRef\x12#\n" +
-	"\rsummary_title\x18\b \x01(\tR\fsummaryTitle\x12!\n" +
-	"\fsummary_body\x18\t \x01(\tR\vsummaryBody\x126\n" +
-	"\rincluded_refs\x18\n" +
-	" \x03(\v2\x11.nerv.v1.EventRefR\fincludedRefs\x12+\n" +
-	"\x11required_features\x18\v \x03(\tR\x10requiredFeatures\"\xd1\x01\n" +
-	"\x13ControlRoomResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x127\n" +
-	"\n" +
-	"room_state\x18\x02 \x01(\v2\x18.nerv.v1.RoomStateHeaderR\troomState\x12.\n" +
-	"\x13graduated_event_uri\x18\x03 \x01(\tR\x11graduatedEventUri\x12&\n" +
-	"\x0fpending_card_id\x18\x04 \x01(\tR\rpendingCardId\"\x9d\x01\n" +
-	"\x12BrowseForumRequest\x12\x1b\n" +
-	"\tscope_ref\x18\x01 \x01(\tR\bscopeRef\x125\n" +
-	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x14\n" +
-	"\x05limit\x18\x03 \x01(\rR\x05limit\x12\x1d\n" +
-	"\n" +
-	"page_token\x18\x04 \x01(\tR\tpageToken\"\xa6\x01\n" +
-	"\x13BrowseForumResponse\x12+\n" +
-	"\x05posts\x18\x01 \x03(\v2\x15.nerv.v1.BoardMessageR\x05posts\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12:\n" +
-	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x94\x01\n" +
-	"\x12SearchForumRequest\x12\x1b\n" +
-	"\tscope_ref\x18\x01 \x01(\tR\bscopeRef\x12\x14\n" +
-	"\x05query\x18\x02 \x01(\tR\x05query\x125\n" +
-	"\rmin_event_ref\x18\x03 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x14\n" +
-	"\x05limit\x18\x04 \x01(\rR\x05limit\"\x82\x01\n" +
-	"\x13SearchForumResponse\x12/\n" +
-	"\amatches\x18\x01 \x03(\v2\x15.nerv.v1.BoardMessageR\amatches\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\\\n" +
-	"\x11ResolveRefRequest\x12\x10\n" +
-	"\x03uri\x18\x01 \x01(\tR\x03uri\x125\n" +
-	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\xb5\x02\n" +
-	"\x12ResolveRefResponse\x12\x10\n" +
-	"\x03uri\x18\x01 \x01(\tR\x03uri\x12@\n" +
-	"\x0fauthority_class\x18\x02 \x01(\x0e2\x17.nerv.v1.AuthorityClassR\x0eauthorityClass\x12/\n" +
-	"\amessage\x18\x03 \x01(\v2\x15.nerv.v1.BoardMessageR\amessage\x127\n" +
-	"\bartifact\x18\x04 \x01(\v2\x1b.nerv.v1.ArtifactDescriptorR\bartifact\x12%\n" +
-	"\x0eartifact_bytes\x18\x05 \x01(\fR\rartifactBytes\x12:\n" +
-	"\x0fapplied_through\x18\x06 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x82\x02\n" +
-	"\x12PutArtifactRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\x12\x1d\n" +
-	"\n" +
-	"media_type\x18\x03 \x01(\tR\tmediaType\x12F\n" +
-	"\x11workspace_binding\x18\x04 \x01(\v2\x19.nerv.v1.WorkspaceBindingR\x10workspaceBinding\x12\x1d\n" +
-	"\n" +
-	"local_only\x18\x05 \x01(\bR\tlocalOnly\x12+\n" +
-	"\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\"}\n" +
-	"\x13PutArtifactResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12;\n" +
-	"\n" +
-	"descriptor\x18\x02 \x01(\v2\x1b.nerv.v1.ArtifactDescriptorR\n" +
-	"descriptor\"&\n" +
-	"\x12GetArtifactRequest\x12\x10\n" +
-	"\x03uri\x18\x01 \x01(\tR\x03uri\"f\n" +
-	"\x13GetArtifactResponse\x12;\n" +
-	"\n" +
-	"descriptor\x18\x01 \x01(\v2\x1b.nerv.v1.ArtifactDescriptorR\n" +
-	"descriptor\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\"\xb4\x03\n" +
-	"\x13OperateLeaseRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12,\n" +
-	"\x06action\x18\x02 \x01(\x0e2\x14.nerv.v1.LeaseActionR\x06action\x12\x17\n" +
-	"\arepo_id\x18\x03 \x01(\tR\x06repoId\x12\x1d\n" +
-	"\n" +
-	"target_ref\x18\x04 \x01(\tR\ttargetRef\x12#\n" +
-	"\rexpected_head\x18\x05 \x01(\tR\fexpectedHead\x12\x1d\n" +
-	"\n" +
-	"new_commit\x18\x06 \x01(\tR\tnewCommit\x12\x1f\n" +
-	"\vtree_digest\x18\a \x01(\tR\n" +
-	"treeDigest\x12\x1f\n" +
-	"\vgrant_epoch\x18\b \x01(\x04R\n" +
-	"grantEpoch\x12<\n" +
-	"\x10verification_ref\x18\t \x01(\v2\x11.nerv.v1.EventRefR\x0fverificationRef\x12\x1f\n" +
-	"\vttl_seconds\x18\n" +
-	" \x01(\x04R\n" +
-	"ttlSeconds\x12+\n" +
-	"\x11required_features\x18\v \x03(\tR\x10requiredFeatures\"m\n" +
-	"\x14OperateLeaseResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12*\n" +
-	"\x05lease\x18\x02 \x01(\v2\x14.nerv.v1.LeaseRecordR\x05lease\"\xde\x02\n" +
-	"\x11PublishRefRequest\x12 \n" +
-	"\x03key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x03key\x12\x17\n" +
-	"\arepo_id\x18\x02 \x01(\tR\x06repoId\x12\x1d\n" +
-	"\n" +
-	"target_ref\x18\x03 \x01(\tR\ttargetRef\x12#\n" +
-	"\rexpected_head\x18\x04 \x01(\tR\fexpectedHead\x12\x1d\n" +
-	"\n" +
-	"new_commit\x18\x05 \x01(\tR\tnewCommit\x12\x1f\n" +
-	"\vtree_digest\x18\x06 \x01(\tR\n" +
-	"treeDigest\x12\x1f\n" +
-	"\vgrant_epoch\x18\a \x01(\x04R\n" +
-	"grantEpoch\x12<\n" +
-	"\x10verification_ref\x18\b \x01(\v2\x11.nerv.v1.EventRefR\x0fverificationRef\x12+\n" +
-	"\x11required_features\x18\t \x03(\tR\x10requiredFeatures\"?\n" +
-	"\x12PublishRefResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"e\n" +
-	"\x11QueryTraceRequest\x12\x19\n" +
-	"\btrace_id\x18\x01 \x01(\tR\atraceId\x125\n" +
-	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\x9a\x01\n" +
-	"\x12QueryTraceResponse\x12\x19\n" +
-	"\btrace_id\x18\x01 \x01(\tR\atraceId\x12-\n" +
-	"\x06events\x18\x02 \x03(\v2\x15.nerv.v1.BoardMessageR\x06events\x12:\n" +
-	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x94\x01\n" +
-	"\x14UpsertTriggerRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12(\n" +
-	"\x04rule\x18\x02 \x01(\v2\x14.nerv.v1.TriggerRuleR\x04rule\x12+\n" +
-	"\x11required_features\x18\x03 \x03(\tR\x10requiredFeatures\"l\n" +
-	"\x15UpsertTriggerResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12(\n" +
-	"\x04rule\x18\x02 \x01(\v2\x14.nerv.v1.TriggerRuleR\x04rule\"\xc5\x03\n" +
-	"\vRoomSummary\x12$\n" +
-	"\x0eroom_scope_ref\x18\x01 \x01(\tR\froomScopeRef\x12,\n" +
-	"\x06config\x18\x02 \x01(\v2\x14.nerv.v1.ScopeConfigR\x06config\x12.\n" +
-	"\x05state\x18\x03 \x01(\v2\x18.nerv.v1.RoomStateHeaderR\x05state\x121\n" +
-	"\n" +
-	"created_by\x18\x04 \x01(\v2\x12.nerv.v1.PrincipalR\tcreatedBy\x12\x1d\n" +
-	"\n" +
-	"project_id\x18\x05 \x01(\tR\tprojectId\x12\x16\n" +
-	"\x06closed\x18\x06 \x01(\bR\x06closed\x12&\n" +
-	"\x0fpending_card_id\x18\a \x01(\tR\rpendingCardId\x129\n" +
-	"\n" +
-	"created_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x12I\n" +
-	"\x12current_round_spec\x18\t \x01(\v2\x1b.nerv.v1.BlindRoundOpenSpecR\x10currentRoundSpec\x12\x1a\n" +
-	"\bredacted\x18\n" +
-	" \x01(\bR\bredacted\"\x93\x02\n" +
-	"\x10ListRoomsRequest\x12\x1d\n" +
-	"\n" +
-	"project_id\x18\x01 \x01(\tR\tprojectId\x12\x19\n" +
-	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12+\n" +
-	"\x06rhythm\x18\x03 \x01(\x0e2\x13.nerv.v1.RoomRhythmR\x06rhythm\x12%\n" +
-	"\x0einclude_closed\x18\x04 \x01(\bR\rincludeClosed\x125\n" +
-	"\rmin_event_ref\x18\x05 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x1b\n" +
-	"\tpage_size\x18\x06 \x01(\rR\bpageSize\x12\x1d\n" +
-	"\n" +
-	"page_token\x18\a \x01(\tR\tpageToken\"\xa3\x01\n" +
-	"\x11ListRoomsResponse\x12*\n" +
-	"\x05rooms\x18\x01 \x03(\v2\x14.nerv.v1.RoomSummaryR\x05rooms\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12:\n" +
-	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"m\n" +
-	"\x0eGetRoomRequest\x12$\n" +
-	"\x0eroom_scope_ref\x18\x01 \x01(\tR\froomScopeRef\x125\n" +
-	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"w\n" +
-	"\x0fGetRoomResponse\x12(\n" +
-	"\x04room\x18\x01 \x01(\v2\x14.nerv.v1.RoomSummaryR\x04room\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xa5\x02\n" +
-	"\vChannelInfo\x12\x19\n" +
-	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x12\x18\n" +
-	"\achannel\x18\x02 \x01(\tR\achannel\x12(\n" +
-	"\x04kind\x18\x03 \x01(\x0e2\x14.nerv.v1.ChannelKindR\x04kind\x12\x18\n" +
-	"\amembers\x18\x04 \x03(\tR\amembers\x12,\n" +
-	"\blast_ref\x18\x05 \x01(\v2\x11.nerv.v1.EventRefR\alastRef\x123\n" +
-	"\alast_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\x06lastAt\x12\x1a\n" +
-	"\barchived\x18\a \x01(\bR\barchived\x12\x1e\n" +
-	"\n" +
-	"subscribed\x18\b \x01(\bR\n" +
-	"subscribed\"\xbc\x01\n" +
-	"\x13ListChannelsRequest\x12\x19\n" +
-	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x12(\n" +
-	"\x04kind\x18\x02 \x01(\x0e2\x14.nerv.v1.ChannelKindR\x04kind\x12)\n" +
-	"\x10include_archived\x18\x03 \x01(\bR\x0fincludeArchived\x125\n" +
-	"\rmin_event_ref\x18\x04 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\x84\x01\n" +
-	"\x14ListChannelsResponse\x120\n" +
-	"\bchannels\x18\x01 \x03(\v2\x14.nerv.v1.ChannelInfoR\bchannels\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"z\n" +
-	"\x10GetThreadRequest\x12\x19\n" +
-	"\broot_uri\x18\x01 \x01(\tR\arootUri\x125\n" +
-	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x14\n" +
-	"\x05limit\x18\x03 \x01(\rR\x05limit\"\xab\x01\n" +
-	"\x11GetThreadResponse\x12)\n" +
-	"\x04root\x18\x01 \x01(\v2\x15.nerv.v1.BoardMessageR\x04root\x12/\n" +
-	"\areplies\x18\x02 \x03(\v2\x15.nerv.v1.BoardMessageR\areplies\x12:\n" +
-	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x91\x02\n" +
-	"\x19ReadDirectMessagesRequest\x12\x19\n" +
-	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x12\x12\n" +
-	"\x04peer\x18\x02 \x01(\tR\x04peer\x12.\n" +
-	"\tafter_ref\x18\x03 \x01(\v2\x11.nerv.v1.EventRefR\bafterRef\x120\n" +
-	"\n" +
-	"before_ref\x18\x04 \x01(\v2\x11.nerv.v1.EventRefR\tbeforeRef\x12\x16\n" +
-	"\x06latest\x18\x05 \x01(\bR\x06latest\x12\x14\n" +
-	"\x05limit\x18\x06 \x01(\rR\x05limit\x125\n" +
-	"\rmin_event_ref\x18\a \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\x8b\x01\n" +
-	"\x1aReadDirectMessagesResponse\x121\n" +
-	"\bmessages\x18\x01 \x03(\v2\x15.nerv.v1.BoardMessageR\bmessages\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough*\xc2\x01\n" +
-	"\x0eMembershipMode\x12\x1f\n" +
-	"\x1bMEMBERSHIP_MODE_UNSPECIFIED\x10\x00\x12!\n" +
-	"\x1dMEMBERSHIP_MODE_SWARM_DERIVED\x10\x01\x12#\n" +
-	"\x1fMEMBERSHIP_MODE_EXPLICIT_INVITE\x10\x02\x12#\n" +
-	"\x1fMEMBERSHIP_MODE_PROJECT_MEMBERS\x10\x03\x12\"\n" +
-	"\x1eMEMBERSHIP_MODE_GLOBAL_MEMBERS\x10\x04*\x80\x01\n" +
-	"\n" +
-	"WakePolicy\x12\x1b\n" +
-	"\x17WAKE_POLICY_UNSPECIFIED\x10\x00\x12\x1d\n" +
-	"\x19WAKE_POLICY_MENTIONS_ONLY\x10\x01\x12\x1b\n" +
-	"\x17WAKE_POLICY_ALL_MEMBERS\x10\x02\x12\x19\n" +
-	"\x15WAKE_POLICY_PULL_ONLY\x10\x03*s\n" +
-	"\x0fShortfallPolicy\x12 \n" +
-	"\x1cSHORTFALL_POLICY_UNSPECIFIED\x10\x00\x12\x19\n" +
-	"\x15SHORTFALL_POLICY_VOID\x10\x01\x12#\n" +
-	"\x1fSHORTFALL_POLICY_REVEAL_PARTIAL\x10\x02*\x8a\x01\n" +
-	"\x11EarlyRevealPolicy\x12#\n" +
-	"\x1fEARLY_REVEAL_POLICY_UNSPECIFIED\x10\x00\x12\x1c\n" +
-	"\x18EARLY_REVEAL_POLICY_NONE\x10\x01\x122\n" +
-	".EARLY_REVEAL_POLICY_MODERATOR_AFTER_OWN_COMMIT\x10\x02*k\n" +
-	"\bRoomRole\x12\x19\n" +
-	"\x15ROOM_ROLE_UNSPECIFIED\x10\x00\x12\x13\n" +
-	"\x0fROOM_ROLE_VOTER\x10\x01\x12\x17\n" +
-	"\x13ROOM_ROLE_MODERATOR\x10\x02\x12\x16\n" +
-	"\x12ROOM_ROLE_OBSERVER\x10\x03*\xef\x01\n" +
-	"\x0fBlindRoundPhase\x12!\n" +
-	"\x1dBLIND_ROUND_PHASE_UNSPECIFIED\x10\x00\x12\x1a\n" +
-	"\x16BLIND_ROUND_PHASE_OPEN\x10\x01\x12 \n" +
-	"\x1cBLIND_ROUND_PHASE_COMMITTING\x10\x02\x12\x1f\n" +
-	"\x1bBLIND_ROUND_PHASE_REVEALING\x10\x03\x12\x1e\n" +
-	"\x1aBLIND_ROUND_PHASE_REVEALED\x10\x04\x12\x1c\n" +
-	"\x18BLIND_ROUND_PHASE_VOIDED\x10\x05\x12\x1c\n" +
-	"\x18BLIND_ROUND_PHASE_CLOSED\x10\x06*\xa4\x01\n" +
-	"\rChannelAction\x12\x1e\n" +
-	"\x1aCHANNEL_ACTION_UNSPECIFIED\x10\x00\x12\x19\n" +
-	"\x15CHANNEL_ACTION_CREATE\x10\x01\x12\x1c\n" +
-	"\x18CHANNEL_ACTION_SUBSCRIBE\x10\x02\x12\x1e\n" +
-	"\x1aCHANNEL_ACTION_UNSUBSCRIBE\x10\x03\x12\x1a\n" +
-	"\x16CHANNEL_ACTION_ARCHIVE\x10\x04*\xd9\x02\n" +
-	"\x11RoomControlAction\x12#\n" +
-	"\x1fROOM_CONTROL_ACTION_UNSPECIFIED\x10\x00\x12\x1e\n" +
-	"\x1aROOM_CONTROL_ACTION_INVITE\x10\x01\x12\x1e\n" +
-	"\x1aROOM_CONTROL_ACTION_REMOVE\x10\x02\x12\"\n" +
-	"\x1eROOM_CONTROL_ACTION_OPEN_ROUND\x10\x03\x12$\n" +
-	" ROOM_CONTROL_ACTION_REVEAL_ROUND\x10\x04\x12(\n" +
-	"$ROOM_CONTROL_ACTION_PROMOTE_TO_BOARD\x10\x05\x12(\n" +
-	"$ROOM_CONTROL_ACTION_PROMOTE_TO_FORUM\x10\x06\x12\x1d\n" +
-	"\x19ROOM_CONTROL_ACTION_CLOSE\x10\a\x12\"\n" +
-	"\x1eROOM_CONTROL_ACTION_VOID_ROUND\x10\b*\x91\x01\n" +
-	"\vLeaseAction\x12\x1c\n" +
-	"\x18LEASE_ACTION_UNSPECIFIED\x10\x00\x12\x18\n" +
-	"\x14LEASE_ACTION_ACQUIRE\x10\x01\x12\x16\n" +
-	"\x12LEASE_ACTION_RENEW\x10\x02\x12\x18\n" +
-	"\x14LEASE_ACTION_RELEASE\x10\x03\x12\x18\n" +
-	"\x14LEASE_ACTION_PUBLISH\x10\x04*\xb0\x01\n" +
-	"\vTriggerKind\x12\x1c\n" +
-	"\x18TRIGGER_KIND_UNSPECIFIED\x10\x00\x12\x15\n" +
-	"\x11TRIGGER_KIND_CRON\x10\x01\x12\x19\n" +
-	"\x15TRIGGER_KIND_ON_EVENT\x10\x02\x12\x1c\n" +
-	"\x18TRIGGER_KIND_ON_ARTIFACT\x10\x03\x12\x18\n" +
-	"\x14TRIGGER_KIND_ON_IDLE\x10\x04\x12\x19\n" +
-	"\x15TRIGGER_KIND_ON_STALL\x10\x05*\x8a\x01\n" +
-	"\rMisfirePolicy\x12\x1e\n" +
-	"\x1aMISFIRE_POLICY_UNSPECIFIED\x10\x00\x12\x17\n" +
-	"\x13MISFIRE_POLICY_SKIP\x10\x01\x12\x1f\n" +
-	"\x1bMISFIRE_POLICY_CATCH_UP_ONE\x10\x02\x12\x1f\n" +
-	"\x1bMISFIRE_POLICY_CATCH_UP_ALL\x10\x03*\x99\x01\n" +
-	"\x12TriggerConcurrency\x12#\n" +
-	"\x1fTRIGGER_CONCURRENCY_UNSPECIFIED\x10\x00\x12\x1e\n" +
-	"\x1aTRIGGER_CONCURRENCY_FORBID\x10\x01\x12\x1d\n" +
-	"\x19TRIGGER_CONCURRENCY_ALLOW\x10\x02\x12\x1f\n" +
-	"\x1bTRIGGER_CONCURRENCY_REPLACE\x10\x03*o\n" +
-	"\vChannelKind\x12\x1c\n" +
-	"\x18CHANNEL_KIND_UNSPECIFIED\x10\x00\x12\x15\n" +
-	"\x11CHANNEL_KIND_MAIN\x10\x01\x12\x16\n" +
-	"\x12CHANNEL_KIND_TOPIC\x10\x02\x12\x13\n" +
-	"\x0fCHANNEL_KIND_DM\x10\x032\xef\v\n" +
-	"\rCollabService\x12H\n" +
-	"\vPostMessage\x12\x1b.nerv.v1.PostMessageRequest\x1a\x1c.nerv.v1.PostMessageResponse\x12K\n" +
-	"\fReadMessages\x12\x1c.nerv.v1.ReadMessagesRequest\x1a\x1d.nerv.v1.ReadMessagesResponse\x12Z\n" +
-	"\x11SendDirectMessage\x12!.nerv.v1.SendDirectMessageRequest\x1a\".nerv.v1.SendDirectMessageResponse\x12N\n" +
-	"\rManageChannel\x12\x1d.nerv.v1.ManageChannelRequest\x1a\x1e.nerv.v1.ManageChannelResponse\x12E\n" +
-	"\n" +
-	"CreateRoom\x12\x1a.nerv.v1.CreateRoomRequest\x1a\x1b.nerv.v1.CreateRoomResponse\x12H\n" +
-	"\vControlRoom\x12\x1b.nerv.v1.ControlRoomRequest\x1a\x1c.nerv.v1.ControlRoomResponse\x12H\n" +
-	"\vBrowseForum\x12\x1b.nerv.v1.BrowseForumRequest\x1a\x1c.nerv.v1.BrowseForumResponse\x12H\n" +
-	"\vSearchForum\x12\x1b.nerv.v1.SearchForumRequest\x1a\x1c.nerv.v1.SearchForumResponse\x12E\n" +
-	"\n" +
-	"ResolveRef\x12\x1a.nerv.v1.ResolveRefRequest\x1a\x1b.nerv.v1.ResolveRefResponse\x12H\n" +
-	"\vPutArtifact\x12\x1b.nerv.v1.PutArtifactRequest\x1a\x1c.nerv.v1.PutArtifactResponse\x12H\n" +
-	"\vGetArtifact\x12\x1b.nerv.v1.GetArtifactRequest\x1a\x1c.nerv.v1.GetArtifactResponse\x12K\n" +
-	"\fOperateLease\x12\x1c.nerv.v1.OperateLeaseRequest\x1a\x1d.nerv.v1.OperateLeaseResponse\x12E\n" +
-	"\n" +
-	"PublishRef\x12\x1a.nerv.v1.PublishRefRequest\x1a\x1b.nerv.v1.PublishRefResponse\x12E\n" +
-	"\n" +
-	"QueryTrace\x12\x1a.nerv.v1.QueryTraceRequest\x1a\x1b.nerv.v1.QueryTraceResponse\x12N\n" +
-	"\rUpsertTrigger\x12\x1d.nerv.v1.UpsertTriggerRequest\x1a\x1e.nerv.v1.UpsertTriggerResponse\x12B\n" +
-	"\tListRooms\x12\x19.nerv.v1.ListRoomsRequest\x1a\x1a.nerv.v1.ListRoomsResponse\x12<\n" +
-	"\aGetRoom\x12\x17.nerv.v1.GetRoomRequest\x1a\x18.nerv.v1.GetRoomResponse\x12K\n" +
-	"\fListChannels\x12\x1c.nerv.v1.ListChannelsRequest\x1a\x1d.nerv.v1.ListChannelsResponse\x12B\n" +
-	"\tGetThread\x12\x19.nerv.v1.GetThreadRequest\x1a\x1a.nerv.v1.GetThreadResponse\x12]\n" +
-	"\x12ReadDirectMessages\x12\".nerv.v1.ReadDirectMessagesRequest\x1a#.nerv.v1.ReadDirectMessagesResponseB\x8f\x01\n" +
-	"\vcom.nerv.v1B\vCollabProtoP\x01Z6github.com/nerv-project/nerv/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\aNerv.V1\xca\x02\aNerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\bNerv::V1b\x06proto3"
+	"\n\x14nerv/v1/collab.proto\x12\x07nerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto" +
+	"\x1a\x16nerv/v1/envelope.proto\"\x91\x01\n\x0fRoomParticipant\x12%\n\x0eparticipant_id\x18\x01" +
+	" \x01(\tR\rparticipantId\x120\n\tprincipal\x18\x02 \x01(\x0b2\x12.nerv.v1.PrincipalR\tprin" +
+	"cipal\x12%\n\x04role\x18\x03 \x01(\x0e2\x11.nerv.v1.RoomRoleR\x04role\"\xf6\x03\n\x0bScopeConfig\x12\x16\n\x06" +
+	"preset\x18\x01 \x01(\tR\x06preset\x121\n\nscope_kind\x18\x02 \x01(\x0e2\x12.nerv.v1.ScopeKindR\tsc" +
+	"opeKind\x12\x19\n\x08scope_id\x18\x03 \x01(\tR\x07scopeId\x12\x14\n\x05topic\x18\x04 \x01(\tR\x05topic\x12@\n\x0fmemb" +
+	"ership_mode\x18\x05 \x01(\x0e2\x17.nerv.v1.MembershipModeR\x0emembershipMode\x124\n\x0bwa" +
+	"ke_policy\x18\x06 \x01(\x0e2\x13.nerv.v1.WakePolicyR\nwakePolicy\x12+\n\x06rhythm\x18\x07 \x01(\x0e" +
+	"2\x13.nerv.v1.RoomRhythmR\x06rhythm\x12<\n\x0cparticipants\x18\x08 \x03(\x0b2\x18.nerv.v1.Ro" +
+	"omParticipantR\x0cparticipants\x12%\n\x0eescrow_enabled\x18\t \x01(\x08R\rescrowEnabl" +
+	"ed\x12\x19\n\x08max_msgs\x18\n \x01(\rR\x07maxMsgs\x12\x1f\n\x0bttl_seconds\x18\x0b \x01(\x04R\nttlSeconds\x12%" +
+	"\n\x0ereadonly_share\x18\x0c \x01(\x08R\rreadonlyShare\"\xd1\x02\n\x12BlindRoundOpenSpec\x12\x14\n\x05" +
+	"round\x18\x01 \x01(\rR\x05round\x12\x1b\n\tphase_rev\x18\x02 \x01(\x04R\x08phaseRev\x12\x1d\n\nprompt_ref\x18\x03 " +
+	"\x01(\tR\tpromptRef\x12\x16\n\x06voters\x18\x04 \x03(\tR\x06voters\x12\x1d\n\nmin_quorum\x18\x05 \x01(\rR\tminQ" +
+	"uorum\x126\n\x08deadline\x18\x06 \x01(\x0b2\x1a.google.protobuf.TimestampR\x08deadline\x12;\n" +
+	"\x0con_shortfall\x18\x07 \x01(\x0e2\x18.nerv.v1.ShortfallPolicyR\x0bonShortfall\x12=\n\x0cea" +
+	"rly_reveal\x18\x08 \x01(\x0e2\x1a.nerv.v1.EarlyRevealPolicyR\x0bearlyReveal\"\xb7\x04\n\x0fRo" +
+	"omStateHeader\x12+\n\x06rhythm\x18\x01 \x01(\x0e2\x13.nerv.v1.RoomRhythmR\x06rhythm\x12\x14\n\x05ro" +
+	"und\x18\x02 \x01(\rR\x05round\x12.\n\x05phase\x18\x03 \x01(\x0e2\x18.nerv.v1.BlindRoundPhaseR\x05phase" +
+	"\x12'\n\x0fcommitted_count\x18\x04 \x01(\rR\x0ecommittedCount\x126\n\x08deadline\x18\x05 \x01(\x0b2\x1a.go" +
+	"ogle.protobuf.TimestampR\x08deadline\x12*\n\x07my_role\x18\x06 \x01(\x0e2\x11.nerv.v1.Roo" +
+	"mRoleR\x06myRole\x12\"\n\rmy_commit_ref\x18\x07 \x01(\tR\x0bmyCommitRef\x12'\n\x0fallowed_act" +
+	"ions\x18\x08 \x03(\tR\x0eallowedActions\x12\x1d\n\nmin_quorum\x18\t \x01(\rR\tminQuorum\x12\x1f\n\x0bvot" +
+	"er_count\x18\n \x01(\rR\nvoterCount\x12\x1b\n\tphase_rev\x18\x0b \x01(\x04R\x08phaseRev\x12;\n\x0con_sh" +
+	"ortfall\x18\x0c \x01(\x0e2\x18.nerv.v1.ShortfallPolicyR\x0bonShortfall\x12=\n\x0cearly_re" +
+	"veal\x18\r \x01(\x0e2\x1a.nerv.v1.EarlyRevealPolicyR\x0bearlyReveal\"\xc0\x04\n\x0cBoardMes" +
+	"sage\x12#\n\x03ref\x18\x01 \x01(\x0b2\x11.nerv.v1.EventRefR\x03ref\x12\x1b\n\tscope_ref\x18\x02 \x01(\tR\x08sc" +
+	"opeRef\x12\x1b\n\tevent_uri\x18\x03 \x01(\tR\x08eventUri\x12\x18\n\x07channel\x18\x04 \x01(\tR\x07channel\x12\x12\n" +
+	"\x04from\x18\x05 \x01(\tR\x04from\x120\n\tprincipal\x18\x06 \x01(\x0b2\x12.nerv.v1.PrincipalR\tprinci" +
+	"pal\x12+\n\x06intent\x18\x07 \x01(\x0e2\x13.nerv.v1.IntentKindR\x06intent\x12\x14\n\x05title\x18\x08 \x01(\tR" +
+	"\x05title\x12\x12\n\x04body\x18\t \x01(\tR\x04body\x12+\n\x11explicit_mentions\x18\n \x03(\tR\x10explicitM" +
+	"entions\x12+\n\x11resolved_mentions\x18\x0b \x03(\tR\x10resolvedMentions\x12+\n\x07parents\x18" +
+	"\x0c \x03(\x0b2\x11.nerv.v1.EventRefR\x07parents\x12'\n\x05basis\x18\r \x03(\x0b2\x11.nerv.v1.Event" +
+	"RefR\x05basis\x12\x19\n\x08ref_uris\x18\x0e \x03(\tR\x07refUris\x12\x14\n\x05round\x18\x0f \x01(\rR\x05round\x129\n\nc" +
+	"reated_at\x18\x10 \x01(\x0b2\x1a.google.protobuf.TimestampR\tcreatedAt\"\xca\x02\n\x12Artif" +
+	"actDescriptor\x12\x10\n\x03uri\x18\x01 \x01(\tR\x03uri\x12\x16\n\x06sha256\x18\x02 \x01(\tR\x06sha256\x12\x1d\n\nsize_" +
+	"bytes\x18\x03 \x01(\x04R\tsizeBytes\x12\x1d\n\nmedia_type\x18\x04 \x01(\tR\tmediaType\x12F\n\x11workspa" +
+	"ce_binding\x18\x05 \x01(\x0b2\x19.nerv.v1.WorkspaceBindingR\x10workspaceBinding\x12\x1d\n" +
+	"\nlocal_only\x18\x06 \x01(\x08R\tlocalOnly\x12*\n\x11provider_node_ids\x18\x07 \x03(\tR\x0fprovide" +
+	"rNodeIds\x129\n\ncreated_at\x18\x08 \x01(\x0b2\x1a.google.protobuf.TimestampR\tcreate" +
+	"dAt\"\xf2\x01\n\x0bLeaseRecord\x12\x17\n\x07repo_id\x18\x01 \x01(\tR\x06repoId\x12\x1d\n\ntarget_ref\x18\x02 \x01(\t" +
+	"R\ttargetRef\x12*\n\x06holder\x18\x03 \x01(\x0b2\x12.nerv.v1.PrincipalR\x06holder\x12\x1f\n\x0bgrant" +
+	"_epoch\x18\x04 \x01(\x04R\ngrantEpoch\x12#\n\radvisory_only\x18\x05 \x01(\x08R\x0cadvisoryOnly\x129\n" +
+	"\nexpires_at\x18\x06 \x01(\x0b2\x1a.google.protobuf.TimestampR\texpiresAt\"\xad\x03\n\x0bTri" +
+	"ggerRule\x12\x17\n\x07rule_id\x18\x01 \x01(\tR\x06ruleId\x12\x19\n\x08rule_rev\x18\x02 \x01(\x04R\x07ruleRev\x12*\n\x11" +
+	"home_authority_id\x18\x03 \x01(\tR\x0fhomeAuthorityId\x12\x1b\n\tscope_ref\x18\x04 \x01(\tR\x08sco" +
+	"peRef\x12(\n\x04kind\x18\x05 \x01(\x0e2\x14.nerv.v1.TriggerKindR\x04kind\x12\x1b\n\tcron_expr\x18\x06 \x01" +
+	"(\tR\x08cronExpr\x12!\n\x0cevent_filter\x18\x07 \x01(\tR\x0beventFilter\x12=\n\x0emisfire_polic" +
+	"y\x18\x08 \x01(\x0e2\x16.nerv.v1.MisfirePolicyR\rmisfirePolicy\x12=\n\x0bconcurrency\x18\t " +
+	"\x01(\x0e2\x1b.nerv.v1.TriggerConcurrencyR\x0bconcurrency\x12\x1f\n\x0btarget_role\x18\n \x01" +
+	"(\tR\ntargetRole\x12\x18\n\x07enabled\x18\x0b \x01(\x08R\x07enabled\"\xfd\x03\n\x12PostMessageRequest\x12" +
+	"%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1b\n\tscope_ref\x18\x02 \x01(\tR\x08scope" +
+	"Ref\x12\x18\n\x07channel\x18\x03 \x01(\tR\x07channel\x12+\n\x06intent\x18\x04 \x01(\x0e2\x13.nerv.v1.IntentKi" +
+	"ndR\x06intent\x12\x14\n\x05title\x18\x05 \x01(\tR\x05title\x12\x12\n\x04body\x18\x06 \x01(\tR\x04body\x12+\n\x11explicit" +
+	"_mentions\x18\x07 \x03(\tR\x10explicitMentions\x12+\n\x07parents\x18\x08 \x03(\x0b2\x11.nerv.v1.Eve" +
+	"ntRefR\x07parents\x12'\n\x05basis\x18\t \x03(\x0b2\x11.nerv.v1.EventRefR\x05basis\x12\x19\n\x08ref_u" +
+	"ris\x18\n \x03(\tR\x07refUris\x127\n\x15expected_resource_rev\x18\x0b \x01(\x04H\x00R\x13expectedRes" +
+	"ourceRev\x88\x01\x01\x12\x14\n\x05round\x18\x0c \x01(\rR\x05round\x12+\n\x11required_features\x18\r \x03(\tR\x10re" +
+	"quiredFeaturesB\x18\n\x16_expected_resource_rev\"q\n\x13PostMessageResponse\x12" +
+	")\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x12/\n\x07message\x18\x02 \x01(\x0b2\x15.ne" +
+	"rv.v1.BoardMessageR\x07message\"\xa7\x02\n\x13ReadMessagesRequest\x12\x1b\n\tscope_ref" +
+	"\x18\x01 \x01(\tR\x08scopeRef\x12\x18\n\x07channel\x18\x02 \x01(\tR\x07channel\x12\x12\n\x04seqs\x18\x03 \x03(\x04R\x04seqs\x12." +
+	"\n\tafter_ref\x18\x04 \x01(\x0b2\x11.nerv.v1.EventRefR\x08afterRef\x125\n\rmin_event_ref\x18" +
+	"\x05 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminEventRef\x12\x14\n\x05limit\x18\x06 \x01(\rR\x05limit\x120\n\nb" +
+	"efore_ref\x18\x07 \x01(\x0b2\x11.nerv.v1.EventRefR\tbeforeRef\x12\x16\n\x06latest\x18\x08 \x01(\x08R\x06l" +
+	"atest\"\xbe\x01\n\x14ReadMessagesResponse\x121\n\x08messages\x18\x01 \x03(\x0b2\x15.nerv.v1.Board" +
+	"MessageR\x08messages\x12:\n\x0fapplied_through\x18\x02 \x03(\x0b2\x11.nerv.v1.EventRefR\x0ea" +
+	"ppliedThrough\x127\n\nroom_state\x18\x03 \x01(\x0b2\x18.nerv.v1.RoomStateHeaderR\troo" +
+	"mState\"\xc8\x01\n\x18SendDirectMessageRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.Op" +
+	"KeyR\x05opKey\x12\x19\n\x08swarm_id\x18\x02 \x01(\tR\x07swarmId\x12\x0e\n\x02to\x18\x03 \x01(\tR\x02to\x12\x12\n\x04body\x18\x04 " +
+	"\x01(\tR\x04body\x12\x19\n\x08ref_uris\x18\x05 \x03(\tR\x07refUris\x12+\n\x11required_features\x18\x06 \x03(\tR" +
+	"\x10requiredFeatures\"w\n\x19SendDirectMessageResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11" +
+	".nerv.v1.OpResultR\x06result\x12/\n\x07message\x18\x02 \x01(\x0b2\x15.nerv.v1.BoardMessag" +
+	"eR\x07message\"\xec\x01\n\x14ManageChannelRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.Op" +
+	"KeyR\x05opKey\x12\x19\n\x08swarm_id\x18\x02 \x01(\tR\x07swarmId\x12\x18\n\x07channel\x18\x03 \x01(\tR\x07channel\x12" +
+	".\n\x06action\x18\x04 \x01(\x0e2\x16.nerv.v1.ChannelActionR\x06action\x12\x1b\n\tmember_id\x18\x05 \x01" +
+	"(\tR\x08memberId\x12+\n\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\"B\n\x15Man" +
+	"ageChannelResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\"\xb4\x01" +
+	"\n\x11CreateRoomRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12,\n\x06co" +
+	"nfig\x18\x02 \x01(\x0b2\x14.nerv.v1.ScopeConfigR\x06config\x12\x1d\n\nproject_id\x18\x03 \x01(\tR\tpr" +
+	"ojectId\x12+\n\x11required_features\x18\x04 \x03(\tR\x10requiredFeatures\"\xbb\x01\n\x12CreateR" +
+	"oomResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x12$\n\x0eroom_s" +
+	"cope_ref\x18\x02 \x01(\tR\x0croomScopeRef\x12,\n\x06config\x18\x03 \x01(\x0b2\x14.nerv.v1.ScopeConf" +
+	"igR\x06config\x12&\n\x0fpending_card_id\x18\x04 \x01(\tR\rpendingCardId\"\xfc\x03\n\x12ControlRo" +
+	"omRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12$\n\x0eroom_scope_r" +
+	"ef\x18\x02 \x01(\tR\x0croomScopeRef\x122\n\x06action\x18\x03 \x01(\x0e2\x1a.nerv.v1.RoomControlActi" +
+	"onR\x06action\x12<\n\x0cparticipants\x18\x04 \x03(\x0b2\x18.nerv.v1.RoomParticipantR\x0cpart" +
+	"icipants\x12:\n\nround_spec\x18\x05 \x01(\x0b2\x1b.nerv.v1.BlindRoundOpenSpecR\tround" +
+	"Spec\x12\x14\n\x05round\x18\x06 \x01(\rR\x05round\x12(\n\x10target_scope_ref\x18\x07 \x01(\tR\x0etargetScop" +
+	"eRef\x12#\n\rsummary_title\x18\x08 \x01(\tR\x0csummaryTitle\x12!\n\x0csummary_body\x18\t \x01(\tR" +
+	"\x0bsummaryBody\x126\n\rincluded_refs\x18\n \x03(\x0b2\x11.nerv.v1.EventRefR\x0cincluded" +
+	"Refs\x12+\n\x11required_features\x18\x0b \x03(\tR\x10requiredFeatures\"\xd1\x01\n\x13ControlRoo" +
+	"mResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x127\n\nroom_sta" +
+	"te\x18\x02 \x01(\x0b2\x18.nerv.v1.RoomStateHeaderR\troomState\x12.\n\x13graduated_event" +
+	"_uri\x18\x03 \x01(\tR\x11graduatedEventUri\x12&\n\x0fpending_card_id\x18\x04 \x01(\tR\rpendingC" +
+	"ardId\"\x9d\x01\n\x12BrowseForumRequest\x12\x1b\n\tscope_ref\x18\x01 \x01(\tR\x08scopeRef\x125\n\rmin" +
+	"_event_ref\x18\x02 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminEventRef\x12\x14\n\x05limit\x18\x03 \x01(\rR" +
+	"\x05limit\x12\x1d\n\npage_token\x18\x04 \x01(\tR\tpageToken\"\xa6\x01\n\x13BrowseForumResponse\x12+\n" +
+	"\x05posts\x18\x01 \x03(\x0b2\x15.nerv.v1.BoardMessageR\x05posts\x12&\n\x0fnext_page_token\x18\x02 " +
+	"\x01(\tR\rnextPageToken\x12:\n\x0fapplied_through\x18\x03 \x03(\x0b2\x11.nerv.v1.EventRefR\x0e" +
+	"appliedThrough\"\x94\x01\n\x12SearchForumRequest\x12\x1b\n\tscope_ref\x18\x01 \x01(\tR\x08scopeR" +
+	"ef\x12\x14\n\x05query\x18\x02 \x01(\tR\x05query\x125\n\rmin_event_ref\x18\x03 \x01(\x0b2\x11.nerv.v1.EventR" +
+	"efR\x0bminEventRef\x12\x14\n\x05limit\x18\x04 \x01(\rR\x05limit\"\x82\x01\n\x13SearchForumResponse\x12/\n" +
+	"\x07matches\x18\x01 \x03(\x0b2\x15.nerv.v1.BoardMessageR\x07matches\x12:\n\x0fapplied_throug" +
+	"h\x18\x02 \x03(\x0b2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\\\n\x11ResolveRefRequest\x12" +
+	"\x10\n\x03uri\x18\x01 \x01(\tR\x03uri\x125\n\rmin_event_ref\x18\x02 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bmin" +
+	"EventRef\"\xb5\x02\n\x12ResolveRefResponse\x12\x10\n\x03uri\x18\x01 \x01(\tR\x03uri\x12@\n\x0fauthority_c" +
+	"lass\x18\x02 \x01(\x0e2\x17.nerv.v1.AuthorityClassR\x0eauthorityClass\x12/\n\x07message\x18\x03" +
+	" \x01(\x0b2\x15.nerv.v1.BoardMessageR\x07message\x127\n\x08artifact\x18\x04 \x01(\x0b2\x1b.nerv.v1" +
+	".ArtifactDescriptorR\x08artifact\x12%\n\x0eartifact_bytes\x18\x05 \x01(\x0cR\rartifactB" +
+	"ytes\x12:\n\x0fapplied_through\x18\x06 \x03(\x0b2\x11.nerv.v1.EventRefR\x0eappliedThrough" +
+	"\"\x82\x02\n\x12PutArtifactRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x12" +
+	"\n\x04data\x18\x02 \x01(\x0cR\x04data\x12\x1d\n\nmedia_type\x18\x03 \x01(\tR\tmediaType\x12F\n\x11workspace_b" +
+	"inding\x18\x04 \x01(\x0b2\x19.nerv.v1.WorkspaceBindingR\x10workspaceBinding\x12\x1d\n\nloc" +
+	"al_only\x18\x05 \x01(\x08R\tlocalOnly\x12+\n\x11required_features\x18\x06 \x03(\tR\x10requiredFea" +
+	"tures\"}\n\x13PutArtifactResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR" +
+	"\x06result\x12;\n\ndescriptor\x18\x02 \x01(\x0b2\x1b.nerv.v1.ArtifactDescriptorR\ndescri" +
+	"ptor\"&\n\x12GetArtifactRequest\x12\x10\n\x03uri\x18\x01 \x01(\tR\x03uri\"f\n\x13GetArtifactRespo" +
+	"nse\x12;\n\ndescriptor\x18\x01 \x01(\x0b2\x1b.nerv.v1.ArtifactDescriptorR\ndescriptor" +
+	"\x12\x12\n\x04data\x18\x02 \x01(\x0cR\x04data\"\xb4\x03\n\x13OperateLeaseRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.n" +
+	"erv.v1.OpKeyR\x05opKey\x12,\n\x06action\x18\x02 \x01(\x0e2\x14.nerv.v1.LeaseActionR\x06actio" +
+	"n\x12\x17\n\x07repo_id\x18\x03 \x01(\tR\x06repoId\x12\x1d\n\ntarget_ref\x18\x04 \x01(\tR\ttargetRef\x12#\n\rexp" +
+	"ected_head\x18\x05 \x01(\tR\x0cexpectedHead\x12\x1d\n\nnew_commit\x18\x06 \x01(\tR\tnewCommit\x12\x1f\n" +
+	"\x0btree_digest\x18\x07 \x01(\tR\ntreeDigest\x12\x1f\n\x0bgrant_epoch\x18\x08 \x01(\x04R\ngrantEpoch\x12" +
+	"<\n\x10verification_ref\x18\t \x01(\x0b2\x11.nerv.v1.EventRefR\x0fverificationRef\x12\x1f\n" +
+	"\x0bttl_seconds\x18\n \x01(\x04R\nttlSeconds\x12+\n\x11required_features\x18\x0b \x03(\tR\x10requi" +
+	"redFeatures\"m\n\x14OperateLeaseResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.Op" +
+	"ResultR\x06result\x12*\n\x05lease\x18\x02 \x01(\x0b2\x14.nerv.v1.LeaseRecordR\x05lease\"\xde\x02\n\x11P" +
+	"ublishRefRequest\x12 \n\x03key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x03key\x12\x17\n\x07repo_id\x18\x02 " +
+	"\x01(\tR\x06repoId\x12\x1d\n\ntarget_ref\x18\x03 \x01(\tR\ttargetRef\x12#\n\rexpected_head\x18\x04 \x01(" +
+	"\tR\x0cexpectedHead\x12\x1d\n\nnew_commit\x18\x05 \x01(\tR\tnewCommit\x12\x1f\n\x0btree_digest\x18\x06 " +
+	"\x01(\tR\ntreeDigest\x12\x1f\n\x0bgrant_epoch\x18\x07 \x01(\x04R\ngrantEpoch\x12<\n\x10verification" +
+	"_ref\x18\x08 \x01(\x0b2\x11.nerv.v1.EventRefR\x0fverificationRef\x12+\n\x11required_featu" +
+	"res\x18\t \x03(\tR\x10requiredFeatures\"?\n\x12PublishRefResponse\x12)\n\x06result\x18\x01 \x01(" +
+	"\x0b2\x11.nerv.v1.OpResultR\x06result\"e\n\x11QueryTraceRequest\x12\x19\n\x08trace_id\x18\x01 " +
+	"\x01(\tR\x07traceId\x125\n\rmin_event_ref\x18\x02 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminEvent" +
+	"Ref\"\x9a\x01\n\x12QueryTraceResponse\x12\x19\n\x08trace_id\x18\x01 \x01(\tR\x07traceId\x12-\n\x06events\x18" +
+	"\x02 \x03(\x0b2\x15.nerv.v1.BoardMessageR\x06events\x12:\n\x0fapplied_through\x18\x03 \x03(\x0b2\x11." +
+	"nerv.v1.EventRefR\x0eappliedThrough\"\x94\x01\n\x14UpsertTriggerRequest\x12%\n\x06op_" +
+	"key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12(\n\x04rule\x18\x02 \x01(\x0b2\x14.nerv.v1.Trigger" +
+	"RuleR\x04rule\x12+\n\x11required_features\x18\x03 \x03(\tR\x10requiredFeatures\"l\n\x15Upser" +
+	"tTriggerResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x12(\n\x04r" +
+	"ule\x18\x02 \x01(\x0b2\x14.nerv.v1.TriggerRuleR\x04rule\"\xc5\x03\n\x0bRoomSummary\x12$\n\x0eroom_sc" +
+	"ope_ref\x18\x01 \x01(\tR\x0croomScopeRef\x12,\n\x06config\x18\x02 \x01(\x0b2\x14.nerv.v1.ScopeConfi" +
+	"gR\x06config\x12.\n\x05state\x18\x03 \x01(\x0b2\x18.nerv.v1.RoomStateHeaderR\x05state\x121\n\ncre" +
+	"ated_by\x18\x04 \x01(\x0b2\x12.nerv.v1.PrincipalR\tcreatedBy\x12\x1d\n\nproject_id\x18\x05 \x01(\t" +
+	"R\tprojectId\x12\x16\n\x06closed\x18\x06 \x01(\x08R\x06closed\x12&\n\x0fpending_card_id\x18\x07 \x01(\tR\rpe" +
+	"ndingCardId\x129\n\ncreated_at\x18\x08 \x01(\x0b2\x1a.google.protobuf.TimestampR\tcre" +
+	"atedAt\x12I\n\x12current_round_spec\x18\t \x01(\x0b2\x1b.nerv.v1.BlindRoundOpenSpecR" +
+	"\x10currentRoundSpec\x12\x1a\n\x08redacted\x18\n \x01(\x08R\x08redacted\"\x93\x02\n\x10ListRoomsReque" +
+	"st\x12\x1d\n\nproject_id\x18\x01 \x01(\tR\tprojectId\x12\x19\n\x08swarm_id\x18\x02 \x01(\tR\x07swarmId\x12+\n\x06" +
+	"rhythm\x18\x03 \x01(\x0e2\x13.nerv.v1.RoomRhythmR\x06rhythm\x12%\n\x0einclude_closed\x18\x04 \x01(" +
+	"\x08R\rincludeClosed\x125\n\rmin_event_ref\x18\x05 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminE" +
+	"ventRef\x12\x1b\n\tpage_size\x18\x06 \x01(\rR\x08pageSize\x12\x1d\n\npage_token\x18\x07 \x01(\tR\tpageTo" +
+	"ken\"\xa3\x01\n\x11ListRoomsResponse\x12*\n\x05rooms\x18\x01 \x03(\x0b2\x14.nerv.v1.RoomSummaryR\x05" +
+	"rooms\x12&\n\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12:\n\x0fapplied_through" +
+	"\x18\x03 \x03(\x0b2\x11.nerv.v1.EventRefR\x0eappliedThrough\"m\n\x0eGetRoomRequest\x12$\n\x0er" +
+	"oom_scope_ref\x18\x01 \x01(\tR\x0croomScopeRef\x125\n\rmin_event_ref\x18\x02 \x01(\x0b2\x11.nerv." +
+	"v1.EventRefR\x0bminEventRef\"w\n\x0fGetRoomResponse\x12(\n\x04room\x18\x01 \x01(\x0b2\x14.nerv" +
+	".v1.RoomSummaryR\x04room\x12:\n\x0fapplied_through\x18\x02 \x03(\x0b2\x11.nerv.v1.EventRe" +
+	"fR\x0eappliedThrough\"\xa5\x02\n\x0bChannelInfo\x12\x19\n\x08swarm_id\x18\x01 \x01(\tR\x07swarmId\x12\x18\n\x07" +
+	"channel\x18\x02 \x01(\tR\x07channel\x12(\n\x04kind\x18\x03 \x01(\x0e2\x14.nerv.v1.ChannelKindR\x04kind" +
+	"\x12\x18\n\x07members\x18\x04 \x03(\tR\x07members\x12,\n\x08last_ref\x18\x05 \x01(\x0b2\x11.nerv.v1.EventRefR" +
+	"\x07lastRef\x123\n\x07last_at\x18\x06 \x01(\x0b2\x1a.google.protobuf.TimestampR\x06lastAt\x12\x1a\n" +
+	"\x08archived\x18\x07 \x01(\x08R\x08archived\x12\x1e\n\nsubscribed\x18\x08 \x01(\x08R\nsubscribed\"\xbc\x01\n\x13Li" +
+	"stChannelsRequest\x12\x19\n\x08swarm_id\x18\x01 \x01(\tR\x07swarmId\x12(\n\x04kind\x18\x02 \x01(\x0e2\x14.ner" +
+	"v.v1.ChannelKindR\x04kind\x12)\n\x10include_archived\x18\x03 \x01(\x08R\x0fincludeArchive" +
+	"d\x125\n\rmin_event_ref\x18\x04 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminEventRef\"\x84\x01\n\x14Lis" +
+	"tChannelsResponse\x120\n\x08channels\x18\x01 \x03(\x0b2\x14.nerv.v1.ChannelInfoR\x08chann" +
+	"els\x12:\n\x0fapplied_through\x18\x02 \x03(\x0b2\x11.nerv.v1.EventRefR\x0eappliedThrough\"" +
+	"z\n\x10GetThreadRequest\x12\x19\n\x08root_uri\x18\x01 \x01(\tR\x07rootUri\x125\n\rmin_event_ref\x18" +
+	"\x02 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminEventRef\x12\x14\n\x05limit\x18\x03 \x01(\rR\x05limit\"\xab\x01\n\x11" +
+	"GetThreadResponse\x12)\n\x04root\x18\x01 \x01(\x0b2\x15.nerv.v1.BoardMessageR\x04root\x12/\n\x07" +
+	"replies\x18\x02 \x03(\x0b2\x15.nerv.v1.BoardMessageR\x07replies\x12:\n\x0fapplied_through" +
+	"\x18\x03 \x03(\x0b2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x91\x02\n\x19ReadDirectMessages" +
+	"Request\x12\x19\n\x08swarm_id\x18\x01 \x01(\tR\x07swarmId\x12\x12\n\x04peer\x18\x02 \x01(\tR\x04peer\x12.\n\tafter_" +
+	"ref\x18\x03 \x01(\x0b2\x11.nerv.v1.EventRefR\x08afterRef\x120\n\nbefore_ref\x18\x04 \x01(\x0b2\x11.ner" +
+	"v.v1.EventRefR\tbeforeRef\x12\x16\n\x06latest\x18\x05 \x01(\x08R\x06latest\x12\x14\n\x05limit\x18\x06 \x01(\rR" +
+	"\x05limit\x125\n\rmin_event_ref\x18\x07 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminEventRef\"\x8b\x01" +
+	"\n\x1aReadDirectMessagesResponse\x121\n\x08messages\x18\x01 \x03(\x0b2\x15.nerv.v1.BoardMe" +
+	"ssageR\x08messages\x12:\n\x0fapplied_through\x18\x02 \x03(\x0b2\x11.nerv.v1.EventRefR\x0eapp" +
+	"liedThrough*\xc2\x01\n\x0eMembershipMode\x12\x1f\n\x1bMEMBERSHIP_MODE_UNSPECIFIED\x10\x00\x12" +
+	"!\n\x1dMEMBERSHIP_MODE_SWARM_DERIVED\x10\x01\x12#\n\x1fMEMBERSHIP_MODE_EXPLICIT_I" +
+	"NVITE\x10\x02\x12#\n\x1fMEMBERSHIP_MODE_PROJECT_MEMBERS\x10\x03\x12\"\n\x1eMEMBERSHIP_MODE_" +
+	"GLOBAL_MEMBERS\x10\x04*\x80\x01\n\nWakePolicy\x12\x1b\n\x17WAKE_POLICY_UNSPECIFIED\x10\x00\x12\x1d\n\x19" +
+	"WAKE_POLICY_MENTIONS_ONLY\x10\x01\x12\x1b\n\x17WAKE_POLICY_ALL_MEMBERS\x10\x02\x12\x19\n\x15WAKE" +
+	"_POLICY_PULL_ONLY\x10\x03*s\n\x0fShortfallPolicy\x12 \n\x1cSHORTFALL_POLICY_UNSPE" +
+	"CIFIED\x10\x00\x12\x19\n\x15SHORTFALL_POLICY_VOID\x10\x01\x12#\n\x1fSHORTFALL_POLICY_REVEAL_P" +
+	"ARTIAL\x10\x02*\x8a\x01\n\x11EarlyRevealPolicy\x12#\n\x1fEARLY_REVEAL_POLICY_UNSPECIFIE" +
+	"D\x10\x00\x12\x1c\n\x18EARLY_REVEAL_POLICY_NONE\x10\x01\x122\n.EARLY_REVEAL_POLICY_MODERAT" +
+	"OR_AFTER_OWN_COMMIT\x10\x02*k\n\x08RoomRole\x12\x19\n\x15ROOM_ROLE_UNSPECIFIED\x10\x00\x12\x13\n\x0f" +
+	"ROOM_ROLE_VOTER\x10\x01\x12\x17\n\x13ROOM_ROLE_MODERATOR\x10\x02\x12\x16\n\x12ROOM_ROLE_OBSERVER" +
+	"\x10\x03*\xef\x01\n\x0fBlindRoundPhase\x12!\n\x1dBLIND_ROUND_PHASE_UNSPECIFIED\x10\x00\x12\x1a\n\x16BLI" +
+	"ND_ROUND_PHASE_OPEN\x10\x01\x12 \n\x1cBLIND_ROUND_PHASE_COMMITTING\x10\x02\x12\x1f\n\x1bBLIND" +
+	"_ROUND_PHASE_REVEALING\x10\x03\x12\x1e\n\x1aBLIND_ROUND_PHASE_REVEALED\x10\x04\x12\x1c\n\x18BLIN" +
+	"D_ROUND_PHASE_VOIDED\x10\x05\x12\x1c\n\x18BLIND_ROUND_PHASE_CLOSED\x10\x06*\xa4\x01\n\rChannel" +
+	"Action\x12\x1e\n\x1aCHANNEL_ACTION_UNSPECIFIED\x10\x00\x12\x19\n\x15CHANNEL_ACTION_CREATE\x10" +
+	"\x01\x12\x1c\n\x18CHANNEL_ACTION_SUBSCRIBE\x10\x02\x12\x1e\n\x1aCHANNEL_ACTION_UNSUBSCRIBE\x10\x03\x12" +
+	"\x1a\n\x16CHANNEL_ACTION_ARCHIVE\x10\x04*\xd9\x02\n\x11RoomControlAction\x12#\n\x1fROOM_CONTRO" +
+	"L_ACTION_UNSPECIFIED\x10\x00\x12\x1e\n\x1aROOM_CONTROL_ACTION_INVITE\x10\x01\x12\x1e\n\x1aROOM_C" +
+	"ONTROL_ACTION_REMOVE\x10\x02\x12\"\n\x1eROOM_CONTROL_ACTION_OPEN_ROUND\x10\x03\x12$\n RO" +
+	"OM_CONTROL_ACTION_REVEAL_ROUND\x10\x04\x12(\n$ROOM_CONTROL_ACTION_PROMOTE_" +
+	"TO_BOARD\x10\x05\x12(\n$ROOM_CONTROL_ACTION_PROMOTE_TO_FORUM\x10\x06\x12\x1d\n\x19ROOM_CON" +
+	"TROL_ACTION_CLOSE\x10\x07\x12\"\n\x1eROOM_CONTROL_ACTION_VOID_ROUND\x10\x08*\x91\x01\n\x0bLeas" +
+	"eAction\x12\x1c\n\x18LEASE_ACTION_UNSPECIFIED\x10\x00\x12\x18\n\x14LEASE_ACTION_ACQUIRE\x10\x01\x12" +
+	"\x16\n\x12LEASE_ACTION_RENEW\x10\x02\x12\x18\n\x14LEASE_ACTION_RELEASE\x10\x03\x12\x18\n\x14LEASE_ACTIO" +
+	"N_PUBLISH\x10\x04*\xb0\x01\n\x0bTriggerKind\x12\x1c\n\x18TRIGGER_KIND_UNSPECIFIED\x10\x00\x12\x15\n\x11TRI" +
+	"GGER_KIND_CRON\x10\x01\x12\x19\n\x15TRIGGER_KIND_ON_EVENT\x10\x02\x12\x1c\n\x18TRIGGER_KIND_ON_A" +
+	"RTIFACT\x10\x03\x12\x18\n\x14TRIGGER_KIND_ON_IDLE\x10\x04\x12\x19\n\x15TRIGGER_KIND_ON_STALL\x10\x05*\x8a" +
+	"\x01\n\rMisfirePolicy\x12\x1e\n\x1aMISFIRE_POLICY_UNSPECIFIED\x10\x00\x12\x17\n\x13MISFIRE_POLI" +
+	"CY_SKIP\x10\x01\x12\x1f\n\x1bMISFIRE_POLICY_CATCH_UP_ONE\x10\x02\x12\x1f\n\x1bMISFIRE_POLICY_CAT" +
+	"CH_UP_ALL\x10\x03*\x99\x01\n\x12TriggerConcurrency\x12#\n\x1fTRIGGER_CONCURRENCY_UNSPEC" +
+	"IFIED\x10\x00\x12\x1e\n\x1aTRIGGER_CONCURRENCY_FORBID\x10\x01\x12\x1d\n\x19TRIGGER_CONCURRENCY_A" +
+	"LLOW\x10\x02\x12\x1f\n\x1bTRIGGER_CONCURRENCY_REPLACE\x10\x03*o\n\x0bChannelKind\x12\x1c\n\x18CHANNE" +
+	"L_KIND_UNSPECIFIED\x10\x00\x12\x15\n\x11CHANNEL_KIND_MAIN\x10\x01\x12\x16\n\x12CHANNEL_KIND_TOPI" +
+	"C\x10\x02\x12\x13\n\x0fCHANNEL_KIND_DM\x10\x032\xef\x0b\n\rCollabService\x12H\n\x0bPostMessage\x12\x1b.nerv" +
+	".v1.PostMessageRequest\x1a\x1c.nerv.v1.PostMessageResponse\x12K\n\x0cReadMess" +
+	"ages\x12\x1c.nerv.v1.ReadMessagesRequest\x1a\x1d.nerv.v1.ReadMessagesRespons" +
+	"e\x12Z\n\x11SendDirectMessage\x12!.nerv.v1.SendDirectMessageRequest\x1a\".nerv" +
+	".v1.SendDirectMessageResponse\x12N\n\rManageChannel\x12\x1d.nerv.v1.ManageC" +
+	"hannelRequest\x1a\x1e.nerv.v1.ManageChannelResponse\x12E\n\nCreateRoom\x12\x1a.ne" +
+	"rv.v1.CreateRoomRequest\x1a\x1b.nerv.v1.CreateRoomResponse\x12H\n\x0bControlR" +
+	"oom\x12\x1b.nerv.v1.ControlRoomRequest\x1a\x1c.nerv.v1.ControlRoomResponse\x12H" +
+	"\n\x0bBrowseForum\x12\x1b.nerv.v1.BrowseForumRequest\x1a\x1c.nerv.v1.BrowseForum" +
+	"Response\x12H\n\x0bSearchForum\x12\x1b.nerv.v1.SearchForumRequest\x1a\x1c.nerv.v1.S" +
+	"earchForumResponse\x12E\n\nResolveRef\x12\x1a.nerv.v1.ResolveRefRequest\x1a\x1b.n" +
+	"erv.v1.ResolveRefResponse\x12H\n\x0bPutArtifact\x12\x1b.nerv.v1.PutArtifactRe" +
+	"quest\x1a\x1c.nerv.v1.PutArtifactResponse\x12H\n\x0bGetArtifact\x12\x1b.nerv.v1.Get" +
+	"ArtifactRequest\x1a\x1c.nerv.v1.GetArtifactResponse\x12K\n\x0cOperateLease\x12\x1c." +
+	"nerv.v1.OperateLeaseRequest\x1a\x1d.nerv.v1.OperateLeaseResponse\x12E\n\nPu" +
+	"blishRef\x12\x1a.nerv.v1.PublishRefRequest\x1a\x1b.nerv.v1.PublishRefRespons" +
+	"e\x12E\n\nQueryTrace\x12\x1a.nerv.v1.QueryTraceRequest\x1a\x1b.nerv.v1.QueryTrace" +
+	"Response\x12N\n\rUpsertTrigger\x12\x1d.nerv.v1.UpsertTriggerRequest\x1a\x1e.nerv." +
+	"v1.UpsertTriggerResponse\x12B\n\tListRooms\x12\x19.nerv.v1.ListRoomsRequest" +
+	"\x1a\x1a.nerv.v1.ListRoomsResponse\x12<\n\x07GetRoom\x12\x17.nerv.v1.GetRoomRequest" +
+	"\x1a\x18.nerv.v1.GetRoomResponse\x12K\n\x0cListChannels\x12\x1c.nerv.v1.ListChannel" +
+	"sRequest\x1a\x1d.nerv.v1.ListChannelsResponse\x12B\n\tGetThread\x12\x19.nerv.v1.G" +
+	"etThreadRequest\x1a\x1a.nerv.v1.GetThreadResponse\x12]\n\x12ReadDirectMessage" +
+	"s\x12\".nerv.v1.ReadDirectMessagesRequest\x1a#.nerv.v1.ReadDirectMessag" +
+	"esResponseB\x91\x01\n\x0bcom.nerv.v1B\x0bCollabProtoP\x01Z8github.com/lose4578/n" +
+	"erv-swarm/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\x07Nerv.V1\xca\x02\x07Nerv\\V1\xe2\x02\x13" +
+	"Nerv\\V1\\GPBMetadata\xea\x02\x08Nerv::V1b\x06proto3"
 
 var (
 	file_nerv_v1_collab_proto_rawDescOnce sync.Once

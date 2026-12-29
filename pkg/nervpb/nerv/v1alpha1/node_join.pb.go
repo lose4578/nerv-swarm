@@ -7,7 +7,7 @@
 package nervv1alpha1
 
 import (
-	v1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	v1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
@@ -846,96 +846,57 @@ func (x *ExchangeJoinTokenResponse) GetAllowedSwarms() []string {
 var File_nerv_v1alpha1_node_join_proto protoreflect.FileDescriptor
 
 const file_nerv_v1alpha1_node_join_proto_rawDesc = "" +
-	"\n" +
-	"\x1dnerv/v1alpha1/node_join.proto\x12\rnerv.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\x1a\x12nerv/v1/mesh.proto\"\xf4\x04\n" +
-	"\x0fJoinTokenRecord\x12\x19\n" +
-	"\btoken_id\x18\x01 \x01(\tR\atokenId\x12\x19\n" +
-	"\bowner_id\x18\x02 \x01(\tR\aownerId\x12*\n" +
-	"\x11suggested_node_id\x18\x03 \x01(\tR\x0fsuggestedNodeId\x12;\n" +
-	"\x0fsuggested_track\x18\x04 \x01(\x0e2\x12.nerv.v1.NodeTrackR\x0esuggestedTrack\x12%\n" +
-	"\x0eallowed_swarms\x18\x05 \x03(\tR\rallowedSwarms\x12*\n" +
-	"\x11hub_endpoint_hint\x18\x06 \x01(\tR\x0fhubEndpointHint\x123\n" +
-	"\x05state\x18\a \x01(\x0e2\x1d.nerv.v1alpha1.JoinTokenStateR\x05state\x12-\n" +
-	"\x13consumed_by_node_id\x18\b \x01(\tR\x10consumedByNodeId\x12\x1d\n" +
-	"\n" +
-	"created_by\x18\t \x01(\tR\tcreatedBy\x129\n" +
-	"\n" +
-	"created_at\x18\n" +
-	" \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
-	"\n" +
-	"expires_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12;\n" +
-	"\vconsumed_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"consumedAt\x129\n" +
-	"\n" +
-	"revoked_at\x18\r \x01(\v2\x1a.google.protobuf.TimestampR\trevokedAt\"\xb7\x02\n" +
-	"\x16CreateJoinTokenRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n" +
-	"\bowner_id\x18\x02 \x01(\tR\aownerId\x12\x1f\n" +
-	"\vttl_seconds\x18\x03 \x01(\x04R\n" +
-	"ttlSeconds\x12*\n" +
-	"\x11suggested_node_id\x18\x04 \x01(\tR\x0fsuggestedNodeId\x12;\n" +
-	"\x0fsuggested_track\x18\x05 \x01(\x0e2\x12.nerv.v1.NodeTrackR\x0esuggestedTrack\x12%\n" +
-	"\x0eallowed_swarms\x18\x06 \x03(\tR\rallowedSwarms\x12*\n" +
-	"\x11hub_endpoint_hint\x18\a \x01(\tR\x0fhubEndpointHint\"\x92\x02\n" +
-	"\x17CreateJoinTokenResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12\x19\n" +
-	"\btoken_id\x18\x02 \x01(\tR\atokenId\x12\x1d\n" +
-	"\n" +
-	"join_token\x18\x03 \x01(\tR\tjoinToken\x129\n" +
-	"\n" +
-	"expires_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12!\n" +
-	"\fjoin_command\x18\x05 \x01(\tR\vjoinCommand\x124\n" +
-	"\x05token\x18\x06 \x01(\v2\x1e.nerv.v1alpha1.JoinTokenRecordR\x05token\"]\n" +
-	"\x15ListJoinTokensRequest\x12\x19\n" +
-	"\bowner_id\x18\x01 \x01(\tR\aownerId\x12)\n" +
-	"\x10include_inactive\x18\x02 \x01(\bR\x0fincludeInactive\"P\n" +
-	"\x16ListJoinTokensResponse\x126\n" +
-	"\x06tokens\x18\x01 \x03(\v2\x1e.nerv.v1alpha1.JoinTokenRecordR\x06tokens\"r\n" +
-	"\x16RevokeJoinTokenRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n" +
-	"\btoken_id\x18\x02 \x01(\tR\atokenId\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\"z\n" +
-	"\x17RevokeJoinTokenResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x124\n" +
-	"\x05token\x18\x02 \x01(\v2\x1e.nerv.v1alpha1.JoinTokenRecordR\x05token\"\xb3\x01\n" +
-	"\x18ExchangeJoinTokenRequest\x12\x1d\n" +
-	"\n" +
-	"join_token\x18\x01 \x01(\tR\tjoinToken\x12\x17\n" +
-	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x1a\n" +
-	"\bhostname\x18\x03 \x01(\tR\bhostname\x12\x0e\n" +
-	"\x02os\x18\x04 \x01(\tR\x02os\x12\x12\n" +
-	"\x04arch\x18\x05 \x01(\tR\x04arch\x12\x1f\n" +
-	"\vnode_pubkey\x18\x06 \x01(\fR\n" +
-	"nodePubkey\"\xf3\x03\n" +
-	"\x19ExchangeJoinTokenResponse\x12!\n" +
-	"\fauthority_id\x18\x01 \x01(\tR\vauthorityId\x12%\n" +
-	"\x0eauthority_name\x18\x02 \x01(\tR\rauthorityName\x12\x19\n" +
-	"\bowner_id\x18\x03 \x01(\tR\aownerId\x12\x17\n" +
-	"\anode_id\x18\x04 \x01(\tR\x06nodeId\x12 \n" +
-	"\fhub_nats_url\x18\x05 \x01(\tR\n" +
-	"hubNatsUrl\x12\"\n" +
-	"\rhub_js_domain\x18\x06 \x01(\tR\vhubJsDomain\x12\x1b\n" +
-	"\tnats_user\x18\a \x01(\tR\bnatsUser\x12\x1b\n" +
-	"\tnats_pass\x18\b \x01(\tR\bnatsPass\x12\x1e\n" +
-	"\vnats_ca_pem\x18\t \x01(\fR\tnatsCaPem\x12+\n" +
-	"\x12hub_verify_pub_key\x18\n" +
-	" \x01(\fR\x0fhubVerifyPubKey\x12:\n" +
-	"\n" +
-	"node_state\x18\v \x01(\x0e2\x1b.nerv.v1.NodeLifecycleStateR\tnodeState\x12(\n" +
-	"\x05track\x18\f \x01(\x0e2\x12.nerv.v1.NodeTrackR\x05track\x12%\n" +
-	"\x0eallowed_swarms\x18\r \x03(\tR\rallowedSwarms*\xa6\x01\n" +
-	"\x0eJoinTokenState\x12 \n" +
-	"\x1cJOIN_TOKEN_STATE_UNSPECIFIED\x10\x00\x12\x1b\n" +
-	"\x17JOIN_TOKEN_STATE_ACTIVE\x10\x01\x12\x19\n" +
-	"\x15JOIN_TOKEN_STATE_USED\x10\x02\x12\x1c\n" +
-	"\x18JOIN_TOKEN_STATE_REVOKED\x10\x03\x12\x1c\n" +
-	"\x18JOIN_TOKEN_STATE_EXPIRED\x10\x042\x9c\x03\n" +
-	"\x0fNodeJoinService\x12`\n" +
-	"\x0fCreateJoinToken\x12%.nerv.v1alpha1.CreateJoinTokenRequest\x1a&.nerv.v1alpha1.CreateJoinTokenResponse\x12]\n" +
-	"\x0eListJoinTokens\x12$.nerv.v1alpha1.ListJoinTokensRequest\x1a%.nerv.v1alpha1.ListJoinTokensResponse\x12`\n" +
-	"\x0fRevokeJoinToken\x12%.nerv.v1alpha1.RevokeJoinTokenRequest\x1a&.nerv.v1alpha1.RevokeJoinTokenResponse\x12f\n" +
-	"\x11ExchangeJoinToken\x12'.nerv.v1alpha1.ExchangeJoinTokenRequest\x1a(.nerv.v1alpha1.ExchangeJoinTokenResponseB\xbb\x01\n" +
-	"\x11com.nerv.v1alpha1B\rNodeJoinProtoP\x01ZBgithub.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
+	"\n\x1dnerv/v1alpha1/node_join.proto\x12\rnerv.v1alpha1\x1a\x1fgoogle/protobuf/" +
+	"timestamp.proto\x1a\x16nerv/v1/envelope.proto\x1a\x12nerv/v1/mesh.proto\"\xf4\x04\n\x0f" +
+	"JoinTokenRecord\x12\x19\n\x08token_id\x18\x01 \x01(\tR\x07tokenId\x12\x19\n\x08owner_id\x18\x02 \x01(\tR\x07ow" +
+	"nerId\x12*\n\x11suggested_node_id\x18\x03 \x01(\tR\x0fsuggestedNodeId\x12;\n\x0fsuggested_t" +
+	"rack\x18\x04 \x01(\x0e2\x12.nerv.v1.NodeTrackR\x0esuggestedTrack\x12%\n\x0eallowed_swarms" +
+	"\x18\x05 \x03(\tR\rallowedSwarms\x12*\n\x11hub_endpoint_hint\x18\x06 \x01(\tR\x0fhubEndpointHin" +
+	"t\x123\n\x05state\x18\x07 \x01(\x0e2\x1d.nerv.v1alpha1.JoinTokenStateR\x05state\x12-\n\x13consum" +
+	"ed_by_node_id\x18\x08 \x01(\tR\x10consumedByNodeId\x12\x1d\n\ncreated_by\x18\t \x01(\tR\tcreat" +
+	"edBy\x129\n\ncreated_at\x18\n \x01(\x0b2\x1a.google.protobuf.TimestampR\tcreatedAt\x12" +
+	"9\n\nexpires_at\x18\x0b \x01(\x0b2\x1a.google.protobuf.TimestampR\texpiresAt\x12;\n\x0bco" +
+	"nsumed_at\x18\x0c \x01(\x0b2\x1a.google.protobuf.TimestampR\nconsumedAt\x129\n\nrevok" +
+	"ed_at\x18\r \x01(\x0b2\x1a.google.protobuf.TimestampR\trevokedAt\"\xb7\x02\n\x16CreateJoi" +
+	"nTokenRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n\x08owner_id" +
+	"\x18\x02 \x01(\tR\x07ownerId\x12\x1f\n\x0bttl_seconds\x18\x03 \x01(\x04R\nttlSeconds\x12*\n\x11suggested_no" +
+	"de_id\x18\x04 \x01(\tR\x0fsuggestedNodeId\x12;\n\x0fsuggested_track\x18\x05 \x01(\x0e2\x12.nerv.v1." +
+	"NodeTrackR\x0esuggestedTrack\x12%\n\x0eallowed_swarms\x18\x06 \x03(\tR\rallowedSwarms" +
+	"\x12*\n\x11hub_endpoint_hint\x18\x07 \x01(\tR\x0fhubEndpointHint\"\x92\x02\n\x17CreateJoinToken" +
+	"Response\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x12\x19\n\x08token_id\x18" +
+	"\x02 \x01(\tR\x07tokenId\x12\x1d\n\njoin_token\x18\x03 \x01(\tR\tjoinToken\x129\n\nexpires_at\x18\x04 \x01(" +
+	"\x0b2\x1a.google.protobuf.TimestampR\texpiresAt\x12!\n\x0cjoin_command\x18\x05 \x01(\tR\x0b" +
+	"joinCommand\x124\n\x05token\x18\x06 \x01(\x0b2\x1e.nerv.v1alpha1.JoinTokenRecordR\x05toke" +
+	"n\"]\n\x15ListJoinTokensRequest\x12\x19\n\x08owner_id\x18\x01 \x01(\tR\x07ownerId\x12)\n\x10include" +
+	"_inactive\x18\x02 \x01(\x08R\x0fincludeInactive\"P\n\x16ListJoinTokensResponse\x126\n\x06to" +
+	"kens\x18\x01 \x03(\x0b2\x1e.nerv.v1alpha1.JoinTokenRecordR\x06tokens\"r\n\x16RevokeJoin" +
+	"TokenRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n\x08token_id\x18" +
+	"\x02 \x01(\tR\x07tokenId\x12\x16\n\x06reason\x18\x03 \x01(\tR\x06reason\"z\n\x17RevokeJoinTokenRespons" +
+	"e\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x124\n\x05token\x18\x02 \x01(\x0b2\x1e.ne" +
+	"rv.v1alpha1.JoinTokenRecordR\x05token\"\xb3\x01\n\x18ExchangeJoinTokenRequest\x12" +
+	"\x1d\n\njoin_token\x18\x01 \x01(\tR\tjoinToken\x12\x17\n\x07node_id\x18\x02 \x01(\tR\x06nodeId\x12\x1a\n\x08hostn" +
+	"ame\x18\x03 \x01(\tR\x08hostname\x12\x0e\n\x02os\x18\x04 \x01(\tR\x02os\x12\x12\n\x04arch\x18\x05 \x01(\tR\x04arch\x12\x1f\n\x0bnode_" +
+	"pubkey\x18\x06 \x01(\x0cR\nnodePubkey\"\xf3\x03\n\x19ExchangeJoinTokenResponse\x12!\n\x0cauthor" +
+	"ity_id\x18\x01 \x01(\tR\x0bauthorityId\x12%\n\x0eauthority_name\x18\x02 \x01(\tR\rauthorityName" +
+	"\x12\x19\n\x08owner_id\x18\x03 \x01(\tR\x07ownerId\x12\x17\n\x07node_id\x18\x04 \x01(\tR\x06nodeId\x12 \n\x0chub_nats" +
+	"_url\x18\x05 \x01(\tR\nhubNatsUrl\x12\"\n\rhub_js_domain\x18\x06 \x01(\tR\x0bhubJsDomain\x12\x1b\n\tna" +
+	"ts_user\x18\x07 \x01(\tR\x08natsUser\x12\x1b\n\tnats_pass\x18\x08 \x01(\tR\x08natsPass\x12\x1e\n\x0bnats_ca_" +
+	"pem\x18\t \x01(\x0cR\tnatsCaPem\x12+\n\x12hub_verify_pub_key\x18\n \x01(\x0cR\x0fhubVerifyPubKe" +
+	"y\x12:\n\nnode_state\x18\x0b \x01(\x0e2\x1b.nerv.v1.NodeLifecycleStateR\tnodeState\x12(\n" +
+	"\x05track\x18\x0c \x01(\x0e2\x12.nerv.v1.NodeTrackR\x05track\x12%\n\x0eallowed_swarms\x18\r \x03(\tR" +
+	"\rallowedSwarms*\xa6\x01\n\x0eJoinTokenState\x12 \n\x1cJOIN_TOKEN_STATE_UNSPECIFIE" +
+	"D\x10\x00\x12\x1b\n\x17JOIN_TOKEN_STATE_ACTIVE\x10\x01\x12\x19\n\x15JOIN_TOKEN_STATE_USED\x10\x02\x12\x1c\n\x18J" +
+	"OIN_TOKEN_STATE_REVOKED\x10\x03\x12\x1c\n\x18JOIN_TOKEN_STATE_EXPIRED\x10\x042\x9c\x03\n\x0fNode" +
+	"JoinService\x12`\n\x0fCreateJoinToken\x12%.nerv.v1alpha1.CreateJoinTokenRe" +
+	"quest\x1a&.nerv.v1alpha1.CreateJoinTokenResponse\x12]\n\x0eListJoinTokens\x12" +
+	"$.nerv.v1alpha1.ListJoinTokensRequest\x1a%.nerv.v1alpha1.ListJoinTo" +
+	"kensResponse\x12`\n\x0fRevokeJoinToken\x12%.nerv.v1alpha1.RevokeJoinTokenR" +
+	"equest\x1a&.nerv.v1alpha1.RevokeJoinTokenResponse\x12f\n\x11ExchangeJoinTo" +
+	"ken\x12'.nerv.v1alpha1.ExchangeJoinTokenRequest\x1a(.nerv.v1alpha1.Exc" +
+	"hangeJoinTokenResponseB\xbd\x01\n\x11com.nerv.v1alpha1B\rNodeJoinProtoP\x01ZDg" +
+	"ithub.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1alpha1;nervv1alp" +
+	"ha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMet" +
+	"adata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
 
 var (
 	file_nerv_v1alpha1_node_join_proto_rawDescOnce sync.Once

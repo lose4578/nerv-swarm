@@ -4,8 +4,8 @@ import (
 	"context"
 	"sync"
 
-	"github.com/nerv-project/nerv/internal/drivers/codex"
-	"github.com/nerv-project/nerv/internal/drivers/shared"
+	"github.com/lose4578/nerv-swarm/internal/drivers/codex"
+	"github.com/lose4578/nerv-swarm/internal/drivers/shared"
 )
 
 // AddressSpaceLimitStatus 表示当前进程 RLIMIT_AS 软硬限只读体检状态（零内部类型泄漏）。

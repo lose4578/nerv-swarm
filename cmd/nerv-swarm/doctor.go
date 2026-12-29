@@ -13,8 +13,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nerv-project/nerv/vnext/app"
-	"github.com/nerv-project/nerv/vnext/driverbridge"
+	"github.com/lose4578/nerv-swarm/vnext/app"
+	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
 )
 
 // DoctorReport 是 `nerv-swarm doctor` 的结构化体检结果（同步用于中文文本渲染与 --json 输出）。

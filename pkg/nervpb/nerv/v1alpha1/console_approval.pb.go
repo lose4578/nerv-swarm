@@ -7,7 +7,7 @@
 package nervv1alpha1
 
 import (
-	v1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	v1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -173,24 +173,20 @@ func (x *SubmitCardDecisionResponse) GetNewCardRev() uint64 {
 var File_nerv_v1alpha1_console_approval_proto protoreflect.FileDescriptor
 
 const file_nerv_v1alpha1_console_approval_proto_rawDesc = "" +
-	"\n" +
-	"$nerv/v1alpha1/console_approval.proto\x12\rnerv.v1alpha1\x1a\x16nerv/v1/envelope.proto\"\x87\x02\n" +
-	"\x19SubmitCardDecisionRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x17\n" +
-	"\acard_id\x18\x02 \x01(\tR\x06cardId\x12*\n" +
-	"\x11expected_card_rev\x18\x03 \x01(\x04R\x0fexpectedCardRev\x12#\n" +
-	"\raction_digest\x18\x04 \x01(\fR\factionDigest\x12,\n" +
-	"\x12decision_option_id\x18\x05 \x01(\tR\x10decisionOptionId\x12+\n" +
-	"\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\"\x9c\x01\n" +
-	"\x1aSubmitCardDecisionResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x121\n" +
-	"\n" +
-	"card_state\x18\x02 \x01(\x0e2\x12.nerv.v1.CardStateR\tcardState\x12 \n" +
-	"\fnew_card_rev\x18\x03 \x01(\x04R\n" +
-	"newCardRev2\x83\x01\n" +
-	"\x16ConsoleApprovalService\x12i\n" +
-	"\x12SubmitCardDecision\x12(.nerv.v1alpha1.SubmitCardDecisionRequest\x1a).nerv.v1alpha1.SubmitCardDecisionResponseB\xc2\x01\n" +
-	"\x11com.nerv.v1alpha1B\x14ConsoleApprovalProtoP\x01ZBgithub.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
+	"\n$nerv/v1alpha1/console_approval.proto\x12\rnerv.v1alpha1\x1a\x16nerv/v1/e" +
+	"nvelope.proto\"\x87\x02\n\x19SubmitCardDecisionRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.ne" +
+	"rv.v1.OpKeyR\x05opKey\x12\x17\n\x07card_id\x18\x02 \x01(\tR\x06cardId\x12*\n\x11expected_card_rev" +
+	"\x18\x03 \x01(\x04R\x0fexpectedCardRev\x12#\n\raction_digest\x18\x04 \x01(\x0cR\x0cactionDigest\x12,\n\x12" +
+	"decision_option_id\x18\x05 \x01(\tR\x10decisionOptionId\x12+\n\x11required_features\x18" +
+	"\x06 \x03(\tR\x10requiredFeatures\"\x9c\x01\n\x1aSubmitCardDecisionResponse\x12)\n\x06result" +
+	"\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x121\n\ncard_state\x18\x02 \x01(\x0e2\x12.nerv.v1." +
+	"CardStateR\tcardState\x12 \n\x0cnew_card_rev\x18\x03 \x01(\x04R\nnewCardRev2\x83\x01\n\x16Conso" +
+	"leApprovalService\x12i\n\x12SubmitCardDecision\x12(.nerv.v1alpha1.SubmitCa" +
+	"rdDecisionRequest\x1a).nerv.v1alpha1.SubmitCardDecisionResponseB\xc4\x01\n" +
+	"\x11com.nerv.v1alpha1B\x14ConsoleApprovalProtoP\x01ZDgithub.com/lose4578/" +
+	"nerv-swarm/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1" +
+	"alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alp" +
+	"ha1b\x06proto3"
 
 var (
 	file_nerv_v1alpha1_console_approval_proto_rawDescOnce sync.Once

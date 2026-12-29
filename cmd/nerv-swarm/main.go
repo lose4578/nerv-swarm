@@ -19,9 +19,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/nerv-project/nerv/vnext/app"
-	"github.com/nerv-project/nerv/vnext/driverbridge"
-	"github.com/nerv-project/nerv/vnext/mcp"
+	"github.com/lose4578/nerv-swarm/vnext/app"
+	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
+	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
 const (

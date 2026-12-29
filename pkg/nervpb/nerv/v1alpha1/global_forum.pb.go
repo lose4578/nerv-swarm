@@ -7,7 +7,7 @@
 package nervv1alpha1
 
 import (
-	v1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	v1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -394,39 +394,31 @@ func (x *PostGlobalForumResponse) GetPost() *v1.BoardMessage {
 var File_nerv_v1alpha1_global_forum_proto protoreflect.FileDescriptor
 
 const file_nerv_v1alpha1_global_forum_proto_rawDesc = "" +
-	"\n" +
-	" nerv/v1alpha1/global_forum.proto\x12\rnerv.v1alpha1\x1a\x14nerv/v1/collab.proto\x1a\x16nerv/v1/envelope.proto\"\x86\x01\n" +
-	"\x18BrowseGlobalForumRequest\x125\n" +
-	"\rmin_event_ref\x18\x01 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x14\n" +
-	"\x05limit\x18\x02 \x01(\rR\x05limit\x12\x1d\n" +
-	"\n" +
-	"page_token\x18\x03 \x01(\tR\tpageToken\"\xac\x01\n" +
-	"\x19BrowseGlobalForumResponse\x12+\n" +
-	"\x05posts\x18\x01 \x03(\v2\x15.nerv.v1.BoardMessageR\x05posts\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12:\n" +
-	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"}\n" +
-	"\x18SearchGlobalForumRequest\x12\x14\n" +
-	"\x05query\x18\x01 \x01(\tR\x05query\x125\n" +
-	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x14\n" +
-	"\x05limit\x18\x03 \x01(\rR\x05limit\"\x88\x01\n" +
-	"\x19SearchGlobalForumResponse\x12/\n" +
-	"\amatches\x18\x01 \x03(\v2\x15.nerv.v1.BoardMessageR\amatches\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xde\x01\n" +
-	"\x16PostGlobalForumRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x14\n" +
-	"\x05title\x18\x02 \x01(\tR\x05title\x12\x12\n" +
-	"\x04body\x18\x03 \x01(\tR\x04body\x12+\n" +
-	"\aparents\x18\x04 \x03(\v2\x11.nerv.v1.EventRefR\aparents\x12\x19\n" +
-	"\bref_uris\x18\x05 \x03(\tR\arefUris\x12+\n" +
-	"\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\"o\n" +
-	"\x17PostGlobalForumResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12)\n" +
-	"\x04post\x18\x02 \x01(\v2\x15.nerv.v1.BoardMessageR\x04post2\xc6\x02\n" +
-	"\x12GlobalForumService\x12f\n" +
-	"\x11BrowseGlobalForum\x12'.nerv.v1alpha1.BrowseGlobalForumRequest\x1a(.nerv.v1alpha1.BrowseGlobalForumResponse\x12f\n" +
-	"\x11SearchGlobalForum\x12'.nerv.v1alpha1.SearchGlobalForumRequest\x1a(.nerv.v1alpha1.SearchGlobalForumResponse\x12`\n" +
-	"\x0fPostGlobalForum\x12%.nerv.v1alpha1.PostGlobalForumRequest\x1a&.nerv.v1alpha1.PostGlobalForumResponseB\xbe\x01\n" +
-	"\x11com.nerv.v1alpha1B\x10GlobalForumProtoP\x01ZBgithub.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
+	"\n nerv/v1alpha1/global_forum.proto\x12\rnerv.v1alpha1\x1a\x14nerv/v1/colla" +
+	"b.proto\x1a\x16nerv/v1/envelope.proto\"\x86\x01\n\x18BrowseGlobalForumRequest\x125\n\r" +
+	"min_event_ref\x18\x01 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminEventRef\x12\x14\n\x05limit\x18\x02 \x01" +
+	"(\rR\x05limit\x12\x1d\n\npage_token\x18\x03 \x01(\tR\tpageToken\"\xac\x01\n\x19BrowseGlobalForumRe" +
+	"sponse\x12+\n\x05posts\x18\x01 \x03(\x0b2\x15.nerv.v1.BoardMessageR\x05posts\x12&\n\x0fnext_page" +
+	"_token\x18\x02 \x01(\tR\rnextPageToken\x12:\n\x0fapplied_through\x18\x03 \x03(\x0b2\x11.nerv.v1.E" +
+	"ventRefR\x0eappliedThrough\"}\n\x18SearchGlobalForumRequest\x12\x14\n\x05query\x18\x01 \x01" +
+	"(\tR\x05query\x125\n\rmin_event_ref\x18\x02 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminEventRef" +
+	"\x12\x14\n\x05limit\x18\x03 \x01(\rR\x05limit\"\x88\x01\n\x19SearchGlobalForumResponse\x12/\n\x07matches\x18" +
+	"\x01 \x03(\x0b2\x15.nerv.v1.BoardMessageR\x07matches\x12:\n\x0fapplied_through\x18\x02 \x03(\x0b2\x11" +
+	".nerv.v1.EventRefR\x0eappliedThrough\"\xde\x01\n\x16PostGlobalForumRequest\x12%\n\x06" +
+	"op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x14\n\x05title\x18\x02 \x01(\tR\x05title\x12\x12\n\x04bod" +
+	"y\x18\x03 \x01(\tR\x04body\x12+\n\x07parents\x18\x04 \x03(\x0b2\x11.nerv.v1.EventRefR\x07parents\x12\x19\n\x08re" +
+	"f_uris\x18\x05 \x03(\tR\x07refUris\x12+\n\x11required_features\x18\x06 \x03(\tR\x10requiredFeatur" +
+	"es\"o\n\x17PostGlobalForumResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResult" +
+	"R\x06result\x12)\n\x04post\x18\x02 \x01(\x0b2\x15.nerv.v1.BoardMessageR\x04post2\xc6\x02\n\x12GlobalFo" +
+	"rumService\x12f\n\x11BrowseGlobalForum\x12'.nerv.v1alpha1.BrowseGlobalForu" +
+	"mRequest\x1a(.nerv.v1alpha1.BrowseGlobalForumResponse\x12f\n\x11SearchGlob" +
+	"alForum\x12'.nerv.v1alpha1.SearchGlobalForumRequest\x1a(.nerv.v1alpha1" +
+	".SearchGlobalForumResponse\x12`\n\x0fPostGlobalForum\x12%.nerv.v1alpha1.Po" +
+	"stGlobalForumRequest\x1a&.nerv.v1alpha1.PostGlobalForumResponseB\xc0\x01\n" +
+	"\x11com.nerv.v1alpha1B\x10GlobalForumProtoP\x01ZDgithub.com/lose4578/nerv" +
+	"-swarm/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alph" +
+	"a1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b" +
+	"\x06proto3"
 
 var (
 	file_nerv_v1alpha1_global_forum_proto_rawDescOnce sync.Once

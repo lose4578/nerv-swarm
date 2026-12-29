@@ -7,10 +7,10 @@ import (
 	"sync"
 	"time"
 
-	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
-	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
-	"github.com/nerv-project/nerv/pkg/spi"
-	"github.com/nerv-project/nerv/vnext/core"
+	nervv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
+	nervv1alpha1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1alpha1"
+	"github.com/lose4578/nerv-swarm/pkg/spi"
+	"github.com/lose4578/nerv-swarm/vnext/core"
 )
 
 type compactSessionKey struct {

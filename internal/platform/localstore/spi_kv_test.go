@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nerv-project/nerv/pkg/spi"
+	"github.com/lose4578/nerv-swarm/pkg/spi"
 )
 
 func TestLocalStateSPIKVStoreCompliance(t *testing.T) {

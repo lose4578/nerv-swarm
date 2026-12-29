@@ -17,9 +17,9 @@ linters:
             - "**/vnext/worktree/**/*.go"
             - "**/vnext/skills/**/*.go"
           deny:
-            - pkg: "github.com/nerv-project/nerv/internal"
+            - pkg: "github.com/lose4578/nerv-swarm/internal"
               desc: "纯标准库核心严禁导入 internal/**"
-            - pkg: "github.com/nerv-project/nerv/pkg"
+            - pkg: "github.com/lose4578/nerv-swarm/pkg"
               desc: "纯标准库核心严禁导入 pkg/**"
             - pkg: "github.com/nats-io"
               desc: "纯标准库核心严禁导入 NATS"
@@ -34,27 +34,29 @@ linters:
           deny:
             - pkg: "connectrpc.com/connect"
               desc: "pkg/nervpb 与 pkg/spi 严禁依赖 ConnectRPC"
-            - pkg: "github.com/nerv-project/nerv/internal"
+            - pkg: "github.com/lose4578/nerv-swarm/internal"
               desc: "底层契约包严禁反向依赖 internal/**"
-            - pkg: "github.com/nerv-project/nerv/vnext"
+            - pkg: "github.com/lose4578/nerv-swarm/vnext"
               desc: "底层契约包严禁反向依赖 vnext/**"
             - pkg: "github.com/nats-io"
               desc: "底层契约包严禁依赖 NATS"
             - pkg: "modernc.org/sqlite"
               desc: "底层契约包严禁依赖 SQLite"
 
-        # Headless 观察窗边界：clients/cli-tui 与 cmd/nerv-board 禁导 vnext/**、internal/**、pkg/spi
+        # Headless 观察窗边界：clients/cli-tui 与 cmd/nerv-board 禁导 vnext/**、internal/**、pkg/** 与 connectrpc
         headless-client:
           files:
             - "**/clients/cli-tui/**/*.go"
             - "**/cmd/nerv-board/**/*.go"
           deny:
-            - pkg: "github.com/nerv-project/nerv/vnext"
+            - pkg: "github.com/lose4578/nerv-swarm/vnext"
               desc: "Headless 客户端严禁导入 vnext/**"
-            - pkg: "github.com/nerv-project/nerv/internal"
+            - pkg: "github.com/lose4578/nerv-swarm/internal"
               desc: "Headless 客户端严禁导入 internal/**"
-            - pkg: "github.com/nerv-project/nerv/pkg/spi"
-              desc: "Headless 客户端严禁导入 pkg/spi"
+            - pkg: "github.com/lose4578/nerv-swarm/pkg"
+              desc: "Headless 客户端严禁导入 pkg/**"
+            - pkg: "connectrpc.com/connect"
+              desc: "Headless 客户端严禁导入 ConnectRPC"
 
         # 主发行二进制禁导 TUI 与 ConnectRPC
         swarm-binary-clean:
@@ -68,7 +70,7 @@ linters:
               desc: "nerv-swarm 核心严禁导入 bubbletea/charmbracelet"
             - pkg: "connectrpc.com/connect"
               desc: "nerv-swarm 核心严禁导入 ConnectRPC"
-            - pkg: "github.com/nerv-project/nerv/clients"
+            - pkg: "github.com/lose4578/nerv-swarm/clients"
               desc: "nerv-swarm 核心严禁导入 clients/**"
 
         # 底座零业务隔离：localstore 禁导业务与驱动
@@ -76,9 +78,9 @@ linters:
           files:
             - "**/internal/platform/localstore/**/*.go"
           deny:
-            - pkg: "github.com/nerv-project/nerv/internal/drivers"
+            - pkg: "github.com/lose4578/nerv-swarm/internal/drivers"
               desc: "localstore 严禁导入驱动模块"
-            - pkg: "github.com/nerv-project/nerv/vnext"
+            - pkg: "github.com/lose4578/nerv-swarm/vnext"
               desc: "localstore 严禁反向导入 vnext/**"
 
         # 驱动隔离：internal/drivers 禁用 localstore、NATS 与 SQLite
@@ -86,9 +88,9 @@ linters:
           files:
             - "**/internal/drivers/**/*.go"
           deny:
-            - pkg: "github.com/nerv-project/nerv/internal/platform/localstore"
+            - pkg: "github.com/lose4578/nerv-swarm/internal/platform/localstore"
               desc: "驱动包严禁导入 localstore"
-            - pkg: "github.com/nerv-project/nerv/vnext"
+            - pkg: "github.com/lose4578/nerv-swarm/vnext"
               desc: "驱动包严禁反向导入 vnext/**"
             - pkg: "github.com/nats-io"
               desc: "驱动包严禁依赖 NATS"

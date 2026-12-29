@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nerv-project/nerv/vnext/api"
-	"github.com/nerv-project/nerv/vnext/core"
-	"github.com/nerv-project/nerv/vnext/transport"
+	"github.com/lose4578/nerv-swarm/vnext/api"
+	"github.com/lose4578/nerv-swarm/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/transport"
 )
 
 // runtimeSwarmController 将 vnext/api 的蜂群生命周期与人类主对话入口接线到 Runtime，

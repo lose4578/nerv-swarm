@@ -1769,174 +1769,109 @@ func (x *WithdrawProposalResponse) GetProposal() *ProposalChange {
 var File_nerv_v1_federation_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_federation_proto_rawDesc = "" +
-	"\n" +
-	"\x18nerv/v1/federation.proto\x12\anerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\x1a\x13nerv/v1/inbox.proto\x1a\x12nerv/v1/mesh.proto\"\x8a\x05\n" +
-	"\x0eProposalChange\x12\x1b\n" +
-	"\tchange_id\x18\x01 \x01(\tR\bchangeId\x12B\n" +
-	"\rresource_kind\x18\x02 \x01(\x0e2\x1d.nerv.v1.GovernedResourceKindR\fresourceKind\x12!\n" +
-	"\fresource_key\x18\x03 \x01(\tR\vresourceKey\x12\x19\n" +
-	"\bbase_rev\x18\x04 \x01(\x04R\abaseRev\x12\x1f\n" +
-	"\vtyped_delta\x18\x05 \x01(\fR\n" +
-	"typedDelta\x12#\n" +
-	"\rchange_digest\x18\x06 \x01(\fR\fchangeDigest\x12%\n" +
-	"\x0egovernance_rev\x18\a \x01(\x04R\rgovernanceRev\x12$\n" +
-	"\x0esigner_set_rev\x18\b \x01(\x04R\fsignerSetRev\x120\n" +
-	"\x14approval_rule_digest\x18\t \x01(\fR\x12approvalRuleDigest\x12)\n" +
-	"\x10required_signers\x18\n" +
-	" \x03(\tR\x0frequiredSigners\x12\x1b\n" +
-	"\tsigned_by\x18\v \x03(\tR\bsignedBy\x12,\n" +
-	"\x05state\x18\f \x01(\x0e2\x16.nerv.v1.ProposalStateR\x05state\x12(\n" +
-	"\x10winner_change_id\x18\r \x01(\tR\x0ewinnerChangeId\x129\n" +
-	"\n" +
-	"expires_at\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x129\n" +
-	"\n" +
-	"created_at\x18\x0f \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\x9d\x02\n" +
-	"\x13CleanupPointReceipt\x12\"\n" +
-	"\rpeer_owner_id\x18\x01 \x01(\tR\vpeerOwnerId\x12\x1d\n" +
-	"\n" +
-	"auth_epoch\x18\x02 \x01(\x04R\tauthEpoch\x12\x1c\n" +
-	"\tcomponent\x18\x03 \x01(\tR\tcomponent\x12%\n" +
-	"\x0eobserved_state\x18\x04 \x01(\tR\robservedState\x12\x1c\n" +
-	"\tconfirmed\x18\x05 \x01(\bR\tconfirmed\x12;\n" +
-	"\vreported_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"reportedAt\x12#\n" +
-	"\rerror_message\x18\a \x01(\tR\ferrorMessage\"\x8e\x04\n" +
-	"\x10RevocationStatus\x12!\n" +
-	"\fauthority_id\x18\x01 \x01(\tR\vauthorityId\x12\"\n" +
-	"\rpeer_owner_id\x18\x02 \x01(\tR\vpeerOwnerId\x12\x1d\n" +
-	"\n" +
-	"auth_epoch\x18\x03 \x01(\x04R\tauthEpoch\x12.\n" +
-	"\x05phase\x18\x04 \x01(\x0e2\x18.nerv.v1.RevocationPhaseR\x05phase\x12#\n" +
-	"\raccess_closed\x18\x05 \x01(\bR\faccessClosed\x12M\n" +
-	"\x19history_available_through\x18\x06 \x01(\v2\x11.nerv.v1.EventRefR\x17historyAvailableThrough\x123\n" +
-	"\x15execution_outstanding\x18\a \x03(\tR\x14executionOutstanding\x12G\n" +
-	"\x10cleanup_receipts\x18\b \x03(\v2\x1c.nerv.v1.CleanupPointReceiptR\x0fcleanupReceipts\x123\n" +
-	"\x15unconfirmed_endpoints\x18\t \x01(\rR\x14unconfirmedEndpoints\x12=\n" +
-	"\fcommitted_at\x18\n" +
-	" \x01(\v2\x1a.google.protobuf.TimestampR\vcommittedAt\"\xc2\x02\n" +
-	"\x0eProposeRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12B\n" +
-	"\rresource_kind\x18\x02 \x01(\x0e2\x1d.nerv.v1.GovernedResourceKindR\fresourceKind\x12!\n" +
-	"\fresource_key\x18\x03 \x01(\tR\vresourceKey\x12\x19\n" +
-	"\bbase_rev\x18\x04 \x01(\x04R\abaseRev\x12\x1f\n" +
-	"\vtyped_delta\x18\x05 \x01(\fR\n" +
-	"typedDelta\x129\n" +
-	"\n" +
-	"expires_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12+\n" +
-	"\x11required_features\x18\a \x03(\tR\x10requiredFeatures\"\xb7\x01\n" +
-	"\x0fProposeResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x123\n" +
-	"\bproposal\x18\x02 \x01(\v2\x17.nerv.v1.ProposalChangeR\bproposal\x12&\n" +
-	"\x0fopened_card_ids\x18\x03 \x03(\tR\ropenedCardIds\x12\x1c\n" +
-	"\n" +
-	"my_card_id\x18\x04 \x01(\tR\bmyCardId\"\xaf\x02\n" +
-	"\x13SignProposalRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1b\n" +
-	"\tchange_id\x18\x02 \x01(\tR\bchangeId\x12\x17\n" +
-	"\acard_id\x18\x03 \x01(\tR\x06cardId\x12*\n" +
-	"\x11expected_card_rev\x18\x04 \x01(\x04R\x0fexpectedCardRev\x12#\n" +
-	"\rchange_digest\x18\x05 \x01(\fR\fchangeDigest\x12=\n" +
-	"\x0epresence_proof\x18\x06 \x01(\v2\x16.nerv.v1.PresenceProofR\rpresenceProof\x12+\n" +
-	"\x11required_features\x18\a \x03(\tR\x10requiredFeatures\"v\n" +
-	"\x14SignProposalResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x123\n" +
-	"\bproposal\x18\x02 \x01(\v2\x17.nerv.v1.ProposalChangeR\bproposal\"h\n" +
-	"\x12GetProposalRequest\x12\x1b\n" +
-	"\tchange_id\x18\x01 \x01(\tR\bchangeId\x125\n" +
-	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\x86\x01\n" +
-	"\x13GetProposalResponse\x123\n" +
-	"\bproposal\x18\x01 \x01(\v2\x17.nerv.v1.ProposalChangeR\bproposal\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xa1\x01\n" +
-	"\x16GrantDelegationRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x123\n" +
-	"\n" +
-	"delegation\x18\x02 \x01(\v2\x13.nerv.v1.DelegationR\n" +
-	"delegation\x12+\n" +
-	"\x11required_features\x18\x03 \x03(\tR\x10requiredFeatures\"\xa1\x01\n" +
-	"\x17GrantDelegationResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x123\n" +
-	"\n" +
-	"delegation\x18\x02 \x01(\v2\x13.nerv.v1.DelegationR\n" +
-	"delegation\x12&\n" +
-	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\"\xaa\x01\n" +
-	"\x17RevokeDelegationRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12#\n" +
-	"\rdelegation_id\x18\x02 \x01(\tR\fdelegationId\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\x12+\n" +
-	"\x11required_features\x18\x04 \x03(\tR\x10requiredFeatures\"E\n" +
-	"\x18RevokeDelegationResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"j\n" +
-	"\x16ListDelegationsRequest\x12\x19\n" +
-	"\bowner_id\x18\x01 \x01(\tR\aownerId\x125\n" +
-	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\x8c\x01\n" +
-	"\x17ListDelegationsResponse\x125\n" +
-	"\vdelegations\x18\x01 \x03(\v2\x13.nerv.v1.DelegationR\vdelegations\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xd3\x01\n" +
-	"\x11RevokePeerRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\"\n" +
-	"\rpeer_owner_id\x18\x02 \x01(\tR\vpeerOwnerId\x12.\n" +
-	"\x13expected_auth_epoch\x18\x03 \x01(\x04R\x11expectedAuthEpoch\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason\x12+\n" +
-	"\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"r\n" +
-	"\x12RevokePeerResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x121\n" +
-	"\x06status\x18\x02 \x01(\v2\x19.nerv.v1.RevocationStatusR\x06status\"w\n" +
-	"\x1aGetRevocationStatusRequest\x12\"\n" +
-	"\rpeer_owner_id\x18\x01 \x01(\tR\vpeerOwnerId\x125\n" +
-	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\x8c\x01\n" +
-	"\x1bGetRevocationStatusResponse\x121\n" +
-	"\x06status\x18\x01 \x01(\v2\x19.nerv.v1.RevocationStatusR\x06status\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xd4\x02\n" +
-	"\x14ListProposalsRequest\x12.\n" +
-	"\x06states\x18\x01 \x03(\x0e2\x16.nerv.v1.ProposalStateR\x06states\x12B\n" +
-	"\rresource_kind\x18\x02 \x01(\x0e2\x1d.nerv.v1.GovernedResourceKindR\fresourceKind\x12!\n" +
-	"\fresource_key\x18\x03 \x01(\tR\vresourceKey\x122\n" +
-	"\x15awaiting_my_signature\x18\x04 \x01(\bR\x13awaitingMySignature\x125\n" +
-	"\rmin_event_ref\x18\x05 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x1b\n" +
-	"\tpage_size\x18\x06 \x01(\rR\bpageSize\x12\x1d\n" +
-	"\n" +
-	"page_token\x18\a \x01(\tR\tpageToken\"\xbf\x02\n" +
-	"\x15ListProposalsResponse\x125\n" +
-	"\tproposals\x18\x01 \x03(\v2\x17.nerv.v1.ProposalChangeR\tproposals\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12:\n" +
-	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\x12M\n" +
-	"\vmy_card_ids\x18\x04 \x03(\v2-.nerv.v1.ListProposalsResponse.MyCardIdsEntryR\tmyCardIds\x1a<\n" +
-	"\x0eMyCardIdsEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa2\x01\n" +
-	"\x17WithdrawProposalRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1b\n" +
-	"\tchange_id\x18\x02 \x01(\tR\bchangeId\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\x12+\n" +
-	"\x11required_features\x18\x04 \x03(\tR\x10requiredFeatures\"z\n" +
-	"\x18WithdrawProposalResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x123\n" +
-	"\bproposal\x18\x02 \x01(\v2\x17.nerv.v1.ProposalChangeR\bproposal*\xf0\x01\n" +
-	"\x14GovernedResourceKind\x12&\n" +
-	"\"GOVERNED_RESOURCE_KIND_UNSPECIFIED\x10\x00\x12&\n" +
-	"\"GOVERNED_RESOURCE_KIND_SWARM_BRIEF\x10\x01\x12+\n" +
-	"'GOVERNED_RESOURCE_KIND_CROSS_OWNER_ROOM\x10\x02\x12-\n" +
-	")GOVERNED_RESOURCE_KIND_FEDERATION_PAIRING\x10\x03\x12,\n" +
-	"(GOVERNED_RESOURCE_KIND_GOVERNANCE_POLICY\x10\x04*\xc0\x01\n" +
-	"\x0fRevocationPhase\x12 \n" +
-	"\x1cREVOCATION_PHASE_UNSPECIFIED\x10\x00\x12\x1b\n" +
-	"\x17REVOCATION_PHASE_ACTIVE\x10\x01\x12\x1b\n" +
-	"\x17REVOCATION_PHASE_DENIED\x10\x02\x12$\n" +
-	" REVOCATION_PHASE_CLEANUP_PENDING\x10\x03\x12+\n" +
-	"'REVOCATION_PHASE_LOCAL_CLEANUP_VERIFIED\x10\x042\xbf\x06\n" +
-	"\x11FederationService\x12<\n" +
-	"\aPropose\x12\x17.nerv.v1.ProposeRequest\x1a\x18.nerv.v1.ProposeResponse\x12K\n" +
-	"\fSignProposal\x12\x1c.nerv.v1.SignProposalRequest\x1a\x1d.nerv.v1.SignProposalResponse\x12H\n" +
-	"\vGetProposal\x12\x1b.nerv.v1.GetProposalRequest\x1a\x1c.nerv.v1.GetProposalResponse\x12T\n" +
-	"\x0fGrantDelegation\x12\x1f.nerv.v1.GrantDelegationRequest\x1a .nerv.v1.GrantDelegationResponse\x12W\n" +
-	"\x10RevokeDelegation\x12 .nerv.v1.RevokeDelegationRequest\x1a!.nerv.v1.RevokeDelegationResponse\x12T\n" +
-	"\x0fListDelegations\x12\x1f.nerv.v1.ListDelegationsRequest\x1a .nerv.v1.ListDelegationsResponse\x12E\n" +
-	"\n" +
-	"RevokePeer\x12\x1a.nerv.v1.RevokePeerRequest\x1a\x1b.nerv.v1.RevokePeerResponse\x12`\n" +
-	"\x13GetRevocationStatus\x12#.nerv.v1.GetRevocationStatusRequest\x1a$.nerv.v1.GetRevocationStatusResponse\x12N\n" +
-	"\rListProposals\x12\x1d.nerv.v1.ListProposalsRequest\x1a\x1e.nerv.v1.ListProposalsResponse\x12W\n" +
-	"\x10WithdrawProposal\x12 .nerv.v1.WithdrawProposalRequest\x1a!.nerv.v1.WithdrawProposalResponseB\x93\x01\n" +
-	"\vcom.nerv.v1B\x0fFederationProtoP\x01Z6github.com/nerv-project/nerv/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\aNerv.V1\xca\x02\aNerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\bNerv::V1b\x06proto3"
+	"\n\x18nerv/v1/federation.proto\x12\x07nerv.v1\x1a\x1fgoogle/protobuf/timestamp.p" +
+	"roto\x1a\x16nerv/v1/envelope.proto\x1a\x13nerv/v1/inbox.proto\x1a\x12nerv/v1/mesh." +
+	"proto\"\x8a\x05\n\x0eProposalChange\x12\x1b\n\tchange_id\x18\x01 \x01(\tR\x08changeId\x12B\n\rresourc" +
+	"e_kind\x18\x02 \x01(\x0e2\x1d.nerv.v1.GovernedResourceKindR\x0cresourceKind\x12!\n\x0cres" +
+	"ource_key\x18\x03 \x01(\tR\x0bresourceKey\x12\x19\n\x08base_rev\x18\x04 \x01(\x04R\x07baseRev\x12\x1f\n\x0btyped" +
+	"_delta\x18\x05 \x01(\x0cR\ntypedDelta\x12#\n\rchange_digest\x18\x06 \x01(\x0cR\x0cchangeDigest\x12%\n" +
+	"\x0egovernance_rev\x18\x07 \x01(\x04R\rgovernanceRev\x12$\n\x0esigner_set_rev\x18\x08 \x01(\x04R\x0csi" +
+	"gnerSetRev\x120\n\x14approval_rule_digest\x18\t \x01(\x0cR\x12approvalRuleDigest\x12)\n\x10" +
+	"required_signers\x18\n \x03(\tR\x0frequiredSigners\x12\x1b\n\tsigned_by\x18\x0b \x03(\tR\x08sign" +
+	"edBy\x12,\n\x05state\x18\x0c \x01(\x0e2\x16.nerv.v1.ProposalStateR\x05state\x12(\n\x10winner_cha" +
+	"nge_id\x18\r \x01(\tR\x0ewinnerChangeId\x129\n\nexpires_at\x18\x0e \x01(\x0b2\x1a.google.protob" +
+	"uf.TimestampR\texpiresAt\x129\n\ncreated_at\x18\x0f \x01(\x0b2\x1a.google.protobuf.Ti" +
+	"mestampR\tcreatedAt\"\x9d\x02\n\x13CleanupPointReceipt\x12\"\n\rpeer_owner_id\x18\x01 \x01(" +
+	"\tR\x0bpeerOwnerId\x12\x1d\n\nauth_epoch\x18\x02 \x01(\x04R\tauthEpoch\x12\x1c\n\tcomponent\x18\x03 \x01(\t" +
+	"R\tcomponent\x12%\n\x0eobserved_state\x18\x04 \x01(\tR\robservedState\x12\x1c\n\tconfirmed\x18" +
+	"\x05 \x01(\x08R\tconfirmed\x12;\n\x0breported_at\x18\x06 \x01(\x0b2\x1a.google.protobuf.Timestam" +
+	"pR\nreportedAt\x12#\n\rerror_message\x18\x07 \x01(\tR\x0cerrorMessage\"\x8e\x04\n\x10Revocatio" +
+	"nStatus\x12!\n\x0cauthority_id\x18\x01 \x01(\tR\x0bauthorityId\x12\"\n\rpeer_owner_id\x18\x02 \x01(" +
+	"\tR\x0bpeerOwnerId\x12\x1d\n\nauth_epoch\x18\x03 \x01(\x04R\tauthEpoch\x12.\n\x05phase\x18\x04 \x01(\x0e2\x18.n" +
+	"erv.v1.RevocationPhaseR\x05phase\x12#\n\raccess_closed\x18\x05 \x01(\x08R\x0caccessClos" +
+	"ed\x12M\n\x19history_available_through\x18\x06 \x01(\x0b2\x11.nerv.v1.EventRefR\x17histor" +
+	"yAvailableThrough\x123\n\x15execution_outstanding\x18\x07 \x03(\tR\x14executionOutst" +
+	"anding\x12G\n\x10cleanup_receipts\x18\x08 \x03(\x0b2\x1c.nerv.v1.CleanupPointReceiptR\x0f" +
+	"cleanupReceipts\x123\n\x15unconfirmed_endpoints\x18\t \x01(\rR\x14unconfirmedEndpo" +
+	"ints\x12=\n\x0ccommitted_at\x18\n \x01(\x0b2\x1a.google.protobuf.TimestampR\x0bcommitte" +
+	"dAt\"\xc2\x02\n\x0eProposeRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12B\n" +
+	"\rresource_kind\x18\x02 \x01(\x0e2\x1d.nerv.v1.GovernedResourceKindR\x0cresourceKin" +
+	"d\x12!\n\x0cresource_key\x18\x03 \x01(\tR\x0bresourceKey\x12\x19\n\x08base_rev\x18\x04 \x01(\x04R\x07baseRev\x12" +
+	"\x1f\n\x0btyped_delta\x18\x05 \x01(\x0cR\ntypedDelta\x129\n\nexpires_at\x18\x06 \x01(\x0b2\x1a.google.pr" +
+	"otobuf.TimestampR\texpiresAt\x12+\n\x11required_features\x18\x07 \x03(\tR\x10required" +
+	"Features\"\xb7\x01\n\x0fProposeResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR" +
+	"\x06result\x123\n\x08proposal\x18\x02 \x01(\x0b2\x17.nerv.v1.ProposalChangeR\x08proposal\x12&\n\x0f" +
+	"opened_card_ids\x18\x03 \x03(\tR\ropenedCardIds\x12\x1c\n\nmy_card_id\x18\x04 \x01(\tR\x08myCard" +
+	"Id\"\xaf\x02\n\x13SignProposalRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKe" +
+	"y\x12\x1b\n\tchange_id\x18\x02 \x01(\tR\x08changeId\x12\x17\n\x07card_id\x18\x03 \x01(\tR\x06cardId\x12*\n\x11expec" +
+	"ted_card_rev\x18\x04 \x01(\x04R\x0fexpectedCardRev\x12#\n\rchange_digest\x18\x05 \x01(\x0cR\x0cchan" +
+	"geDigest\x12=\n\x0epresence_proof\x18\x06 \x01(\x0b2\x16.nerv.v1.PresenceProofR\rpresen" +
+	"ceProof\x12+\n\x11required_features\x18\x07 \x03(\tR\x10requiredFeatures\"v\n\x14SignProp" +
+	"osalResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x123\n\x08propo" +
+	"sal\x18\x02 \x01(\x0b2\x17.nerv.v1.ProposalChangeR\x08proposal\"h\n\x12GetProposalReque" +
+	"st\x12\x1b\n\tchange_id\x18\x01 \x01(\tR\x08changeId\x125\n\rmin_event_ref\x18\x02 \x01(\x0b2\x11.nerv.v1" +
+	".EventRefR\x0bminEventRef\"\x86\x01\n\x13GetProposalResponse\x123\n\x08proposal\x18\x01 \x01(\x0b" +
+	"2\x17.nerv.v1.ProposalChangeR\x08proposal\x12:\n\x0fapplied_through\x18\x02 \x03(\x0b2\x11.n" +
+	"erv.v1.EventRefR\x0eappliedThrough\"\xa1\x01\n\x16GrantDelegationRequest\x12%\n\x06op" +
+	"_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x123\n\ndelegation\x18\x02 \x01(\x0b2\x13.nerv.v1." +
+	"DelegationR\ndelegation\x12+\n\x11required_features\x18\x03 \x03(\tR\x10requiredFeatu" +
+	"res\"\xa1\x01\n\x17GrantDelegationResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResu" +
+	"ltR\x06result\x123\n\ndelegation\x18\x02 \x01(\x0b2\x13.nerv.v1.DelegationR\ndelegation\x12" +
+	"&\n\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\"\xaa\x01\n\x17RevokeDelegationRequ" +
+	"est\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12#\n\rdelegation_id\x18\x02 \x01(" +
+	"\tR\x0cdelegationId\x12\x16\n\x06reason\x18\x03 \x01(\tR\x06reason\x12+\n\x11required_features\x18\x04 \x03" +
+	"(\tR\x10requiredFeatures\"E\n\x18RevokeDelegationResponse\x12)\n\x06result\x18\x01 \x01(\x0b" +
+	"2\x11.nerv.v1.OpResultR\x06result\"j\n\x16ListDelegationsRequest\x12\x19\n\x08owner_i" +
+	"d\x18\x01 \x01(\tR\x07ownerId\x125\n\rmin_event_ref\x18\x02 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminE" +
+	"ventRef\"\x8c\x01\n\x17ListDelegationsResponse\x125\n\x0bdelegations\x18\x01 \x03(\x0b2\x13.nerv." +
+	"v1.DelegationR\x0bdelegations\x12:\n\x0fapplied_through\x18\x02 \x03(\x0b2\x11.nerv.v1.Ev" +
+	"entRefR\x0eappliedThrough\"\xd3\x01\n\x11RevokePeerRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.n" +
+	"erv.v1.OpKeyR\x05opKey\x12\"\n\rpeer_owner_id\x18\x02 \x01(\tR\x0bpeerOwnerId\x12.\n\x13expec" +
+	"ted_auth_epoch\x18\x03 \x01(\x04R\x11expectedAuthEpoch\x12\x16\n\x06reason\x18\x04 \x01(\tR\x06reason\x12" +
+	"+\n\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"r\n\x12RevokePeerRespon" +
+	"se\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x121\n\x06status\x18\x02 \x01(\x0b2\x19." +
+	"nerv.v1.RevocationStatusR\x06status\"w\n\x1aGetRevocationStatusRequest\x12\"" +
+	"\n\rpeer_owner_id\x18\x01 \x01(\tR\x0bpeerOwnerId\x125\n\rmin_event_ref\x18\x02 \x01(\x0b2\x11.nerv" +
+	".v1.EventRefR\x0bminEventRef\"\x8c\x01\n\x1bGetRevocationStatusResponse\x121\n\x06sta" +
+	"tus\x18\x01 \x01(\x0b2\x19.nerv.v1.RevocationStatusR\x06status\x12:\n\x0fapplied_through\x18" +
+	"\x02 \x03(\x0b2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xd4\x02\n\x14ListProposalsReques" +
+	"t\x12.\n\x06states\x18\x01 \x03(\x0e2\x16.nerv.v1.ProposalStateR\x06states\x12B\n\rresource_ki" +
+	"nd\x18\x02 \x01(\x0e2\x1d.nerv.v1.GovernedResourceKindR\x0cresourceKind\x12!\n\x0cresourc" +
+	"e_key\x18\x03 \x01(\tR\x0bresourceKey\x122\n\x15awaiting_my_signature\x18\x04 \x01(\x08R\x13awaitin" +
+	"gMySignature\x125\n\rmin_event_ref\x18\x05 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminEvent" +
+	"Ref\x12\x1b\n\tpage_size\x18\x06 \x01(\rR\x08pageSize\x12\x1d\n\npage_token\x18\x07 \x01(\tR\tpageToken\"" +
+	"\xbf\x02\n\x15ListProposalsResponse\x125\n\tproposals\x18\x01 \x03(\x0b2\x17.nerv.v1.ProposalC" +
+	"hangeR\tproposals\x12&\n\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12:\n\x0fappl" +
+	"ied_through\x18\x03 \x03(\x0b2\x11.nerv.v1.EventRefR\x0eappliedThrough\x12M\n\x0bmy_card_" +
+	"ids\x18\x04 \x03(\x0b2-.nerv.v1.ListProposalsResponse.MyCardIdsEntryR\tmyCard" +
+	"Ids\x1a<\n\x0eMyCardIdsEntry\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(\tR\x05value:\x028" +
+	"\x01\"\xa2\x01\n\x17WithdrawProposalRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05o" +
+	"pKey\x12\x1b\n\tchange_id\x18\x02 \x01(\tR\x08changeId\x12\x16\n\x06reason\x18\x03 \x01(\tR\x06reason\x12+\n\x11req" +
+	"uired_features\x18\x04 \x03(\tR\x10requiredFeatures\"z\n\x18WithdrawProposalRespon" +
+	"se\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x123\n\x08proposal\x18\x02 \x01(\x0b2" +
+	"\x17.nerv.v1.ProposalChangeR\x08proposal*\xf0\x01\n\x14GovernedResourceKind\x12&\n\"G" +
+	"OVERNED_RESOURCE_KIND_UNSPECIFIED\x10\x00\x12&\n\"GOVERNED_RESOURCE_KIND_SW" +
+	"ARM_BRIEF\x10\x01\x12+\n'GOVERNED_RESOURCE_KIND_CROSS_OWNER_ROOM\x10\x02\x12-\n)GOVE" +
+	"RNED_RESOURCE_KIND_FEDERATION_PAIRING\x10\x03\x12,\n(GOVERNED_RESOURCE_KIN" +
+	"D_GOVERNANCE_POLICY\x10\x04*\xc0\x01\n\x0fRevocationPhase\x12 \n\x1cREVOCATION_PHASE_UN" +
+	"SPECIFIED\x10\x00\x12\x1b\n\x17REVOCATION_PHASE_ACTIVE\x10\x01\x12\x1b\n\x17REVOCATION_PHASE_DEN" +
+	"IED\x10\x02\x12$\n REVOCATION_PHASE_CLEANUP_PENDING\x10\x03\x12+\n'REVOCATION_PHASE_" +
+	"LOCAL_CLEANUP_VERIFIED\x10\x042\xbf\x06\n\x11FederationService\x12<\n\x07Propose\x12\x17.nerv" +
+	".v1.ProposeRequest\x1a\x18.nerv.v1.ProposeResponse\x12K\n\x0cSignProposal\x12\x1c.n" +
+	"erv.v1.SignProposalRequest\x1a\x1d.nerv.v1.SignProposalResponse\x12H\n\x0bGet" +
+	"Proposal\x12\x1b.nerv.v1.GetProposalRequest\x1a\x1c.nerv.v1.GetProposalRespo" +
+	"nse\x12T\n\x0fGrantDelegation\x12\x1f.nerv.v1.GrantDelegationRequest\x1a .nerv.v" +
+	"1.GrantDelegationResponse\x12W\n\x10RevokeDelegation\x12 .nerv.v1.RevokeDe" +
+	"legationRequest\x1a!.nerv.v1.RevokeDelegationResponse\x12T\n\x0fListDelega" +
+	"tions\x12\x1f.nerv.v1.ListDelegationsRequest\x1a .nerv.v1.ListDelegations" +
+	"Response\x12E\n\nRevokePeer\x12\x1a.nerv.v1.RevokePeerRequest\x1a\x1b.nerv.v1.Rev" +
+	"okePeerResponse\x12`\n\x13GetRevocationStatus\x12#.nerv.v1.GetRevocationSt" +
+	"atusRequest\x1a$.nerv.v1.GetRevocationStatusResponse\x12N\n\rListProposa" +
+	"ls\x12\x1d.nerv.v1.ListProposalsRequest\x1a\x1e.nerv.v1.ListProposalsRespons" +
+	"e\x12W\n\x10WithdrawProposal\x12 .nerv.v1.WithdrawProposalRequest\x1a!.nerv.v" +
+	"1.WithdrawProposalResponseB\x95\x01\n\x0bcom.nerv.v1B\x0fFederationProtoP\x01Z8g" +
+	"ithub.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\x07" +
+	"Nerv.V1\xca\x02\x07Nerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\x08Nerv::V1b\x06proto3"
 
 var (
 	file_nerv_v1_federation_proto_rawDescOnce sync.Once

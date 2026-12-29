@@ -11,8 +11,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nerv-project/nerv/vnext/core"
-	"github.com/nerv-project/nerv/vnext/skills"
+	"github.com/lose4578/nerv-swarm/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/skills"
 )
 
 type agentArgs struct {

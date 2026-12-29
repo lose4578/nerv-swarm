@@ -5,8 +5,8 @@ import (
 	"context"
 	"errors"
 
-	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
-	"github.com/nerv-project/nerv/pkg/spi"
+	nervv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
+	"github.com/lose4578/nerv-swarm/pkg/spi"
 )
 
 // 编译期断言：确保 SPIKVAdapter 严格零偏差实现 pkg/spi.KVStore 接口。

@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nerv-project/nerv/vnext/core"
-	"github.com/nerv-project/nerv/vnext/skills"
+	"github.com/lose4578/nerv-swarm/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/skills"
 )
 
 // ==================== 纯标准库测试桩与真实临时 Git Worktree 管理器 ====================

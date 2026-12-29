@@ -1703,167 +1703,92 @@ func (x *GetTopologyResponse) GetAppliedThrough() []*EventRef {
 var File_nerv_v1_mesh_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_mesh_proto_rawDesc = "" +
-	"\n" +
-	"\x12nerv/v1/mesh.proto\x12\anerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\"\xb9\x03\n" +
-	"\n" +
-	"NodeBeacon\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1a\n" +
-	"\bhostname\x18\x02 \x01(\tR\bhostname\x12\x0e\n" +
-	"\x02os\x18\x03 \x01(\tR\x02os\x12\x12\n" +
-	"\x04arch\x18\x04 \x01(\tR\x04arch\x12\x1c\n" +
-	"\tharnesses\x18\x05 \x03(\tR\tharnesses\x12!\n" +
-	"\flocal_swarms\x18\x06 \x03(\tR\vlocalSwarms\x12;\n" +
-	"\x1akeeps_running_after_logout\x18\a \x01(\bR\x17keepsRunningAfterLogout\x12\x1c\n" +
-	"\ttemporary\x18\b \x01(\bR\ttemporary\x12)\n" +
-	"\x10protocol_version\x18\t \x01(\tR\x0fprotocolVersion\x12-\n" +
-	"\x12supported_features\x18\n" +
-	" \x03(\tR\x11supportedFeatures\x12\x1f\n" +
-	"\vnode_pubkey\x18\v \x01(\fR\n" +
-	"nodePubkey\x12;\n" +
-	"\vreported_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"reportedAt\"\xad\x04\n" +
-	"\x04Node\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x19\n" +
-	"\bowner_id\x18\x02 \x01(\tR\aownerId\x12(\n" +
-	"\x05track\x18\x03 \x01(\x0e2\x12.nerv.v1.NodeTrackR\x05track\x121\n" +
-	"\x05state\x18\x04 \x01(\x0e2\x1b.nerv.v1.NodeLifecycleStateR\x05state\x12(\n" +
-	"\x10node_state_epoch\x18\x05 \x01(\x04R\x0enodeStateEpoch\x12%\n" +
-	"\x0eresource_owner\x18\x06 \x01(\tR\rresourceOwner\x12#\n" +
-	"\rbilling_payer\x18\a \x01(\tR\fbillingPayer\x12%\n" +
-	"\x0eallowed_swarms\x18\b \x03(\tR\rallowedSwarms\x12+\n" +
-	"\x06beacon\x18\t \x01(\v2\x13.nerv.v1.NodeBeaconR\x06beacon\x12*\n" +
-	"\x11direct_latency_ms\x18\n" +
-	" \x01(\rR\x0fdirectLatencyMs\x12!\n" +
-	"\frelay_region\x18\v \x01(\tR\vrelayRegion\x12\x16\n" +
-	"\x06online\x18\f \x01(\bR\x06online\x12(\n" +
-	"\x10local_trust_only\x18\r \x01(\bR\x0elocalTrustOnly\x129\n" +
-	"\n" +
-	"updated_at\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"\xd5\x02\n" +
-	"\x11NodeAdmissionCred\x12\x19\n" +
-	"\bowner_id\x18\x01 \x01(\tR\aownerId\x12\x17\n" +
-	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x1f\n" +
-	"\vnode_pubkey\x18\x03 \x01(\fR\n" +
-	"nodePubkey\x12%\n" +
-	"\x0eallowed_scopes\x18\x04 \x03(\tR\rallowedScopes\x12:\n" +
-	"\n" +
-	"node_state\x18\x05 \x01(\x0e2\x1b.nerv.v1.NodeLifecycleStateR\tnodeState\x12(\n" +
-	"\x10node_state_epoch\x18\x06 \x01(\x04R\x0enodeStateEpoch\x129\n" +
-	"\n" +
-	"expires_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12#\n" +
-	"\rhub_signature\x18\b \x01(\fR\fhubSignature\"\x9a\x01\n" +
-	"\tBudgetCap\x12\x1a\n" +
-	"\bcurrency\x18\x01 \x01(\tR\bcurrency\x12%\n" +
-	"\x0ewindow_seconds\x18\x02 \x01(\x04R\rwindowSeconds\x12*\n" +
-	"\x11max_amount_micros\x18\x03 \x01(\x03R\x0fmaxAmountMicros\x12\x1e\n" +
-	"\vis_hard_cap\x18\x04 \x01(\bR\tisHardCap\"\xa2\x01\n" +
-	"\x0fDelegationQuota\x12'\n" +
-	"\x0fmax_concurrency\x18\x01 \x01(\rR\x0emaxConcurrency\x128\n" +
-	"\x0emax_usd_window\x18\x02 \x01(\v2\x12.nerv.v1.BudgetCapR\fmaxUsdWindow\x12,\n" +
-	"\x12max_wakeups_window\x18\x03 \x01(\rR\x10maxWakeupsWindow\"\xc5\x04\n" +
-	"\n" +
-	"Delegation\x12#\n" +
-	"\rdelegation_id\x18\x01 \x01(\tR\fdelegationId\x12\x19\n" +
-	"\bowner_id\x18\x02 \x01(\tR\aownerId\x12!\n" +
-	"\forigin_nodes\x18\x03 \x03(\tR\voriginNodes\x12!\n" +
-	"\ftarget_nodes\x18\x04 \x03(\tR\vtargetNodes\x12\x19\n" +
-	"\brepo_ids\x18\x05 \x03(\tR\arepoIds\x12.\n" +
-	"\x13repo_config_digests\x18\x06 \x03(\tR\x11repoConfigDigests\x12'\n" +
-	"\x0fprofile_digests\x18\a \x03(\tR\x0eprofileDigests\x122\n" +
-	"\x15effective_plan_digest\x18\b \x01(\fR\x13effectivePlanDigest\x12#\n" +
-	"\rbilling_payer\x18\t \x01(\tR\fbillingPayer\x12\x1a\n" +
-	"\bprojects\x18\n" +
-	" \x03(\tR\bprojects\x12\x18\n" +
-	"\aactions\x18\v \x03(\tR\aactions\x12.\n" +
-	"\x05quota\x18\f \x01(\v2\x18.nerv.v1.DelegationQuotaR\x05quota\x129\n" +
-	"\n" +
-	"expires_at\x18\r \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12\x1c\n" +
-	"\tdelegable\x18\x0e \x01(\bR\tdelegable\x12%\n" +
-	"\x0edelegation_rev\x18\x0f \x01(\x04R\rdelegationRev\"\xa4\x01\n" +
-	"\x10ListNodesRequest\x125\n" +
-	"\rmin_event_ref\x18\x01 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\x12\x19\n" +
-	"\bowner_id\x18\x02 \x01(\tR\aownerId\x12>\n" +
-	"\fstate_filter\x18\x03 \x01(\x0e2\x1b.nerv.v1.NodeLifecycleStateR\vstateFilter\"t\n" +
-	"\x11ListNodesResponse\x12#\n" +
-	"\x05nodes\x18\x01 \x03(\v2\r.nerv.v1.NodeR\x05nodes\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"`\n" +
-	"\x0eGetNodeRequest\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x125\n" +
-	"\rmin_event_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"p\n" +
-	"\x0fGetNodeResponse\x12!\n" +
-	"\x04node\x18\x01 \x01(\v2\r.nerv.v1.NodeR\x04node\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x9a\x01\n" +
-	"\x17ReportNodeBeaconRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12+\n" +
-	"\x06beacon\x18\x02 \x01(\v2\x13.nerv.v1.NodeBeaconR\x06beacon\x12+\n" +
-	"\x11required_features\x18\x03 \x03(\tR\x10requiredFeatures\"h\n" +
-	"\x18ReportNodeBeaconResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12!\n" +
-	"\x04node\x18\x02 \x01(\v2\r.nerv.v1.NodeR\x04node\"f\n" +
-	"\x17WatchNodeBeaconsRequest\x12\x19\n" +
-	"\bowner_id\x18\x01 \x01(\tR\aownerId\x120\n" +
-	"\n" +
-	"after_refs\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\tafterRefs\"m\n" +
-	"\x18WatchNodeBeaconsResponse\x12!\n" +
-	"\x04node\x18\x01 \x01(\v2\r.nerv.v1.NodeR\x04node\x12.\n" +
-	"\tevent_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\beventRef\"\xf3\x02\n" +
-	"\x16UpdateNodeStateRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x17\n" +
-	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12>\n" +
-	"\ftarget_state\x18\x03 \x01(\x0e2\x1b.nerv.v1.NodeLifecycleStateR\vtargetState\x129\n" +
-	"\x19expected_node_state_epoch\x18\x04 \x01(\x04R\x16expectedNodeStateEpoch\x12%\n" +
-	"\x0eallowed_swarms\x18\x05 \x03(\tR\rallowedSwarms\x12%\n" +
-	"\x0eresource_owner\x18\x06 \x01(\tR\rresourceOwner\x12#\n" +
-	"\rbilling_payer\x18\a \x01(\tR\fbillingPayer\x12+\n" +
-	"\x11required_features\x18\b \x03(\tR\x10requiredFeatures\"\x8f\x01\n" +
-	"\x17UpdateNodeStateResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12!\n" +
-	"\x04node\x18\x02 \x01(\v2\r.nerv.v1.NodeR\x04node\x12&\n" +
-	"\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\"\xa8\x01\n" +
-	"\fTopologyEdge\x12 \n" +
-	"\ffrom_node_id\x18\x01 \x01(\tR\n" +
-	"fromNodeId\x12\x1c\n" +
-	"\n" +
-	"to_node_id\x18\x02 \x01(\tR\btoNodeId\x12\x16\n" +
-	"\x06direct\x18\x03 \x01(\bR\x06direct\x12\x1d\n" +
-	"\n" +
-	"latency_ms\x18\x04 \x01(\rR\tlatencyMs\x12!\n" +
-	"\frelay_region\x18\x05 \x01(\tR\vrelayRegion\"K\n" +
-	"\x12GetTopologyRequest\x125\n" +
-	"\rmin_event_ref\x18\x01 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\xa3\x01\n" +
-	"\x13GetTopologyResponse\x12#\n" +
-	"\x05nodes\x18\x01 \x03(\v2\r.nerv.v1.NodeR\x05nodes\x12+\n" +
-	"\x05edges\x18\x02 \x03(\v2\x15.nerv.v1.TopologyEdgeR\x05edges\x12:\n" +
-	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough*\xc5\x01\n" +
-	"\x12NodeLifecycleState\x12$\n" +
-	" NODE_LIFECYCLE_STATE_UNSPECIFIED\x10\x00\x12 \n" +
-	"\x1cNODE_LIFECYCLE_STATE_PENDING\x10\x01\x12\x1f\n" +
-	"\x1bNODE_LIFECYCLE_STATE_ACTIVE\x10\x02\x12$\n" +
-	" NODE_LIFECYCLE_STATE_QUARANTINED\x10\x03\x12 \n" +
-	"\x1cNODE_LIFECYCLE_STATE_REVOKED\x10\x04*\x8e\x01\n" +
-	"\tNodeTrack\x12\x1a\n" +
-	"\x16NODE_TRACK_UNSPECIFIED\x10\x00\x12\x19\n" +
-	"\x15NODE_TRACK_USER_OWNED\x10\x01\x12\x15\n" +
-	"\x11NODE_TRACK_TAGGED\x10\x02\x12\x19\n" +
-	"\x15NODE_TRACK_STANDALONE\x10\x03\x12\x18\n" +
-	"\x14NODE_TRACK_TEMPORARY\x10\x04*\x89\x01\n" +
-	"\fPresenceTier\x12\x1d\n" +
-	"\x19PRESENCE_TIER_UNSPECIFIED\x10\x00\x12\x1a\n" +
-	"\x16PRESENCE_TIER_VERIFIED\x10\x01\x12\x1e\n" +
-	"\x1aPRESENCE_TIER_DEVICE_BOUND\x10\x02\x12\x1e\n" +
-	"\x1aPRESENCE_TIER_SESSION_ONLY\x10\x03*n\n" +
-	"\tTrustMode\x12\x1a\n" +
-	"\x16TRUST_MODE_UNSPECIFIED\x10\x00\x12\x13\n" +
-	"\x0fTRUST_MODE_OPEN\x10\x01\x12\x16\n" +
-	"\x12TRUST_MODE_GUARDED\x10\x02\x12\x18\n" +
-	"\x14TRUST_MODE_FEDERATED\x10\x032\xe3\x03\n" +
-	"\vMeshService\x12B\n" +
-	"\tListNodes\x12\x19.nerv.v1.ListNodesRequest\x1a\x1a.nerv.v1.ListNodesResponse\x12<\n" +
-	"\aGetNode\x12\x17.nerv.v1.GetNodeRequest\x1a\x18.nerv.v1.GetNodeResponse\x12W\n" +
-	"\x10ReportNodeBeacon\x12 .nerv.v1.ReportNodeBeaconRequest\x1a!.nerv.v1.ReportNodeBeaconResponse\x12Y\n" +
-	"\x10WatchNodeBeacons\x12 .nerv.v1.WatchNodeBeaconsRequest\x1a!.nerv.v1.WatchNodeBeaconsResponse0\x01\x12T\n" +
-	"\x0fUpdateNodeState\x12\x1f.nerv.v1.UpdateNodeStateRequest\x1a .nerv.v1.UpdateNodeStateResponse\x12H\n" +
-	"\vGetTopology\x12\x1b.nerv.v1.GetTopologyRequest\x1a\x1c.nerv.v1.GetTopologyResponseB\x8d\x01\n" +
-	"\vcom.nerv.v1B\tMeshProtoP\x01Z6github.com/nerv-project/nerv/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\aNerv.V1\xca\x02\aNerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\bNerv::V1b\x06proto3"
+	"\n\x12nerv/v1/mesh.proto\x12\x07nerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x16" +
+	"nerv/v1/envelope.proto\"\xb9\x03\n\nNodeBeacon\x12\x17\n\x07node_id\x18\x01 \x01(\tR\x06nodeId\x12\x1a" +
+	"\n\x08hostname\x18\x02 \x01(\tR\x08hostname\x12\x0e\n\x02os\x18\x03 \x01(\tR\x02os\x12\x12\n\x04arch\x18\x04 \x01(\tR\x04arch\x12\x1c" +
+	"\n\tharnesses\x18\x05 \x03(\tR\tharnesses\x12!\n\x0clocal_swarms\x18\x06 \x03(\tR\x0blocalSwarms\x12" +
+	";\n\x1akeeps_running_after_logout\x18\x07 \x01(\x08R\x17keepsRunningAfterLogout\x12\x1c\n\t" +
+	"temporary\x18\x08 \x01(\x08R\ttemporary\x12)\n\x10protocol_version\x18\t \x01(\tR\x0fprotocolVe" +
+	"rsion\x12-\n\x12supported_features\x18\n \x03(\tR\x11supportedFeatures\x12\x1f\n\x0bnode_pub" +
+	"key\x18\x0b \x01(\x0cR\nnodePubkey\x12;\n\x0breported_at\x18\x0c \x01(\x0b2\x1a.google.protobuf.Tim" +
+	"estampR\nreportedAt\"\xad\x04\n\x04Node\x12\x17\n\x07node_id\x18\x01 \x01(\tR\x06nodeId\x12\x19\n\x08owner_id" +
+	"\x18\x02 \x01(\tR\x07ownerId\x12(\n\x05track\x18\x03 \x01(\x0e2\x12.nerv.v1.NodeTrackR\x05track\x121\n\x05sta" +
+	"te\x18\x04 \x01(\x0e2\x1b.nerv.v1.NodeLifecycleStateR\x05state\x12(\n\x10node_state_epoch" +
+	"\x18\x05 \x01(\x04R\x0enodeStateEpoch\x12%\n\x0eresource_owner\x18\x06 \x01(\tR\rresourceOwner\x12#\n" +
+	"\rbilling_payer\x18\x07 \x01(\tR\x0cbillingPayer\x12%\n\x0eallowed_swarms\x18\x08 \x03(\tR\rallo" +
+	"wedSwarms\x12+\n\x06beacon\x18\t \x01(\x0b2\x13.nerv.v1.NodeBeaconR\x06beacon\x12*\n\x11direct" +
+	"_latency_ms\x18\n \x01(\rR\x0fdirectLatencyMs\x12!\n\x0crelay_region\x18\x0b \x01(\tR\x0brelayR" +
+	"egion\x12\x16\n\x06online\x18\x0c \x01(\x08R\x06online\x12(\n\x10local_trust_only\x18\r \x01(\x08R\x0elocalTr" +
+	"ustOnly\x129\n\nupdated_at\x18\x0e \x01(\x0b2\x1a.google.protobuf.TimestampR\tupdated" +
+	"At\"\xd5\x02\n\x11NodeAdmissionCred\x12\x19\n\x08owner_id\x18\x01 \x01(\tR\x07ownerId\x12\x17\n\x07node_id\x18\x02" +
+	" \x01(\tR\x06nodeId\x12\x1f\n\x0bnode_pubkey\x18\x03 \x01(\x0cR\nnodePubkey\x12%\n\x0eallowed_scopes\x18" +
+	"\x04 \x03(\tR\rallowedScopes\x12:\n\nnode_state\x18\x05 \x01(\x0e2\x1b.nerv.v1.NodeLifecycle" +
+	"StateR\tnodeState\x12(\n\x10node_state_epoch\x18\x06 \x01(\x04R\x0enodeStateEpoch\x129\n\nex" +
+	"pires_at\x18\x07 \x01(\x0b2\x1a.google.protobuf.TimestampR\texpiresAt\x12#\n\rhub_sig" +
+	"nature\x18\x08 \x01(\x0cR\x0chubSignature\"\x9a\x01\n\tBudgetCap\x12\x1a\n\x08currency\x18\x01 \x01(\tR\x08curr" +
+	"ency\x12%\n\x0ewindow_seconds\x18\x02 \x01(\x04R\rwindowSeconds\x12*\n\x11max_amount_micros" +
+	"\x18\x03 \x01(\x03R\x0fmaxAmountMicros\x12\x1e\n\x0bis_hard_cap\x18\x04 \x01(\x08R\tisHardCap\"\xa2\x01\n\x0fDele" +
+	"gationQuota\x12'\n\x0fmax_concurrency\x18\x01 \x01(\rR\x0emaxConcurrency\x128\n\x0emax_usd_" +
+	"window\x18\x02 \x01(\x0b2\x12.nerv.v1.BudgetCapR\x0cmaxUsdWindow\x12,\n\x12max_wakeups_wi" +
+	"ndow\x18\x03 \x01(\rR\x10maxWakeupsWindow\"\xc5\x04\n\nDelegation\x12#\n\rdelegation_id\x18\x01 \x01" +
+	"(\tR\x0cdelegationId\x12\x19\n\x08owner_id\x18\x02 \x01(\tR\x07ownerId\x12!\n\x0corigin_nodes\x18\x03 \x03(" +
+	"\tR\x0boriginNodes\x12!\n\x0ctarget_nodes\x18\x04 \x03(\tR\x0btargetNodes\x12\x19\n\x08repo_ids\x18\x05 " +
+	"\x03(\tR\x07repoIds\x12.\n\x13repo_config_digests\x18\x06 \x03(\tR\x11repoConfigDigests\x12'\n\x0f" +
+	"profile_digests\x18\x07 \x03(\tR\x0eprofileDigests\x122\n\x15effective_plan_digest\x18\x08" +
+	" \x01(\x0cR\x13effectivePlanDigest\x12#\n\rbilling_payer\x18\t \x01(\tR\x0cbillingPayer\x12\x1a" +
+	"\n\x08projects\x18\n \x03(\tR\x08projects\x12\x18\n\x07actions\x18\x0b \x03(\tR\x07actions\x12.\n\x05quota\x18\x0c " +
+	"\x01(\x0b2\x18.nerv.v1.DelegationQuotaR\x05quota\x129\n\nexpires_at\x18\r \x01(\x0b2\x1a.googl" +
+	"e.protobuf.TimestampR\texpiresAt\x12\x1c\n\tdelegable\x18\x0e \x01(\x08R\tdelegable\x12%\n" +
+	"\x0edelegation_rev\x18\x0f \x01(\x04R\rdelegationRev\"\xa4\x01\n\x10ListNodesRequest\x125\n\rmin" +
+	"_event_ref\x18\x01 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminEventRef\x12\x19\n\x08owner_id\x18\x02 \x01" +
+	"(\tR\x07ownerId\x12>\n\x0cstate_filter\x18\x03 \x01(\x0e2\x1b.nerv.v1.NodeLifecycleStateR\x0b" +
+	"stateFilter\"t\n\x11ListNodesResponse\x12#\n\x05nodes\x18\x01 \x03(\x0b2\r.nerv.v1.NodeR\x05" +
+	"nodes\x12:\n\x0fapplied_through\x18\x02 \x03(\x0b2\x11.nerv.v1.EventRefR\x0eappliedThroug" +
+	"h\"`\n\x0eGetNodeRequest\x12\x17\n\x07node_id\x18\x01 \x01(\tR\x06nodeId\x125\n\rmin_event_ref\x18\x02 " +
+	"\x01(\x0b2\x11.nerv.v1.EventRefR\x0bminEventRef\"p\n\x0fGetNodeResponse\x12!\n\x04node\x18\x01" +
+	" \x01(\x0b2\r.nerv.v1.NodeR\x04node\x12:\n\x0fapplied_through\x18\x02 \x03(\x0b2\x11.nerv.v1.Eve" +
+	"ntRefR\x0eappliedThrough\"\x9a\x01\n\x17ReportNodeBeaconRequest\x12%\n\x06op_key\x18\x01 \x01(" +
+	"\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12+\n\x06beacon\x18\x02 \x01(\x0b2\x13.nerv.v1.NodeBeaconR\x06b" +
+	"eacon\x12+\n\x11required_features\x18\x03 \x03(\tR\x10requiredFeatures\"h\n\x18ReportNode" +
+	"BeaconResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x12!\n\x04nod" +
+	"e\x18\x02 \x01(\x0b2\r.nerv.v1.NodeR\x04node\"f\n\x17WatchNodeBeaconsRequest\x12\x19\n\x08owner" +
+	"_id\x18\x01 \x01(\tR\x07ownerId\x120\n\nafter_refs\x18\x02 \x03(\x0b2\x11.nerv.v1.EventRefR\tafter" +
+	"Refs\"m\n\x18WatchNodeBeaconsResponse\x12!\n\x04node\x18\x01 \x01(\x0b2\r.nerv.v1.NodeR\x04n" +
+	"ode\x12.\n\tevent_ref\x18\x02 \x01(\x0b2\x11.nerv.v1.EventRefR\x08eventRef\"\xf3\x02\n\x16UpdateNo" +
+	"deStateRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x17\n\x07node_id" +
+	"\x18\x02 \x01(\tR\x06nodeId\x12>\n\x0ctarget_state\x18\x03 \x01(\x0e2\x1b.nerv.v1.NodeLifecycleStat" +
+	"eR\x0btargetState\x129\n\x19expected_node_state_epoch\x18\x04 \x01(\x04R\x16expectedNodeS" +
+	"tateEpoch\x12%\n\x0eallowed_swarms\x18\x05 \x03(\tR\rallowedSwarms\x12%\n\x0eresource_own" +
+	"er\x18\x06 \x01(\tR\rresourceOwner\x12#\n\rbilling_payer\x18\x07 \x01(\tR\x0cbillingPayer\x12+\n\x11" +
+	"required_features\x18\x08 \x03(\tR\x10requiredFeatures\"\x8f\x01\n\x17UpdateNodeStateRes" +
+	"ponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x12!\n\x04node\x18\x02 \x01(\x0b2\r" +
+	".nerv.v1.NodeR\x04node\x12&\n\x0fpending_card_id\x18\x03 \x01(\tR\rpendingCardId\"\xa8\x01\n\x0c" +
+	"TopologyEdge\x12 \n\x0cfrom_node_id\x18\x01 \x01(\tR\nfromNodeId\x12\x1c\n\nto_node_id\x18\x02 \x01" +
+	"(\tR\x08toNodeId\x12\x16\n\x06direct\x18\x03 \x01(\x08R\x06direct\x12\x1d\n\nlatency_ms\x18\x04 \x01(\rR\tlatenc" +
+	"yMs\x12!\n\x0crelay_region\x18\x05 \x01(\tR\x0brelayRegion\"K\n\x12GetTopologyRequest\x125\n\r" +
+	"min_event_ref\x18\x01 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminEventRef\"\xa3\x01\n\x13GetTopol" +
+	"ogyResponse\x12#\n\x05nodes\x18\x01 \x03(\x0b2\r.nerv.v1.NodeR\x05nodes\x12+\n\x05edges\x18\x02 \x03(\x0b2" +
+	"\x15.nerv.v1.TopologyEdgeR\x05edges\x12:\n\x0fapplied_through\x18\x03 \x03(\x0b2\x11.nerv.v1" +
+	".EventRefR\x0eappliedThrough*\xc5\x01\n\x12NodeLifecycleState\x12$\n NODE_LIFECYC" +
+	"LE_STATE_UNSPECIFIED\x10\x00\x12 \n\x1cNODE_LIFECYCLE_STATE_PENDING\x10\x01\x12\x1f\n\x1bNODE" +
+	"_LIFECYCLE_STATE_ACTIVE\x10\x02\x12$\n NODE_LIFECYCLE_STATE_QUARANTINED\x10\x03\x12" +
+	" \n\x1cNODE_LIFECYCLE_STATE_REVOKED\x10\x04*\x8e\x01\n\tNodeTrack\x12\x1a\n\x16NODE_TRACK_UN" +
+	"SPECIFIED\x10\x00\x12\x19\n\x15NODE_TRACK_USER_OWNED\x10\x01\x12\x15\n\x11NODE_TRACK_TAGGED\x10\x02\x12\x19\n" +
+	"\x15NODE_TRACK_STANDALONE\x10\x03\x12\x18\n\x14NODE_TRACK_TEMPORARY\x10\x04*\x89\x01\n\x0cPresenceT" +
+	"ier\x12\x1d\n\x19PRESENCE_TIER_UNSPECIFIED\x10\x00\x12\x1a\n\x16PRESENCE_TIER_VERIFIED\x10\x01\x12\x1e" +
+	"\n\x1aPRESENCE_TIER_DEVICE_BOUND\x10\x02\x12\x1e\n\x1aPRESENCE_TIER_SESSION_ONLY\x10\x03*n" +
+	"\n\tTrustMode\x12\x1a\n\x16TRUST_MODE_UNSPECIFIED\x10\x00\x12\x13\n\x0fTRUST_MODE_OPEN\x10\x01\x12\x16\n\x12" +
+	"TRUST_MODE_GUARDED\x10\x02\x12\x18\n\x14TRUST_MODE_FEDERATED\x10\x032\xe3\x03\n\x0bMeshService\x12B" +
+	"\n\tListNodes\x12\x19.nerv.v1.ListNodesRequest\x1a\x1a.nerv.v1.ListNodesRespon" +
+	"se\x12<\n\x07GetNode\x12\x17.nerv.v1.GetNodeRequest\x1a\x18.nerv.v1.GetNodeResponse" +
+	"\x12W\n\x10ReportNodeBeacon\x12 .nerv.v1.ReportNodeBeaconRequest\x1a!.nerv.v1" +
+	".ReportNodeBeaconResponse\x12Y\n\x10WatchNodeBeacons\x12 .nerv.v1.WatchNod" +
+	"eBeaconsRequest\x1a!.nerv.v1.WatchNodeBeaconsResponse0\x01\x12T\n\x0fUpdateNo" +
+	"deState\x12\x1f.nerv.v1.UpdateNodeStateRequest\x1a .nerv.v1.UpdateNodeSta" +
+	"teResponse\x12H\n\x0bGetTopology\x12\x1b.nerv.v1.GetTopologyRequest\x1a\x1c.nerv.v1" +
+	".GetTopologyResponseB\x8f\x01\n\x0bcom.nerv.v1B\tMeshProtoP\x01Z8github.com/lo" +
+	"se4578/nerv-swarm/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\x07Nerv.V1\xca\x02\x07Ne" +
+	"rv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\x08Nerv::V1b\x06proto3"
 
 var (
 	file_nerv_v1_mesh_proto_rawDescOnce sync.Once

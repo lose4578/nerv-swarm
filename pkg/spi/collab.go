@@ -8,7 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	nervv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
 )
 
 // DMChannelV2Prefix 为 S2-P1-09 全栈统一可逆无歧义私信频道前缀：dm.v2.<hex(min(a,b))>_<hex(max(a,b))>。

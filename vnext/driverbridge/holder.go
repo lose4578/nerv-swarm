@@ -13,8 +13,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/nerv-project/nerv/internal/drivers/shared/holder"
-	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
+	"github.com/lose4578/nerv-swarm/internal/drivers/shared/holder"
+	holderv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/holder/v1"
 	"google.golang.org/protobuf/proto"
 )
 

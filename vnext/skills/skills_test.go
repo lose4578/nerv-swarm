@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nerv-project/nerv/vnext/skills"
+	"github.com/lose4578/nerv-swarm/vnext/skills"
 )
 
 func lineCount(s string) int {

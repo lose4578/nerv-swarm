@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nerv-project/nerv/internal/drivers/shared"
-	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
+	"github.com/lose4578/nerv-swarm/internal/drivers/shared"
+	nervv1alpha1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1alpha1"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 

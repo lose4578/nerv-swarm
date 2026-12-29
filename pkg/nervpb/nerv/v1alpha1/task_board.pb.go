@@ -7,7 +7,7 @@
 package nervv1alpha1
 
 import (
-	v1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
+	v1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -775,89 +775,51 @@ func (x *UpdateTaskResponse) GetResult() *v1.OpResult {
 var File_nerv_v1alpha1_task_board_proto protoreflect.FileDescriptor
 
 const file_nerv_v1alpha1_task_board_proto_rawDesc = "" +
-	"\n" +
-	"\x1enerv/v1alpha1/task_board.proto\x12\rnerv.v1alpha1\x1a\x16nerv/v1/envelope.proto\"\xb9\x04\n" +
-	"\tSwarmTask\x12\x17\n" +
-	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x19\n" +
-	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12\x14\n" +
-	"\x05title\x18\x03 \x01(\tR\x05title\x12\x12\n" +
-	"\x04body\x18\x04 \x01(\tR\x04body\x126\n" +
-	"\x06status\x18\x05 \x01(\x0e2\x1e.nerv.v1alpha1.SwarmTaskStatusR\x06status\x12<\n" +
-	"\bpriority\x18\x06 \x01(\x0e2 .nerv.v1alpha1.SwarmTaskPriorityR\bpriority\x12\x1e\n" +
-	"\n" +
-	"workstream\x18\a \x01(\tR\n" +
-	"workstream\x12*\n" +
-	"\x11assignee_agent_id\x18\b \x01(\tR\x0fassigneeAgentId\x12\x18\n" +
-	"\achannel\x18\t \x01(\tR\achannel\x12(\n" +
-	"\x10source_event_uri\x18\n" +
-	" \x01(\tR\x0esourceEventUri\x12(\n" +
-	"\x10result_event_uri\x18\v \x01(\tR\x0eresultEventUri\x12%\n" +
-	"\x0eblocked_reason\x18\f \x01(\tR\rblockedReason\x12\x1d\n" +
-	"\n" +
-	"created_by\x18\r \x01(\tR\tcreatedBy\x12+\n" +
-	"\x12created_at_unix_ns\x18\x0e \x01(\x03R\x0fcreatedAtUnixNs\x12+\n" +
-	"\x12updated_at_unix_ns\x18\x0f \x01(\x03R\x0fupdatedAtUnixNs\"\xcb\x01\n" +
-	"\x10ListTasksRequest\x12\x19\n" +
-	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x12C\n" +
-	"\rstatus_filter\x18\x02 \x01(\x0e2\x1e.nerv.v1alpha1.SwarmTaskStatusR\fstatusFilter\x12*\n" +
-	"\x11assignee_agent_id\x18\x03 \x01(\tR\x0fassigneeAgentId\x12+\n" +
-	"\x11include_cancelled\x18\x04 \x01(\bR\x10includeCancelled\"C\n" +
-	"\x11ListTasksResponse\x12.\n" +
-	"\x05tasks\x18\x01 \x03(\v2\x18.nerv.v1alpha1.SwarmTaskR\x05tasks\"\xc9\x02\n" +
-	"\x12PublishTaskRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n" +
-	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12\x14\n" +
-	"\x05title\x18\x03 \x01(\tR\x05title\x12\x12\n" +
-	"\x04body\x18\x04 \x01(\tR\x04body\x12<\n" +
-	"\bpriority\x18\x05 \x01(\x0e2 .nerv.v1alpha1.SwarmTaskPriorityR\bpriority\x12\x1e\n" +
-	"\n" +
-	"workstream\x18\x06 \x01(\tR\n" +
-	"workstream\x12*\n" +
-	"\x11assignee_agent_id\x18\a \x01(\tR\x0fassigneeAgentId\x12\x18\n" +
-	"\achannel\x18\b \x01(\tR\achannel\x12#\n" +
-	"\rwake_assignee\x18\t \x01(\bR\fwakeAssignee\"\x8b\x01\n" +
-	"\x13PublishTaskResponse\x12,\n" +
-	"\x04task\x18\x01 \x01(\v2\x18.nerv.v1alpha1.SwarmTaskR\x04task\x12)\n" +
-	"\x06result\x18\x02 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12\x1b\n" +
-	"\tboard_seq\x18\x03 \x01(\x04R\bboardSeq\"\xd2\x03\n" +
-	"\x11UpdateTaskRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n" +
-	"\bswarm_id\x18\x02 \x01(\tR\aswarmId\x12\x17\n" +
-	"\atask_id\x18\x03 \x01(\tR\x06taskId\x126\n" +
-	"\x06status\x18\x04 \x01(\x0e2\x1e.nerv.v1alpha1.SwarmTaskStatusR\x06status\x12<\n" +
-	"\bpriority\x18\x05 \x01(\x0e2 .nerv.v1alpha1.SwarmTaskPriorityR\bpriority\x12\x1e\n" +
-	"\n" +
-	"workstream\x18\x06 \x01(\tR\n" +
-	"workstream\x12*\n" +
-	"\x11assignee_agent_id\x18\a \x01(\tR\x0fassigneeAgentId\x12\x14\n" +
-	"\x05title\x18\b \x01(\tR\x05title\x12\x12\n" +
-	"\x04body\x18\t \x01(\tR\x04body\x12(\n" +
-	"\x10result_event_uri\x18\n" +
-	" \x01(\tR\x0eresultEventUri\x12%\n" +
-	"\x0eblocked_reason\x18\v \x01(\tR\rblockedReason\x12%\n" +
-	"\x0eclear_assignee\x18\f \x01(\bR\rclearAssignee\"m\n" +
-	"\x12UpdateTaskResponse\x12,\n" +
-	"\x04task\x18\x01 \x01(\v2\x18.nerv.v1alpha1.SwarmTaskR\x04task\x12)\n" +
-	"\x06result\x18\x02 \x01(\v2\x11.nerv.v1.OpResultR\x06result*\xcf\x01\n" +
-	"\x0fSwarmTaskStatus\x12!\n" +
-	"\x1dSWARM_TASK_STATUS_UNSPECIFIED\x10\x00\x12\x1a\n" +
-	"\x16SWARM_TASK_STATUS_OPEN\x10\x01\x12!\n" +
-	"\x1dSWARM_TASK_STATUS_IN_PROGRESS\x10\x02\x12\x1d\n" +
-	"\x19SWARM_TASK_STATUS_BLOCKED\x10\x03\x12\x1a\n" +
-	"\x16SWARM_TASK_STATUS_DONE\x10\x04\x12\x1f\n" +
-	"\x1bSWARM_TASK_STATUS_CANCELLED\x10\x05*\xb3\x01\n" +
-	"\x11SwarmTaskPriority\x12#\n" +
-	"\x1fSWARM_TASK_PRIORITY_UNSPECIFIED\x10\x00\x12\x1b\n" +
-	"\x17SWARM_TASK_PRIORITY_LOW\x10\x01\x12\x1e\n" +
-	"\x1aSWARM_TASK_PRIORITY_NORMAL\x10\x02\x12\x1c\n" +
-	"\x18SWARM_TASK_PRIORITY_HIGH\x10\x03\x12\x1e\n" +
-	"\x1aSWARM_TASK_PRIORITY_URGENT\x10\x042\x8b\x02\n" +
-	"\x10TaskBoardService\x12N\n" +
-	"\tListTasks\x12\x1f.nerv.v1alpha1.ListTasksRequest\x1a .nerv.v1alpha1.ListTasksResponse\x12T\n" +
-	"\vPublishTask\x12!.nerv.v1alpha1.PublishTaskRequest\x1a\".nerv.v1alpha1.PublishTaskResponse\x12Q\n" +
-	"\n" +
-	"UpdateTask\x12 .nerv.v1alpha1.UpdateTaskRequest\x1a!.nerv.v1alpha1.UpdateTaskResponseB\xbc\x01\n" +
-	"\x11com.nerv.v1alpha1B\x0eTaskBoardProtoP\x01ZBgithub.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNerv::V1alpha1b\x06proto3"
+	"\n\x1enerv/v1alpha1/task_board.proto\x12\rnerv.v1alpha1\x1a\x16nerv/v1/envelop" +
+	"e.proto\"\xb9\x04\n\tSwarmTask\x12\x17\n\x07task_id\x18\x01 \x01(\tR\x06taskId\x12\x19\n\x08swarm_id\x18\x02 \x01(\t" +
+	"R\x07swarmId\x12\x14\n\x05title\x18\x03 \x01(\tR\x05title\x12\x12\n\x04body\x18\x04 \x01(\tR\x04body\x126\n\x06status\x18\x05 " +
+	"\x01(\x0e2\x1e.nerv.v1alpha1.SwarmTaskStatusR\x06status\x12<\n\x08priority\x18\x06 \x01(\x0e2 ." +
+	"nerv.v1alpha1.SwarmTaskPriorityR\x08priority\x12\x1e\n\nworkstream\x18\x07 \x01(\tR\nw" +
+	"orkstream\x12*\n\x11assignee_agent_id\x18\x08 \x01(\tR\x0fassigneeAgentId\x12\x18\n\x07channel" +
+	"\x18\t \x01(\tR\x07channel\x12(\n\x10source_event_uri\x18\n \x01(\tR\x0esourceEventUri\x12(\n\x10res" +
+	"ult_event_uri\x18\x0b \x01(\tR\x0eresultEventUri\x12%\n\x0eblocked_reason\x18\x0c \x01(\tR\rblo" +
+	"ckedReason\x12\x1d\n\ncreated_by\x18\r \x01(\tR\tcreatedBy\x12+\n\x12created_at_unix_ns\x18" +
+	"\x0e \x01(\x03R\x0fcreatedAtUnixNs\x12+\n\x12updated_at_unix_ns\x18\x0f \x01(\x03R\x0fupdatedAtUni" +
+	"xNs\"\xcb\x01\n\x10ListTasksRequest\x12\x19\n\x08swarm_id\x18\x01 \x01(\tR\x07swarmId\x12C\n\rstatus_fi" +
+	"lter\x18\x02 \x01(\x0e2\x1e.nerv.v1alpha1.SwarmTaskStatusR\x0cstatusFilter\x12*\n\x11assi" +
+	"gnee_agent_id\x18\x03 \x01(\tR\x0fassigneeAgentId\x12+\n\x11include_cancelled\x18\x04 \x01(\x08R" +
+	"\x10includeCancelled\"C\n\x11ListTasksResponse\x12.\n\x05tasks\x18\x01 \x03(\x0b2\x18.nerv.v1a" +
+	"lpha1.SwarmTaskR\x05tasks\"\xc9\x02\n\x12PublishTaskRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e." +
+	"nerv.v1.OpKeyR\x05opKey\x12\x19\n\x08swarm_id\x18\x02 \x01(\tR\x07swarmId\x12\x14\n\x05title\x18\x03 \x01(\tR\x05" +
+	"title\x12\x12\n\x04body\x18\x04 \x01(\tR\x04body\x12<\n\x08priority\x18\x05 \x01(\x0e2 .nerv.v1alpha1.Swar" +
+	"mTaskPriorityR\x08priority\x12\x1e\n\nworkstream\x18\x06 \x01(\tR\nworkstream\x12*\n\x11assig" +
+	"nee_agent_id\x18\x07 \x01(\tR\x0fassigneeAgentId\x12\x18\n\x07channel\x18\x08 \x01(\tR\x07channel\x12#\n" +
+	"\rwake_assignee\x18\t \x01(\x08R\x0cwakeAssignee\"\x8b\x01\n\x13PublishTaskResponse\x12,\n\x04ta" +
+	"sk\x18\x01 \x01(\x0b2\x18.nerv.v1alpha1.SwarmTaskR\x04task\x12)\n\x06result\x18\x02 \x01(\x0b2\x11.nerv." +
+	"v1.OpResultR\x06result\x12\x1b\n\tboard_seq\x18\x03 \x01(\x04R\x08boardSeq\"\xd2\x03\n\x11UpdateTaskR" +
+	"equest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x19\n\x08swarm_id\x18\x02 \x01(\tR" +
+	"\x07swarmId\x12\x17\n\x07task_id\x18\x03 \x01(\tR\x06taskId\x126\n\x06status\x18\x04 \x01(\x0e2\x1e.nerv.v1alpha" +
+	"1.SwarmTaskStatusR\x06status\x12<\n\x08priority\x18\x05 \x01(\x0e2 .nerv.v1alpha1.Swar" +
+	"mTaskPriorityR\x08priority\x12\x1e\n\nworkstream\x18\x06 \x01(\tR\nworkstream\x12*\n\x11assig" +
+	"nee_agent_id\x18\x07 \x01(\tR\x0fassigneeAgentId\x12\x14\n\x05title\x18\x08 \x01(\tR\x05title\x12\x12\n\x04bod" +
+	"y\x18\t \x01(\tR\x04body\x12(\n\x10result_event_uri\x18\n \x01(\tR\x0eresultEventUri\x12%\n\x0eblock" +
+	"ed_reason\x18\x0b \x01(\tR\rblockedReason\x12%\n\x0eclear_assignee\x18\x0c \x01(\x08R\rclearAss" +
+	"ignee\"m\n\x12UpdateTaskResponse\x12,\n\x04task\x18\x01 \x01(\x0b2\x18.nerv.v1alpha1.SwarmT" +
+	"askR\x04task\x12)\n\x06result\x18\x02 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result*\xcf\x01\n\x0fSwarmTa" +
+	"skStatus\x12!\n\x1dSWARM_TASK_STATUS_UNSPECIFIED\x10\x00\x12\x1a\n\x16SWARM_TASK_STATUS" +
+	"_OPEN\x10\x01\x12!\n\x1dSWARM_TASK_STATUS_IN_PROGRESS\x10\x02\x12\x1d\n\x19SWARM_TASK_STATUS_" +
+	"BLOCKED\x10\x03\x12\x1a\n\x16SWARM_TASK_STATUS_DONE\x10\x04\x12\x1f\n\x1bSWARM_TASK_STATUS_CANCE" +
+	"LLED\x10\x05*\xb3\x01\n\x11SwarmTaskPriority\x12#\n\x1fSWARM_TASK_PRIORITY_UNSPECIFIED\x10" +
+	"\x00\x12\x1b\n\x17SWARM_TASK_PRIORITY_LOW\x10\x01\x12\x1e\n\x1aSWARM_TASK_PRIORITY_NORMAL\x10\x02\x12\x1c" +
+	"\n\x18SWARM_TASK_PRIORITY_HIGH\x10\x03\x12\x1e\n\x1aSWARM_TASK_PRIORITY_URGENT\x10\x042\x8b\x02\n" +
+	"\x10TaskBoardService\x12N\n\tListTasks\x12\x1f.nerv.v1alpha1.ListTasksRequest\x1a" +
+	" .nerv.v1alpha1.ListTasksResponse\x12T\n\x0bPublishTask\x12!.nerv.v1alpha1" +
+	".PublishTaskRequest\x1a\".nerv.v1alpha1.PublishTaskResponse\x12Q\n\nUpdat" +
+	"eTask\x12 .nerv.v1alpha1.UpdateTaskRequest\x1a!.nerv.v1alpha1.UpdateTa" +
+	"skResponseB\xbe\x01\n\x11com.nerv.v1alpha1B\x0eTaskBoardProtoP\x01ZDgithub.com/l" +
+	"ose4578/nerv-swarm/pkg/nervpb/nerv/v1alpha1;nervv1alpha1\xa2\x02\x03NXX\xaa\x02" +
+	"\rNerv.V1alpha1\xca\x02\rNerv\\V1alpha1\xe2\x02\x19Nerv\\V1alpha1\\GPBMetadata\xea\x02\x0eNer" +
+	"v::V1alpha1b\x06proto3"
 
 var (
 	file_nerv_v1alpha1_task_board_proto_rawDescOnce sync.Once

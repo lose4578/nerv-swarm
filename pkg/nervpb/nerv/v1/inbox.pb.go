@@ -1956,202 +1956,120 @@ func (x *AnswerQuestionResponse) GetNewCardRev() uint64 {
 var File_nerv_v1_inbox_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_inbox_proto_rawDesc = "" +
-	"\n" +
-	"\x13nerv/v1/inbox.proto\x12\anerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x16nerv/v1/envelope.proto\x1a\x12nerv/v1/mesh.proto\"\x7f\n" +
-	"\x11RenderedParamLine\x12\x14\n" +
-	"\x05label\x18\x01 \x01(\tR\x05label\x12\x1b\n" +
-	"\told_value\x18\x02 \x01(\tR\boldValue\x12\x1b\n" +
-	"\tnew_value\x18\x03 \x01(\tR\bnewValue\x12\x1a\n" +
-	"\bcritical\x18\x04 \x01(\bR\bcritical\"\xb9\x01\n" +
-	"\x10PermissionOption\x12\x1b\n" +
-	"\toption_id\x18\x01 \x01(\tR\boptionId\x12\x14\n" +
-	"\x05label\x18\x02 \x01(\tR\x05label\x124\n" +
-	"\x05scope\x18\x03 \x01(\x0e2\x1e.nerv.v1.PermissionOptionScopeR\x05scope\x12<\n" +
-	"\x1arequires_sovereign_signoff\x18\x04 \x01(\bR\x18requiresSovereignSignoff\"\xf9\t\n" +
-	"\x17PendingConfirmationCard\x12\x17\n" +
-	"\acard_id\x18\x01 \x01(\tR\x06cardId\x12\x19\n" +
-	"\bcard_rev\x18\x02 \x01(\x04R\acardRev\x12(\n" +
-	"\x04kind\x18\x03 \x01(\x0e2\x14.nerv.v1.BlockedKindR\x04kind\x12(\n" +
-	"\x05state\x18\x04 \x01(\x0e2\x12.nerv.v1.CardStateR\x05state\x12F\n" +
-	"\x0fsovereign_class\x18\x05 \x01(\x0e2\x1d.nerv.v1.SovereignActionClassR\x0esovereignClass\x12\x19\n" +
-	"\bowner_id\x18\x06 \x01(\tR\aownerId\x12!\n" +
-	"\fauthority_id\x18\a \x01(\tR\vauthorityId\x12%\n" +
-	"\x0eauthority_name\x18\b \x01(\tR\rauthorityName\x12\x1d\n" +
-	"\n" +
-	"short_code\x18\t \x01(\tR\tshortCode\x124\n" +
-	"\vrequest_key\x18\n" +
-	" \x01(\v2\x13.nerv.v1.RequestKeyR\n" +
-	"requestKey\x12\x1f\n" +
-	"\vaction_type\x18\v \x01(\tR\n" +
-	"actionType\x12#\n" +
-	"\raction_digest\x18\f \x01(\fR\factionDigest\x12%\n" +
-	"\x0erequest_digest\x18\r \x01(\fR\rrequestDigest\x12%\n" +
-	"\x0eoptions_digest\x18\x0e \x01(\fR\roptionsDigest\x12!\n" +
-	"\fresource_rev\x18\x0f \x01(\x04R\vresourceRev\x12\x1d\n" +
-	"\n" +
-	"policy_rev\x18\x10 \x01(\x04R\tpolicyRev\x12#\n" +
-	"\rpairing_epoch\x18\x11 \x01(\x04R\fpairingEpoch\x12\x14\n" +
-	"\x05nonce\x18\x12 \x01(\fR\x05nonce\x12B\n" +
-	"\x11required_presence\x18\x13 \x01(\x0e2\x15.nerv.v1.PresenceTierR\x10requiredPresence\x12(\n" +
-	"\x10local_trust_only\x18\x14 \x01(\bR\x0elocalTrustOnly\x12C\n" +
-	"\x0frendered_params\x18\x15 \x03(\v2\x1a.nerv.v1.RenderedParamLineR\x0erenderedParams\x12:\n" +
-	"\x19operator_summary_unsigned\x18\x16 \x01(\tR\x17operatorSummaryUnsigned\x123\n" +
-	"\aoptions\x18\x17 \x03(\v2\x19.nerv.v1.PermissionOptionR\aoptions\x12P\n" +
-	"\x15payload_delivery_mode\x18\x18 \x01(\x0e2\x1c.nerv.v1.PayloadDeliveryModeR\x13payloadDeliveryMode\x12,\n" +
-	"\x12opaque_payload_ref\x18\x19 \x01(\tR\x10opaquePayloadRef\x12)\n" +
-	"\x10required_signers\x18\x1a \x03(\tR\x0frequiredSigners\x129\n" +
-	"\n" +
-	"expires_at\x18\x1b \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x129\n" +
-	"\n" +
-	"created_at\x18\x1c \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\x86\x04\n" +
-	"\rPresenceProof\x12)\n" +
-	"\x04tier\x18\x01 \x01(\x0e2\x15.nerv.v1.PresenceTierR\x04tier\x12'\n" +
-	"\x0fchallenge_nonce\x18\x02 \x01(\fR\x0echallengeNonce\x12#\n" +
-	"\raction_digest\x18\x03 \x01(\fR\factionDigest\x129\n" +
-	"\x19webauthn_client_data_json\x18\x04 \x01(\fR\x16webauthnClientDataJson\x12>\n" +
-	"\x1bwebauthn_authenticator_data\x18\x05 \x01(\fR\x19webauthnAuthenticatorData\x12-\n" +
-	"\x12webauthn_signature\x18\x06 \x01(\fR\x11webauthnSignature\x12'\n" +
-	"\x0fwebauthn_origin\x18\a \x01(\tR\x0ewebauthnOrigin\x12\x1b\n" +
-	"\tdevice_id\x18\b \x01(\tR\bdeviceId\x12)\n" +
-	"\x10device_signature\x18\t \x01(\fR\x0fdeviceSignature\x12(\n" +
-	"\x10session_token_id\x18\n" +
-	" \x01(\tR\x0esessionTokenId\x127\n" +
-	"\tsigned_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\bsignedAt\"\xea\x02\n" +
-	"\tInboxItem\x12\x17\n" +
-	"\aitem_id\x18\x01 \x01(\tR\x06itemId\x12(\n" +
-	"\x04kind\x18\x02 \x01(\x0e2\x14.nerv.v1.BlockedKindR\x04kind\x124\n" +
-	"\x16runtime_blocked_reason\x18\x03 \x01(\tR\x14runtimeBlockedReason\x124\n" +
-	"\x04card\x18\x04 \x01(\v2 .nerv.v1.PendingConfirmationCardR\x04card\x12\x19\n" +
-	"\bswarm_id\x18\x05 \x01(\tR\aswarmId\x12\x19\n" +
-	"\bagent_id\x18\x06 \x01(\tR\aagentId\x12\x12\n" +
-	"\x04seen\x18\a \x01(\bR\x04seen\x12)\n" +
-	"\x10aggregated_count\x18\b \x01(\rR\x0faggregatedCount\x129\n" +
-	"\n" +
-	"updated_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"\xca\x01\n" +
-	"\x10ListInboxRequest\x12\x1b\n" +
-	"\tclient_id\x18\x01 \x01(\tR\bclientId\x127\n" +
-	"\fkind_filters\x18\x02 \x03(\x0e2\x14.nerv.v1.BlockedKindR\vkindFilters\x12)\n" +
-	"\x10include_resolved\x18\x03 \x01(\bR\x0fincludeResolved\x125\n" +
-	"\rmin_event_ref\x18\x04 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\xa9\x01\n" +
-	"\x11ListInboxResponse\x12(\n" +
-	"\x05items\x18\x01 \x03(\v2\x12.nerv.v1.InboxItemR\x05items\x12.\n" +
-	"\x13pending_cards_total\x18\x02 \x01(\rR\x11pendingCardsTotal\x12:\n" +
-	"\x0fapplied_through\x18\x03 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\x7f\n" +
-	"\x0eGetCardRequest\x12\x17\n" +
-	"\acard_id\x18\x01 \x01(\tR\x06cardId\x12\x1d\n" +
-	"\n" +
-	"short_code\x18\x02 \x01(\tR\tshortCode\x125\n" +
-	"\rmin_event_ref\x18\x03 \x01(\v2\x11.nerv.v1.EventRefR\vminEventRef\"\x83\x01\n" +
-	"\x0fGetCardResponse\x124\n" +
-	"\x04card\x18\x01 \x01(\v2 .nerv.v1.PendingConfirmationCardR\x04card\x12:\n" +
-	"\x0fapplied_through\x18\x02 \x03(\v2\x11.nerv.v1.EventRefR\x0eappliedThrough\"\xae\x02\n" +
-	"\x19PrepareSignRequestRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1f\n" +
-	"\vaction_type\x18\x02 \x01(\tR\n" +
-	"actionType\x12,\n" +
-	"\x12typed_params_bytes\x18\x03 \x01(\fR\x10typedParamsBytes\x122\n" +
-	"\x15expected_resource_rev\x18\x04 \x01(\x04R\x13expectedResourceRev\x12:\n" +
-	"\x19operator_summary_unsigned\x18\x05 \x01(\tR\x17operatorSummaryUnsigned\x12+\n" +
-	"\x11required_features\x18\x06 \x03(\tR\x10requiredFeatures\"\xed\x02\n" +
-	"\x1aPrepareSignRequestResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x12\x17\n" +
-	"\acard_id\x18\x02 \x01(\tR\x06cardId\x12\x1d\n" +
-	"\n" +
-	"short_code\x18\x03 \x01(\tR\tshortCode\x12!\n" +
-	"\fauthority_id\x18\x04 \x01(\tR\vauthorityId\x12%\n" +
-	"\x0eauthority_name\x18\x05 \x01(\tR\rauthorityName\x12#\n" +
-	"\raction_digest\x18\x06 \x01(\fR\factionDigest\x12B\n" +
-	"\x11required_presence\x18\a \x01(\x0e2\x15.nerv.v1.PresenceTierR\x10requiredPresence\x129\n" +
-	"\n" +
-	"expires_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"\xbe\x02\n" +
-	"\x11DecideCardRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x17\n" +
-	"\acard_id\x18\x02 \x01(\tR\x06cardId\x12*\n" +
-	"\x11expected_card_rev\x18\x03 \x01(\x04R\x0fexpectedCardRev\x12#\n" +
-	"\raction_digest\x18\x04 \x01(\fR\factionDigest\x12,\n" +
-	"\x12decision_option_id\x18\x05 \x01(\tR\x10decisionOptionId\x12=\n" +
-	"\x0epresence_proof\x18\x06 \x01(\v2\x16.nerv.v1.PresenceProofR\rpresenceProof\x12+\n" +
-	"\x11required_features\x18\a \x03(\tR\x10requiredFeatures\"\x94\x01\n" +
-	"\x12DecideCardResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x121\n" +
-	"\n" +
-	"card_state\x18\x02 \x01(\x0e2\x12.nerv.v1.CardStateR\tcardState\x12 \n" +
-	"\fnew_card_rev\x18\x03 \x01(\x04R\n" +
-	"newCardRev\"`\n" +
-	"\x17GetNativePayloadRequest\x12\x17\n" +
-	"\acard_id\x18\x01 \x01(\tR\x06cardId\x12,\n" +
-	"\x12opaque_payload_ref\x18\x02 \x01(\tR\x10opaquePayloadRef\"\x8b\x02\n" +
-	"\x18GetNativePayloadResponse\x12#\n" +
-	"\rpayload_bytes\x18\x01 \x01(\fR\fpayloadBytes\x12%\n" +
-	"\x0erequest_digest\x18\x02 \x01(\fR\rrequestDigest\x12%\n" +
-	"\x0eoptions_digest\x18\x03 \x01(\fR\roptionsDigest\x12A\n" +
-	"\rdelivery_mode\x18\x04 \x01(\x0e2\x1c.nerv.v1.PayloadDeliveryModeR\fdeliveryMode\x129\n" +
-	"\n" +
-	"expires_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"\xaf\x01\n" +
-	"\x0fMarkSeenRequest\x12\x1b\n" +
-	"\tclient_id\x18\x01 \x01(\tR\bclientId\x12\x17\n" +
-	"\aitem_id\x18\x02 \x01(\tR\x06itemId\x12\x12\n" +
-	"\x04seen\x18\x03 \x01(\bR\x04seen\x12%\n" +
-	"\x06op_key\x18\x04 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12+\n" +
-	"\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"r\n" +
-	"\x10MarkSeenResponse\x12\x12\n" +
-	"\x04seen\x18\x01 \x01(\bR\x04seen\x12\x1f\n" +
-	"\vkv_revision\x18\x02 \x01(\x04R\n" +
-	"kvRevision\x12)\n" +
-	"\x06result\x18\x03 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"\xb6\x01\n" +
-	"\x14MarkSeenBatchRequest\x12\x1b\n" +
-	"\tclient_id\x18\x01 \x01(\tR\bclientId\x12\x19\n" +
-	"\bitem_ids\x18\x02 \x03(\tR\aitemIds\x12\x12\n" +
-	"\x04seen\x18\x03 \x01(\bR\x04seen\x12%\n" +
-	"\x06op_key\x18\x04 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12+\n" +
-	"\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"g\n" +
-	"\x15MarkSeenBatchResponse\x12#\n" +
-	"\rupdated_count\x18\x01 \x01(\rR\fupdatedCount\x12)\n" +
-	"\x06result\x18\x02 \x01(\v2\x11.nerv.v1.OpResultR\x06result\"\xd1\x01\n" +
-	"\x15AnswerQuestionRequest\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x17\n" +
-	"\acard_id\x18\x02 \x01(\tR\x06cardId\x12*\n" +
-	"\x11expected_card_rev\x18\x03 \x01(\x04R\x0fexpectedCardRev\x12\x1f\n" +
-	"\vanswer_text\x18\x04 \x01(\tR\n" +
-	"answerText\x12+\n" +
-	"\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"\x98\x01\n" +
-	"\x16AnswerQuestionResponse\x12)\n" +
-	"\x06result\x18\x01 \x01(\v2\x11.nerv.v1.OpResultR\x06result\x121\n" +
-	"\n" +
-	"card_state\x18\x02 \x01(\x0e2\x12.nerv.v1.CardStateR\tcardState\x12 \n" +
-	"\fnew_card_rev\x18\x03 \x01(\x04R\n" +
-	"newCardRev*\x8a\x02\n" +
-	"\x14SovereignActionClass\x12&\n" +
-	"\"SOVEREIGN_ACTION_CLASS_UNSPECIFIED\x10\x00\x12'\n" +
-	"#SOVEREIGN_ACTION_CLASS_APPROVE_NODE\x10\x01\x12,\n" +
-	"(SOVEREIGN_ACTION_CLASS_ACCEPT_FEDERATION\x10\x02\x12:\n" +
-	"6SOVEREIGN_ACTION_CLASS_RELAX_GOVERNANCE_OR_CROSS_OWNER\x10\x03\x127\n" +
-	"3SOVEREIGN_ACTION_CLASS_PERSISTENT_NATIVE_PERMISSION\x10\x04*\xba\x02\n" +
-	"\x15PermissionOptionScope\x12'\n" +
-	"#PERMISSION_OPTION_SCOPE_UNSPECIFIED\x10\x00\x12 \n" +
-	"\x1cPERMISSION_OPTION_SCOPE_ONCE\x10\x01\x12.\n" +
-	"*PERMISSION_OPTION_SCOPE_PERSISTENT_SESSION\x10\x02\x120\n" +
-	",PERMISSION_OPTION_SCOPE_PERSISTENT_WORKSPACE\x10\x03\x12-\n" +
-	")PERMISSION_OPTION_SCOPE_PERSISTENT_GLOBAL\x10\x04\x12 \n" +
-	"\x1cPERMISSION_OPTION_SCOPE_DENY\x10\x05\x12#\n" +
-	"\x1fPERMISSION_OPTION_SCOPE_UNKNOWN\x10\x06*\xbb\x01\n" +
-	"\x13PayloadDeliveryMode\x12%\n" +
-	"!PAYLOAD_DELIVERY_MODE_UNSPECIFIED\x10\x00\x12%\n" +
-	"!PAYLOAD_DELIVERY_MODE_DIRECT_NODE\x10\x01\x120\n" +
-	",PAYLOAD_DELIVERY_MODE_PERSONAL_HUB_TTL_RELAY\x10\x02\x12$\n" +
-	" PAYLOAD_DELIVERY_MODE_LOCAL_ONLY\x10\x032\xf3\x04\n" +
-	"\fInboxService\x12B\n" +
-	"\tListInbox\x12\x19.nerv.v1.ListInboxRequest\x1a\x1a.nerv.v1.ListInboxResponse\x12<\n" +
-	"\aGetCard\x12\x17.nerv.v1.GetCardRequest\x1a\x18.nerv.v1.GetCardResponse\x12]\n" +
-	"\x12PrepareSignRequest\x12\".nerv.v1.PrepareSignRequestRequest\x1a#.nerv.v1.PrepareSignRequestResponse\x12E\n" +
-	"\n" +
-	"DecideCard\x12\x1a.nerv.v1.DecideCardRequest\x1a\x1b.nerv.v1.DecideCardResponse\x12W\n" +
-	"\x10GetNativePayload\x12 .nerv.v1.GetNativePayloadRequest\x1a!.nerv.v1.GetNativePayloadResponse\x12?\n" +
-	"\bMarkSeen\x12\x18.nerv.v1.MarkSeenRequest\x1a\x19.nerv.v1.MarkSeenResponse\x12N\n" +
-	"\rMarkSeenBatch\x12\x1d.nerv.v1.MarkSeenBatchRequest\x1a\x1e.nerv.v1.MarkSeenBatchResponse\x12Q\n" +
-	"\x0eAnswerQuestion\x12\x1e.nerv.v1.AnswerQuestionRequest\x1a\x1f.nerv.v1.AnswerQuestionResponseB\x8e\x01\n" +
-	"\vcom.nerv.v1B\n" +
-	"InboxProtoP\x01Z6github.com/nerv-project/nerv/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\aNerv.V1\xca\x02\aNerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\bNerv::V1b\x06proto3"
+	"\n\x13nerv/v1/inbox.proto\x12\x07nerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a" +
+	"\x16nerv/v1/envelope.proto\x1a\x12nerv/v1/mesh.proto\"\x7f\n\x11RenderedParamLine" +
+	"\x12\x14\n\x05label\x18\x01 \x01(\tR\x05label\x12\x1b\n\told_value\x18\x02 \x01(\tR\x08oldValue\x12\x1b\n\tnew_value" +
+	"\x18\x03 \x01(\tR\x08newValue\x12\x1a\n\x08critical\x18\x04 \x01(\x08R\x08critical\"\xb9\x01\n\x10PermissionOptio" +
+	"n\x12\x1b\n\toption_id\x18\x01 \x01(\tR\x08optionId\x12\x14\n\x05label\x18\x02 \x01(\tR\x05label\x124\n\x05scope\x18\x03 " +
+	"\x01(\x0e2\x1e.nerv.v1.PermissionOptionScopeR\x05scope\x12<\n\x1arequires_sovereign" +
+	"_signoff\x18\x04 \x01(\x08R\x18requiresSovereignSignoff\"\xf9\t\n\x17PendingConfirmation" +
+	"Card\x12\x17\n\x07card_id\x18\x01 \x01(\tR\x06cardId\x12\x19\n\x08card_rev\x18\x02 \x01(\x04R\x07cardRev\x12(\n\x04kind" +
+	"\x18\x03 \x01(\x0e2\x14.nerv.v1.BlockedKindR\x04kind\x12(\n\x05state\x18\x04 \x01(\x0e2\x12.nerv.v1.Card" +
+	"StateR\x05state\x12F\n\x0fsovereign_class\x18\x05 \x01(\x0e2\x1d.nerv.v1.SovereignActionC" +
+	"lassR\x0esovereignClass\x12\x19\n\x08owner_id\x18\x06 \x01(\tR\x07ownerId\x12!\n\x0cauthority_id\x18" +
+	"\x07 \x01(\tR\x0bauthorityId\x12%\n\x0eauthority_name\x18\x08 \x01(\tR\rauthorityName\x12\x1d\n\nsho" +
+	"rt_code\x18\t \x01(\tR\tshortCode\x124\n\x0brequest_key\x18\n \x01(\x0b2\x13.nerv.v1.RequestK" +
+	"eyR\nrequestKey\x12\x1f\n\x0baction_type\x18\x0b \x01(\tR\nactionType\x12#\n\raction_digest" +
+	"\x18\x0c \x01(\x0cR\x0cactionDigest\x12%\n\x0erequest_digest\x18\r \x01(\x0cR\rrequestDigest\x12%\n\x0eo" +
+	"ptions_digest\x18\x0e \x01(\x0cR\roptionsDigest\x12!\n\x0cresource_rev\x18\x0f \x01(\x04R\x0bresour" +
+	"ceRev\x12\x1d\n\npolicy_rev\x18\x10 \x01(\x04R\tpolicyRev\x12#\n\rpairing_epoch\x18\x11 \x01(\x04R\x0cpai" +
+	"ringEpoch\x12\x14\n\x05nonce\x18\x12 \x01(\x0cR\x05nonce\x12B\n\x11required_presence\x18\x13 \x01(\x0e2\x15.ner" +
+	"v.v1.PresenceTierR\x10requiredPresence\x12(\n\x10local_trust_only\x18\x14 \x01(\x08R\x0el" +
+	"ocalTrustOnly\x12C\n\x0frendered_params\x18\x15 \x03(\x0b2\x1a.nerv.v1.RenderedParamLi" +
+	"neR\x0erenderedParams\x12:\n\x19operator_summary_unsigned\x18\x16 \x01(\tR\x17operatorS" +
+	"ummaryUnsigned\x123\n\x07options\x18\x17 \x03(\x0b2\x19.nerv.v1.PermissionOptionR\x07opti" +
+	"ons\x12P\n\x15payload_delivery_mode\x18\x18 \x01(\x0e2\x1c.nerv.v1.PayloadDeliveryMode" +
+	"R\x13payloadDeliveryMode\x12,\n\x12opaque_payload_ref\x18\x19 \x01(\tR\x10opaquePayload" +
+	"Ref\x12)\n\x10required_signers\x18\x1a \x03(\tR\x0frequiredSigners\x129\n\nexpires_at\x18\x1b \x01" +
+	"(\x0b2\x1a.google.protobuf.TimestampR\texpiresAt\x129\n\ncreated_at\x18\x1c \x01(\x0b2\x1a." +
+	"google.protobuf.TimestampR\tcreatedAt\"\x86\x04\n\rPresenceProof\x12)\n\x04tier\x18\x01" +
+	" \x01(\x0e2\x15.nerv.v1.PresenceTierR\x04tier\x12'\n\x0fchallenge_nonce\x18\x02 \x01(\x0cR\x0echal" +
+	"lengeNonce\x12#\n\raction_digest\x18\x03 \x01(\x0cR\x0cactionDigest\x129\n\x19webauthn_clie" +
+	"nt_data_json\x18\x04 \x01(\x0cR\x16webauthnClientDataJson\x12>\n\x1bwebauthn_authentic" +
+	"ator_data\x18\x05 \x01(\x0cR\x19webauthnAuthenticatorData\x12-\n\x12webauthn_signature" +
+	"\x18\x06 \x01(\x0cR\x11webauthnSignature\x12'\n\x0fwebauthn_origin\x18\x07 \x01(\tR\x0ewebauthnOrig" +
+	"in\x12\x1b\n\tdevice_id\x18\x08 \x01(\tR\x08deviceId\x12)\n\x10device_signature\x18\t \x01(\x0cR\x0fdevic" +
+	"eSignature\x12(\n\x10session_token_id\x18\n \x01(\tR\x0esessionTokenId\x127\n\tsigned_a" +
+	"t\x18\x0b \x01(\x0b2\x1a.google.protobuf.TimestampR\x08signedAt\"\xea\x02\n\tInboxItem\x12\x17\n\x07i" +
+	"tem_id\x18\x01 \x01(\tR\x06itemId\x12(\n\x04kind\x18\x02 \x01(\x0e2\x14.nerv.v1.BlockedKindR\x04kind\x124" +
+	"\n\x16runtime_blocked_reason\x18\x03 \x01(\tR\x14runtimeBlockedReason\x124\n\x04card\x18\x04 \x01" +
+	"(\x0b2 .nerv.v1.PendingConfirmationCardR\x04card\x12\x19\n\x08swarm_id\x18\x05 \x01(\tR\x07sw" +
+	"armId\x12\x19\n\x08agent_id\x18\x06 \x01(\tR\x07agentId\x12\x12\n\x04seen\x18\x07 \x01(\x08R\x04seen\x12)\n\x10aggregat" +
+	"ed_count\x18\x08 \x01(\rR\x0faggregatedCount\x129\n\nupdated_at\x18\t \x01(\x0b2\x1a.google.pro" +
+	"tobuf.TimestampR\tupdatedAt\"\xca\x01\n\x10ListInboxRequest\x12\x1b\n\tclient_id\x18\x01 \x01" +
+	"(\tR\x08clientId\x127\n\x0ckind_filters\x18\x02 \x03(\x0e2\x14.nerv.v1.BlockedKindR\x0bkindFi" +
+	"lters\x12)\n\x10include_resolved\x18\x03 \x01(\x08R\x0fincludeResolved\x125\n\rmin_event_re" +
+	"f\x18\x04 \x01(\x0b2\x11.nerv.v1.EventRefR\x0bminEventRef\"\xa9\x01\n\x11ListInboxResponse\x12(\n" +
+	"\x05items\x18\x01 \x03(\x0b2\x12.nerv.v1.InboxItemR\x05items\x12.\n\x13pending_cards_total\x18\x02" +
+	" \x01(\rR\x11pendingCardsTotal\x12:\n\x0fapplied_through\x18\x03 \x03(\x0b2\x11.nerv.v1.Event" +
+	"RefR\x0eappliedThrough\"\x7f\n\x0eGetCardRequest\x12\x17\n\x07card_id\x18\x01 \x01(\tR\x06cardId\x12\x1d" +
+	"\n\nshort_code\x18\x02 \x01(\tR\tshortCode\x125\n\rmin_event_ref\x18\x03 \x01(\x0b2\x11.nerv.v1.E" +
+	"ventRefR\x0bminEventRef\"\x83\x01\n\x0fGetCardResponse\x124\n\x04card\x18\x01 \x01(\x0b2 .nerv.v1" +
+	".PendingConfirmationCardR\x04card\x12:\n\x0fapplied_through\x18\x02 \x03(\x0b2\x11.nerv.v" +
+	"1.EventRefR\x0eappliedThrough\"\xae\x02\n\x19PrepareSignRequestRequest\x12%\n\x06op_k" +
+	"ey\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x1f\n\x0baction_type\x18\x02 \x01(\tR\nactionType" +
+	"\x12,\n\x12typed_params_bytes\x18\x03 \x01(\x0cR\x10typedParamsBytes\x122\n\x15expected_resou" +
+	"rce_rev\x18\x04 \x01(\x04R\x13expectedResourceRev\x12:\n\x19operator_summary_unsigned\x18" +
+	"\x05 \x01(\tR\x17operatorSummaryUnsigned\x12+\n\x11required_features\x18\x06 \x03(\tR\x10requi" +
+	"redFeatures\"\xed\x02\n\x1aPrepareSignRequestResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.ner" +
+	"v.v1.OpResultR\x06result\x12\x17\n\x07card_id\x18\x02 \x01(\tR\x06cardId\x12\x1d\n\nshort_code\x18\x03 \x01" +
+	"(\tR\tshortCode\x12!\n\x0cauthority_id\x18\x04 \x01(\tR\x0bauthorityId\x12%\n\x0eauthority_na" +
+	"me\x18\x05 \x01(\tR\rauthorityName\x12#\n\raction_digest\x18\x06 \x01(\x0cR\x0cactionDigest\x12B\n\x11" +
+	"required_presence\x18\x07 \x01(\x0e2\x15.nerv.v1.PresenceTierR\x10requiredPresence" +
+	"\x129\n\nexpires_at\x18\x08 \x01(\x0b2\x1a.google.protobuf.TimestampR\texpiresAt\"\xbe\x02\n\x11" +
+	"DecideCardRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12\x17\n\x07card" +
+	"_id\x18\x02 \x01(\tR\x06cardId\x12*\n\x11expected_card_rev\x18\x03 \x01(\x04R\x0fexpectedCardRev\x12#\n" +
+	"\raction_digest\x18\x04 \x01(\x0cR\x0cactionDigest\x12,\n\x12decision_option_id\x18\x05 \x01(\tR\x10" +
+	"decisionOptionId\x12=\n\x0epresence_proof\x18\x06 \x01(\x0b2\x16.nerv.v1.PresenceProof" +
+	"R\rpresenceProof\x12+\n\x11required_features\x18\x07 \x03(\tR\x10requiredFeatures\"\x94\x01\n" +
+	"\x12DecideCardResponse\x12)\n\x06result\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x121" +
+	"\n\ncard_state\x18\x02 \x01(\x0e2\x12.nerv.v1.CardStateR\tcardState\x12 \n\x0cnew_card_re" +
+	"v\x18\x03 \x01(\x04R\nnewCardRev\"`\n\x17GetNativePayloadRequest\x12\x17\n\x07card_id\x18\x01 \x01(\tR" +
+	"\x06cardId\x12,\n\x12opaque_payload_ref\x18\x02 \x01(\tR\x10opaquePayloadRef\"\x8b\x02\n\x18GetNat" +
+	"ivePayloadResponse\x12#\n\rpayload_bytes\x18\x01 \x01(\x0cR\x0cpayloadBytes\x12%\n\x0ereque" +
+	"st_digest\x18\x02 \x01(\x0cR\rrequestDigest\x12%\n\x0eoptions_digest\x18\x03 \x01(\x0cR\roptionsD" +
+	"igest\x12A\n\rdelivery_mode\x18\x04 \x01(\x0e2\x1c.nerv.v1.PayloadDeliveryModeR\x0cdeli" +
+	"veryMode\x129\n\nexpires_at\x18\x05 \x01(\x0b2\x1a.google.protobuf.TimestampR\texpire" +
+	"sAt\"\xaf\x01\n\x0fMarkSeenRequest\x12\x1b\n\tclient_id\x18\x01 \x01(\tR\x08clientId\x12\x17\n\x07item_id\x18" +
+	"\x02 \x01(\tR\x06itemId\x12\x12\n\x04seen\x18\x03 \x01(\x08R\x04seen\x12%\n\x06op_key\x18\x04 \x01(\x0b2\x0e.nerv.v1.OpKe" +
+	"yR\x05opKey\x12+\n\x11required_features\x18\x05 \x03(\tR\x10requiredFeatures\"r\n\x10MarkSee" +
+	"nResponse\x12\x12\n\x04seen\x18\x01 \x01(\x08R\x04seen\x12\x1f\n\x0bkv_revision\x18\x02 \x01(\x04R\nkvRevision\x12)" +
+	"\n\x06result\x18\x03 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\"\xb6\x01\n\x14MarkSeenBatchReque" +
+	"st\x12\x1b\n\tclient_id\x18\x01 \x01(\tR\x08clientId\x12\x19\n\x08item_ids\x18\x02 \x03(\tR\x07itemIds\x12\x12\n\x04se" +
+	"en\x18\x03 \x01(\x08R\x04seen\x12%\n\x06op_key\x18\x04 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x12+\n\x11require" +
+	"d_features\x18\x05 \x03(\tR\x10requiredFeatures\"g\n\x15MarkSeenBatchResponse\x12#\n\ru" +
+	"pdated_count\x18\x01 \x01(\rR\x0cupdatedCount\x12)\n\x06result\x18\x02 \x01(\x0b2\x11.nerv.v1.OpRes" +
+	"ultR\x06result\"\xd1\x01\n\x15AnswerQuestionRequest\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1." +
+	"OpKeyR\x05opKey\x12\x17\n\x07card_id\x18\x02 \x01(\tR\x06cardId\x12*\n\x11expected_card_rev\x18\x03 \x01(\x04" +
+	"R\x0fexpectedCardRev\x12\x1f\n\x0banswer_text\x18\x04 \x01(\tR\nanswerText\x12+\n\x11required_f" +
+	"eatures\x18\x05 \x03(\tR\x10requiredFeatures\"\x98\x01\n\x16AnswerQuestionResponse\x12)\n\x06re" +
+	"sult\x18\x01 \x01(\x0b2\x11.nerv.v1.OpResultR\x06result\x121\n\ncard_state\x18\x02 \x01(\x0e2\x12.nerv" +
+	".v1.CardStateR\tcardState\x12 \n\x0cnew_card_rev\x18\x03 \x01(\x04R\nnewCardRev*\x8a\x02\n\x14S" +
+	"overeignActionClass\x12&\n\"SOVEREIGN_ACTION_CLASS_UNSPECIFIED\x10\x00\x12'\n#S" +
+	"OVEREIGN_ACTION_CLASS_APPROVE_NODE\x10\x01\x12,\n(SOVEREIGN_ACTION_CLASS_A" +
+	"CCEPT_FEDERATION\x10\x02\x12:\n6SOVEREIGN_ACTION_CLASS_RELAX_GOVERNANCE_OR" +
+	"_CROSS_OWNER\x10\x03\x127\n3SOVEREIGN_ACTION_CLASS_PERSISTENT_NATIVE_PERMI" +
+	"SSION\x10\x04*\xba\x02\n\x15PermissionOptionScope\x12'\n#PERMISSION_OPTION_SCOPE_UNS" +
+	"PECIFIED\x10\x00\x12 \n\x1cPERMISSION_OPTION_SCOPE_ONCE\x10\x01\x12.\n*PERMISSION_OPTIO" +
+	"N_SCOPE_PERSISTENT_SESSION\x10\x02\x120\n,PERMISSION_OPTION_SCOPE_PERSISTE" +
+	"NT_WORKSPACE\x10\x03\x12-\n)PERMISSION_OPTION_SCOPE_PERSISTENT_GLOBAL\x10\x04\x12 \n" +
+	"\x1cPERMISSION_OPTION_SCOPE_DENY\x10\x05\x12#\n\x1fPERMISSION_OPTION_SCOPE_UNKNO" +
+	"WN\x10\x06*\xbb\x01\n\x13PayloadDeliveryMode\x12%\n!PAYLOAD_DELIVERY_MODE_UNSPECIFIE" +
+	"D\x10\x00\x12%\n!PAYLOAD_DELIVERY_MODE_DIRECT_NODE\x10\x01\x120\n,PAYLOAD_DELIVERY_M" +
+	"ODE_PERSONAL_HUB_TTL_RELAY\x10\x02\x12$\n PAYLOAD_DELIVERY_MODE_LOCAL_ONLY" +
+	"\x10\x032\xf3\x04\n\x0cInboxService\x12B\n\tListInbox\x12\x19.nerv.v1.ListInboxRequest\x1a\x1a.ne" +
+	"rv.v1.ListInboxResponse\x12<\n\x07GetCard\x12\x17.nerv.v1.GetCardRequest\x1a\x18.ne" +
+	"rv.v1.GetCardResponse\x12]\n\x12PrepareSignRequest\x12\".nerv.v1.PrepareSig" +
+	"nRequestRequest\x1a#.nerv.v1.PrepareSignRequestResponse\x12E\n\nDecideCa" +
+	"rd\x12\x1a.nerv.v1.DecideCardRequest\x1a\x1b.nerv.v1.DecideCardResponse\x12W\n\x10G" +
+	"etNativePayload\x12 .nerv.v1.GetNativePayloadRequest\x1a!.nerv.v1.GetN" +
+	"ativePayloadResponse\x12?\n\x08MarkSeen\x12\x18.nerv.v1.MarkSeenRequest\x1a\x19.ner" +
+	"v.v1.MarkSeenResponse\x12N\n\rMarkSeenBatch\x12\x1d.nerv.v1.MarkSeenBatchRe" +
+	"quest\x1a\x1e.nerv.v1.MarkSeenBatchResponse\x12Q\n\x0eAnswerQuestion\x12\x1e.nerv.v" +
+	"1.AnswerQuestionRequest\x1a\x1f.nerv.v1.AnswerQuestionResponseB\x90\x01\n\x0bcom" +
+	".nerv.v1B\nInboxProtoP\x01Z8github.com/lose4578/nerv-swarm/pkg/nervp" +
+	"b/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\x07Nerv.V1\xca\x02\x07Nerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata" +
+	"\xea\x02\x08Nerv::V1b\x06proto3"
 
 var (
 	file_nerv_v1_inbox_proto_rawDescOnce sync.Once

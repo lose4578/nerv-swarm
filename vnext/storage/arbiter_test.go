@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nerv-project/nerv/internal/platform/localstore"
-	"github.com/nerv-project/nerv/vnext/core"
+	"github.com/lose4578/nerv-swarm/internal/platform/localstore"
+	"github.com/lose4578/nerv-swarm/vnext/core"
 )
 
 func TestArbiterRecordsPersistenceOrderUpsertAndValidation(t *testing.T) {

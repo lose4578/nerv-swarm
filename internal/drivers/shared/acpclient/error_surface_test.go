@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nerv-project/nerv/internal/drivers/shared"
-	"github.com/nerv-project/nerv/pkg/spi"
+	"github.com/lose4578/nerv-swarm/internal/drivers/shared"
+	"github.com/lose4578/nerv-swarm/pkg/spi"
 )
 
 func TestACPSessionUpdateSeparationAndRPCErrorFormat(t *testing.T) {

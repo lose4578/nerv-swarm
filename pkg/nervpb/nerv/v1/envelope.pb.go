@@ -2423,303 +2423,141 @@ func (x *DeliveryFrame) GetRoomStateJson() []byte {
 var File_nerv_v1_envelope_proto protoreflect.FileDescriptor
 
 const file_nerv_v1_envelope_proto_rawDesc = "" +
-	"\n" +
-	"\x16nerv/v1/envelope.proto\x12\anerv.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x9b\x01\n" +
-	"\tStreamKey\x12!\n" +
-	"\fauthority_id\x18\x01 \x01(\tR\vauthorityId\x121\n" +
-	"\n" +
-	"scope_kind\x18\x02 \x01(\x0e2\x12.nerv.v1.ScopeKindR\tscopeKind\x12\x19\n" +
-	"\bscope_id\x18\x03 \x01(\tR\ascopeId\x12\x1d\n" +
-	"\n" +
-	"home_epoch\x18\x04 \x01(\x04R\thomeEpoch\"r\n" +
-	"\bEventRef\x121\n" +
-	"\n" +
-	"stream_key\x18\x01 \x01(\v2\x12.nerv.v1.StreamKeyR\tstreamKey\x12\x10\n" +
-	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12!\n" +
-	"\fevent_digest\x18\x03 \x01(\fR\veventDigest\"\x85\x02\n" +
-	"\tPrincipal\x12\x16\n" +
-	"\x06issuer\x18\x01 \x01(\tR\x06issuer\x12\x1d\n" +
-	"\n" +
-	"subject_id\x18\x02 \x01(\tR\tsubjectId\x12*\n" +
-	"\x04kind\x18\x03 \x01(\x0e2\x16.nerv.v1.PrincipalKindR\x04kind\x12\x19\n" +
-	"\bowner_id\x18\x04 \x01(\tR\aownerId\x12\x17\n" +
-	"\anode_id\x18\x05 \x01(\tR\x06nodeId\x12\x1f\n" +
-	"\vinstance_id\x18\x06 \x01(\tR\n" +
-	"instanceId\x12\x1b\n" +
-	"\trun_epoch\x18\a \x01(\x04R\brunEpoch\x12#\n" +
-	"\rdelegation_id\x18\b \x01(\tR\fdelegationId\"v\n" +
-	"\x05OpKey\x12\x16\n" +
-	"\x06issuer\x18\x01 \x01(\tR\x06issuer\x12\x1d\n" +
-	"\n" +
-	"subject_id\x18\x02 \x01(\tR\tsubjectId\x12!\n" +
-	"\ftarget_scope\x18\x03 \x01(\tR\vtargetScope\x12\x13\n" +
-	"\x05op_id\x18\x04 \x01(\tR\x04opId\"\x8e\x01\n" +
-	"\x10WorkspaceBinding\x12\x17\n" +
-	"\arepo_id\x18\x01 \x01(\tR\x06repoId\x12\x1f\n" +
-	"\vworktree_id\x18\x02 \x01(\tR\n" +
-	"worktreeId\x12\x1f\n" +
-	"\vbase_commit\x18\x03 \x01(\tR\n" +
-	"baseCommit\x12\x1f\n" +
-	"\vtree_digest\x18\x04 \x01(\tR\n" +
-	"treeDigest\"\xe1\x02\n" +
-	"\n" +
-	"RequestKey\x12\x19\n" +
-	"\bowner_id\x18\x01 \x01(\tR\aownerId\x12\x17\n" +
-	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x1f\n" +
-	"\vinstance_id\x18\x03 \x01(\tR\n" +
-	"instanceId\x12\x1b\n" +
-	"\trun_epoch\x18\x04 \x01(\x04R\brunEpoch\x12\x1d\n" +
-	"\n" +
-	"conn_epoch\x18\x05 \x01(\x04R\tconnEpoch\x12*\n" +
-	"\x11native_request_id\x18\x06 \x01(\tR\x0fnativeRequestId\x12-\n" +
-	"\x12request_generation\x18\a \x01(\x04R\x11requestGeneration\x12%\n" +
-	"\x0erequest_digest\x18\b \x01(\fR\rrequestDigest\x12%\n" +
-	"\x0eoptions_digest\x18\t \x01(\fR\roptionsDigest\x12\x19\n" +
-	"\bcard_rev\x18\n" +
-	" \x01(\x04R\acardRev\"\xa8\x01\n" +
-	"\vCloseReport\x12%\n" +
-	"\x0eownership_mode\x18\x01 \x01(\tR\rownershipMode\x12\x1d\n" +
-	"\n" +
-	"close_mode\x18\x02 \x01(\tR\tcloseMode\x120\n" +
-	"\x14remaining_child_pids\x18\x03 \x03(\x05R\x12remainingChildPids\x12!\n" +
-	"\foutcome_note\x18\x04 \x01(\tR\voutcomeNote\"\x99\x04\n" +
-	"\x0eEffectEvidence\x12=\n" +
-	"\x0eevidence_level\x18\x01 \x01(\x0e2\x16.nerv.v1.EvidenceLevelR\revidenceLevel\x126\n" +
-	"\rcommitted_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\fcommittedRef\x12>\n" +
-	"\x11projected_through\x18\x03 \x01(\v2\x11.nerv.v1.EventRefR\x10projectedThrough\x12\x1f\n" +
-	"\vdelivery_id\x18\x04 \x01(\tR\n" +
-	"deliveryId\x12%\n" +
-	"\x0edelivery_stage\x18\x05 \x01(\tR\rdeliveryStage\x12\x1d\n" +
-	"\n" +
-	"effect_ref\x18\x06 \x01(\tR\teffectRef\x12\x1d\n" +
-	"\n" +
-	"effect_rev\x18\a \x01(\x04R\teffectRev\x12#\n" +
-	"\reffect_digest\x18\b \x01(\fR\feffectDigest\x12(\n" +
-	"\x10holder_up_offset\x18\t \x01(\x04R\x0eholderUpOffset\x127\n" +
-	"\fclose_report\x18\n" +
-	" \x01(\v2\x14.nerv.v1.CloseReportR\vcloseReport\x12\x1f\n" +
-	"\vdetail_type\x18\v \x01(\tR\n" +
-	"detailType\x12!\n" +
-	"\fdetail_bytes\x18\f \x01(\fR\vdetailBytes\"\xd9\x03\n" +
-	"\aReceipt\x12%\n" +
-	"\x06op_key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12.\n" +
-	"\tevent_ref\x18\x02 \x01(\v2\x11.nerv.v1.EventRefR\beventRef\x12#\n" +
-	"\rintent_digest\x18\x03 \x01(\fR\fintentDigest\x12=\n" +
-	"\x0eevidence_level\x18\x04 \x01(\x0e2\x16.nerv.v1.EvidenceLevelR\revidenceLevel\x12!\n" +
-	"\fauthority_id\x18\x05 \x01(\tR\vauthorityId\x127\n" +
-	"\tissued_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\bissuedAt\x12D\n" +
-	"\x14authority_proof_kind\x18\a \x01(\x0e2\x12.nerv.v1.ProofKindR\x12authorityProofKind\x12/\n" +
-	"\x13authority_signature\x18\b \x01(\fR\x12authoritySignature\x12@\n" +
-	"\x0feffect_evidence\x18\t \x01(\v2\x17.nerv.v1.EffectEvidenceR\x0eeffectEvidence\"\xd3\x01\n" +
-	"\bOpResult\x12 \n" +
-	"\x03key\x18\x01 \x01(\v2\x0e.nerv.v1.OpKeyR\x03key\x12.\n" +
-	"\x06status\x18\x02 \x01(\x0e2\x16.nerv.v1.OutcomeStatusR\x06status\x12*\n" +
-	"\areceipt\x18\x03 \x01(\v2\x10.nerv.v1.ReceiptR\areceipt\x121\n" +
-	"\n" +
-	"error_code\x18\x04 \x01(\x0e2\x12.nerv.v1.ErrorCodeR\terrorCode\x12\x16\n" +
-	"\x06reason\x18\x05 \x01(\tR\x06reason\"\xe8\x03\n" +
-	"\fSignedIntent\x12)\n" +
-	"\x10protocol_version\x18\x01 \x01(\tR\x0fprotocolVersion\x12+\n" +
-	"\x11required_features\x18\x02 \x03(\tR\x10requiredFeatures\x12%\n" +
-	"\x06op_key\x18\x03 \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x12#\n" +
-	"\rintent_digest\x18\x04 \x01(\fR\fintentDigest\x12,\n" +
-	"\x12raw_envelope_bytes\x18\x05 \x01(\fR\x10rawEnvelopeBytes\x12*\n" +
-	"\x06signer\x18\x06 \x01(\v2\x12.nerv.v1.PrincipalR\x06signer\x12.\n" +
-	"\x13target_authority_id\x18\a \x01(\tR\x11targetAuthorityId\x12\x1d\n" +
-	"\n" +
-	"auth_epoch\x18\b \x01(\x04R\tauthEpoch\x121\n" +
-	"\n" +
-	"proof_kind\x18\t \x01(\x0e2\x12.nerv.v1.ProofKindR\tproofKind\x12\x1f\n" +
-	"\vproof_bytes\x18\n" +
-	" \x01(\fR\n" +
-	"proofBytes\x127\n" +
-	"\tsigned_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\bsignedAt\"\x82\t\n" +
-	"\x11CanonicalEnvelope\x12)\n" +
-	"\x10protocol_version\x18\x01 \x01(\tR\x0fprotocolVersion\x12+\n" +
-	"\x11required_features\x18\x02 \x03(\tR\x10requiredFeatures\x127\n" +
-	"\rtarget_stream\x18\x03 \x01(\v2\x12.nerv.v1.StreamKeyR\ftargetStream\x12#\n" +
-	"\x03ref\x18\x04 \x01(\v2\x11.nerv.v1.EventRefR\x03ref\x12\x13\n" +
-	"\x05op_id\x18\x05 \x01(\tR\x04opId\x12#\n" +
-	"\rintent_digest\x18\x06 \x01(\fR\fintentDigest\x127\n" +
-	"\x15expected_resource_rev\x18\a \x01(\x04H\x00R\x13expectedResourceRev\x88\x01\x01\x12+\n" +
-	"\aparents\x18\b \x03(\v2\x11.nerv.v1.EventRefR\aparents\x12'\n" +
-	"\x05basis\x18\t \x03(\v2\x11.nerv.v1.EventRefR\x05basis\x12\x19\n" +
-	"\btrace_id\x18\n" +
-	" \x01(\tR\atraceId\x12\x17\n" +
-	"\aspan_id\x18\v \x01(\tR\x06spanId\x120\n" +
-	"\tprincipal\x18\f \x01(\v2\x12.nerv.v1.PrincipalR\tprincipal\x12!\n" +
-	"\fauthority_id\x18\r \x01(\tR\vauthorityId\x12\x1d\n" +
-	"\n" +
-	"auth_epoch\x18\x0e \x01(\x04R\tauthEpoch\x121\n" +
-	"\n" +
-	"proof_kind\x18\x0f \x01(\x0e2\x12.nerv.v1.ProofKindR\tproofKind\x12\x1f\n" +
-	"\vproof_bytes\x18\x10 \x01(\fR\n" +
-	"proofBytes\x12'\n" +
-	"\x0fsubject_subpath\x18\x11 \x01(\tR\x0esubjectSubpath\x12\x12\n" +
-	"\x04from\x18\x12 \x01(\tR\x04from\x12\x0e\n" +
-	"\x02to\x18\x13 \x01(\tR\x02to\x12\x18\n" +
-	"\achannel\x18\x14 \x01(\tR\achannel\x12+\n" +
-	"\x11explicit_mentions\x18\x15 \x03(\tR\x10explicitMentions\x12+\n" +
-	"\x11resolved_mentions\x18\x16 \x03(\tR\x10resolvedMentions\x12%\n" +
-	"\x0emembership_rev\x18\x17 \x01(\x04R\rmembershipRev\x12\x19\n" +
-	"\bref_uris\x18\x18 \x03(\tR\arefUris\x12!\n" +
-	"\fpayload_type\x18\x19 \x01(\tR\vpayloadType\x12\x18\n" +
-	"\apayload\x18\x1a \x01(\fR\apayload\x128\n" +
-	"\x04meta\x18\x1b \x03(\v2$.nerv.v1.CanonicalEnvelope.MetaEntryR\x04meta\x12%\n" +
-	"\x06op_key\x18\x1c \x01(\v2\x0e.nerv.v1.OpKeyR\x05opKey\x1a7\n" +
-	"\tMetaEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x18\n" +
-	"\x16_expected_resource_rev\"\x9a\x04\n" +
-	"\rDeliveryFrame\x12#\n" +
-	"\rframe_version\x18\x01 \x01(\tR\fframeVersion\x12@\n" +
-	"\x0fauthority_class\x18\x02 \x01(\x0e2\x17.nerv.v1.AuthorityClassR\x0eauthorityClass\x12\x12\n" +
-	"\x04from\x18\x03 \x01(\tR\x04from\x12\x19\n" +
-	"\bowner_id\x18\x04 \x01(\tR\aownerId\x12\x14\n" +
-	"\x05trust\x18\x05 \x01(\tR\x05trust\x12%\n" +
-	"\x0esource_domains\x18\x06 \x03(\tR\rsourceDomains\x12!\n" +
-	"\fcontent_kind\x18\a \x01(\tR\vcontentKind\x12.\n" +
-	"\tevent_ref\x18\b \x01(\v2\x11.nerv.v1.EventRefR\beventRef\x12\x1b\n" +
-	"\tevent_uri\x18\t \x01(\tR\beventUri\x12#\n" +
-	"\rauthority_ref\x18\n" +
-	" \x01(\tR\fauthorityRef\x12\x1b\n" +
-	"\tmax_bytes\x18\v \x01(\rR\bmaxBytes\x12\x1f\n" +
-	"\vdelivery_id\x18\f \x01(\tR\n" +
-	"deliveryId\x12!\n" +
-	"\fbaseline_rev\x18\r \x01(\x04R\vbaselineRev\x12\x18\n" +
-	"\apayload\x18\x0e \x01(\fR\apayload\x12&\n" +
-	"\x0froom_state_json\x18\x0f \x01(\fR\rroomStateJson*\xae\x01\n" +
-	"\rEvidenceLevel\x12\x1e\n" +
-	"\x1aEVIDENCE_LEVEL_UNSPECIFIED\x10\x00\x12\x1c\n" +
-	"\x18EVIDENCE_LEVEL_COMMITTED\x10\x01\x12\x1c\n" +
-	"\x18EVIDENCE_LEVEL_PROJECTED\x10\x02\x12\x1c\n" +
-	"\x18EVIDENCE_LEVEL_DELIVERED\x10\x03\x12#\n" +
-	"\x1fEVIDENCE_LEVEL_EFFECT_CONFIRMED\x10\x04*\x85\x01\n" +
-	"\rOutcomeStatus\x12\x1e\n" +
-	"\x1aOUTCOME_STATUS_UNSPECIFIED\x10\x00\x12\x1b\n" +
-	"\x17OUTCOME_STATUS_ACCEPTED\x10\x01\x12\x1b\n" +
-	"\x17OUTCOME_STATUS_REJECTED\x10\x02\x12\x1a\n" +
-	"\x16OUTCOME_STATUS_UNKNOWN\x10\x03*\x98\x01\n" +
-	"\rPrincipalKind\x12\x1e\n" +
-	"\x1aPRINCIPAL_KIND_UNSPECIFIED\x10\x00\x12\x18\n" +
-	"\x14PRINCIPAL_KIND_HUMAN\x10\x01\x12\x18\n" +
-	"\x14PRINCIPAL_KIND_AGENT\x10\x02\x12\x17\n" +
-	"\x13PRINCIPAL_KIND_NODE\x10\x03\x12\x1a\n" +
-	"\x16PRINCIPAL_KIND_SERVICE\x10\x04*\x8d\x01\n" +
-	"\tScopeKind\x12\x1a\n" +
-	"\x16SCOPE_KIND_UNSPECIFIED\x10\x00\x12\x14\n" +
-	"\x10SCOPE_KIND_SWARM\x10\x01\x12\x13\n" +
-	"\x0fSCOPE_KIND_ROOM\x10\x02\x12\x1c\n" +
-	"\x18SCOPE_KIND_FORUM_PROJECT\x10\x03\x12\x1b\n" +
-	"\x17SCOPE_KIND_FORUM_GLOBAL\x10\x04*}\n" +
-	"\n" +
-	"RoomRhythm\x12\x1b\n" +
-	"\x17ROOM_RHYTHM_UNSPECIFIED\x10\x00\x12\x1a\n" +
-	"\x16ROOM_RHYTHM_FREE_FLOOR\x10\x01\x12\x1b\n" +
-	"\x17ROOM_RHYTHM_BLIND_ROUND\x10\x02\x12\x19\n" +
-	"\x15ROOM_RHYTHM_MODERATED\x10\x03*u\n" +
-	"\n" +
-	"IntentKind\x12\x1b\n" +
-	"\x17INTENT_KIND_UNSPECIFIED\x10\x00\x12\x17\n" +
-	"\x13INTENT_KIND_MESSAGE\x10\x01\x12\x14\n" +
-	"\x10INTENT_KIND_DONE\x10\x02\x12\x1b\n" +
-	"\x17INTENT_KIND_ROUND_ENTRY\x10\x03*\x84\x01\n" +
-	"\x0eAuthorityClass\x12\x1f\n" +
-	"\x1bAUTHORITY_CLASS_UNSPECIFIED\x10\x00\x12\x1c\n" +
-	"\x18AUTHORITY_CLASS_PLATFORM\x10\x01\x12\x19\n" +
-	"\x15AUTHORITY_CLASS_OWNER\x10\x02\x12\x18\n" +
-	"\x14AUTHORITY_CLASS_PEER\x10\x03*\x9e\x01\n" +
-	"\tProofKind\x12\x1a\n" +
-	"\x16PROOF_KIND_UNSPECIFIED\x10\x00\x12\x1c\n" +
-	"\x18PROOF_KIND_ED25519_GRANT\x10\x01\x12!\n" +
-	"\x1dPROOF_KIND_MTLS_SIGNED_INTENT\x10\x02\x12\x19\n" +
-	"\x15PROOF_KIND_BISCUIT_V3\x10\x03\x12\x19\n" +
-	"\x15PROOF_KIND_SPIFFE_JWT\x10\x04*\x89\x02\n" +
-	"\fRuntimeState\x12\x1d\n" +
-	"\x19RUNTIME_STATE_UNSPECIFIED\x10\x00\x12\x19\n" +
-	"\x15RUNTIME_STATE_WORKING\x10\x01\x12\x17\n" +
-	"\x13RUNTIME_STATE_ARMED\x10\x02\x12\x19\n" +
-	"\x15RUNTIME_STATE_WAITING\x10\x03\x12\x1c\n" +
-	"\x18RUNTIME_STATE_SUBMITTING\x10\x04\x12\x1d\n" +
-	"\x19RUNTIME_STATE_RECONCILING\x10\x05\x12\x19\n" +
-	"\x15RUNTIME_STATE_BLOCKED\x10\x06\x12\x1b\n" +
-	"\x17RUNTIME_STATE_SUSPENDED\x10\a\x12\x16\n" +
-	"\x12RUNTIME_STATE_DEAD\x10\b*\xc6\x02\n" +
-	"\x0fTurnCloseReason\x12!\n" +
-	"\x1dTURN_CLOSE_REASON_UNSPECIFIED\x10\x00\x12\x1f\n" +
-	"\x1bTURN_CLOSE_REASON_COMPLETED\x10\x01\x12$\n" +
-	" TURN_CLOSE_REASON_AWAITING_HUMAN\x10\x02\x12\x1f\n" +
-	"\x1bTURN_CLOSE_REASON_TRUNCATED\x10\x03\x12\x1d\n" +
-	"\x19TURN_CLOSE_REASON_ABORTED\x10\x04\x12#\n" +
-	"\x1fTURN_CLOSE_REASON_LIMIT_REACHED\x10\x05\x12&\n" +
-	"\"TURN_CLOSE_REASON_CONTEXT_OVERFLOW\x10\x06\x12\x1d\n" +
-	"\x19TURN_CLOSE_REASON_CRASHED\x10\a\x12\x1d\n" +
-	"\x19TURN_CLOSE_REASON_UNKNOWN\x10\b*\xfe\x01\n" +
-	"\vBlockedKind\x12\x1c\n" +
-	"\x18BLOCKED_KIND_UNSPECIFIED\x10\x00\x12\x1b\n" +
-	"\x17BLOCKED_KIND_PERMISSION\x10\x01\x12\x19\n" +
-	"\x15BLOCKED_KIND_QUESTION\x10\x02\x12\x15\n" +
-	"\x11BLOCKED_KIND_AUTH\x10\x03\x12\"\n" +
-	"\x1eBLOCKED_KIND_SOVEREIGN_SIGNOFF\x10\x04\x12\x1b\n" +
-	"\x17BLOCKED_KIND_BUDGET_CAP\x10\x05\x12\x1f\n" +
-	"\x1bBLOCKED_KIND_LOOP_INTERLOCK\x10\x06\x12 \n" +
-	"\x1cBLOCKED_KIND_RUNTIME_BLOCKED\x10\a*\xe7\x01\n" +
-	"\tCardState\x12\x1a\n" +
-	"\x16CARD_STATE_UNSPECIFIED\x10\x00\x12\x13\n" +
-	"\x0fCARD_STATE_OPEN\x10\x01\x12\x16\n" +
-	"\x12CARD_STATE_DECIDED\x10\x02\x12\x16\n" +
-	"\x12CARD_STATE_APPLIED\x10\x03\x12\x14\n" +
-	"\x10CARD_STATE_STALE\x10\x04\x12\x16\n" +
-	"\x12CARD_STATE_EXPIRED\x10\x05\x12\x18\n" +
-	"\x14CARD_STATE_CANCELLED\x10\x06\x12\x19\n" +
-	"\x15CARD_STATE_SUPERSEDED\x10\a\x12\x16\n" +
-	"\x12CARD_STATE_UNKNOWN\x10\b*\xf5\x01\n" +
-	"\rProposalState\x12\x1e\n" +
-	"\x1aPROPOSAL_STATE_UNSPECIFIED\x10\x00\x12\x1b\n" +
-	"\x17PROPOSAL_STATE_PROPOSED\x10\x01\x12\x18\n" +
-	"\x14PROPOSAL_STATE_READY\x10\x02\x12\x1c\n" +
-	"\x18PROPOSAL_STATE_COMMITTED\x10\x03\x12\x1a\n" +
-	"\x16PROPOSAL_STATE_EXPIRED\x10\x04\x12\x1c\n" +
-	"\x18PROPOSAL_STATE_WITHDRAWN\x10\x05\x12\x18\n" +
-	"\x14PROPOSAL_STATE_STALE\x10\x06\x12\x1b\n" +
-	"\x17PROPOSAL_STATE_CONFLICT\x10\a*\x8d\t\n" +
-	"\tErrorCode\x12\x1a\n" +
-	"\x16ERROR_CODE_UNSPECIFIED\x10\x00\x12+\n" +
-	"'ERROR_CODE_UNSUPPORTED_REQUIRED_FEATURE\x10\x01\x12\"\n" +
-	"\x1eERROR_CODE_UNSUPPORTED_FEATURE\x10\x02\x12 \n" +
-	"\x1cERROR_CODE_INVALID_SCOPE_REF\x10\x03\x12 \n" +
-	"\x1cERROR_CODE_INVALID_EVENT_REF\x10\x04\x12\x1a\n" +
-	"\x16ERROR_CODE_AUTH_DENIED\x10\x05\x12\x1f\n" +
-	"\x1bERROR_CODE_AUTH_EPOCH_STALE\x10\x06\x12 \n" +
-	"\x1cERROR_CODE_STOP_EPOCH_ACTIVE\x10\a\x12#\n" +
-	"\x1fERROR_CODE_IDEMPOTENCY_CONFLICT\x10\b\x12$\n" +
-	" ERROR_CODE_EXPECTED_REV_MISMATCH\x10\t\x12$\n" +
-	" ERROR_CODE_EXPECTED_SEQ_MISMATCH\x10\n" +
-	"\x12\x18\n" +
-	"\x14ERROR_CODE_NOT_FOUND\x10\v\x12!\n" +
-	"\x1dERROR_CODE_PROJECTION_LAGGING\x10\f\x12\x1e\n" +
-	"\x1aERROR_CODE_OUTCOME_UNKNOWN\x10\r\x12\x1f\n" +
-	"\x1bERROR_CODE_LOCAL_STATE_LOST\x10\x0e\x12 \n" +
-	"\x1cERROR_CODE_RECOVERY_REQUIRED\x10\x0f\x12%\n" +
-	"!ERROR_CODE_LOCAL_ADMISSION_CLOSED\x10\x10\x12 \n" +
-	"\x1cERROR_CODE_ALREADY_COMMITTED\x10\x11\x12\x1b\n" +
-	"\x17ERROR_CODE_ROUND_CLOSED\x10\x12\x12\x1d\n" +
-	"\x19ERROR_CODE_ROUND_MISMATCH\x10\x13\x12\x1f\n" +
-	"\x1bERROR_CODE_QUORUM_SHORTFALL\x10\x14\x12\"\n" +
-	"\x1eERROR_CODE_EARLY_REVEAL_DENIED\x10\x15\x12\x1d\n" +
-	"\x19ERROR_CODE_FLOOR_NOT_HELD\x10\x16\x12\x1d\n" +
-	"\x19ERROR_CODE_QUOTA_EXCEEDED\x10\x17\x12 \n" +
-	"\x1cERROR_CODE_GRANT_EPOCH_STALE\x10\x18\x12'\n" +
-	"#ERROR_CODE_STORAGE_FULL_DISCARD_NEW\x10\x19\x12#\n" +
-	"\x1fERROR_CODE_ARTIFACT_UNREACHABLE\x10\x1a\x12\x1a\n" +
-	"\x16ERROR_CODE_DLP_BLOCKED\x10\x1b\x12'\n" +
-	"#ERROR_CODE_PROFILE_POLICY_VIOLATION\x10\x1c\x12\x1e\n" +
-	"\x1aERROR_CODE_FRAME_TOO_LARGE\x10\x1d\x12\x19\n" +
-	"\x15ERROR_CODE_HOME_MOVED\x10\x1e\x12\x1f\n" +
-	"\x1bERROR_CODE_HOME_UNAVAILABLE\x10\x1f\x12\x1b\n" +
-	"\x17ERROR_CODE_LOCAL_QUEUED\x10 \x12)\n" +
-	"%ERROR_CODE_SOVEREIGN_SIGNOFF_REQUIRED\x10!B\x91\x01\n" +
-	"\vcom.nerv.v1B\rEnvelopeProtoP\x01Z6github.com/nerv-project/nerv/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\aNerv.V1\xca\x02\aNerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\bNerv::V1b\x06proto3"
+	"\n\x16nerv/v1/envelope.proto\x12\x07nerv.v1\x1a\x1fgoogle/protobuf/timestamp.pro" +
+	"to\"\x9b\x01\n\tStreamKey\x12!\n\x0cauthority_id\x18\x01 \x01(\tR\x0bauthorityId\x121\n\nscope_kin" +
+	"d\x18\x02 \x01(\x0e2\x12.nerv.v1.ScopeKindR\tscopeKind\x12\x19\n\x08scope_id\x18\x03 \x01(\tR\x07scopeI" +
+	"d\x12\x1d\n\nhome_epoch\x18\x04 \x01(\x04R\thomeEpoch\"r\n\x08EventRef\x121\n\nstream_key\x18\x01 \x01(\x0b" +
+	"2\x12.nerv.v1.StreamKeyR\tstreamKey\x12\x10\n\x03seq\x18\x02 \x01(\x04R\x03seq\x12!\n\x0cevent_diges" +
+	"t\x18\x03 \x01(\x0cR\x0beventDigest\"\x85\x02\n\tPrincipal\x12\x16\n\x06issuer\x18\x01 \x01(\tR\x06issuer\x12\x1d\n\nsu" +
+	"bject_id\x18\x02 \x01(\tR\tsubjectId\x12*\n\x04kind\x18\x03 \x01(\x0e2\x16.nerv.v1.PrincipalKindR" +
+	"\x04kind\x12\x19\n\x08owner_id\x18\x04 \x01(\tR\x07ownerId\x12\x17\n\x07node_id\x18\x05 \x01(\tR\x06nodeId\x12\x1f\n\x0bins" +
+	"tance_id\x18\x06 \x01(\tR\ninstanceId\x12\x1b\n\trun_epoch\x18\x07 \x01(\x04R\x08runEpoch\x12#\n\rdeleg" +
+	"ation_id\x18\x08 \x01(\tR\x0cdelegationId\"v\n\x05OpKey\x12\x16\n\x06issuer\x18\x01 \x01(\tR\x06issuer\x12\x1d\n" +
+	"\nsubject_id\x18\x02 \x01(\tR\tsubjectId\x12!\n\x0ctarget_scope\x18\x03 \x01(\tR\x0btargetScope\x12" +
+	"\x13\n\x05op_id\x18\x04 \x01(\tR\x04opId\"\x8e\x01\n\x10WorkspaceBinding\x12\x17\n\x07repo_id\x18\x01 \x01(\tR\x06repo" +
+	"Id\x12\x1f\n\x0bworktree_id\x18\x02 \x01(\tR\nworktreeId\x12\x1f\n\x0bbase_commit\x18\x03 \x01(\tR\nbaseCo" +
+	"mmit\x12\x1f\n\x0btree_digest\x18\x04 \x01(\tR\ntreeDigest\"\xe1\x02\n\nRequestKey\x12\x19\n\x08owner_id" +
+	"\x18\x01 \x01(\tR\x07ownerId\x12\x17\n\x07node_id\x18\x02 \x01(\tR\x06nodeId\x12\x1f\n\x0binstance_id\x18\x03 \x01(\tR\ni" +
+	"nstanceId\x12\x1b\n\trun_epoch\x18\x04 \x01(\x04R\x08runEpoch\x12\x1d\n\nconn_epoch\x18\x05 \x01(\x04R\tconn" +
+	"Epoch\x12*\n\x11native_request_id\x18\x06 \x01(\tR\x0fnativeRequestId\x12-\n\x12request_gen" +
+	"eration\x18\x07 \x01(\x04R\x11requestGeneration\x12%\n\x0erequest_digest\x18\x08 \x01(\x0cR\rreques" +
+	"tDigest\x12%\n\x0eoptions_digest\x18\t \x01(\x0cR\roptionsDigest\x12\x19\n\x08card_rev\x18\n \x01(\x04" +
+	"R\x07cardRev\"\xa8\x01\n\x0bCloseReport\x12%\n\x0eownership_mode\x18\x01 \x01(\tR\rownershipMode" +
+	"\x12\x1d\n\nclose_mode\x18\x02 \x01(\tR\tcloseMode\x120\n\x14remaining_child_pids\x18\x03 \x03(\x05R\x12r" +
+	"emainingChildPids\x12!\n\x0coutcome_note\x18\x04 \x01(\tR\x0boutcomeNote\"\x99\x04\n\x0eEffectE" +
+	"vidence\x12=\n\x0eevidence_level\x18\x01 \x01(\x0e2\x16.nerv.v1.EvidenceLevelR\revidenc" +
+	"eLevel\x126\n\rcommitted_ref\x18\x02 \x01(\x0b2\x11.nerv.v1.EventRefR\x0ccommittedRef\x12>" +
+	"\n\x11projected_through\x18\x03 \x01(\x0b2\x11.nerv.v1.EventRefR\x10projectedThrough\x12\x1f" +
+	"\n\x0bdelivery_id\x18\x04 \x01(\tR\ndeliveryId\x12%\n\x0edelivery_stage\x18\x05 \x01(\tR\rdeliver" +
+	"yStage\x12\x1d\n\neffect_ref\x18\x06 \x01(\tR\teffectRef\x12\x1d\n\neffect_rev\x18\x07 \x01(\x04R\teffec" +
+	"tRev\x12#\n\reffect_digest\x18\x08 \x01(\x0cR\x0ceffectDigest\x12(\n\x10holder_up_offset\x18\t " +
+	"\x01(\x04R\x0eholderUpOffset\x127\n\x0cclose_report\x18\n \x01(\x0b2\x14.nerv.v1.CloseReportR" +
+	"\x0bcloseReport\x12\x1f\n\x0bdetail_type\x18\x0b \x01(\tR\ndetailType\x12!\n\x0cdetail_bytes\x18\x0c " +
+	"\x01(\x0cR\x0bdetailBytes\"\xd9\x03\n\x07Receipt\x12%\n\x06op_key\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05op" +
+	"Key\x12.\n\tevent_ref\x18\x02 \x01(\x0b2\x11.nerv.v1.EventRefR\x08eventRef\x12#\n\rintent_di" +
+	"gest\x18\x03 \x01(\x0cR\x0cintentDigest\x12=\n\x0eevidence_level\x18\x04 \x01(\x0e2\x16.nerv.v1.Evide" +
+	"nceLevelR\revidenceLevel\x12!\n\x0cauthority_id\x18\x05 \x01(\tR\x0bauthorityId\x127\n\tis" +
+	"sued_at\x18\x06 \x01(\x0b2\x1a.google.protobuf.TimestampR\x08issuedAt\x12D\n\x14authority" +
+	"_proof_kind\x18\x07 \x01(\x0e2\x12.nerv.v1.ProofKindR\x12authorityProofKind\x12/\n\x13aut" +
+	"hority_signature\x18\x08 \x01(\x0cR\x12authoritySignature\x12@\n\x0feffect_evidence\x18\t " +
+	"\x01(\x0b2\x17.nerv.v1.EffectEvidenceR\x0eeffectEvidence\"\xd3\x01\n\x08OpResult\x12 \n\x03key" +
+	"\x18\x01 \x01(\x0b2\x0e.nerv.v1.OpKeyR\x03key\x12.\n\x06status\x18\x02 \x01(\x0e2\x16.nerv.v1.OutcomeSta" +
+	"tusR\x06status\x12*\n\x07receipt\x18\x03 \x01(\x0b2\x10.nerv.v1.ReceiptR\x07receipt\x121\n\nerror" +
+	"_code\x18\x04 \x01(\x0e2\x12.nerv.v1.ErrorCodeR\terrorCode\x12\x16\n\x06reason\x18\x05 \x01(\tR\x06reas" +
+	"on\"\xe8\x03\n\x0cSignedIntent\x12)\n\x10protocol_version\x18\x01 \x01(\tR\x0fprotocolVersion\x12+" +
+	"\n\x11required_features\x18\x02 \x03(\tR\x10requiredFeatures\x12%\n\x06op_key\x18\x03 \x01(\x0b2\x0e.ne" +
+	"rv.v1.OpKeyR\x05opKey\x12#\n\rintent_digest\x18\x04 \x01(\x0cR\x0cintentDigest\x12,\n\x12raw_e" +
+	"nvelope_bytes\x18\x05 \x01(\x0cR\x10rawEnvelopeBytes\x12*\n\x06signer\x18\x06 \x01(\x0b2\x12.nerv.v1." +
+	"PrincipalR\x06signer\x12.\n\x13target_authority_id\x18\x07 \x01(\tR\x11targetAuthorityI" +
+	"d\x12\x1d\n\nauth_epoch\x18\x08 \x01(\x04R\tauthEpoch\x121\n\nproof_kind\x18\t \x01(\x0e2\x12.nerv.v1.P" +
+	"roofKindR\tproofKind\x12\x1f\n\x0bproof_bytes\x18\n \x01(\x0cR\nproofBytes\x127\n\tsigned_a" +
+	"t\x18\x0b \x01(\x0b2\x1a.google.protobuf.TimestampR\x08signedAt\"\x82\t\n\x11CanonicalEnvel" +
+	"ope\x12)\n\x10protocol_version\x18\x01 \x01(\tR\x0fprotocolVersion\x12+\n\x11required_featu" +
+	"res\x18\x02 \x03(\tR\x10requiredFeatures\x127\n\rtarget_stream\x18\x03 \x01(\x0b2\x12.nerv.v1.Str" +
+	"eamKeyR\x0ctargetStream\x12#\n\x03ref\x18\x04 \x01(\x0b2\x11.nerv.v1.EventRefR\x03ref\x12\x13\n\x05op_" +
+	"id\x18\x05 \x01(\tR\x04opId\x12#\n\rintent_digest\x18\x06 \x01(\x0cR\x0cintentDigest\x127\n\x15expected_" +
+	"resource_rev\x18\x07 \x01(\x04H\x00R\x13expectedResourceRev\x88\x01\x01\x12+\n\x07parents\x18\x08 \x03(\x0b2\x11." +
+	"nerv.v1.EventRefR\x07parents\x12'\n\x05basis\x18\t \x03(\x0b2\x11.nerv.v1.EventRefR\x05bas" +
+	"is\x12\x19\n\x08trace_id\x18\n \x01(\tR\x07traceId\x12\x17\n\x07span_id\x18\x0b \x01(\tR\x06spanId\x120\n\tprinci" +
+	"pal\x18\x0c \x01(\x0b2\x12.nerv.v1.PrincipalR\tprincipal\x12!\n\x0cauthority_id\x18\r \x01(\tR\x0b" +
+	"authorityId\x12\x1d\n\nauth_epoch\x18\x0e \x01(\x04R\tauthEpoch\x121\n\nproof_kind\x18\x0f \x01(\x0e2\x12" +
+	".nerv.v1.ProofKindR\tproofKind\x12\x1f\n\x0bproof_bytes\x18\x10 \x01(\x0cR\nproofBytes\x12'" +
+	"\n\x0fsubject_subpath\x18\x11 \x01(\tR\x0esubjectSubpath\x12\x12\n\x04from\x18\x12 \x01(\tR\x04from\x12\x0e\n\x02t" +
+	"o\x18\x13 \x01(\tR\x02to\x12\x18\n\x07channel\x18\x14 \x01(\tR\x07channel\x12+\n\x11explicit_mentions\x18\x15 \x03(\t" +
+	"R\x10explicitMentions\x12+\n\x11resolved_mentions\x18\x16 \x03(\tR\x10resolvedMentions\x12" +
+	"%\n\x0emembership_rev\x18\x17 \x01(\x04R\rmembershipRev\x12\x19\n\x08ref_uris\x18\x18 \x03(\tR\x07refUri" +
+	"s\x12!\n\x0cpayload_type\x18\x19 \x01(\tR\x0bpayloadType\x12\x18\n\x07payload\x18\x1a \x01(\x0cR\x07payload\x128" +
+	"\n\x04meta\x18\x1b \x03(\x0b2$.nerv.v1.CanonicalEnvelope.MetaEntryR\x04meta\x12%\n\x06op_k" +
+	"ey\x18\x1c \x01(\x0b2\x0e.nerv.v1.OpKeyR\x05opKey\x1a7\n\tMetaEntry\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14" +
+	"\n\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x18\n\x16_expected_resource_rev\"\x9a\x04\n\rDeliveryF" +
+	"rame\x12#\n\rframe_version\x18\x01 \x01(\tR\x0cframeVersion\x12@\n\x0fauthority_class\x18\x02 \x01" +
+	"(\x0e2\x17.nerv.v1.AuthorityClassR\x0eauthorityClass\x12\x12\n\x04from\x18\x03 \x01(\tR\x04from\x12" +
+	"\x19\n\x08owner_id\x18\x04 \x01(\tR\x07ownerId\x12\x14\n\x05trust\x18\x05 \x01(\tR\x05trust\x12%\n\x0esource_domai" +
+	"ns\x18\x06 \x03(\tR\rsourceDomains\x12!\n\x0ccontent_kind\x18\x07 \x01(\tR\x0bcontentKind\x12.\n\tev" +
+	"ent_ref\x18\x08 \x01(\x0b2\x11.nerv.v1.EventRefR\x08eventRef\x12\x1b\n\tevent_uri\x18\t \x01(\tR\x08e" +
+	"ventUri\x12#\n\rauthority_ref\x18\n \x01(\tR\x0cauthorityRef\x12\x1b\n\tmax_bytes\x18\x0b \x01(\rR" +
+	"\x08maxBytes\x12\x1f\n\x0bdelivery_id\x18\x0c \x01(\tR\ndeliveryId\x12!\n\x0cbaseline_rev\x18\r \x01(\x04" +
+	"R\x0bbaselineRev\x12\x18\n\x07payload\x18\x0e \x01(\x0cR\x07payload\x12&\n\x0froom_state_json\x18\x0f \x01(\x0c" +
+	"R\rroomStateJson*\xae\x01\n\rEvidenceLevel\x12\x1e\n\x1aEVIDENCE_LEVEL_UNSPECIFIED\x10" +
+	"\x00\x12\x1c\n\x18EVIDENCE_LEVEL_COMMITTED\x10\x01\x12\x1c\n\x18EVIDENCE_LEVEL_PROJECTED\x10\x02\x12\x1c\n" +
+	"\x18EVIDENCE_LEVEL_DELIVERED\x10\x03\x12#\n\x1fEVIDENCE_LEVEL_EFFECT_CONFIRMED\x10\x04" +
+	"*\x85\x01\n\rOutcomeStatus\x12\x1e\n\x1aOUTCOME_STATUS_UNSPECIFIED\x10\x00\x12\x1b\n\x17OUTCOME_ST" +
+	"ATUS_ACCEPTED\x10\x01\x12\x1b\n\x17OUTCOME_STATUS_REJECTED\x10\x02\x12\x1a\n\x16OUTCOME_STATUS_U" +
+	"NKNOWN\x10\x03*\x98\x01\n\rPrincipalKind\x12\x1e\n\x1aPRINCIPAL_KIND_UNSPECIFIED\x10\x00\x12\x18\n\x14PR" +
+	"INCIPAL_KIND_HUMAN\x10\x01\x12\x18\n\x14PRINCIPAL_KIND_AGENT\x10\x02\x12\x17\n\x13PRINCIPAL_KIND" +
+	"_NODE\x10\x03\x12\x1a\n\x16PRINCIPAL_KIND_SERVICE\x10\x04*\x8d\x01\n\tScopeKind\x12\x1a\n\x16SCOPE_KIND_" +
+	"UNSPECIFIED\x10\x00\x12\x14\n\x10SCOPE_KIND_SWARM\x10\x01\x12\x13\n\x0fSCOPE_KIND_ROOM\x10\x02\x12\x1c\n\x18SCOP" +
+	"E_KIND_FORUM_PROJECT\x10\x03\x12\x1b\n\x17SCOPE_KIND_FORUM_GLOBAL\x10\x04*}\n\nRoomRhyth" +
+	"m\x12\x1b\n\x17ROOM_RHYTHM_UNSPECIFIED\x10\x00\x12\x1a\n\x16ROOM_RHYTHM_FREE_FLOOR\x10\x01\x12\x1b\n\x17RO" +
+	"OM_RHYTHM_BLIND_ROUND\x10\x02\x12\x19\n\x15ROOM_RHYTHM_MODERATED\x10\x03*u\n\nIntentKind" +
+	"\x12\x1b\n\x17INTENT_KIND_UNSPECIFIED\x10\x00\x12\x17\n\x13INTENT_KIND_MESSAGE\x10\x01\x12\x14\n\x10INTENT" +
+	"_KIND_DONE\x10\x02\x12\x1b\n\x17INTENT_KIND_ROUND_ENTRY\x10\x03*\x84\x01\n\x0eAuthorityClass\x12\x1f\n\x1b" +
+	"AUTHORITY_CLASS_UNSPECIFIED\x10\x00\x12\x1c\n\x18AUTHORITY_CLASS_PLATFORM\x10\x01\x12\x19\n\x15A" +
+	"UTHORITY_CLASS_OWNER\x10\x02\x12\x18\n\x14AUTHORITY_CLASS_PEER\x10\x03*\x9e\x01\n\tProofKind\x12\x1a" +
+	"\n\x16PROOF_KIND_UNSPECIFIED\x10\x00\x12\x1c\n\x18PROOF_KIND_ED25519_GRANT\x10\x01\x12!\n\x1dPROO" +
+	"F_KIND_MTLS_SIGNED_INTENT\x10\x02\x12\x19\n\x15PROOF_KIND_BISCUIT_V3\x10\x03\x12\x19\n\x15PROOF_" +
+	"KIND_SPIFFE_JWT\x10\x04*\x89\x02\n\x0cRuntimeState\x12\x1d\n\x19RUNTIME_STATE_UNSPECIFIED\x10" +
+	"\x00\x12\x19\n\x15RUNTIME_STATE_WORKING\x10\x01\x12\x17\n\x13RUNTIME_STATE_ARMED\x10\x02\x12\x19\n\x15RUNTIME" +
+	"_STATE_WAITING\x10\x03\x12\x1c\n\x18RUNTIME_STATE_SUBMITTING\x10\x04\x12\x1d\n\x19RUNTIME_STATE_" +
+	"RECONCILING\x10\x05\x12\x19\n\x15RUNTIME_STATE_BLOCKED\x10\x06\x12\x1b\n\x17RUNTIME_STATE_SUSPEN" +
+	"DED\x10\x07\x12\x16\n\x12RUNTIME_STATE_DEAD\x10\x08*\xc6\x02\n\x0fTurnCloseReason\x12!\n\x1dTURN_CLOSE_" +
+	"REASON_UNSPECIFIED\x10\x00\x12\x1f\n\x1bTURN_CLOSE_REASON_COMPLETED\x10\x01\x12$\n TURN_CL" +
+	"OSE_REASON_AWAITING_HUMAN\x10\x02\x12\x1f\n\x1bTURN_CLOSE_REASON_TRUNCATED\x10\x03\x12\x1d\n\x19" +
+	"TURN_CLOSE_REASON_ABORTED\x10\x04\x12#\n\x1fTURN_CLOSE_REASON_LIMIT_REACHED\x10\x05" +
+	"\x12&\n\"TURN_CLOSE_REASON_CONTEXT_OVERFLOW\x10\x06\x12\x1d\n\x19TURN_CLOSE_REASON_CR" +
+	"ASHED\x10\x07\x12\x1d\n\x19TURN_CLOSE_REASON_UNKNOWN\x10\x08*\xfe\x01\n\x0bBlockedKind\x12\x1c\n\x18BLOCKE" +
+	"D_KIND_UNSPECIFIED\x10\x00\x12\x1b\n\x17BLOCKED_KIND_PERMISSION\x10\x01\x12\x19\n\x15BLOCKED_KIN" +
+	"D_QUESTION\x10\x02\x12\x15\n\x11BLOCKED_KIND_AUTH\x10\x03\x12\"\n\x1eBLOCKED_KIND_SOVEREIGN_SI" +
+	"GNOFF\x10\x04\x12\x1b\n\x17BLOCKED_KIND_BUDGET_CAP\x10\x05\x12\x1f\n\x1bBLOCKED_KIND_LOOP_INTERL" +
+	"OCK\x10\x06\x12 \n\x1cBLOCKED_KIND_RUNTIME_BLOCKED\x10\x07*\xe7\x01\n\tCardState\x12\x1a\n\x16CARD_ST" +
+	"ATE_UNSPECIFIED\x10\x00\x12\x13\n\x0fCARD_STATE_OPEN\x10\x01\x12\x16\n\x12CARD_STATE_DECIDED\x10\x02\x12\x16" +
+	"\n\x12CARD_STATE_APPLIED\x10\x03\x12\x14\n\x10CARD_STATE_STALE\x10\x04\x12\x16\n\x12CARD_STATE_EXPIR" +
+	"ED\x10\x05\x12\x18\n\x14CARD_STATE_CANCELLED\x10\x06\x12\x19\n\x15CARD_STATE_SUPERSEDED\x10\x07\x12\x16\n\x12CAR" +
+	"D_STATE_UNKNOWN\x10\x08*\xf5\x01\n\rProposalState\x12\x1e\n\x1aPROPOSAL_STATE_UNSPECIFIE" +
+	"D\x10\x00\x12\x1b\n\x17PROPOSAL_STATE_PROPOSED\x10\x01\x12\x18\n\x14PROPOSAL_STATE_READY\x10\x02\x12\x1c\n\x18PR" +
+	"OPOSAL_STATE_COMMITTED\x10\x03\x12\x1a\n\x16PROPOSAL_STATE_EXPIRED\x10\x04\x12\x1c\n\x18PROPOSAL" +
+	"_STATE_WITHDRAWN\x10\x05\x12\x18\n\x14PROPOSAL_STATE_STALE\x10\x06\x12\x1b\n\x17PROPOSAL_STATE_C" +
+	"ONFLICT\x10\x07*\x8d\t\n\tErrorCode\x12\x1a\n\x16ERROR_CODE_UNSPECIFIED\x10\x00\x12+\n'ERROR_COD" +
+	"E_UNSUPPORTED_REQUIRED_FEATURE\x10\x01\x12\"\n\x1eERROR_CODE_UNSUPPORTED_FEATU" +
+	"RE\x10\x02\x12 \n\x1cERROR_CODE_INVALID_SCOPE_REF\x10\x03\x12 \n\x1cERROR_CODE_INVALID_EVE" +
+	"NT_REF\x10\x04\x12\x1a\n\x16ERROR_CODE_AUTH_DENIED\x10\x05\x12\x1f\n\x1bERROR_CODE_AUTH_EPOCH_ST" +
+	"ALE\x10\x06\x12 \n\x1cERROR_CODE_STOP_EPOCH_ACTIVE\x10\x07\x12#\n\x1fERROR_CODE_IDEMPOTENC" +
+	"Y_CONFLICT\x10\x08\x12$\n ERROR_CODE_EXPECTED_REV_MISMATCH\x10\t\x12$\n ERROR_CODE" +
+	"_EXPECTED_SEQ_MISMATCH\x10\n\x12\x18\n\x14ERROR_CODE_NOT_FOUND\x10\x0b\x12!\n\x1dERROR_CODE" +
+	"_PROJECTION_LAGGING\x10\x0c\x12\x1e\n\x1aERROR_CODE_OUTCOME_UNKNOWN\x10\r\x12\x1f\n\x1bERROR_C" +
+	"ODE_LOCAL_STATE_LOST\x10\x0e\x12 \n\x1cERROR_CODE_RECOVERY_REQUIRED\x10\x0f\x12%\n!ERRO" +
+	"R_CODE_LOCAL_ADMISSION_CLOSED\x10\x10\x12 \n\x1cERROR_CODE_ALREADY_COMMITTED\x10" +
+	"\x11\x12\x1b\n\x17ERROR_CODE_ROUND_CLOSED\x10\x12\x12\x1d\n\x19ERROR_CODE_ROUND_MISMATCH\x10\x13\x12\x1f\n" +
+	"\x1bERROR_CODE_QUORUM_SHORTFALL\x10\x14\x12\"\n\x1eERROR_CODE_EARLY_REVEAL_DENIED" +
+	"\x10\x15\x12\x1d\n\x19ERROR_CODE_FLOOR_NOT_HELD\x10\x16\x12\x1d\n\x19ERROR_CODE_QUOTA_EXCEEDED\x10\x17" +
+	"\x12 \n\x1cERROR_CODE_GRANT_EPOCH_STALE\x10\x18\x12'\n#ERROR_CODE_STORAGE_FULL_DI" +
+	"SCARD_NEW\x10\x19\x12#\n\x1fERROR_CODE_ARTIFACT_UNREACHABLE\x10\x1a\x12\x1a\n\x16ERROR_CODE_D" +
+	"LP_BLOCKED\x10\x1b\x12'\n#ERROR_CODE_PROFILE_POLICY_VIOLATION\x10\x1c\x12\x1e\n\x1aERROR_C" +
+	"ODE_FRAME_TOO_LARGE\x10\x1d\x12\x19\n\x15ERROR_CODE_HOME_MOVED\x10\x1e\x12\x1f\n\x1bERROR_CODE_H" +
+	"OME_UNAVAILABLE\x10\x1f\x12\x1b\n\x17ERROR_CODE_LOCAL_QUEUED\x10 \x12)\n%ERROR_CODE_SOV" +
+	"EREIGN_SIGNOFF_REQUIRED\x10!B\x93\x01\n\x0bcom.nerv.v1B\rEnvelopeProtoP\x01Z8gith" +
+	"ub.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1;nervv1\xa2\x02\x03NXX\xaa\x02\x07Ner" +
+	"v.V1\xca\x02\x07Nerv\\V1\xe2\x02\x13Nerv\\V1\\GPBMetadata\xea\x02\x08Nerv::V1b\x06proto3"
 
 var (
 	file_nerv_v1_envelope_proto_rawDescOnce sync.Once

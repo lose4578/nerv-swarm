@@ -5,7 +5,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/nerv-project/nerv/pkg/spi"
+	"github.com/lose4578/nerv-swarm/pkg/spi"
 )
 
 var _ spi.DriverRegistry = (*Registry)(nil)

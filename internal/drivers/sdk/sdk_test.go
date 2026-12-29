@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nerv-project/nerv/internal/drivers/sdk"
-	"github.com/nerv-project/nerv/internal/drivers/shared/compliance"
-	"github.com/nerv-project/nerv/internal/drivers/shared/holder"
-	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
-	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
-	"github.com/nerv-project/nerv/pkg/spi"
+	"github.com/lose4578/nerv-swarm/internal/drivers/sdk"
+	"github.com/lose4578/nerv-swarm/internal/drivers/shared/compliance"
+	"github.com/lose4578/nerv-swarm/internal/drivers/shared/holder"
+	holderv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/holder/v1"
+	nervv1 "github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1"
+	"github.com/lose4578/nerv-swarm/pkg/spi"
 )
 
 const envWorkerHelper = "NERV_SDK_TEST_WORKER_HELPER"
