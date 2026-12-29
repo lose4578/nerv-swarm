@@ -1,0 +1,213 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/nerv-project/nerv/vnext/core"
+)
+
+const headerLastEventID = "Last-Event-ID"
+
+// handleSwarmEvents 提供 GET /v1/swarms/{id}/events 实时 SSE 事件流。
+// 先订阅 EventBus 再按 Last-Event-ID 补发历史消息，避免断连重连期间丢消息或重复推送；
+// 同时支持可配置心跳注释（: ping\n\n）与客户端断连/服务关停时的零泄漏资源回收。
+func (s *Server) handleSwarmEvents(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	swarmID := strings.TrimSpace(r.PathValue("id"))
+	if swarmID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "swarm id 不能为空")
+		return
+	}
+
+	if _, err := s.store.GetSwarm(ctx, swarmID); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+
+	lastSeq, hasLastEventID, err := parseLastEventID(r)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming_unsupported", "当前 HTTP 响应写入器不支持流式刷新")
+		return
+	}
+
+	select {
+	case <-s.closeCh:
+		writeError(w, http.StatusServiceUnavailable, "server_closed", "服务正在关闭，拒绝新的事件流订阅")
+		return
+	default:
+	}
+
+	// 必须先订阅实时总线再读取历史回放，消除订阅空窗导致的漏消息竞态。
+	evCh, unsubscribe := s.bus.Subscribe(swarmID)
+	defer unsubscribe()
+
+	s.activeStreams.Add(1)
+	defer s.activeStreams.Add(-1)
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	highWaterSeq := lastSeq
+	if hasLastEventID {
+		var replayErr error
+		highWaterSeq, replayErr = s.replayMissedMessages(ctx, w, flusher, swarmID, lastSeq)
+		if replayErr != nil {
+			return
+		}
+	}
+
+	ticker := time.NewTicker(s.sseHeartbeat)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.closeCh:
+			return
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		case ev, ok := <-evCh:
+			if !ok {
+				return
+			}
+			if !isSupportedSSEEventKind(ev.Kind) {
+				continue
+			}
+			if ev.Kind == core.BusEventMessage {
+				seq := eventMessageSeq(ev)
+				if seq > 0 && seq <= highWaterSeq {
+					continue
+				}
+				if seq > highWaterSeq {
+					highWaterSeq = seq
+				}
+			}
+			if err := writeSSEEvent(w, ev); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+// replayMissedMessages 按游标分页补发 seq > lastSeq 的全部历史消息，遵循截断游标铁律。
+func (s *Server) replayMissedMessages(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, swarmID string, lastSeq int64) (int64, error) {
+	cursor := lastSeq
+	highWater := lastSeq
+
+	for {
+		select {
+		case <-ctx.Done():
+			return highWater, ctx.Err()
+		case <-s.closeCh:
+			return highWater, context.Canceled
+		default:
+		}
+		res, err := s.store.ReadMessages(ctx, core.ReadMessagesQuery{
+			SwarmID: swarmID,
+			Since:   cursor,
+		})
+		if err != nil {
+			return highWater, err
+		}
+
+		for _, msg := range res.Messages {
+			if msg.Seq <= highWater {
+				continue
+			}
+			if err := writeSSEEvent(w, core.NewMessageEvent(msg)); err != nil {
+				return highWater, err
+			}
+			highWater = msg.Seq
+			cursor = msg.Seq
+		}
+		if len(res.Messages) > 0 {
+			flusher.Flush()
+		}
+
+		if !res.Truncated || len(res.Messages) == 0 || cursor >= res.Head {
+			break
+		}
+	}
+	return highWater, nil
+}
+
+func parseLastEventID(r *http.Request) (int64, bool, error) {
+	raw := strings.TrimSpace(r.Header.Get(headerLastEventID))
+	if raw == "" {
+		raw = strings.TrimSpace(r.URL.Query().Get("last_event_id"))
+	}
+	if raw == "" {
+		return 0, false, nil
+	}
+	seq, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || seq < 0 {
+		return 0, false, fmt.Errorf("%w: Last-Event-ID 必须为非负整数 (%q)", core.ErrInvalidArgument, raw)
+	}
+	return seq, true, nil
+}
+
+func isSupportedSSEEventKind(kind core.BusEventKind) bool {
+	switch kind {
+	case core.BusEventMessage, core.BusEventAgentState, core.BusEventDebate, core.BusEventArbiter:
+		return true
+	default:
+		return false
+	}
+}
+
+func eventMessageSeq(ev core.BusEvent) int64 {
+	if ev.Seq > 0 {
+		return ev.Seq
+	}
+	if ev.Message != nil && ev.Message.Seq > 0 {
+		return ev.Message.Seq
+	}
+	return 0
+}
+
+func writeSSEEvent(w io.Writer, ev core.BusEvent) error {
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		return fmt.Errorf("序列化 SSE 事件失败: %w", err)
+	}
+
+	var sb strings.Builder
+	sb.Grow(len(payload) + 64)
+	if ev.Kind == core.BusEventMessage {
+		if seq := eventMessageSeq(ev); seq > 0 {
+			sb.WriteString("id: ")
+			sb.WriteString(strconv.FormatInt(seq, 10))
+			sb.WriteByte('\n')
+		}
+	}
+	sb.WriteString("event: ")
+	sb.WriteString(string(ev.Kind))
+	sb.WriteString("\ndata: ")
+	sb.Write(payload)
+	sb.WriteString("\n\n")
+
+	_, err = io.WriteString(w, sb.String())
+	return err
+}
