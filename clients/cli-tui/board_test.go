@@ -30,6 +30,7 @@ type boardTestStub struct {
 	nervv1connect.UnimplementedCollabServiceHandler
 	nervv1connect.UnimplementedInboxServiceHandler
 	nervv1connect.UnimplementedDiagnosticServiceHandler
+	nervv1connect.UnimplementedMeshServiceHandler
 	nervv1alpha1connect.UnimplementedTaskBoardServiceHandler
 
 	mu              sync.Mutex
@@ -75,9 +76,49 @@ func (s *boardTestStub) handler() http.Handler {
 	mux.Handle(p, h)
 	p, h = nervv1connect.NewDiagnosticServiceHandler(s)
 	mux.Handle(p, h)
+	p, h = nervv1connect.NewMeshServiceHandler(s)
+	mux.Handle(p, h)
 	p, h = nervv1alpha1connect.NewTaskBoardServiceHandler(s)
 	mux.Handle(p, h)
 	return mux
+}
+
+func (s *boardTestStub) ListNodes(ctx context.Context, _ *connect.Request[nervv1.ListNodesRequest]) (*connect.Response[nervv1.ListNodesResponse], error) {
+	if err := s.sleepRPC(ctx, false); err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&nervv1.ListNodesResponse{
+		Nodes: []*nervv1.Node{
+			{
+				NodeId:          "node-local",
+				OwnerId:         "human:local",
+				State:           nervv1.NodeLifecycleState_NODE_LIFECYCLE_STATE_ACTIVE,
+				Online:          true,
+				DirectLatencyMs: 3,
+				Beacon: &nervv1.NodeBeacon{
+					NodeId:      "node-local",
+					Hostname:    "dev-box",
+					Os:          "linux",
+					Arch:        "amd64",
+					Harnesses:   []string{"claude", "codex"},
+					LocalSwarms: []string{"sw-alpha"},
+				},
+			},
+			{
+				NodeId:  "node-remote-2",
+				OwnerId: "human:local",
+				State:   nervv1.NodeLifecycleState_NODE_LIFECYCLE_STATE_ACTIVE,
+				Online:  false,
+				Beacon: &nervv1.NodeBeacon{
+					NodeId:    "node-remote-2",
+					Hostname:  "gpu-02",
+					Os:        "linux",
+					Arch:      "arm64",
+					Harnesses: []string{"opencode"},
+				},
+			},
+		},
+	}), nil
 }
 
 func (s *boardTestStub) GetCapabilities(ctx context.Context, _ *connect.Request[nervv1.GetCapabilitiesRequest]) (*connect.Response[nervv1.GetCapabilitiesResponse], error) {
@@ -317,8 +358,11 @@ func TestBoardJSONSnapshotCWDMatchAndWatchStream(t *testing.T) {
 	if snap.SelectedSwarmID != "sw-beta" || len(snap.Swarms) != 2 || !snap.Swarms[0].CWDMatched || snap.Swarms[0].SwarmID != "sw-beta" {
 		t.Fatalf("--cwd 置顶排序不符预期: selected=%q swarms=%+v", snap.SelectedSwarmID, snap.Swarms)
 	}
-	if len(snap.Agents) != 5 || len(snap.Messages) != 1 || !snap.Messages[0].Done || len(snap.Tasks) != 3 || len(snap.InboxCards) != 1 {
-		t.Fatalf("快照核心数据不完整: agents=%d msgs=%d tasks=%d inbox=%d", len(snap.Agents), len(snap.Messages), len(snap.Tasks), len(snap.InboxCards))
+	if len(snap.Agents) != 5 || len(snap.Messages) != 1 || !snap.Messages[0].Done || len(snap.Tasks) != 3 || len(snap.InboxCards) != 1 || len(snap.Nodes) != 2 {
+		t.Fatalf("快照核心数据不完整: agents=%d msgs=%d tasks=%d inbox=%d nodes=%d", len(snap.Agents), len(snap.Messages), len(snap.Tasks), len(snap.InboxCards), len(snap.Nodes))
+	}
+	if snap.Nodes[0].NodeID != "node-local" || !snap.Nodes[0].Online || snap.Summary.NodesTotal != 2 || snap.Summary.NodesOnline != 1 {
+		t.Fatalf("节点摘要不符预期: nodes=%+v summary=%+v", snap.Nodes, snap.Summary)
 	}
 	if snap.InboxCards[0].ShortCode != "PERM-7788" || snap.InboxCards[0].ExpiresInSec != 185 || !strings.Contains(snap.InboxCards[0].DirectHint, "nervctl inbox show card-perm-1") {
 		t.Fatalf("待审批卡字段不符预期: %+v", snap.InboxCards[0])
@@ -365,12 +409,21 @@ func TestBoardInteractiveTUIViewsKeysAndHerdrSidebarHook(t *testing.T) {
 		t.TempDir(),
 	)
 
+	pr, pw := io.Pipe()
 	app := newTestApp(ts, true)
 	app.NowUnix = func() int64 { return now.Unix() }
 	app.TermRunner = runner
 	app.TermProbe = &probe
-	// 依次切换 1 -> 2 -> 3 -> Tab -> r -> q
-	app.IO.In = strings.NewReader("23\trq")
+	app.IO.In = pr
+
+	// 依次按视图热键 2 -> 3 -> 1 -> r -> q，留足单帧渲染间隔供 Bubble Tea v2 渲染全部视图
+	go func() {
+		defer pw.Close()
+		for _, ch := range []string{"2", "3", "1", "r", "q"} {
+			time.Sleep(45 * time.Millisecond)
+			_, _ = pw.Write([]byte(ch))
+		}
+	}()
 
 	code, out, errOut := runCLI(app, "--endpoint", ts.URL, "board", "--swarm", "sw-alpha", "--interval", "500ms")
 	if code != clitui.ExitOK {
@@ -380,12 +433,12 @@ func TestBoardInteractiveTUIViewsKeysAndHerdrSidebarHook(t *testing.T) {
 		t.Fatalf("交互式 TUI 必须进入并在退出时恢复备用屏")
 	}
 	for _, want := range []string{
-		"1:Members & Swarms",
-		"2:Board & Rooms",
-		"3:Tasks & Inbox",
+		"1:Agents",
+		"2:Board",
+		"3:Inbox",
 		"sw-alpha",
+		"node-local",
 		"builder",
-		"BLOCKED",
 		"[done]",
 		"面板架构评审",
 		"PERM-7788",
@@ -413,20 +466,6 @@ func TestBoardInteractiveTUIViewsKeysAndHerdrSidebarHook(t *testing.T) {
 	}
 	if !foundMeta {
 		t.Fatalf("在 HERDR_ENV=1 下交互看板应按 <WORKSPACE_ID> 前置顺序上报 herdr workspace report-metadata，实际调用: %+v", runner.snapshotCalls())
-	}
-
-	// 验证按键解析器（方向键、ESC、Ctrl-C）
-	if k, n := clitui.ParseTUIKey([]byte{0x1b, '[', 'B'}); k != clitui.TUIKeyDown || n != 3 {
-		t.Fatalf("下方向键解析失败: k=%v n=%d", k, n)
-	}
-	if k, n := clitui.ParseTUIKey([]byte{0x1b, '[', 'A'}); k != clitui.TUIKeyUp || n != 3 {
-		t.Fatalf("上方向键解析失败: k=%v n=%d", k, n)
-	}
-	if k, _ := clitui.ParseTUIKey([]byte{0x1b}); k != clitui.TUIKeyQuit {
-		t.Fatalf("单独 ESC 应退出，实际 %v", k)
-	}
-	if k, _ := clitui.ParseTUIKey([]byte{3}); k != clitui.TUIKeyQuit {
-		t.Fatalf("Ctrl-C 应退出，实际 %v", k)
 	}
 }
 
@@ -704,16 +743,15 @@ func TestBoardTUINarrow58ColZeroWrapAllTabs(t *testing.T) {
 	}, nil)
 	model.LastErr = "模拟网络抖动错误\n包含第二行错误信息用于检验单行折叠与截断"
 
-	dims := [][2]int{{58, 39}, {58, 24}, {48, 20}, {40, 14}, {100, 30}}
+	dims := [][2]int{{58, 39}, {58, 24}, {48, 20}, {40, 14}, {86, 26}, {100, 30}, {120, 34}, {160, 40}}
 	for _, dim := range dims {
 		w, h := dim[0], dim[1]
 		for tab := 0; tab < 3; tab++ {
 			model.ActiveTab = tab
 			frame := model.Render(w, h)
-			body := strings.TrimPrefix(frame, "\x1b[H\x1b[2J")
-			rows := strings.Split(body, "\r\n")
-			if len(rows) > h {
-				t.Fatalf("(%dx%d tab=%d) 渲染总行数 %d 超过屏高 %d，会顶出标题栏", w, h, tab, len(rows), h)
+			rows := strings.Split(frame, "\n")
+			if len(rows) != h {
+				t.Fatalf("(%dx%d tab=%d) 渲染总行数 %d != 屏高 %d，会顶出标题栏或底部错位", w, h, tab, len(rows), h)
 			}
 			for idx, row := range rows {
 				if strings.ContainsAny(row, "\r\n") {
@@ -727,8 +765,8 @@ func TestBoardTUINarrow58ColZeroWrapAllTabs(t *testing.T) {
 			if !strings.Contains(rows[0], "NERV") {
 				t.Fatalf("(%dx%d tab=%d) 第 0 行应为标题栏，实际: %q", w, h, tab, rows[0])
 			}
-			if !strings.Contains(rows[1], "1:Members") {
-				t.Fatalf("(%dx%d tab=%d) 第 1 行应为标签栏，实际: %q", w, h, tab, rows[1])
+			if !strings.Contains(rows[2], "1:Agents") {
+				t.Fatalf("(%dx%d tab=%d) 第 2 行应为视图标签栏，实际: %q", w, h, tab, rows[2])
 			}
 		}
 	}

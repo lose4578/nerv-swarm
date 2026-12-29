@@ -23,6 +23,7 @@ import (
 // BoardSnapshot 是 `nervctl board --json` 与交互式 TUI 共享的单一数据源快照。
 type BoardSnapshot struct {
 	Swarms          []BoardSwarmItem   `json:"swarms"`
+	Nodes           []BoardNodeItem    `json:"nodes,omitempty"`
 	SelectedSwarmID string             `json:"selected_swarm_id"`
 	Agents          []BoardAgentItem   `json:"agents"`
 	Messages        []BoardMessageItem `json:"messages"`
@@ -38,6 +39,8 @@ type BoardSnapshot struct {
 // BoardSummaryCounts 汇总当前集群与活跃群的核心状态计数。
 type BoardSummaryCounts struct {
 	SwarmsTotal   int    `json:"swarms_total"`
+	NodesTotal    int    `json:"nodes_total,omitempty"`
+	NodesOnline   int    `json:"nodes_online,omitempty"`
 	LiveAgents    int    `json:"live_agents"`
 	WorkingAgents int    `json:"working_agents"`
 	WaitingAgents int    `json:"waiting_agents"`
@@ -49,6 +52,22 @@ type BoardSummaryCounts struct {
 	TasksBlocked  int    `json:"tasks_blocked"`
 	TasksDone     int    `json:"tasks_done"`
 	TasksTotal    int    `json:"tasks_total"`
+}
+
+// BoardNodeItem 表示看板中的单个 Mesh 节点在线状态与 Harness 摘要。
+type BoardNodeItem struct {
+	NodeID          string   `json:"node_id"`
+	OwnerID         string   `json:"owner_id,omitempty"`
+	State           string   `json:"state,omitempty"`
+	Online          bool     `json:"online"`
+	Hostname        string   `json:"hostname,omitempty"`
+	OS              string   `json:"os,omitempty"`
+	Arch            string   `json:"arch,omitempty"`
+	Harnesses       []string `json:"harnesses,omitempty"`
+	LocalSwarms     []string `json:"local_swarms,omitempty"`
+	DirectLatencyMs uint32   `json:"direct_latency_ms,omitempty"`
+	RelayRegion     string   `json:"relay_region,omitempty"`
+	LocalTrustOnly  bool     `json:"local_trust_only,omitempty"`
 }
 
 // BoardSwarmItem 表示看板中的单个 Swarm 摘要行。
@@ -127,22 +146,48 @@ type BoardTaskItem struct {
 	BlockedReason   string `json:"blocked_reason,omitempty"`
 }
 
+// BoardParamLine 表示待审批卡中后端渲染的参数对比行。
+type BoardParamLine struct {
+	Label    string `json:"label"`
+	OldValue string `json:"old_value,omitempty"`
+	NewValue string `json:"new_value,omitempty"`
+	Critical bool   `json:"critical,omitempty"`
+}
+
+// BoardCardOption 表示待审批卡可选的决策选项。
+type BoardCardOption struct {
+	OptionID                 string `json:"option_id"`
+	Label                    string `json:"label,omitempty"`
+	Scope                    string `json:"scope,omitempty"`
+	RequiresSovereignSignoff bool   `json:"requires_sovereign_signoff,omitempty"`
+}
+
 // BoardInboxCard 表示待处理审批卡或阻塞告警卡。
 type BoardInboxCard struct {
-	ItemID        string `json:"item_id"`
-	CardID        string `json:"card_id,omitempty"`
-	ShortCode     string `json:"short_code,omitempty"`
-	Kind          string `json:"kind"`
-	State         string `json:"state,omitempty"`
-	ActionType    string `json:"action_type,omitempty"`
-	Summary       string `json:"summary"`
-	SwarmID       string `json:"swarm_id,omitempty"`
-	AgentID       string `json:"agent_id,omitempty"`
-	AuthorityName string `json:"authority_name,omitempty"`
-	ExpiresAt     string `json:"expires_at,omitempty"`
-	ExpiresInSec  int64  `json:"expires_in_sec,omitempty"`
-	Expired       bool   `json:"expired,omitempty"`
-	DirectHint    string `json:"direct_hint,omitempty"`
+	ItemID                  string            `json:"item_id"`
+	CardID                  string            `json:"card_id,omitempty"`
+	CardRev                 uint64            `json:"card_rev,omitempty"`
+	ShortCode               string            `json:"short_code,omitempty"`
+	Kind                    string            `json:"kind"`
+	State                   string            `json:"state,omitempty"`
+	ActionType              string            `json:"action_type,omitempty"`
+	Summary                 string            `json:"summary"`
+	SwarmID                 string            `json:"swarm_id,omitempty"`
+	AgentID                 string            `json:"agent_id,omitempty"`
+	AuthorityName           string            `json:"authority_name,omitempty"`
+	RequiredPresence        string            `json:"required_presence,omitempty"`
+	SovereignClass          string            `json:"sovereign_class,omitempty"`
+	LocalTrustOnly          bool              `json:"local_trust_only,omitempty"`
+	RequiresTCB             bool              `json:"requires_tcb,omitempty"`
+	RequiredSigners         []string          `json:"required_signers,omitempty"`
+	PayloadDeliveryMode     string            `json:"payload_delivery_mode,omitempty"`
+	RenderedParams          []BoardParamLine  `json:"rendered_params,omitempty"`
+	Options                 []BoardCardOption `json:"options,omitempty"`
+	OperatorSummaryUnsigned string            `json:"operator_summary_unsigned,omitempty"`
+	ExpiresAt               string            `json:"expires_at,omitempty"`
+	ExpiresInSec            int64             `json:"expires_in_sec,omitempty"`
+	Expired                 bool              `json:"expired,omitempty"`
+	DirectHint              string            `json:"direct_hint,omitempty"`
 }
 
 // runBoard 实现 `nervctl board`：支持前景交互 TUI、herdr/hc/tmux 一等面板拉起、单次 --json 与 --json --watch 流式快照。
@@ -359,7 +404,18 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 		}()
 	}
 
-	return runBoardTUI(sigCtx, a.IO, hostInfo, swarmID, interval, fetchFn, onSnapshot)
+	return RunBoardTUI(sigCtx, BoardTUIConfig{
+		IO:           a.IO,
+		Host:         hostInfo,
+		Clients:      clients,
+		Global:       *g,
+		InitialSwarm: swarmID,
+		Cwd:          cwd,
+		Interval:     interval,
+		FetchFn:      fetchFn,
+		OnSnapshot:   onSnapshot,
+		NowFn:        a.nowTime,
+	})
 }
 
 // runBoardJSONWatch 以紧凑 NDJSON 行流式推送看板快照，支持 Ctrl-C / context 取消干净退出。
@@ -513,7 +569,7 @@ func (a *App) fetchBoardSnapshot(
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	// 1. 第一波并发拉取：Swarms、MeshOverview、Projects、Agents、Inbox、Capabilities 互无依赖，并发执行压缩 WAN RTT。
+	// 1. 第一波并发拉取：Swarms、MeshOverview、Projects、Agents、Inbox、Capabilities、Nodes 互无依赖，并发执行压缩 WAN RTT。
 	var (
 		swarmsResp *connect.Response[nervv1.ListSwarmsResponse]
 		swarmsErr  error
@@ -527,6 +583,8 @@ func (a *App) fetchBoardSnapshot(
 		inbErr     error
 		capResp    *connect.Response[nervv1.GetCapabilitiesResponse]
 		capErr     error
+		nodesResp  *connect.Response[nervv1.ListNodesResponse]
+		nodesErr   error
 	)
 
 	var wave1 sync.WaitGroup
@@ -557,6 +615,13 @@ func (a *App) fetchBoardSnapshot(
 		defer wave1.Done()
 		capResp, capErr = c.Diagnostic.GetCapabilities(reqCtx, connect.NewRequest(&nervv1.GetCapabilitiesRequest{}))
 	}()
+	if c.Mesh != nil {
+		wave1.Add(1)
+		go func() {
+			defer wave1.Done()
+			nodesResp, nodesErr = c.Mesh.ListNodes(reqCtx, connect.NewRequest(&nervv1.ListNodesRequest{}))
+		}()
+	}
 	wave1.Wait()
 
 	// 核心拉取 ListSwarms 必需成功，其余按确定性顺序校验非可选错误。
@@ -606,6 +671,44 @@ func (a *App) fetchBoardSnapshot(
 
 	if capErr == nil {
 		snap.TCBURL = deriveTCBURL(capResp.Msg)
+	}
+
+	if nodesResp != nil && nodesErr == nil {
+		for _, nd := range nodesResp.Msg.GetNodes() {
+			beacon := nd.GetBeacon()
+			item := BoardNodeItem{
+				NodeID:          nd.GetNodeId(),
+				OwnerID:         nd.GetOwnerId(),
+				State:           shortEnumName(nd.GetState().String(), "NODE_LIFECYCLE_STATE_"),
+				Online:          nd.GetOnline(),
+				DirectLatencyMs: nd.GetDirectLatencyMs(),
+				RelayRegion:     nd.GetRelayRegion(),
+				LocalTrustOnly:  nd.GetLocalTrustOnly(),
+			}
+			if beacon != nil {
+				item.Hostname = beacon.GetHostname()
+				item.OS = beacon.GetOs()
+				item.Arch = beacon.GetArch()
+				item.Harnesses = slices.Clone(beacon.GetHarnesses())
+				item.LocalSwarms = slices.Clone(beacon.GetLocalSwarms())
+			}
+			if item.Online {
+				snap.Summary.NodesOnline++
+			}
+			snap.Nodes = append(snap.Nodes, item)
+		}
+		slices.SortStableFunc(snap.Nodes, func(a, b BoardNodeItem) int {
+			if a.Online != b.Online {
+				if a.Online {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.NodeID, b.NodeID)
+		})
+		snap.Summary.NodesTotal = len(snap.Nodes)
+	} else if nodesErr != nil && !isOptionalRPCErr(nodesErr) && connect.CodeOf(nodesErr) != connect.CodeNotFound {
+		return snap, nodesErr
 	}
 
 	// 统计每 Agent / 每 Swarm 的待签审批卡数，并构造 InboxCards 列表
@@ -932,13 +1035,35 @@ func buildBoardInboxCard(it *nervv1.InboxItem, now time.Time, tcbURL string) Boa
 	}
 	if card != nil {
 		res.CardID = card.GetCardId()
+		res.CardRev = card.GetCardRev()
 		res.ShortCode = card.GetShortCode()
 		res.State = shortEnumName(card.GetState().String(), "CARD_STATE_")
 		res.ActionType = card.GetActionType()
 		res.AuthorityName = card.GetAuthorityName()
+		res.RequiredPresence = shortEnumName(card.GetRequiredPresence().String(), "PRESENCE_TIER_")
+		res.SovereignClass = shortEnumName(card.GetSovereignClass().String(), "SOVEREIGN_ACTION_CLASS_")
+		res.LocalTrustOnly = card.GetLocalTrustOnly()
+		res.RequiresTCB = cardRequiresTCB(card)
+		res.RequiredSigners = slices.Clone(card.GetRequiredSigners())
+		res.PayloadDeliveryMode = shortEnumName(card.GetPayloadDeliveryMode().String(), "PAYLOAD_DELIVERY_MODE_")
+		res.OperatorSummaryUnsigned = card.GetOperatorSummaryUnsigned()
+		for _, opt := range card.GetOptions() {
+			res.Options = append(res.Options, BoardCardOption{
+				OptionID:                 opt.GetOptionId(),
+				Label:                    opt.GetLabel(),
+				Scope:                    shortEnumName(opt.GetScope().String(), "PERMISSION_OPTION_SCOPE_"),
+				RequiresSovereignSignoff: opt.GetRequiresSovereignSignoff(),
+			})
+		}
 		if len(card.GetRenderedParams()) > 0 {
 			var parts []string
 			for _, rp := range card.GetRenderedParams() {
+				res.RenderedParams = append(res.RenderedParams, BoardParamLine{
+					Label:    rp.GetLabel(),
+					OldValue: rp.GetOldValue(),
+					NewValue: rp.GetNewValue(),
+					Critical: rp.GetCritical(),
+				})
 				if rp.GetOldValue() != "" {
 					parts = append(parts, fmt.Sprintf("%s:%s->%s", rp.GetLabel(), rp.GetOldValue(), rp.GetNewValue()))
 				} else {
@@ -979,6 +1104,54 @@ func buildBoardInboxCard(it *nervv1.InboxItem, now time.Time, tcbURL string) Boa
 		}
 	}
 	return res
+}
+
+// cardRequiresTCB 严格判定审批卡是否必须通过独立可信端（TCB）或设备私钥验签，严禁 TUI 绕过签字。
+func cardRequiresTCB(card *nervv1.PendingConfirmationCard) bool {
+	if card == nil {
+		return false
+	}
+	// 澄清提问卡走非主权自由文本回答通道（InboxService.AnswerQuestion）
+	if card.GetKind() == nervv1.BlockedKind_BLOCKED_KIND_QUESTION {
+		return false
+	}
+	if card.GetKind() == nervv1.BlockedKind_BLOCKED_KIND_SOVEREIGN_SIGNOFF {
+		return true
+	}
+	if card.GetSovereignClass() != nervv1.SovereignActionClass_SOVEREIGN_ACTION_CLASS_UNSPECIFIED {
+		return true
+	}
+	if len(card.GetRequiredSigners()) > 1 {
+		return true
+	}
+	if card.GetPayloadDeliveryMode() == nervv1.PayloadDeliveryMode_PAYLOAD_DELIVERY_MODE_LOCAL_ONLY {
+		return true
+	}
+	switch card.GetRequiredPresence() {
+	case nervv1.PresenceTier_PRESENCE_TIER_VERIFIED,
+		nervv1.PresenceTier_PRESENCE_TIER_DEVICE_BOUND:
+		return true
+	case nervv1.PresenceTier_PRESENCE_TIER_SESSION_ONLY:
+		return false
+	default:
+		// 未显式声明在场等级时，仅本机直批权限卡允许会话直批，其余保守要求 TCB 验签
+		return !(card.GetLocalTrustOnly() && card.GetKind() == nervv1.BlockedKind_BLOCKED_KIND_PERMISSION)
+	}
+}
+
+// boardScopeForSnapshotSwarm 根据当前快照元数据与 SwarmID 推导规范 board:// 作用域引用。
+func boardScopeForSnapshotSwarm(snap BoardSnapshot, swarmID, issuer string) string {
+	for _, sw := range snap.Swarms {
+		if sw.SwarmID == swarmID {
+			auth := firstNonEmpty(sw.AuthorityID, issuer, "local")
+			epoch := sw.HomeEpoch
+			if epoch == 0 {
+				epoch = 1
+			}
+			return fmt.Sprintf("board://%s/%s/%d", auth, sw.SwarmID, epoch)
+		}
+	}
+	return boardScopeForSwarm(nil, swarmID, issuer)
 }
 
 func boardScopeForSwarm(sw *nervv1.Swarm, swarmID, issuer string) string {
