@@ -9,7 +9,7 @@ import (
 	"charm.land/lipgloss/v2"
 )
 
-// 本文件绘制两张关系图：全局总览图（中枢 → 节点 → 项目 → 蜂群 → 成员，及节点能力矩阵）与本群协作星图。
+// 本文件绘制两张关系图：全局总览图（控制节点 → 算力节点 → 项目 → 蜂群 → 成员）与本群协作星图。
 
 // topoHub 是全局拓扑树的根对象。
 type topoHub struct{}
@@ -37,17 +37,12 @@ type topoNode struct {
 }
 
 func (m *BoardTUIModel) hubAuthority() string {
-	for _, sw := range m.Snapshot.Swarms {
-		if sw.AuthorityID != "" {
-			return sw.AuthorityID
-		}
-	}
-	return firstNonEmpty(m.cfg.Global.Issuer, "local")
+	return firstNonEmpty(m.Snapshot.NodeID, "local")
 }
 
 // ---------- 全局拓扑树：数据 ----------
 
-// mapTree 将快照归并为 节点 → 项目 → 蜂群 → 成员；unhosted 为没有任何节点承载的项目与蜂群。
+// mapTree 将快照归并为 算力节点 → 项目 → 蜂群 → 成员；unhosted 为没有任何节点承载的项目与蜂群。
 // 成员引用了未登记节点时以占位节点呈现；没有绑定节点的成员随其蜂群归入未托管区，避免从图上消失。
 func (m *BoardTUIModel) mapTree() (nodes []topoNode, unhosted []topoProject) {
 	q := strings.ToLower(m.lists[listMap].filter)
@@ -62,7 +57,7 @@ func (m *BoardTUIModel) mapTree() (nodes []topoNode, unhosted []topoProject) {
 	}
 	hosted := map[string]bool{}
 	for _, n := range all {
-		on := slices.Clone(n.node.LocalSwarms)
+		var on []string
 		for _, ag := range m.Snapshot.Agents {
 			if ag.NodeID == n.node.NodeID {
 				on = append(on, ag.SwarmID)
@@ -185,7 +180,7 @@ func (m *BoardTUIModel) mapDoc(w int) *listDoc {
 	border, titleSt := m.cardStyles(state)
 	hubW := min(w, 56)
 	p.doc.add(i,
-		buildBorderLine("╭", "─", "╮", tuiIconSwarm+" 中枢 Hub · "+m.hubAuthority(), "", hubW-2, border, titleSt, t.muted),
+		buildBorderLine("╭", "─", "╮", tuiIconSwarm+" 算力池 · "+m.hubAuthority(), "", hubW-2, border, titleSt, t.muted),
 		border.Render("│")+t.renderRow([]span{
 			{fmt.Sprintf("节点 %d/%d 在线", s.NodesOnline, len(m.Snapshot.Nodes)), t.strong(toneOK)},
 			{fmt.Sprintf(" · 项目 %d · 蜂群 %d · 成员 %d", len(m.Snapshot.Projects), s.SwarmsTotal, len(m.Snapshot.Agents)), t.muted},
@@ -201,7 +196,7 @@ func (m *BoardTUIModel) mapDoc(w int) *listDoc {
 	for n, nd := range nodes {
 		last := n == len(nodes)-1 && len(unhosted) == 0
 		p.doc.note(t.fg(toneAccent).Render("  │"))
-		p.node(nd, w-trunkW, func(first bool) string {
+		p.vnextNode(nd, w-trunkW, func(first bool) string {
 			switch {
 			case first && last:
 				return t.fg(toneAccent).Render("  ╰" + arrow)
@@ -220,50 +215,6 @@ func (m *BoardTUIModel) mapDoc(w int) *listDoc {
 		p.projects(unhosted, w-trunkW, func(row string) string { return strings.Repeat(" ", trunkW) + row })
 	}
 	return p.doc
-}
-
-// node 绘制单个节点卡片：标题与链路、主机与 Harness，以及其上运行的项目。
-func (p *mapPainter) node(n topoNode, boxW int, trunk func(first bool) string) {
-	if p.m.isVNext() {
-		p.vnextNode(n, boxW, trunk)
-		return
-	}
-	t, nd, innerW := p.m.theme, n.node, boxW-2
-	i, state := p.next()
-	border, titleSt := p.m.cardStyles(state)
-	frame := func(row string) string { return trunk(false) + border.Render("│") + row + border.Render("│") }
-
-	st, link, linkSt := nodeStatusView(nd), "离线", t.muted
-	switch {
-	case !n.registered:
-		link = "未登记"
-	case nd.Online:
-		link, linkSt = nodeLink(nd), t.strong(toneOK)
-	}
-	agents := len(p.m.agentsWhere(func(ag BoardAgentItem) bool { return ag.NodeID == nd.NodeID && !isAgentInactiveState(ag.State) }))
-	meta := []string{fmt.Sprintf("在线成员 %d", agents)}
-	for _, part := range []string{nd.Hostname, strings.Trim(nd.OS+"/"+nd.Arch, "/")} {
-		if part != "" {
-			meta = append(meta, part)
-		}
-	}
-	if nd.DirectLatencyMs > 0 && nd.RelayRegion != "" {
-		meta = append(meta, "中继 "+nd.RelayRegion)
-	}
-	head := []string{
-		trunk(true) + buildBorderLine("╭", "─", "╮", st.glyph+" "+nd.NodeID, link, innerW, border, titleSt, linkSt),
-		frame(t.renderRow([]span{{strings.Join(meta, " · "), t.muted}}, innerW, rowPlain)),
-	}
-	if len(nd.Harnesses) > 0 {
-		var pills []span
-		for _, h := range nd.Harnesses {
-			pills = append(pills, span{" " + h + " ", t.tones[toneInfo].soft}, span{" ", t.text})
-		}
-		head = append(head, frame(t.renderRow(pills, innerW, rowPlain)))
-	}
-	p.doc.add(i, head...)
-	p.projects(n.projects, innerW, frame)
-	p.doc.note(trunk(false) + border.Render("╰"+strings.Repeat("─", innerW)+"╯"))
 }
 
 func (p *mapPainter) projects(projects []topoProject, w int, frame func(string) string) {
@@ -299,7 +250,7 @@ func (p *mapPainter) swarm(s topoSwarm, w int, frame func(string) string) {
 	if spansWidth(tags) > w/2 { // 窄卡片优先保住蜂群名称
 		tags = tags[len(tags)-1:]
 	}
-	p.doc.add(i, frame(t.labelRow([]span{{"  " + tuiIconSwarm + " ", nameSt}}, span{swarmLabel(s.swarm), nameSt}, tags, alertBadge(t, s.swarm.PendingCards), w, state)))
+	p.doc.add(i, frame(t.labelRow([]span{{"  " + tuiIconSwarm + " ", nameSt}}, span{swarmLabel(s.swarm), nameSt}, tags, alertBadge(t, s.swarm.PendingEscalations), w, state)))
 	for a, ag := range s.agents {
 		branch := "├─ "
 		if a == len(s.agents)-1 {
@@ -307,65 +258,11 @@ func (p *mapPainter) swarm(s topoSwarm, w int, frame func(string) string) {
 		}
 		i, state := p.next()
 		st := agentStatusView(ag.State)
-		p.doc.add(i, frame(t.renderRow(append([]span{
+		p.doc.add(i, frame(t.renderRow([]span{
 			{"    " + branch, t.subtle}, {st.glyph + " ", t.strong(st.tone)},
 			cell(ag.Name, clampInt(w/3, 8, 24), t.text), {harnessModel(ag), t.muted},
-		}, alertBadge(t, ag.PendingCards)...), w, state)))
+		}, w, state)))
 	}
-}
-
-// nodeLink 概括在线节点的链路质量：直连延迟优先，其次中继区域。
-func nodeLink(nd BoardNodeItem) string {
-	switch {
-	case nd.DirectLatencyMs > 0:
-		return fmt.Sprintf("直连 %dms", nd.DirectLatencyMs)
-	case nd.RelayRegion != "":
-		return "中继 " + nd.RelayRegion
-	default:
-		return "在线"
-	}
-}
-
-// ---------- 节点能力矩阵 ----------
-
-func (m *BoardTUIModel) nodesDoc(items []any, w int) (*listDoc, string) {
-	t := m.theme
-	rows := make([][]span, len(items))
-	for i, it := range items {
-		nd := it.(BoardNodeItem)
-		st := nodeStatusView(nd)
-		var link []string
-		if nd.DirectLatencyMs > 0 {
-			link = append(link, fmt.Sprintf("%dms", nd.DirectLatencyMs))
-		}
-		if nd.RelayRegion != "" {
-			link = append(link, nd.RelayRegion)
-		}
-		if !nd.Online || len(link) == 0 {
-			link = []string{"-"}
-		}
-		trust := "否"
-		if nd.LocalTrustOnly {
-			trust = "是"
-		}
-		swarms := map[string]bool{}
-		for _, id := range nd.LocalSwarms {
-			swarms[id] = true
-		}
-		for _, ag := range m.Snapshot.Agents {
-			if ag.NodeID == nd.NodeID {
-				swarms[ag.SwarmID] = true
-			}
-		}
-		rows[i] = []span{
-			{st.String(), t.strong(st.tone)}, {nd.NodeID, t.bold}, {nd.Hostname, t.text}, {strings.Trim(nd.OS+"/"+nd.Arch, "/"), t.muted},
-			{strings.Join(link, " / "), t.fg(toneInfo)}, {strings.Join(nd.Harnesses, " "), t.fg(toneMauve)}, {fmt.Sprint(len(swarms)), t.text}, {trust, t.muted},
-		}
-	}
-	return m.tableDoc(listNodes, []column{
-		{"状态", 6, 6, 0}, {"节点", 8, 20, 1}, {"主机名", 6, 16, 4}, {"系统/架构", 9, 14, 5},
-		{"延迟/区域", 9, 22, 3}, {"可用 Harness", 12, 48, 2}, {"蜂群", 4, 4, 6}, {"仅本机信任", 10, 10, 7},
-	}, rows, -1, w)
 }
 
 // ---------- 本群协作星图 ----------
@@ -439,7 +336,7 @@ func (m *BoardTUIModel) starDoc(w int) *listDoc {
 
 	// 中心卡片：协调者或蜂群本身
 	centerW := min(w, 56)
-	card := m.memberCard(center, centerW, m.rowState(listStar, 0), 0)
+	card := m.vnextMemberCard(center, centerW, m.rowState(listStar, 0), 0)
 	if len(workers) > 0 {
 		border, _ := m.cardStyles(m.rowState(listStar, 0))
 		card[starCardH-1] = border.Render("╰─") + line.Render("┬") + border.Render(strings.Repeat("─", centerW-4)+"╯")
@@ -471,7 +368,7 @@ func (m *BoardTUIModel) starDoc(w int) *listDoc {
 		top := len(doc.lines)
 		for c, ag := range row {
 			i := 1 + start + c
-			blocks[c] = strings.Join(m.memberCard(ag, cardW, m.rowState(listStar, i), cardW/2), "\n")
+			blocks[c] = strings.Join(m.vnextMemberCard(ag, cardW, m.rowState(listStar, i), cardW/2), "\n")
 			doc.regions = append(doc.regions, hitRect{uiRect{starCardX + c*(cardW+1), top, cardW, starCardH}, i})
 		}
 		for _, ln := range strings.Split(joinColumns(1, blocks...), "\n") {
@@ -497,45 +394,4 @@ func (m *BoardTUIModel) starDoc(w int) *listDoc {
 		}, w, rowPlain))
 	}
 	return doc
-}
-
-// memberCard 渲染 5 行高的星图卡片；joint > 0 时在上边框该列绘制接入点。
-func (m *BoardTUIModel) memberCard(subject any, w int, state rowState, joint int) []string {
-	if m.isVNext() {
-		return m.vnextMemberCard(subject, w, state, joint)
-	}
-	t, innerW := m.theme, w-2
-	border, _ := m.cardStyles(state)
-	var st statusView
-	var name, line2 string
-	var line3 span
-	switch s := subject.(type) {
-	case BoardAgentItem:
-		st, name = agentStatusView(s.State), s.Name
-		line2 = firstNonEmpty(labelOf(roleLabels, s.Role), "-") + " · " + harnessModel(s)
-		line3 = span{"在 " + firstNonEmpty(s.NodeID, "未绑定节点"), t.subtle}
-		if s.State == "BLOCKED" {
-			line3 = span{tuiIconBlocked + " " + firstNonEmpty(s.BlockedReason, labelOf(blockedLabels, s.BlockedKind)), t.strong(toneDanger)}
-			if state == rowPlain {
-				border = t.fg(toneDanger)
-			}
-		}
-	case BoardSwarmItem:
-		st, name = statusView{tuiIconSwarm, "蜂群", toneMauve}, swarmLabel(s)
-		line2 = s.SwarmID
-		line3 = span{"还没有协调者", t.subtle}
-	}
-	top := border.Render("╭" + strings.Repeat("─", innerW) + "╮")
-	if joint > 0 {
-		top = border.Render("╭"+strings.Repeat("─", joint-1)) + t.fg(toneAccent).Render("┴") + border.Render(strings.Repeat("─", innerW-joint)+"╮")
-	}
-	edge := border.Render("│")
-	nameRoom := innerW - 1 - displayWidth(st.String()) - 1
-	return []string{
-		top,
-		edge + t.renderRow([]span{{padDisplayWidth(name, nameRoom), t.bold}, {st.String(), t.strong(st.tone)}}, innerW, state) + edge,
-		edge + t.renderRow([]span{{line2, t.muted}}, innerW, rowPlain) + edge,
-		edge + t.renderRow([]span{{oneLine(line3.text), line3.st}}, innerW, rowPlain) + edge,
-		border.Render("╰" + strings.Repeat("─", innerW) + "╯"),
-	}
 }

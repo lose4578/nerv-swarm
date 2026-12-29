@@ -29,7 +29,7 @@ import (
 
 const (
 	defaultVNextBaseURL        = "http://127.0.0.1:7620"
-	vnextServeAddrSubpath      = ".nerv-next"
+	vnextServeAddrSubpath      = ".nerv-swarm"
 	vnextServeAddrFilename     = "serve.addr"
 	vnextDefaultRequestTimeout = 10 * time.Second
 	vnextHealthzTimeout        = 600 * time.Millisecond
@@ -82,11 +82,8 @@ func NewVNextBackend(cfg VNextBackendConfig) *VNextBackend {
 	}
 }
 
-// BaseURL 返回归一化后的 vNext 服务基地址。
+// BaseURL 返回归一化后的 nerv-swarm 服务基地址。
 func (b *VNextBackend) BaseURL() string { return b.baseURL }
-
-// Mode 返回 "vnext"，用于驱动 TUI 切换为玻璃观察窗语义。
-func (b *VNextBackend) Mode() string { return "vnext" }
 
 // NormalizeVNextBaseURL 规范化 HTTP(S) 基地址，去掉尾部斜杠并补齐默认 http:// 协议头。
 func NormalizeVNextBaseURL(raw string) string {
@@ -100,17 +97,23 @@ func NormalizeVNextBaseURL(raw string) string {
 	return s
 }
 
-// DiscoverVNextAddr 读取 <homeDir>/.nerv-next/serve.addr；文件不存在或为空时返回 ("", false)。
-func DiscoverVNextAddr(homeDir string) (string, bool) {
-	home := strings.TrimSpace(homeDir)
-	if home == "" {
-		var err error
-		home, err = os.UserHomeDir()
-		if err != nil || home == "" {
-			return "", false
+// DiscoverServeAddr 读取 <dataDir>/serve.addr（dataDir 留空时默认探测 <homeDir>/.nerv-swarm/serve.addr）。
+func DiscoverServeAddr(dataDir, homeDir string) (string, bool) {
+	dir := strings.TrimSpace(dataDir)
+	if dir != "" {
+		dir = expandHomePath(dir, homeDir)
+	} else {
+		home := strings.TrimSpace(homeDir)
+		if home == "" {
+			var err error
+			home, err = os.UserHomeDir()
+			if err != nil || home == "" {
+				return "", false
+			}
 		}
+		dir = filepath.Join(home, vnextServeAddrSubpath)
 	}
-	raw, err := os.ReadFile(filepath.Join(home, vnextServeAddrSubpath, vnextServeAddrFilename))
+	raw, err := os.ReadFile(filepath.Join(dir, vnextServeAddrFilename))
 	if err != nil {
 		return "", false
 	}
@@ -119,6 +122,38 @@ func DiscoverVNextAddr(homeDir string) (string, bool) {
 		return "", false
 	}
 	return addr, true
+}
+
+// ResolveServeAddr 按优先级解析 nerv-swarm HTTP 地址：
+// 显式 --addr → NERV_SWARM_ADDR → <NERV_SWARM_DATA_DIR|~/.nerv-swarm>/serve.addr → http://127.0.0.1:7620。
+func ResolveServeAddr(explicitAddr, envAddr, dataDir, homeDir string) string {
+	if addr := NormalizeVNextBaseURL(explicitAddr); addr != "" {
+		return addr
+	}
+	if addr := NormalizeVNextBaseURL(envAddr); addr != "" {
+		return addr
+	}
+	if discovered, ok := DiscoverServeAddr(dataDir, homeDir); ok {
+		return discovered
+	}
+	return defaultVNextBaseURL
+}
+
+func expandHomePath(raw, homeDir string) string {
+	s := strings.TrimSpace(raw)
+	if s == "~" || strings.HasPrefix(s, "~/") {
+		home := strings.TrimSpace(homeDir)
+		if home == "" {
+			home, _ = os.UserHomeDir()
+		}
+		if home != "" {
+			if s == "~" {
+				return home
+			}
+			return filepath.Join(home, s[2:])
+		}
+	}
+	return s
 }
 
 // ProbeVNextHealthz 使用回环免代理短超时探测目标地址的 GET /healthz 是否返回 {"ok": true}。
@@ -533,7 +568,6 @@ func formatVNextHTTPError(statusCode int, body []byte) error {
 func (b *VNextBackend) FetchSnapshot(ctx context.Context, requestedSwarmID, cwd string) (BoardSnapshot, error) {
 	now := b.nowFn()
 	snap := BoardSnapshot{
-		VNext:          true,
 		Swarms:         []BoardSwarmItem{},
 		Nodes:          []BoardNodeItem{},
 		Agents:         []BoardAgentItem{},
@@ -742,7 +776,6 @@ func (b *VNextBackend) FetchSnapshot(ctx context.Context, requestedSwarmID, cwd 
 			if snap.Swarms[i].SwarmID == selectedID {
 				if unresolvedInSelected > snap.Swarms[i].PendingEscalations {
 					snap.Swarms[i].PendingEscalations = unresolvedInSelected
-					snap.Swarms[i].PendingCards = uint32(unresolvedInSelected)
 				}
 				if detailResp.Swarm.Status != "" {
 					snap.Swarms[i].Status = detailResp.Swarm.Status
@@ -766,11 +799,11 @@ func (b *VNextBackend) FetchSnapshot(ctx context.Context, requestedSwarmID, cwd 
 
 	// 汇总全集群计数
 	snap.Summary.SwarmsTotal = len(snap.Swarms)
-	var totalEscalations uint32
+	var totalEscalations int
 	for _, sw := range snap.Swarms {
-		totalEscalations += sw.PendingCards
+		totalEscalations += sw.PendingEscalations
 	}
-	snap.Summary.PendingCards = totalEscalations
+	snap.Summary.PendingEscalations = totalEscalations
 
 	if len(snap.Agents) > 0 {
 		for _, ag := range snap.Agents {
@@ -1024,7 +1057,6 @@ func mapVNextSwarmSummary(sw vnextSwarmSummaryWire, normCWD string) BoardSwarmIt
 		WorkingAgents:      uint32(max(0, working)),
 		WaitingAgents:      uint32(max(0, waiting)),
 		PendingEscalations: max(0, sw.PendingEscalations),
-		PendingCards:       uint32(max(0, sw.PendingEscalations)),
 		Head:               sw.Head,
 		RepoPaths:          nonEmptySlice(sw.WorkDir),
 		CWDMatched:         pathMatchesCWD(normCWD, sw.WorkDir),
@@ -1043,7 +1075,6 @@ func mapVNextAgent(ag vnextAgentWire) BoardAgentItem {
 		Effort:            ag.Effort,
 		NodeID:            ag.NodeID,
 		State:             ag.State,
-		RuntimeState:      ag.State,
 		OwnerID:           ag.OwnerID,
 		ParentName:        ag.ParentName,
 		Depth:             ag.Depth,

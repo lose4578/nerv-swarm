@@ -20,12 +20,12 @@ import (
 )
 
 // TestVNextLiveServeE2E 通过环境变量 NERV_LIVE_VNEXT_ADDR 驱动真实的 VNextBackend
-// 跨越真实 TCP/HTTP/SSE 连接正在运行的 bin/nerv-next serve 进程，逐接口完成端到端契约实测。
-// 本文件严格遵守单向隔离铁律：零 vnext/**、internal/**、pkg/spi 导入。
+// 跨越真实 TCP/HTTP/SSE 连接正在运行的 bin/nerv-swarm serve 进程，逐接口完成端到端契约实测。
+// 本文件严格遵守单向隔离铁律：零 vnext/**、internal/**、pkg/**、sdk/**、connectrpc 导入。
 func TestVNextLiveServeE2E(t *testing.T) {
 	addr := strings.TrimSpace(os.Getenv("NERV_LIVE_VNEXT_ADDR"))
 	if addr == "" {
-		t.Skip("未设置 NERV_LIVE_VNEXT_ADDR，跳过真进程 nerv-next serve 端到端联调")
+		t.Skip("未设置 NERV_LIVE_VNEXT_ADDR，跳过真进程 nerv-swarm serve 端到端联调")
 	}
 	repoDir := strings.TrimSpace(os.Getenv("NERV_LIVE_VNEXT_REPO"))
 	if repoDir == "" {
@@ -164,8 +164,8 @@ func TestVNextLiveServeE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("[3. GetSwarmDetail] VNextBackend.FetchSnapshot(%s) 失败: %v", targetSwarmID, err)
 	}
-	if !snap.VNext || snap.SelectedSwarmID != targetSwarmID {
-		t.Fatalf("[3. GetSwarmDetail] 快照目标蜂群异常: vnext=%v selected=%q want=%q", snap.VNext, snap.SelectedSwarmID, targetSwarmID)
+	if snap.SelectedSwarmID != targetSwarmID {
+		t.Fatalf("[3. GetSwarmDetail] 快照目标蜂群异常: selected=%q want=%q", snap.SelectedSwarmID, targetSwarmID)
 	}
 	if len(snap.Nodes) == 0 || snap.Summary.NodesOnline == 0 {
 		t.Fatalf("[3. GetSwarmDetail] 节点池快照异常: nodes=%d online=%d", len(snap.Nodes), snap.Summary.NodesOnline)
@@ -353,8 +353,8 @@ func TestVNextLiveServeE2E(t *testing.T) {
 		if err != nil {
 			t.Fatalf("[5. 自动消解] FetchSnapshot 失败: %v", err)
 		}
-		if snapAfterChat.Summary.PendingCards != 0 {
-			t.Fatalf("[5. 自动消解] SendChat 后 PendingCards 应清零，实际 %d", snapAfterChat.Summary.PendingCards)
+		if snapAfterChat.Summary.PendingEscalations != 0 {
+			t.Fatalf("[5. 自动消解] SendChat 后 PendingEscalations 应清零，实际 %d", snapAfterChat.Summary.PendingEscalations)
 		}
 		for _, esc := range snapAfterChat.Escalations {
 			if !esc.Resolved || esc.ResolvedAt == "" {
@@ -521,19 +521,18 @@ func TestVNextLiveServeE2E(t *testing.T) {
 		t.Fatal("[4c. SwitchTarget] 切群后 VNextBackend.StartStream 未收到新群事件")
 	}
 
-	// 7b. 同时用 nervctl board --vnext --json 命令行真机端到端走一遍完整 CLI 输出
+	// 7b. 同时用 nerv-board --json 命令行真机端到端走一遍完整 CLI 输出
 	var cliOut, cliErr bytes.Buffer
-	cliApp := clitui.NewApp(clitui.IOStreams{In: strings.NewReader(""), Out: &cliOut, Err: &cliErr})
-	cliArgs := []string{"board", "--vnext", "--vnext-addr", addr, "--swarm", targetSwarmID, "--cwd", repoDir, "--json"}
+	cliArgs := []string{"--addr", addr, "--swarm", targetSwarmID, "--cwd", repoDir, "--json"}
 	if token != "" {
-		cliArgs = append(cliArgs, "--vnext-token", token)
+		cliArgs = append(cliArgs, "--token", token)
 	}
-	if code := cliApp.Run(ctx, cliArgs); code != 0 {
-		t.Fatalf("[CLI board --vnext --json] 退出码=%d stderr=%s", code, cliErr.String())
+	if code := clitui.Run(ctx, cliArgs, clitui.IOStreams{In: strings.NewReader(""), Out: &cliOut, Err: &cliErr}); code != 0 {
+		t.Fatalf("[CLI nerv-board --json] 退出码=%d stderr=%s", code, cliErr.String())
 	}
 	var cliSnap clitui.BoardSnapshot
-	if err := json.Unmarshal(cliOut.Bytes(), &cliSnap); err != nil || !cliSnap.VNext || cliSnap.SelectedSwarmID != targetSwarmID {
-		t.Fatalf("[CLI board --vnext --json] 输出异常: err=%v out=%s", err, cliOut.String())
+	if err := json.Unmarshal(cliOut.Bytes(), &cliSnap); err != nil || cliSnap.SelectedSwarmID != targetSwarmID {
+		t.Fatalf("[CLI nerv-board --json] 输出异常: err=%v out=%s", err, cliOut.String())
 	}
 
 	// 8. StopSwarm（停止新建的测试蜂群 + 验证状态落为 stopped）

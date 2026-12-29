@@ -11,22 +11,9 @@ import (
 	"charm.land/lipgloss/v2"
 )
 
-// 本文件实现主线 TUI 的 vNext 玻璃观察窗模式：
+// 本文件实现 nerv-board 玻璃观察窗专属视图与浮层：
 // 100% 复用 Z 轴悬浮层引擎（tui_layers.go）与透明主题（tui_theme.go），
-// 以低侵入方式承接 vNext 专属视图（Context 画像、裁决与交付、异构盲评、项目活记忆、Unified Diff 与 Artifact 原文浮层）。
-
-func (m *BoardTUIModel) isVNext() bool {
-	return m.vnextMode || m.Snapshot.VNext
-}
-
-func isAgentInactiveState(state string) bool {
-	switch strings.ToLower(strings.TrimSpace(state)) {
-	case "dead", "stopped", "killed":
-		return true
-	default:
-		return false
-	}
-}
+// 承接 Context 画像、裁决与交付、异构盲评、项目活记忆、Unified Diff、Artifact 原文与主对话交互。
 
 // ---------- 异步加载状态与消息 ----------
 
@@ -72,7 +59,7 @@ type memorySearchMsg struct {
 func cmdVNextLoadArtifact(parent context.Context, backend BoardBackend, uri string, gen uint64) tea.Cmd {
 	return func() tea.Msg {
 		if backend == nil {
-			return artifactLoadedMsg{gen: gen, uri: uri, err: fmt.Errorf("未连接到 vNext 服务端")}
+			return artifactLoadedMsg{gen: gen, uri: uri, err: fmt.Errorf("未连接到 nerv-swarm 服务端")}
 		}
 		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
 		defer cancel()
@@ -84,7 +71,7 @@ func cmdVNextLoadArtifact(parent context.Context, backend BoardBackend, uri stri
 func cmdVNextLoadDiff(parent context.Context, backend BoardBackend, swarmID, agentName, file string, gen uint64) tea.Cmd {
 	return func() tea.Msg {
 		if backend == nil {
-			return diffLoadedMsg{gen: gen, swarmID: swarmID, agentName: agentName, err: fmt.Errorf("未连接到 vNext 服务端")}
+			return diffLoadedMsg{gen: gen, swarmID: swarmID, agentName: agentName, err: fmt.Errorf("未连接到 nerv-swarm 服务端")}
 		}
 		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
 		defer cancel()
@@ -96,7 +83,7 @@ func cmdVNextLoadDiff(parent context.Context, backend BoardBackend, swarmID, age
 func cmdVNextSearchMemory(parent context.Context, backend BoardBackend, projectID, query string, gen uint64) tea.Cmd {
 	return func() tea.Msg {
 		if backend == nil {
-			return memorySearchMsg{gen: gen, err: fmt.Errorf("未连接到 vNext 服务端")}
+			return memorySearchMsg{gen: gen, err: fmt.Errorf("未连接到 nerv-swarm 服务端")}
 		}
 		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
 		defer cancel()
@@ -108,7 +95,7 @@ func cmdVNextSearchMemory(parent context.Context, backend BoardBackend, projectI
 func cmdVNextSendChat(parent context.Context, backend BoardBackend, swarmID, text string, refs []string) tea.Cmd {
 	return func() tea.Msg {
 		if backend == nil {
-			return actionDoneMsg{message: "未连接到 vNext 服务端"}
+			return actionDoneMsg{message: "未连接到 nerv-swarm 服务端"}
 		}
 		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
 		defer cancel()
@@ -133,7 +120,7 @@ func cmdVNextSendChat(parent context.Context, backend BoardBackend, swarmID, tex
 func cmdVNextStartSwarm(parent context.Context, backend BoardBackend, workDir, title string) tea.Cmd {
 	return func() tea.Msg {
 		if backend == nil {
-			return actionDoneMsg{message: "未连接到 vNext 服务端"}
+			return actionDoneMsg{message: "未连接到 nerv-swarm 服务端"}
 		}
 		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
 		defer cancel()
@@ -153,7 +140,7 @@ func cmdVNextStartSwarm(parent context.Context, backend BoardBackend, workDir, t
 func cmdVNextStopSwarm(parent context.Context, backend BoardBackend, swarmID string) tea.Cmd {
 	return func() tea.Msg {
 		if backend == nil {
-			return actionDoneMsg{message: "未连接到 vNext 服务端"}
+			return actionDoneMsg{message: "未连接到 nerv-swarm 服务端"}
 		}
 		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
 		defer cancel()
@@ -301,8 +288,8 @@ func (m *BoardTUIModel) vnextUnresolvedEscalations() []BoardArbiterEscalation {
 
 func (m *BoardTUIModel) vnextPendingEscalationCount() int {
 	local := len(m.vnextUnresolvedEscalations())
-	if int(m.Snapshot.Summary.PendingCards) > local {
-		return int(m.Snapshot.Summary.PendingCards)
+	if m.Snapshot.Summary.PendingEscalations > local {
+		return m.Snapshot.Summary.PendingEscalations
 	}
 	return local
 }
@@ -352,8 +339,8 @@ func (m *BoardTUIModel) vnextDebateItems(q string) []any {
 
 func (m *BoardTUIModel) vnextMemoryItems(q string) []any {
 	entries := m.Snapshot.MemoryEntries
-	if m.forum.query != "" {
-		entries = m.memoryHits
+	if m.memory.query != "" {
+		entries = m.memory.hits
 	}
 	return pick(entries, func(e BoardMemoryEntry) bool {
 		return matches(q, e.URI, e.ID, e.Author, e.SwarmID, e.Note, strings.Join(e.SourceRefs, " "))
@@ -499,7 +486,7 @@ func (m *BoardTUIModel) vnextInboxDoc(items []any, w int) *listDoc {
 				cell(shortWhen(esc.CreatedAt, m.now()), 5, t.subtle),
 				{oneLine(esc.Question), t.text},
 			}
-			row := t.renderRow(spans, w-2, m.rowState(tabInbox, i))
+			row := t.renderRow(spans, w-2, m.rowState(tabVerdicts, i))
 			doc.add(i, border.Render("│")+row+border.Render("│"))
 		}
 		doc.note(border.Render("╰" + strings.Repeat("─", w-2) + "╯"))
@@ -526,7 +513,7 @@ func (m *BoardTUIModel) vnextInboxDoc(items []any, w int) *listDoc {
 				cell(diffText, 18, diffSt),
 				{branch, t.muted},
 			}
-			doc.add(escEnd+i, t.renderRow(spans, w, m.rowState(tabInbox, escEnd+i)))
+			doc.add(escEnd+i, t.renderRow(spans, w, m.rowState(tabVerdicts, escEnd+i)))
 		}
 	}
 
@@ -550,13 +537,13 @@ func (m *BoardTUIModel) vnextInboxDoc(items []any, w int) *listDoc {
 				spans = append(spans, span{"[快照] ", t.fg(toneInfo)})
 			}
 			spans = append(spans, span{oneLine(firstNonEmpty(rec.Reason, rec.TriggerReason, rec.Error)), t.text})
-			doc.add(delivEnd+i, t.renderRow(spans, w, m.rowState(tabInbox, delivEnd+i)))
+			doc.add(delivEnd+i, t.renderRow(spans, w, m.rowState(tabVerdicts, delivEnd+i)))
 		}
 	}
 	return doc
 }
 
-// vnextDebatesDoc 渲染 vNext 模式「4 盲评辩论」只读表格。
+// vnextDebatesDoc 渲染「4 盲评辩论」只读表格。
 func (m *BoardTUIModel) vnextDebatesDoc(items []any, w int) (*listDoc, string) {
 	t := m.theme
 	rows := make([][]span, len(items))
@@ -586,7 +573,7 @@ func (m *BoardTUIModel) vnextDebatesDoc(items []any, w int) (*listDoc, string) {
 			{created, t.subtle},
 		}
 	}
-	return m.tableDoc(tabRooms, []column{
+	return m.tableDoc(tabDebates, []column{
 		{"状态", 8, 8, 0},
 		{"议题", 16, 56, 1},
 		{"模式", 9, 12, 3},
@@ -600,7 +587,7 @@ func (m *BoardTUIModel) vnextMemoryDoc(items []any, w int) *listDoc {
 	t, doc := m.theme, &listDoc{}
 	for i, it := range items {
 		e := it.(BoardMemoryEntry)
-		state := m.rowState(listForum, i)
+		state := m.rowState(listMemory, i)
 		uri := firstNonEmpty(e.URI, "mem://"+e.ID)
 		meta := firstNonEmpty(e.Author, "未知作者")
 		if e.SwarmID != "" {
@@ -696,8 +683,8 @@ func (m *BoardTUIModel) vnextDescribeProject(d *docBuilder, p BoardProjectItem) 
 		kvPair{"在线成员", fmt.Sprint(p.LiveAgents)},
 		kvPair{"活记忆", fmt.Sprintf("%d 条（按 F 检索）", p.MemoryCount)},
 	)
-	if p.PendingCards > 0 {
-		d.kvStyled("待介入", fmt.Sprintf("%d 项", p.PendingCards), d.t.strong(toneDanger))
+	if p.PendingEscalations > 0 {
+		d.kvStyled("待介入", fmt.Sprintf("%d 项", p.PendingEscalations), d.t.strong(toneDanger))
 	}
 	d.section("工作目录", "")
 	if len(p.RepoPaths) == 0 {
@@ -720,7 +707,7 @@ func (m *BoardTUIModel) vnextDescribeProject(d *docBuilder, p BoardProjectItem) 
 
 	status := statusView{tuiIconIdle, "无活跃蜂群", toneNeutral}
 	switch {
-	case p.PendingCards > 0:
+	case p.PendingEscalations > 0:
 		status = statusView{tuiIconBlocked, "待介入", toneDanger}
 	case p.ActiveSwarms > 0:
 		status = statusView{tuiIconRunning, "进行中", toneOK}
@@ -744,8 +731,8 @@ func (m *BoardTUIModel) vnextDescribeSwarm(d *docBuilder, sw BoardSwarmItem) doc
 	if sw.Head > 0 {
 		d.kv(kvPair{"消息游标", fmt.Sprintf("#%d", sw.Head)})
 	}
-	if sw.PendingCards > 0 {
-		d.kvStyled("待介入", fmt.Sprintf("%d 项（按 I 查看）", sw.PendingCards), d.t.strong(toneDanger))
+	if sw.PendingEscalations > 0 {
+		d.kvStyled("待介入", fmt.Sprintf("%d 项（按 I 查看）", sw.PendingEscalations), d.t.strong(toneDanger))
 	}
 	if sw.CWDMatched {
 		d.kv(kvPair{"目录匹配", "当前工作目录"})
@@ -915,9 +902,6 @@ func (m *BoardTUIModel) vnextDescribeAgent(d *docBuilder, ag BoardAgentItem, ful
 	actions := []keyAction{actEnter("放大")}
 	if agentHasWorktree(ag) {
 		actions = append(actions, act("d", "交付Diff"))
-	}
-	if m.cfg.OnFocusAgentPane != nil {
-		actions = append(actions, act("f", "跳终端"))
 	}
 	return docView{
 		title:   "成员画像",
@@ -1234,7 +1218,10 @@ func (m *BoardTUIModel) vnextDescribeNode(d *docBuilder, nd BoardNodeItem) docVi
 func (m *BoardTUIModel) vnextDescribeHub(d *docBuilder) docView {
 	s := m.Snapshot.Summary
 	stream := "定时轮询"
-	if m.streamLive {
+	switch {
+	case m.Snapshot.Demo:
+		stream = "离线演示模式"
+	case m.streamLive:
 		stream = "双路 SSE LIVE"
 	}
 	d.kv(
@@ -1246,7 +1233,7 @@ func (m *BoardTUIModel) vnextDescribeHub(d *docBuilder) docView {
 		kvPair{"待介入", fmt.Sprint(m.vnextPendingEscalationCount())},
 		kvPair{"实时通道", stream},
 	)
-	return docView{title: "vNext 算力池", heading: firstNonEmpty(m.Snapshot.NodeID, "local"), status: statusView{tuiIconSwarm, "观察窗", toneAccent}}
+	return docView{title: "nerv-swarm 算力池", heading: firstNonEmpty(m.Snapshot.NodeID, "local"), status: statusView{tuiIconSwarm, "观察窗", toneAccent}}
 }
 
 // ---------- Z=+1 异构盲评对比大卡 / Artifact 阅读浮层 / Unified Diff 着色浮层 ----------
@@ -1499,12 +1486,12 @@ func diffLineStyle(t tuiTheme, line string) lipgloss.Style {
 
 func (m *BoardTUIModel) renderVNextInboxCard(ly *overlayLayer) string {
 	t, w := m.theme, ly.rect.w-4
-	items := m.items(listCards)
+	items := m.items(listEscalations)
 	if len(items) == 0 {
 		h := ly.rect.h - 4
 		return m.readerCard(ly, nil, m.guideCard(w, h, "当前没有待人工介入事项", "蜂群正在自主推进，只有裁判判定需要你拍板时才会出现在这里", "按 Esc 回到工作台继续观察"), nil)
 	}
-	cursor := clampInt(m.lists[listCards].cursor, 0, len(items)-1)
+	cursor := clampInt(m.lists[listEscalations].cursor, 0, len(items)-1)
 	esc := items[cursor].(BoardArbiterEscalation)
 	v := m.describe(esc, w)
 	progress := t.strong(toneDanger).Render("待人工介入") + t.muted.Render(fmt.Sprintf(" · 第 %d / %d 项", cursor+1, len(items)))
@@ -1522,7 +1509,7 @@ func (m *BoardTUIModel) renderVNextInboxCard(ly *overlayLayer) string {
 }
 
 func (m *BoardTUIModel) vnextInboxKey(ly *overlayLayer, ks string) tea.Cmd {
-	esc, hasEsc := m.listSubject(listCards).(BoardArbiterEscalation)
+	esc, hasEsc := m.listSubject(listEscalations).(BoardArbiterEscalation)
 	step := 0
 	switch ks {
 	case "q":
@@ -1550,8 +1537,8 @@ func (m *BoardTUIModel) vnextInboxKey(ly *overlayLayer, ks string) tea.Cmd {
 		cmd, _ := m.globalKey(ks)
 		return cmd
 	}
-	if n := len(m.items(listCards)); n > 0 {
-		m.setCursor(listCards, (m.lists[listCards].cursor+step+n)%n)
+	if n := len(m.items(listEscalations)); n > 0 {
+		m.setCursor(listEscalations, (m.lists[listEscalations].cursor+step+n)%n)
 		ly.scroll = 0
 	}
 	return nil
@@ -1693,7 +1680,7 @@ func (m *BoardTUIModel) vnextGlobalCommands() []command {
 		}},
 		{"停止当前蜂群", "蜂群级安全阀：停止本群全部运行成员（需二次确认）", "X", func() tea.Cmd { return m.openVNextStopSwarmConfirm(m.SelectedSwarm) }},
 		{"刷新", "立即重新拉取最新状态快照", "r", press("r")},
-		{"查看快捷键帮助", "vNext 玻璃观察窗全部按键与鼠标操作", "?", press("?")},
+		{"查看快捷键帮助", "nerv-board 玻璃观察窗全部按键与鼠标操作", "?", press("?")},
 		{"退出", "关闭观察窗，蜂群后台继续自治运行", "q", press("q")},
 	}
 }

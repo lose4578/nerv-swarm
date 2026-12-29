@@ -14,19 +14,17 @@ import (
 type layerKind int
 
 const (
-	layerMap      layerKind = iota // 全局总览图
-	layerForum                     // 广场论坛 / vNext 项目活记忆
-	layerInbox                     // 待审批中心 / vNext 待人工介入
-	layerPalette                   // 操作菜单
-	layerRoom                      // 会议室对话
-	layerDebate                    // vNext 异构盲评对比大卡
-	layerArtifact                  // vNext Artifact 原文阅读浮层
-	layerDiff                      // vNext Worktree Unified Diff 着色阅读浮层
+	layerMap      layerKind = iota // 全局总览图（算力拓扑树 / 节点能力矩阵）
+	layerMemory                    // 项目活记忆（CJK FTS5 全文检索）
+	layerInbox                     // 待人工介入队列（Arbiter 升级项）
+	layerPalette                   // 中文操作菜单
+	layerDebate                    // 异构盲评对比大卡
+	layerArtifact                  // Artifact / Spill 归档原文阅读浮层
+	layerDiff                      // Worktree Unified Diff 着色阅读浮层
 	layerStar                      // 本群协作星图
 	layerDetail                    // 单个对象的沉浸式详情
-	layerExplain                   // 查卡顿原因
 	layerHelp                      // 快捷键帮助
-	layerForm                      // 行动表单、创建向导与二次确认
+	layerForm                      // 行动表单与二次确认
 )
 
 // maxLayers 是悬浮层上限，连同底层工作台共三层（Z=0 / +1 / +2）。
@@ -34,21 +32,26 @@ const maxLayers = 2
 
 // cardScale 是宽屏下各类大卡占屏幕的宽高百分比；表单按内容定高，不在此列。
 var cardScale = map[layerKind][2]int{
-	layerMap: {90, 86}, layerForum: {88, 84}, layerInbox: {70, 78}, layerPalette: {68, 72}, layerRoom: {86, 82},
-	layerDebate: {88, 84}, layerArtifact: {86, 84}, layerDiff: {90, 86},
-	layerStar: {88, 84}, layerDetail: {80, 82}, layerExplain: {72, 78}, layerHelp: {68, 82},
+	layerMap:      {90, 86},
+	layerMemory:   {88, 84},
+	layerInbox:    {70, 78},
+	layerPalette:  {68, 72},
+	layerDebate:   {88, 84},
+	layerArtifact: {86, 84},
+	layerDiff:     {90, 86},
+	layerStar:     {88, 84},
+	layerDetail:   {80, 82},
+	layerHelp:     {68, 82},
 }
 
 // overlayLayer 是层栈中的一张悬浮卡：内容状态 + 最近一次渲染留下的命中区（屏幕绝对坐标）。
 type overlayLayer struct {
 	kind   layerKind
 	tone   uiTone
-	scroll int  // 只读正文、右栏详情或表单的滚动行
-	follow bool // 会议室停在最新发言，随新消息自动跟随
-	pane   int  // 双栏大卡的焦点：0 左栏，1 右栏
+	scroll int // 只读正文、右栏详情或表单的滚动行
+	pane   int // 双栏大卡的焦点：0 左栏，1 右栏
 
-	subject  any // 详情、会议室、盲评大卡与归因卡正在查看的对象，随快照刷新
-	explain  *explainResultMsg
+	subject  any // 详情、盲评大卡正在查看的对象，随快照刷新
 	artifact *artifactViewState
 	diff     *diffViewState
 	form     formState
@@ -241,9 +244,6 @@ func (m *BoardTUIModel) readerCard(ly *overlayLayer, head, body []string, action
 	foot := m.cardFoot(ly, actions)
 	viewH := max(1, ly.cardBodyRows(foot)-len(head))
 	maxScroll := max(0, len(body)-viewH)
-	if ly.follow {
-		ly.scroll = maxScroll
-	}
 	ly.scroll = clampInt(ly.scroll, 0, maxScroll)
 	view := body[ly.scroll:min(len(body), ly.scroll+viewH)]
 	return m.cardBox(ly, append(head, view...), foot, scrollInfo{ly.scroll, viewH, len(body)}, len(head))
@@ -256,14 +256,12 @@ func (m *BoardTUIModel) renderLayer(ly *overlayLayer) string {
 	w, h := m.cardSize(ly.kind)
 	m.placeCard(ly, w, h)
 	switch ly.kind {
-	case layerMap, layerForum, layerStar:
+	case layerMap, layerMemory, layerStar:
 		return m.renderListCard(ly)
 	case layerPalette:
 		return m.renderPaletteCard(ly)
 	case layerInbox:
-		return m.renderInboxCard(ly)
-	case layerRoom:
-		return m.renderRoomCard(ly)
+		return m.renderVNextInboxCard(ly)
 	case layerDebate:
 		return m.renderVNextDebateCard(ly)
 	case layerArtifact:
@@ -289,8 +287,8 @@ func (m *BoardTUIModel) layerKey(ly *overlayLayer, ks string, msg tea.Msg) tea.C
 	case layerPalette:
 		return m.paletteKey(ly, ks, msg)
 	case layerInbox:
-		return m.inboxKey(ly, ks)
-	case layerMap, layerForum, layerStar:
+		return m.vnextInboxKey(ly, ks)
+	case layerMap, layerMemory, layerStar:
 		return m.listCardKey(ly, ks)
 	default:
 		return m.readerKey(ly, ks)
@@ -342,6 +340,5 @@ func (m *BoardTUIModel) wheelLayer(ly *overlayLayer, x, y, step int) {
 		ly.palette.scroll.offset += step
 	default:
 		ly.scroll += step
-		ly.follow = false
 	}
 }
