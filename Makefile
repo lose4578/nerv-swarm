@@ -52,3 +52,12 @@ test-all:
 
 clean-sdk:
 	rm -rf sdk/go sdk/ts/src/gen
+
+.PHONY: build-vnext test-vnext
+
+build-vnext:
+	@mkdir -p $(BIN_DIR)
+	go build -o $(BIN_DIR)/nerv-next ./cmd/nerv-next
+
+test-vnext:
+	go test -race ./vnext/... ./cmd/nerv-next/...
