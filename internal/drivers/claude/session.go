@@ -23,6 +23,7 @@ type streamFrame struct {
 	Type      string          `json:"type"`
 	Subtype   string          `json:"subtype,omitempty"`
 	SessionID string          `json:"session_id,omitempty"`
+	Model     string          `json:"model,omitempty"`
 	RequestID string          `json:"request_id,omitempty"`
 	IsError   bool            `json:"is_error,omitempty"`
 	Errors    []string        `json:"errors,omitempty"`
@@ -87,13 +88,16 @@ type claudeSession struct {
 	ctrlMu      sync.Mutex
 	ctrlWaiters map[string]chan controlResponseBody
 
-	stateMu          sync.Mutex
-	activeTurnID     spi.TurnID
-	cancelRequested  bool
-	turnStreamedText bool
-	turnEmittedText  bool
-	pending          map[string]*pendingPermission
-	facts            *shared.FactBroadcaster
+	stateMu             sync.Mutex
+	activeTurnID        spi.TurnID
+	cancelRequested     bool
+	turnStreamedText    bool
+	turnEmittedText     bool
+	modelName           string
+	compactCount        int
+	modelContextWindows map[string]int64
+	pending             map[string]*pendingPermission
+	facts               *shared.FactBroadcaster
 
 	doneCh chan struct{}
 }
@@ -194,12 +198,20 @@ func (s *claudeSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFra
 
 	switch sf.Type {
 	case "system":
-		if sf.Subtype == "init" {
+		switch sf.Subtype {
+		case "init":
+			if model := strings.TrimSpace(sf.Model); model != "" {
+				s.stateMu.Lock()
+				s.modelName = model
+				s.stateMu.Unlock()
+			}
 			sid := sf.SessionID
 			if sid == "" {
 				sid = s.instanceID
 			}
 			s.resolveInit(initOutcome{sessionID: sid})
+		case "compact_boundary":
+			s.handleCompactBoundary(frame.GetOffset())
 		}
 
 	case "control_response":
@@ -226,6 +238,7 @@ func (s *claudeSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFra
 
 	case "assistant":
 		s.handleAssistantChunk(frame.GetOffset(), raw)
+		s.handleAssistantUsage(frame.GetOffset(), raw)
 
 	case "user":
 		s.handleUserToolResults(frame.GetOffset(), raw)
@@ -278,6 +291,7 @@ func (s *claudeSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFra
 			}
 			errDetail = ""
 		}
+		s.handleResultUsage(frame.GetOffset(), turnID, raw)
 		s.emitFact(spi.DriverFact{
 			Offset:      s.nextOffset(frame.GetOffset()),
 			Kind:        spi.FactTurnClosed,
@@ -691,4 +705,217 @@ func extractClaudeResultError(sf streamFrame) string {
 		return out[:512]
 	}
 	return out
+}
+
+type claudeTokenUsage struct {
+	InputTokens              int64 `json:"input_tokens"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+	OutputTokens             int64 `json:"output_tokens"`
+}
+
+type claudeModelUsageEntry struct {
+	InputTokens              int64 `json:"inputTokens"`
+	OutputTokens             int64 `json:"outputTokens"`
+	CacheCreationInputTokens int64 `json:"cacheCreationInputTokens"`
+	CacheReadInputTokens     int64 `json:"cacheReadInputTokens"`
+	ContextWindow            int64 `json:"contextWindow"`
+}
+
+func (s *claudeSession) handleCompactBoundary(frameOffset uint64) {
+	s.stateMu.Lock()
+	s.compactCount++
+	count := s.compactCount
+	turnID := s.activeTurnID
+	s.stateMu.Unlock()
+
+	s.emitFact(spi.DriverFact{
+		Offset:       s.nextOffset(frameOffset),
+		Kind:         spi.DriverFactContextCompacted,
+		InstanceID:   s.instanceID,
+		RunEpoch:     s.runEpoch,
+		ConnEpoch:    s.connEpoch,
+		TurnID:       turnID,
+		CompactCount: count,
+		ObservedAt:   time.Now(),
+	})
+}
+
+func (s *claudeSession) handleAssistantUsage(frameOffset uint64, raw []byte) {
+	var frame struct {
+		Message struct {
+			Model string            `json:"model"`
+			Usage *claudeTokenUsage `json:"usage"`
+		} `json:"message"`
+		ModelUsage map[string]claudeModelUsageEntry `json:"modelUsage"`
+	}
+	if json.Unmarshal(raw, &frame) != nil {
+		return
+	}
+	model := strings.TrimSpace(frame.Message.Model)
+	s.stateMu.Lock()
+	if model != "" {
+		s.modelName = model
+	}
+	preferredModel := model
+	if preferredModel == "" {
+		preferredModel = s.modelName
+	}
+	turnID := s.activeTurnID
+	s.stateMu.Unlock()
+
+	contextWindow := s.recordAndSelectClaudeContextWindow(preferredModel, frame.ModelUsage)
+	if frame.Message.Usage == nil {
+		return
+	}
+	inTokens, outTokens, ok := computeClaudeUsageTokens(*frame.Message.Usage)
+	if !ok {
+		return
+	}
+	s.emitUsageFact(frameOffset, turnID, inTokens, outTokens, contextWindow)
+}
+
+func (s *claudeSession) handleResultUsage(frameOffset uint64, turnID spi.TurnID, raw []byte) {
+	var frame struct {
+		Usage      *claudeTokenUsage                `json:"usage"`
+		ModelUsage map[string]claudeModelUsageEntry `json:"modelUsage"`
+	}
+	if json.Unmarshal(raw, &frame) != nil {
+		return
+	}
+	s.stateMu.Lock()
+	preferredModel := s.modelName
+	s.stateMu.Unlock()
+
+	contextWindow := s.recordAndSelectClaudeContextWindow(preferredModel, frame.ModelUsage)
+
+	var inTokens, outTokens int64
+	var ok bool
+	if frame.Usage != nil {
+		inTokens, outTokens, ok = computeClaudeUsageTokens(*frame.Usage)
+	}
+	if !ok && len(frame.ModelUsage) > 0 {
+		inTokens, outTokens, ok = extractClaudeModelUsageTokens(preferredModel, frame.ModelUsage)
+	}
+	if !ok {
+		return
+	}
+	s.emitUsageFact(frameOffset, turnID, inTokens, outTokens, contextWindow)
+}
+
+func (s *claudeSession) emitUsageFact(frameOffset uint64, turnID spi.TurnID, inTokens, outTokens, contextWindow int64) {
+	s.emitFact(spi.DriverFact{
+		Offset:        s.nextOffset(frameOffset),
+		Kind:          spi.DriverFactUsage,
+		InstanceID:    s.instanceID,
+		RunEpoch:      s.runEpoch,
+		ConnEpoch:     s.connEpoch,
+		TurnID:        turnID,
+		InputTokens:   inTokens,
+		OutputTokens:  outTokens,
+		ContextWindow: contextWindow,
+		ObservedAt:    time.Now(),
+	})
+}
+
+func computeClaudeUsageTokens(u claudeTokenUsage) (inputTokens, outputTokens int64, ok bool) {
+	if u.InputTokens < 0 || u.CacheCreationInputTokens < 0 || u.CacheReadInputTokens < 0 || u.OutputTokens < 0 {
+		return 0, 0, false
+	}
+	inputTokens = u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
+	outputTokens = u.OutputTokens
+	if inputTokens == 0 && outputTokens == 0 {
+		return 0, 0, false
+	}
+	return inputTokens, outputTokens, true
+}
+
+func extractClaudeModelUsageTokens(preferredModel string, modelUsage map[string]claudeModelUsageEntry) (inputTokens, outputTokens int64, ok bool) {
+	if preferredModel != "" {
+		if entry, exists := modelUsage[preferredModel]; exists {
+			if in, out, valid := computeClaudeModelEntryTokens(entry); valid {
+				return in, out, true
+			}
+		}
+	}
+	keys := make([]string, 0, len(modelUsage))
+	for k := range modelUsage {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var bestTotal int64
+	for _, k := range keys {
+		in, out, valid := computeClaudeModelEntryTokens(modelUsage[k])
+		if !valid {
+			continue
+		}
+		if !ok || in+out > bestTotal {
+			inputTokens, outputTokens, bestTotal, ok = in, out, in+out, true
+		}
+	}
+	return inputTokens, outputTokens, ok
+}
+
+func computeClaudeModelEntryTokens(e claudeModelUsageEntry) (inputTokens, outputTokens int64, ok bool) {
+	if e.InputTokens < 0 || e.CacheCreationInputTokens < 0 || e.CacheReadInputTokens < 0 || e.OutputTokens < 0 {
+		return 0, 0, false
+	}
+	inputTokens = e.InputTokens + e.CacheCreationInputTokens + e.CacheReadInputTokens
+	outputTokens = e.OutputTokens
+	if inputTokens == 0 && outputTokens == 0 {
+		return 0, 0, false
+	}
+	return inputTokens, outputTokens, true
+}
+
+// recordAndSelectClaudeContextWindow 仅依据原生 modelUsage 上报记录并选择当前会话的真实上下文窗口上限，未知返回 0。
+func (s *claudeSession) recordAndSelectClaudeContextWindow(preferredModel string, modelUsage map[string]claudeModelUsageEntry) int64 {
+	if len(modelUsage) > 0 {
+		keys := make([]string, 0, len(modelUsage))
+		for k := range modelUsage {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+
+		s.stateMu.Lock()
+		if s.modelContextWindows == nil {
+			s.modelContextWindows = make(map[string]int64, len(keys))
+		}
+		for _, k := range keys {
+			if w := modelUsage[k].ContextWindow; w > 0 {
+				s.modelContextWindows[k] = w
+			}
+		}
+		s.stateMu.Unlock()
+
+		if preferredModel != "" {
+			if entry, exists := modelUsage[preferredModel]; exists && entry.ContextWindow > 0 {
+				return entry.ContextWindow
+			}
+		}
+		var bestWindow int64
+		var bestTotal int64 = -1
+		for _, k := range keys {
+			entry := modelUsage[k]
+			if entry.ContextWindow <= 0 {
+				continue
+			}
+			total := entry.InputTokens + entry.CacheCreationInputTokens + entry.CacheReadInputTokens + entry.OutputTokens
+			if total > bestTotal {
+				bestTotal = total
+				bestWindow = entry.ContextWindow
+			}
+		}
+		if bestWindow > 0 {
+			return bestWindow
+		}
+	}
+
+	if preferredModel != "" {
+		s.stateMu.Lock()
+		w := s.modelContextWindows[preferredModel]
+		s.stateMu.Unlock()
+		return w
+	}
+	return 0
 }

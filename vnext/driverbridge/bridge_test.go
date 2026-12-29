@@ -577,6 +577,275 @@ func TestTranslateDriverFactHonestUsageAndErrorMapping(t *testing.T) {
 	}
 }
 
+// TestTranslateNativeDriverFactCompactedAndUsage 验证原生 DriverFactContextCompacted 按会话累计、
+// Offset 重放幂等、进程退出清理，以及 DriverFactUsage 精确 FillRatio 与未知窗口保持 nil。
+func TestTranslateNativeDriverFactCompactedAndUsage(t *testing.T) {
+	// 1. 单次压缩边界标记（CompactCount==0）按会话累计 1 -> 2，且相同 Offset 重放幂等不双计
+	c1, ok := translateDriverFact("ag-cu-1", "claude", spi.DriverFact{
+		Offset:     10,
+		Kind:       spi.DriverFactContextCompacted,
+		InstanceID: "inst-cu-1",
+		RunEpoch:   1,
+		TurnID:     "t-1",
+	})
+	if !ok || c1.Kind != core.RunnerEventCompacted || c1.CompactCount == nil || *c1.CompactCount != 1 || c1.FillRatio != nil {
+		t.Fatalf("第 1 次单次压缩边界翻译失败: ok=%v ev=%+v", ok, c1)
+	}
+	c1Replay, ok := translateDriverFact("ag-cu-1", "claude", spi.DriverFact{
+		Offset:     10,
+		Kind:       spi.DriverFactContextCompacted,
+		InstanceID: "inst-cu-1",
+		RunEpoch:   1,
+		TurnID:     "t-1",
+	})
+	if !ok || c1Replay.CompactCount == nil || *c1Replay.CompactCount != 1 {
+		t.Fatalf("相同 Offset 重放不应双计压缩次数: ok=%v ev=%+v", ok, c1Replay)
+	}
+	c2, ok := translateDriverFact("ag-cu-1", "claude", spi.DriverFact{
+		Offset:     20,
+		Kind:       spi.DriverFactContextCompacted,
+		InstanceID: "inst-cu-1",
+		RunEpoch:   1,
+		TurnID:     "t-2",
+	})
+	if !ok || c2.CompactCount == nil || *c2.CompactCount != 2 {
+		t.Fatalf("第 2 次压缩应累计为 2: ok=%v ev=%+v", ok, c2)
+	}
+
+	// 2. 不同 RunEpoch 会话独立计数，且 FactProcExited 后原会话计数正确清理
+	otherEpoch, ok := translateDriverFact("ag-cu-1", "claude", spi.DriverFact{
+		Offset:     5,
+		Kind:       spi.DriverFactContextCompacted,
+		InstanceID: "inst-cu-1",
+		RunEpoch:   2,
+	})
+	if !ok || otherEpoch.CompactCount == nil || *otherEpoch.CompactCount != 1 {
+		t.Fatalf("新 RunEpoch 应独立从 1 开始计数: ok=%v ev=%+v", ok, otherEpoch)
+	}
+	_, _ = translateDriverFact("ag-cu-1", "claude", spi.DriverFact{
+		Kind:       spi.FactProcExited,
+		InstanceID: "inst-cu-1",
+		RunEpoch:   1,
+	})
+	_, _ = translateDriverFact("ag-cu-1", "claude", spi.DriverFact{
+		Kind:       spi.FactProcExited,
+		InstanceID: "inst-cu-1",
+		RunEpoch:   2,
+	})
+	afterReset, ok := translateDriverFact("ag-cu-1", "claude", spi.DriverFact{
+		Offset:     10,
+		Kind:       spi.DriverFactContextCompacted,
+		InstanceID: "inst-cu-1",
+		RunEpoch:   1,
+	})
+	if !ok || afterReset.CompactCount == nil || *afterReset.CompactCount != 1 {
+		t.Fatalf("FactProcExited 清理后重新计数应回到 1: ok=%v ev=%+v", ok, afterReset)
+	}
+	_, _ = translateDriverFact("ag-cu-1", "claude", spi.DriverFact{
+		Kind:       spi.FactProcExited,
+		InstanceID: "inst-cu-1",
+		RunEpoch:   1,
+	})
+
+	// 3. 驱动自带累计 CompactCount（如恢复会话直接报 3）应保留真实值并继续递增
+	c3, ok := translateDriverFact("ag-cu-cum", "codex", spi.DriverFact{
+		Offset:       30,
+		Kind:         spi.DriverFactContextCompacted,
+		InstanceID:   "inst-cu-cum",
+		RunEpoch:     1,
+		CompactCount: 3,
+	})
+	if !ok || c3.CompactCount == nil || *c3.CompactCount != 3 {
+		t.Fatalf("驱动上报累计 CompactCount=3 翻译失败: ok=%v ev=%+v", ok, c3)
+	}
+	_, _ = translateDriverFact("ag-cu-cum", "codex", spi.DriverFact{
+		Kind:       spi.FactProcExited,
+		InstanceID: "inst-cu-cum",
+		RunEpoch:   1,
+	})
+
+	// 4. 非法负 CompactCount 直接拒绝
+	if _, ok := translateDriverFact("ag-cu-neg", "claude", spi.DriverFact{
+		Kind:         spi.DriverFactContextCompacted,
+		CompactCount: -1,
+	}); ok {
+		t.Fatalf("非法负数 CompactCount 不应产出 RunnerEventCompacted")
+	}
+
+	// 5. DriverFactUsage：ContextWindow > 0 && InputTokens > 0 计算精确 FillRatio（超过上限截断为 1）
+	uExact, ok := translateDriverFact("ag-cu-u", "codex", spi.DriverFact{
+		Kind:          spi.DriverFactUsage,
+		TurnID:        "tu-1",
+		InputTokens:   50000,
+		OutputTokens:  1200,
+		ContextWindow: 200000,
+	})
+	if !ok || uExact.Kind != core.RunnerEventUsage || uExact.FillRatio == nil || *uExact.FillRatio != 0.25 || uExact.CompactCount != nil {
+		t.Fatalf("精确 FillRatio 计算失败: ok=%v ev=%+v", ok, uExact)
+	}
+
+	uCapped, ok := translateDriverFact("ag-cu-u", "claude", spi.DriverFact{
+		Kind:          spi.DriverFactUsage,
+		InputTokens:   250000,
+		OutputTokens:  1000,
+		ContextWindow: 200000,
+	})
+	if !ok || uCapped.Kind != core.RunnerEventUsage || uCapped.FillRatio == nil || *uCapped.FillRatio != 1.0 {
+		t.Fatalf("超出上下文窗口的 FillRatio 应钳位至 1.0: ok=%v ev=%+v", ok, uCapped)
+	}
+
+	// 6. ContextWindow == 0 或 InputTokens == 0 时 FillRatio 必须诚实保持 nil
+	uNoWin, ok := translateDriverFact("ag-cu-u", "claude", spi.DriverFact{
+		Kind:          spi.DriverFactUsage,
+		InputTokens:   30000,
+		OutputTokens:  500,
+		ContextWindow: 0,
+	})
+	if !ok || uNoWin.Kind != core.RunnerEventUsage || uNoWin.FillRatio != nil {
+		t.Fatalf("ContextWindow==0 时 FillRatio 必须保持 nil: ok=%v ev=%+v", ok, uNoWin)
+	}
+	uZeroIn, ok := translateDriverFact("ag-cu-u", "codex", spi.DriverFact{
+		Kind:          spi.DriverFactUsage,
+		InputTokens:   0,
+		OutputTokens:  500,
+		ContextWindow: 200000,
+	})
+	if !ok || uZeroIn.Kind != core.RunnerEventUsage || uZeroIn.FillRatio != nil {
+		t.Fatalf("InputTokens==0 时 FillRatio 必须保持 nil: ok=%v ev=%+v", ok, uZeroIn)
+	}
+
+	// 7. 非法负 Token/窗口直接拒绝
+	if _, ok := translateDriverFact("ag-cu-u", "codex", spi.DriverFact{
+		Kind:          spi.DriverFactUsage,
+		InputTokens:   -5,
+		ContextWindow: 200000,
+	}); ok {
+		t.Fatalf("非法负数 InputTokens 不应产出 RunnerEventUsage")
+	}
+}
+
+// TestBridgeRunnerNativeCompactUsageAndOtherDriversStayNil 验证经 BridgeRunner.Events() 端到端转发：
+// 1) claude/codex 发射原生 DriverFactContextCompacted 与 DriverFactUsage 精确映射且多订阅重放不双计；
+// 2) 不发上述事件的其余驱动（如 opencode）保持 CompactCount==nil、FillRatio==nil，零伪造。
+func TestBridgeRunnerNativeCompactUsageAndOtherDriversStayNil(t *testing.T) {
+	claudeStub := newStubDriver("claude")
+	codexStub := newStubDriver("codex")
+	opencodeStub := newStubDriver("opencode")
+	reg := shared.NewRegistry()
+	for name, drv := range map[string]*stubDriver{
+		"claude":   claudeStub,
+		"codex":    codexStub,
+		"opencode": opencodeStub,
+	} {
+		if err := reg.Register(name, drv); err != nil {
+			t.Fatalf("注册 stub %s 失败: %v", name, err)
+		}
+	}
+
+	runner := newBridgeRunnerWithRegistry(Config{OwnerID: "local", NodeID: "node-1"}, reg)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	hClaude, err := runner.Spawn(ctx, core.SpawnRequest{AgentID: "ag-br-claude", Harness: "claude", WorkDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Spawn claude stub 失败: %v", err)
+	}
+	hCodex, err := runner.Spawn(ctx, core.SpawnRequest{AgentID: "ag-br-codex", Harness: "codex", WorkDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Spawn codex stub 失败: %v", err)
+	}
+	hOpenCode, err := runner.Spawn(ctx, core.SpawnRequest{AgentID: "ag-br-oc", Harness: "opencode", WorkDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Spawn opencode stub 失败: %v", err)
+	}
+
+	// Claude 订阅 1
+	chClaude1, err := runner.Events(ctx, hClaude)
+	if err != nil {
+		t.Fatalf("订阅 claude Events 失败: %v", err)
+	}
+	claudeStub.mu.Lock()
+	fbClaude := claudeStub.facts["ag-br-claude"]
+	claudeStub.mu.Unlock()
+	fbClaude.Emit(spi.DriverFact{Kind: spi.DriverFactContextCompacted, InstanceID: "ag-br-claude", RunEpoch: 1, TurnID: "tc-1"})
+	fbClaude.Emit(spi.DriverFact{Kind: spi.DriverFactUsage, InstanceID: "ag-br-claude", RunEpoch: 1, TurnID: "tc-1", InputTokens: 80000, OutputTokens: 600, ContextWindow: 200000})
+	fbClaude.Emit(spi.DriverFact{Kind: spi.DriverFactContextCompacted, InstanceID: "ag-br-claude", RunEpoch: 1, TurnID: "tc-2"})
+
+	var claudeCompacts []int
+	var claudeFill *float64
+	waitEventsUntil(t, chClaude1, 3*time.Second, func(ev core.RunnerEvent) bool {
+		if ev.Kind == core.RunnerEventCompacted && ev.CompactCount != nil {
+			claudeCompacts = append(claudeCompacts, *ev.CompactCount)
+		}
+		if ev.Kind == core.RunnerEventUsage && ev.FillRatio != nil {
+			v := *ev.FillRatio
+			claudeFill = &v
+		}
+		return len(claudeCompacts) == 2 && claudeFill != nil
+	})
+	if !slices.Equal(claudeCompacts, []int{1, 2}) {
+		t.Fatalf("claude 会话累计 CompactCount 期望 [1 2]，实际 %v", claudeCompacts)
+	}
+	if claudeFill == nil || *claudeFill != 0.4 {
+		t.Fatalf("claude FillRatio 期望 0.4，实际 %v", claudeFill)
+	}
+
+	// Claude 订阅 2（从 offset=0 重放）：验证不因重放而把 CompactCount 双计成 [3 4]
+	chClaude2, err := runner.Events(ctx, hClaude)
+	if err != nil {
+		t.Fatalf("二次订阅 claude Events 失败: %v", err)
+	}
+	var replayedCompacts []int
+	waitEventsUntil(t, chClaude2, 3*time.Second, func(ev core.RunnerEvent) bool {
+		if ev.Kind == core.RunnerEventCompacted && ev.CompactCount != nil {
+			replayedCompacts = append(replayedCompacts, *ev.CompactCount)
+		}
+		return len(replayedCompacts) == 2
+	})
+	if !slices.Equal(replayedCompacts, []int{1, 2}) {
+		t.Fatalf("claude 二次订阅重放 CompactCount 期望 [1 2]，实际 %v", replayedCompacts)
+	}
+
+	// Codex：发送原生压缩与未知窗口用量（FillRatio 必须保持 nil）
+	chCodex, err := runner.Events(ctx, hCodex)
+	if err != nil {
+		t.Fatalf("订阅 codex Events 失败: %v", err)
+	}
+	codexStub.mu.Lock()
+	fbCodex := codexStub.facts["ag-br-codex"]
+	codexStub.mu.Unlock()
+	fbCodex.Emit(spi.DriverFact{Kind: spi.DriverFactContextCompacted, InstanceID: "ag-br-codex", RunEpoch: 1, TurnID: "tx-1", CompactCount: 1})
+	fbCodex.Emit(spi.DriverFact{Kind: spi.DriverFactUsage, InstanceID: "ag-br-codex", RunEpoch: 1, TurnID: "tx-1", InputTokens: 50000, OutputTokens: 900, ContextWindow: 0})
+
+	sawCodexCompact, sawCodexUsageNil := false, false
+	waitEventsUntil(t, chCodex, 3*time.Second, func(ev core.RunnerEvent) bool {
+		if ev.Kind == core.RunnerEventCompacted && ev.CompactCount != nil && *ev.CompactCount == 1 {
+			sawCodexCompact = true
+		}
+		if ev.Kind == core.RunnerEventUsage && ev.FillRatio == nil {
+			sawCodexUsageNil = true
+		}
+		return sawCodexCompact && sawCodexUsageNil
+	})
+
+	// 其余 6 套不发压缩/用量事件的驱动（以 opencode 为例）：全程 CompactCount == nil && FillRatio == nil
+	chOC, err := runner.Events(ctx, hOpenCode)
+	if err != nil {
+		t.Fatalf("订阅 opencode Events 失败: %v", err)
+	}
+	if _, err := runner.SendTurn(ctx, hOpenCode, core.TurnRequest{Prompt: "hello"}); err != nil {
+		t.Fatalf("opencode SendTurn 失败: %v", err)
+	}
+	waitEventsUntil(t, chOC, 3*time.Second, func(ev core.RunnerEvent) bool {
+		if ev.CompactCount != nil || ev.FillRatio != nil {
+			t.Fatalf("未发射原生压缩/用量事件的驱动严禁伪造 CompactCount/FillRatio: %+v", ev)
+		}
+		return ev.Kind == core.RunnerEventTurnDone
+	})
+
+	_ = runner.Close(ctx)
+}
+
 // TestMockBridgeRunnerFullContractAndRace 验证零外部二进制依赖的 MockBridgeRunner 全套契约与并发安全。
 func TestMockBridgeRunnerFullContractAndRace(t *testing.T) {
 	mock := NewMockBridgeRunner()

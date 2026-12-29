@@ -67,18 +67,21 @@ type codexSession struct {
 	rpcMu      sync.Mutex
 	rpcWaiters map[string]chan rpcEnvelope
 
-	stateMu           sync.Mutex
-	activeTurnID      spi.TurnID
-	openedTurns       map[spi.TurnID]bool
-	turnEmittedText   bool
-	agentMsgPhases    map[string]string
-	commentaryEmitted map[string]bool
-	reasoningItems    map[string]bool
-	userMsgItems      map[string]bool
-	pending           map[string]*pendingApproval
-	resolvedWaiters   map[string]chan struct{}
-	facts             *shared.FactBroadcaster
-	closed            bool
+	stateMu                 sync.Mutex
+	activeTurnID            spi.TurnID
+	openedTurns             map[spi.TurnID]bool
+	turnEmittedText         bool
+	agentMsgPhases          map[string]string
+	commentaryEmitted       map[string]bool
+	reasoningItems          map[string]bool
+	userMsgItems            map[string]bool
+	compactCount            int
+	unpairedThreadCompacted map[spi.TurnID]int
+	unpairedItemCompacted   map[spi.TurnID]int
+	pending                 map[string]*pendingApproval
+	resolvedWaiters         map[string]chan struct{}
+	facts                   *shared.FactBroadcaster
+	closed                  bool
 
 	doneCh chan struct{}
 }
@@ -248,6 +251,8 @@ func (s *codexSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFram
 		s.turnEmittedText = false
 		s.agentMsgPhases = nil
 		s.commentaryEmitted = nil
+		delete(s.unpairedThreadCompacted, turnID)
+		delete(s.unpairedItemCompacted, turnID)
 		s.stateMu.Unlock()
 
 		reason := mapCodexTurnStatus(params.Turn.Status)
@@ -292,7 +297,16 @@ func (s *codexSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFram
 		s.handleCodexItemEvent(frame.GetOffset(), false, env.Params)
 
 	case "item/completed":
+		if s.handleCodexContextCompactionItem(frame.GetOffset(), env.Params) {
+			return
+		}
 		s.handleCodexItemEvent(frame.GetOffset(), true, env.Params)
+
+	case "thread/compacted":
+		s.handleCodexThreadCompacted(frame.GetOffset(), env.Params)
+
+	case "thread/tokenUsage/updated":
+		s.handleCodexTokenUsageUpdated(frame.GetOffset(), env.Params)
 
 	case "item/reasoning/textDelta", "item/reasoning/summaryTextDelta":
 		var p struct {
@@ -777,4 +791,173 @@ func truncateErrorDetail(s string) string {
 		return string(r[:256]) + "..."
 	}
 	return s[:maxLen]
+}
+
+type codexTokenBreakdown struct {
+	InputTokens       int64 `json:"inputTokens"`
+	InputTokensSnake  int64 `json:"input_tokens"`
+	OutputTokens      int64 `json:"outputTokens"`
+	OutputTokensSnake int64 `json:"output_tokens"`
+}
+
+func (b codexTokenBreakdown) normalized() (inputTokens, outputTokens int64, ok bool) {
+	in := b.InputTokens
+	if in == 0 {
+		in = b.InputTokensSnake
+	}
+	out := b.OutputTokens
+	if out == 0 {
+		out = b.OutputTokensSnake
+	}
+	if in < 0 || out < 0 || (in == 0 && out == 0) {
+		return 0, 0, false
+	}
+	return in, out, true
+}
+
+type codexThreadTokenUsage struct {
+	Last                    *codexTokenBreakdown `json:"last"`
+	Total                   *codexTokenBreakdown `json:"total"`
+	ModelContextWindow      *int64               `json:"modelContextWindow"`
+	ModelContextWindowSnake *int64               `json:"model_context_window"`
+}
+
+func (s *codexSession) handleCodexThreadCompacted(frameOffset uint64, rawParams json.RawMessage) {
+	var p struct {
+		TurnID      string `json:"turnId"`
+		TurnIDSnake string `json:"turn_id"`
+	}
+	_ = json.Unmarshal(rawParams, &p)
+	turnID := spi.TurnID(strings.TrimSpace(p.TurnID))
+	if turnID == "" {
+		turnID = spi.TurnID(strings.TrimSpace(p.TurnIDSnake))
+	}
+	s.emitCodexCompacted(frameOffset, turnID, false)
+}
+
+func (s *codexSession) handleCodexContextCompactionItem(frameOffset uint64, rawParams json.RawMessage) bool {
+	var p struct {
+		TurnID      string `json:"turnId"`
+		TurnIDSnake string `json:"turn_id"`
+		Item        struct {
+			Type string `json:"type"`
+		} `json:"item"`
+	}
+	if json.Unmarshal(rawParams, &p) != nil || p.Item.Type != "contextCompaction" {
+		return false
+	}
+	turnID := spi.TurnID(strings.TrimSpace(p.TurnID))
+	if turnID == "" {
+		turnID = spi.TurnID(strings.TrimSpace(p.TurnIDSnake))
+	}
+	s.emitCodexCompacted(frameOffset, turnID, true)
+	return true
+}
+
+func (s *codexSession) emitCodexCompacted(frameOffset uint64, turnHint spi.TurnID, fromItem bool) {
+	s.stateMu.Lock()
+	turnID := turnHint
+	if turnID == "" {
+		turnID = s.activeTurnID
+	}
+	// 当同回合同时收到新版 item/completed(contextCompaction) 与弃用通知 thread/compacted 时对称配对去重，避免单次压缩双计。
+	if turnID != "" {
+		if fromItem {
+			if s.unpairedThreadCompacted[turnID] > 0 {
+				s.unpairedThreadCompacted[turnID]--
+				s.stateMu.Unlock()
+				return
+			}
+			if s.unpairedItemCompacted == nil {
+				s.unpairedItemCompacted = make(map[spi.TurnID]int)
+			}
+			s.unpairedItemCompacted[turnID]++
+		} else {
+			if s.unpairedItemCompacted[turnID] > 0 {
+				s.unpairedItemCompacted[turnID]--
+				s.stateMu.Unlock()
+				return
+			}
+			if s.unpairedThreadCompacted == nil {
+				s.unpairedThreadCompacted = make(map[spi.TurnID]int)
+			}
+			s.unpairedThreadCompacted[turnID]++
+		}
+	}
+	s.compactCount++
+	count := s.compactCount
+	s.stateMu.Unlock()
+
+	s.emitFact(spi.DriverFact{
+		Offset:       s.nextOffset(frameOffset),
+		Kind:         spi.DriverFactContextCompacted,
+		InstanceID:   s.instanceID,
+		RunEpoch:     s.runEpoch,
+		ConnEpoch:    s.connEpoch,
+		TurnID:       turnID,
+		CompactCount: count,
+		ObservedAt:   time.Now(),
+	})
+}
+
+func (s *codexSession) handleCodexTokenUsageUpdated(frameOffset uint64, rawParams json.RawMessage) {
+	var p struct {
+		TurnID          string                 `json:"turnId"`
+		TurnIDSnake     string                 `json:"turn_id"`
+		TokenUsage      *codexThreadTokenUsage `json:"tokenUsage"`
+		TokenUsageSnake *codexThreadTokenUsage `json:"token_usage"`
+	}
+	if json.Unmarshal(rawParams, &p) != nil {
+		return
+	}
+	usage := p.TokenUsage
+	if usage == nil {
+		usage = p.TokenUsageSnake
+	}
+	if usage == nil {
+		return
+	}
+
+	// 优先采用 last（最近一次模型调用的实时上下文占用）；若缺失或全零再回退 total。
+	var inTokens, outTokens int64
+	var ok bool
+	if usage.Last != nil {
+		inTokens, outTokens, ok = usage.Last.normalized()
+	}
+	if !ok && usage.Total != nil {
+		inTokens, outTokens, ok = usage.Total.normalized()
+	}
+	if !ok {
+		return
+	}
+
+	var ctxWindow int64
+	if usage.ModelContextWindow != nil && *usage.ModelContextWindow > 0 {
+		ctxWindow = *usage.ModelContextWindow
+	} else if usage.ModelContextWindowSnake != nil && *usage.ModelContextWindowSnake > 0 {
+		ctxWindow = *usage.ModelContextWindowSnake
+	}
+
+	turnID := spi.TurnID(strings.TrimSpace(p.TurnID))
+	if turnID == "" {
+		turnID = spi.TurnID(strings.TrimSpace(p.TurnIDSnake))
+	}
+	if turnID == "" {
+		s.stateMu.Lock()
+		turnID = s.activeTurnID
+		s.stateMu.Unlock()
+	}
+
+	s.emitFact(spi.DriverFact{
+		Offset:        s.nextOffset(frameOffset),
+		Kind:          spi.DriverFactUsage,
+		InstanceID:    s.instanceID,
+		RunEpoch:      s.runEpoch,
+		ConnEpoch:     s.connEpoch,
+		TurnID:        turnID,
+		InputTokens:   inTokens,
+		OutputTokens:  outTokens,
+		ContextWindow: ctxWindow,
+		ObservedAt:    time.Now(),
+	})
 }

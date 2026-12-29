@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
@@ -11,6 +12,70 @@ import (
 	"github.com/nerv-project/nerv/pkg/spi"
 	"github.com/nerv-project/nerv/vnext/core"
 )
+
+type compactSessionKey struct {
+	agentID    string
+	instanceID string
+	runEpoch   uint64
+}
+
+type sessionCompactState struct {
+	count       int
+	seenOffsets map[spi.EventOffset]int
+}
+
+// sessionCompactCounter 按会话维度累计真实原生压缩次数，并对带非零 Offset 的重放流保持幂等。
+type sessionCompactCounter struct {
+	mu       sync.Mutex
+	sessions map[compactSessionKey]*sessionCompactState
+}
+
+var defaultCompactCounter = &sessionCompactCounter{
+	sessions: make(map[compactSessionKey]*sessionCompactState),
+}
+
+func (c *sessionCompactCounter) record(agentID string, fact spi.DriverFact) int {
+	key := compactSessionKey{
+		agentID:    agentID,
+		instanceID: fact.InstanceID,
+		runEpoch:   fact.RunEpoch,
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := c.sessions[key]
+	if st == nil {
+		st = &sessionCompactState{}
+		c.sessions[key] = st
+	}
+	if fact.Offset > 0 && st.seenOffsets != nil {
+		if prev, ok := st.seenOffsets[fact.Offset]; ok {
+			return prev
+		}
+	}
+	next := st.count + 1
+	if fact.CompactCount > next {
+		next = fact.CompactCount
+	}
+	st.count = next
+	if fact.Offset > 0 {
+		if st.seenOffsets == nil {
+			st.seenOffsets = make(map[spi.EventOffset]int)
+		}
+		st.seenOffsets[fact.Offset] = next
+	}
+	return next
+}
+
+func (c *sessionCompactCounter) clear(agentID string, fact spi.DriverFact) {
+	key := compactSessionKey{
+		agentID:    agentID,
+		instanceID: fact.InstanceID,
+		runEpoch:   fact.RunEpoch,
+	}
+	c.mu.Lock()
+	delete(c.sessions, key)
+	c.mu.Unlock()
+}
 
 // translateDriverFact 将底层 M5 驱动发射的客观 DriverFact 翻译为干净的 vnext/core.RunnerEvent。
 // 严禁把文本流 token_delta 伪造为 token 用量计数（未收到驱动原生用量/压缩事实时 CompactCount 与 FillRatio 恒为 nil）。
@@ -47,9 +112,33 @@ func translateDriverFact(agentID, harness string, fact spi.DriverFact) (core.Run
 		}
 
 	case spi.FactProcExited:
+		defaultCompactCounter.clear(agentID, fact)
 		base.Kind = core.RunnerEventExited
 		base.ExitCode = fact.ExitCode
 		base.Error = formatProcExitError(fact.ExitCode, fact.SignalName, fact.ErrorDetail)
+		return base, true
+
+	case spi.DriverFactContextCompacted:
+		if fact.CompactCount < 0 {
+			return core.RunnerEvent{}, false
+		}
+		count := defaultCompactCounter.record(agentID, fact)
+		base.Kind = core.RunnerEventCompacted
+		base.CompactCount = &count
+		return base, true
+
+	case spi.DriverFactUsage:
+		if fact.InputTokens < 0 || fact.OutputTokens < 0 || fact.ContextWindow < 0 {
+			return core.RunnerEvent{}, false
+		}
+		base.Kind = core.RunnerEventUsage
+		if fact.ContextWindow > 0 && fact.InputTokens > 0 {
+			ratio := float64(fact.InputTokens) / float64(fact.ContextWindow)
+			if ratio > 1 {
+				ratio = 1
+			}
+			base.FillRatio = &ratio
+		}
 		return base, true
 
 	case spi.FactSurfaceChunk:

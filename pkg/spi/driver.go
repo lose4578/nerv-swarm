@@ -169,6 +169,10 @@ const (
 	FactGap                  DriverFactKind = "Gap"
 	// FactSurfaceChunk 承载 Wave 2 L2 按需实时详细流块（token_delta | tool_diff | pty_viewport），仅用于遥测展示绝不驱动状态机。
 	FactSurfaceChunk DriverFactKind = "SurfaceChunk"
+	// DriverFactContextCompacted 承载驱动原生上下文压缩边界事件（如 Claude compact_boundary、Codex thread/compacted），仅用于旁路观测绝不驱动状态机。
+	DriverFactContextCompacted DriverFactKind = "ContextCompacted"
+	// DriverFactUsage 承载驱动原生 Token 用量快照（绝非文本流 token_delta 估算），未知字段恒为 0，仅用于旁路观测绝不驱动状态机。
+	DriverFactUsage DriverFactKind = "Usage"
 )
 
 // ActivityEvent 承载驱动提取的结构化活动语义（供 M4 有界持久化与活动时间线展示，绝不驱动状态机）。
@@ -201,6 +205,14 @@ type DriverFact struct {
 	SurfaceChunkKind string
 	SurfacePayload   []byte
 	Activity         *ActivityEvent
+	// CompactCount 记录驱动上报的上下文压缩计数（>0 表示驱动已给出的累计次数；0 表示单次压缩边界事件，由下游按会话累计）。
+	CompactCount int
+	// InputTokens 记录驱动原生上报的输入 Token 占用（含缓存创建/读取等上下文占用，未知为 0）。
+	InputTokens int64
+	// OutputTokens 记录驱动原生上报的输出 Token 数量（未知为 0）。
+	OutputTokens int64
+	// ContextWindow 记录驱动原生上报的模型上下文窗口上限（未知为 0）。
+	ContextWindow int64
 	ObservedAt       time.Time
 }
 
