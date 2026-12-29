@@ -1,0 +1,253 @@
+// Package storage 是 vNext 唯一允许桥接 internal/platform/localstore 的存储窄桥，
+// 提供基于 SQLite WAL + CJK FTS5 trigram 与内容寻址对象柜的 core.Store 实现。
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/nerv-project/nerv/internal/platform/localstore"
+	"github.com/nerv-project/nerv/vnext/core"
+)
+
+const (
+	dbFilename               = "vnext.db"
+	artifactsDirName         = "artifacts"
+	defaultMemorySearchLimit = 20
+)
+
+// ErrArtifactCorrupted 表示对象柜落盘文件与预期 SHA-256 或大小不一致。
+var ErrArtifactCorrupted = errors.New("artifact 内容完整性校验失败")
+
+// SQLiteStore 零修改复用 localstore.ProjectionDB，完整实现 vnext/core.Store 契约。
+type SQLiteStore struct {
+	dataDir      string
+	artifactsDir string
+	proj         *localstore.ProjectionDB
+	artifactMu   sync.Mutex
+	closed       atomic.Bool
+}
+
+var _ core.Store = (*SQLiteStore)(nil)
+
+// OpenSQLiteStore 在 dataDir 下初始化并打开 SQLiteStore（自动建表、WAL 与 CJK FTS5 虚拟表）。
+func OpenSQLiteStore(ctx context.Context, dataDir string) (*SQLiteStore, error) {
+	trimmed := strings.TrimSpace(dataDir)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: dataDir 不能为空", core.ErrInvalidArgument)
+	}
+	root := filepath.Clean(trimmed)
+	artifactsDir := filepath.Join(root, artifactsDirName)
+	if err := os.MkdirAll(artifactsDir, 0o700); err != nil {
+		return nil, fmt.Errorf("创建对象柜目录失败: %w", err)
+	}
+
+	proj, err := localstore.OpenProjection(ctx, localstore.ProjectionConfig{
+		Path:       filepath.Join(root, dbFilename),
+		Migrations: storageMigrations(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("打开 SQLite 存储底座失败: %w", err)
+	}
+
+	return &SQLiteStore{
+		dataDir:      root,
+		artifactsDir: artifactsDir,
+		proj:         proj,
+	}, nil
+}
+
+// DataDir 返回当前存储实例绑定的根目录路径。
+func (s *SQLiteStore) DataDir() string {
+	return s.dataDir
+}
+
+// Close 干净关闭底层 SQLite 连接（幂等）。
+func (s *SQLiteStore) Close() error {
+	if s == nil || s.proj == nil {
+		return nil
+	}
+	s.closed.Store(true)
+	return s.proj.Close()
+}
+
+func storageMigrations() []localstore.Migration {
+	return []localstore.Migration{
+		{
+			Scope:   "vnext",
+			Version: 1,
+			SQL: `
+CREATE TABLE IF NOT EXISTS vnext_messages (
+	swarm_id TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	channel TEXT NOT NULL DEFAULT '',
+	sender_name TEXT NOT NULL,
+	actor_id TEXT NOT NULL DEFAULT '',
+	owner_id TEXT NOT NULL DEFAULT '',
+	mentions_json TEXT NOT NULL DEFAULT '[]',
+	text TEXT NOT NULL,
+	summary TEXT NOT NULL DEFAULT '',
+	spilled_uri TEXT NOT NULL DEFAULT '',
+	links_json TEXT NOT NULL DEFAULT '[]',
+	refs_json TEXT NOT NULL DEFAULT '[]',
+	done INTEGER NOT NULL DEFAULT 0,
+	memory_note TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	PRIMARY KEY (swarm_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_vnext_messages_swarm_channel_seq
+	ON vnext_messages (swarm_id, channel, seq);
+
+CREATE TABLE IF NOT EXISTS vnext_artifacts (
+	sha256 TEXT PRIMARY KEY,
+	uri TEXT NOT NULL,
+	swarm_id TEXT NOT NULL DEFAULT '',
+	owner_id TEXT NOT NULL DEFAULT '',
+	content_type TEXT NOT NULL DEFAULT '',
+	filename TEXT NOT NULL DEFAULT '',
+	size INTEGER NOT NULL,
+	preview TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vnext_memories (
+	id TEXT PRIMARY KEY,
+	uri TEXT NOT NULL,
+	project_id TEXT NOT NULL,
+	swarm_id TEXT NOT NULL DEFAULT '',
+	actor_id TEXT NOT NULL DEFAULT '',
+	owner_id TEXT NOT NULL DEFAULT '',
+	author TEXT NOT NULL DEFAULT '',
+	note TEXT NOT NULL,
+	source_refs_json TEXT NOT NULL DEFAULT '[]',
+	created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_vnext_memories_project_created
+	ON vnext_memories (project_id, created_at DESC, id DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS vnext_memories_fts USING fts5(
+	memory_id UNINDEXED,
+	project_id UNINDEXED,
+	author,
+	note,
+	source_refs,
+	tokenize = 'trigram'
+);
+
+CREATE TABLE IF NOT EXISTS vnext_swarms (
+	id TEXT PRIMARY KEY,
+	title TEXT NOT NULL DEFAULT '',
+	work_dir TEXT NOT NULL DEFAULT '',
+	owner_id TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_vnext_swarms_updated
+	ON vnext_swarms (updated_at DESC, id ASC);
+
+CREATE TABLE IF NOT EXISTS vnext_agents (
+	swarm_id TEXT NOT NULL,
+	name TEXT NOT NULL,
+	id TEXT NOT NULL DEFAULT '',
+	role TEXT NOT NULL DEFAULT '',
+	state TEXT NOT NULL DEFAULT '',
+	owner_id TEXT NOT NULL DEFAULT '',
+	data_json TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (swarm_id, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_vnext_agents_swarm_created
+	ON vnext_agents (swarm_id, created_at ASC, name ASC);
+
+CREATE TABLE IF NOT EXISTS vnext_debates (
+	id TEXT PRIMARY KEY,
+	swarm_id TEXT NOT NULL,
+	owner_id TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT '',
+	data_json TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_vnext_debates_swarm_created
+	ON vnext_debates (swarm_id, created_at DESC, id ASC);
+`,
+		},
+	}
+}
+
+func (s *SQLiteStore) queryOne(ctx context.Context, query string, args []any, scan func(*sql.Rows) error) (bool, error) {
+	rows, err := s.proj.Query(ctx, query, args...)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if err := scan(rows); err != nil {
+		return false, err
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func marshalStringSlice(items []string) (string, error) {
+	if len(items) == 0 {
+		return "[]", nil
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func unmarshalStringSlice(raw string) ([]string, error) {
+	if raw == "" || raw == "[]" || raw == "null" {
+		return nil, nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func cloneStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	return append([]string(nil), items...)
+}
+
+func nanoToUTC(ns int64) time.Time {
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns).UTC()
+}
