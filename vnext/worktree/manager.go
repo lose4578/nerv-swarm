@@ -13,16 +13,21 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
 	// BranchPrefix 是 NERV vNext 托管隔离分支的统一前缀。
 	BranchPrefix = "nerv-next/"
+
+	// DefaultDiffPatchMaxBytes 为 DiffPatch 默认最大输出字节上限（256 KiB）。
+	DefaultDiffPatchMaxBytes = 256 * 1024
 
 	defaultWorktreesRelDir = ".nerv-next/worktrees"
 	defaultExcludePattern  = "/.nerv-next/"
@@ -62,6 +67,15 @@ type SnapshotResult struct {
 	ParentSHA string      // 快照前的原 HEAD commit SHA
 	Diff      string      // 本次快照提交相对于 ParentSHA 的完整 git diff 内容
 	Summary   DiffSummary // 快照前的差异统计
+}
+
+// PatchResult 描述工作树相对基线提交的只读 unified diff 导出结果。
+type PatchResult struct {
+	BaseCommit string // 实际用于比对的完整基线 commit SHA
+	File       string // 经安全校验与归一化后的相对路径过滤条件（空表示全量）
+	Patch      string // 相对基线的完整 unified diff（含已提交分支改动、未提交改动与未追踪新文件）
+	Truncated  bool   // 是否因超过 maxBytes 而在合法 UTF-8 边界截断
+	Dirty      bool   // 工作树是否存在未提交或未追踪改动
 }
 
 // Manager 管理 NERV vNext 隔离 Git worktree 的全生命周期。
@@ -236,6 +250,120 @@ func (m *Manager) DiffStatAgainstBase(ctx context.Context, worktreeDir, baseComm
 		Insertions:   insertions,
 		Deletions:    deletions,
 		Dirty:        dirty,
+	}, nil
+}
+
+// DiffPatch 以只读方式导出工作树相对基线提交的完整 unified diff（含分支已提交改动、
+// 暂存/未暂存改动与未追踪新文件片段），支持按 file 相对路径安全过滤并按 maxBytes
+// （<=0 默认 256 KiB，负数直接报错）在合法 UTF-8 字符边界安全截断。
+func (m *Manager) DiffPatch(ctx context.Context, worktreeDir, baseRef, file string, maxBytes int) (PatchResult, error) {
+	if maxBytes < 0 {
+		return PatchResult{}, fmt.Errorf("maxBytes 不能为负数 (%d)", maxBytes)
+	}
+	if maxBytes == 0 {
+		maxBytes = DefaultDiffPatchMaxBytes
+	}
+
+	wtRoot, err := detectGitRepoRoot(ctx, worktreeDir)
+	if err != nil {
+		return PatchResult{}, err
+	}
+
+	cleanFile, err := sanitizePatchFileFilter(wtRoot, file)
+	if err != nil {
+		return PatchResult{}, err
+	}
+
+	statusRaw, err := runGitRaw(ctx, "-C", wtRoot, "status", "--porcelain=v1", "-uall", "-z")
+	if err != nil {
+		return PatchResult{}, fmt.Errorf("获取 worktree 状态失败 %s: %w", wtRoot, err)
+	}
+	dirtyChangedSet, untrackedSet := parseStatusPorcelainZ(statusRaw)
+	dirty := len(dirtyChangedSet) > 0
+
+	headSHA, headErr := resolveCommit(ctx, wtRoot, "HEAD")
+	var resolvedBase string
+	if rawBase := strings.TrimSpace(baseRef); rawBase != "" {
+		resolvedBase, err = resolveCommit(ctx, wtRoot, rawBase)
+		if err != nil {
+			return PatchResult{}, fmt.Errorf("解析基线提交 %q 失败: %w", rawBase, err)
+		}
+	} else if detected := detectWorktreeBaseCommit(ctx, wtRoot); detected != "" {
+		resolvedBase = detected
+	} else {
+		if headErr != nil {
+			return PatchResult{}, fmt.Errorf("解析工作树基线 HEAD 失败 %s: %w", wtRoot, headErr)
+		}
+		resolvedBase = headSHA
+	}
+
+	if !dirty && headErr == nil && resolvedBase == headSHA {
+		return PatchResult{
+			BaseCommit: resolvedBase,
+			File:       cleanFile,
+			Dirty:      false,
+		}, nil
+	}
+
+	// 多缓冲 utf8.UTFMax 字节，保证超限时可在精确的 UTF-8 字符边界回退而不撕裂多字节字符。
+	out := &limitedBuffer{limit: maxBytes + utf8.UTFMax}
+
+	diffArgs := []string{
+		"--literal-pathspecs",
+		"-C", wtRoot,
+		"diff",
+		"--no-ext-diff",
+		"--no-color",
+		"--src-prefix=a/",
+		"--dst-prefix=b/",
+		resolvedBase,
+	}
+	if cleanFile != "" {
+		diffArgs = append(diffArgs, "--", cleanFile)
+	}
+	if err := runGitInto(ctx, out, diffArgs...); err != nil {
+		return PatchResult{}, fmt.Errorf("生成 worktree diff 失败 %s (base=%s): %w", wtRoot, resolvedBase, err)
+	}
+
+	var matchedUntracked []string
+	for p := range untrackedSet {
+		if cleanFile == "" || p == cleanFile || strings.HasPrefix(p, cleanFile+"/") {
+			matchedUntracked = append(matchedUntracked, p)
+		}
+	}
+	slices.Sort(matchedUntracked)
+
+	if len(matchedUntracked) > 0 && !out.truncated {
+		wtRealRoot := wtRoot
+		if evalRoot, evalErr := filepath.EvalSymlinks(wtRoot); evalErr == nil {
+			wtRealRoot = evalRoot
+		}
+		for _, relPath := range matchedUntracked {
+			if out.truncated {
+				break
+			}
+			if cur := out.buf.Bytes(); len(cur) > 0 && cur[len(cur)-1] != '\n' {
+				_, _ = out.Write([]byte{'\n'})
+			}
+			if err := writeUntrackedUnifiedDiff(out, wtRoot, wtRealRoot, relPath); err != nil {
+				return PatchResult{}, fmt.Errorf("生成未追踪文件 diff 失败 %s: %w", relPath, err)
+			}
+		}
+	}
+
+	raw := out.buf.Bytes()
+	truncated := out.truncated
+	if len(raw) > maxBytes {
+		raw = truncateBytesUTF8(raw, maxBytes)
+		truncated = true
+	}
+
+	return PatchResult{
+		BaseCommit: resolvedBase,
+		File:       cleanFile,
+		Patch:      string(raw),
+		Truncated:  truncated,
+		Dirty:      dirty,
 	}, nil
 }
 
@@ -450,22 +578,205 @@ func (m *Manager) ensureLocalExcludeLocked(ctx context.Context, repoRoot string)
 }
 
 func runGitRaw(ctx context.Context, args ...string) ([]byte, error) {
+	var stdout bytes.Buffer
+	if err := runGitInto(ctx, &stdout, args...); err != nil {
+		return nil, err
+	}
+	return stdout.Bytes(), nil
+}
+
+func runGitInto(ctx context.Context, stdout io.Writer, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	var stderr bytes.Buffer
+	cmd.Stdout = stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
-			msg = strings.TrimSpace(stdout.String())
+			if b, ok := stdout.(*bytes.Buffer); ok {
+				msg = strings.TrimSpace(b.String())
+			}
 		}
 		if msg == "" {
-			return nil, err
+			return err
 		}
-		return nil, fmt.Errorf("%s: %w", msg, err)
+		return fmt.Errorf("%s: %w", msg, err)
 	}
-	return stdout.Bytes(), nil
+	return nil
+}
+
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.limit > 0 {
+		remain := l.limit - l.buf.Len()
+		if remain <= 0 {
+			l.truncated = true
+			return len(p), nil
+		}
+		if len(p) > remain {
+			l.buf.Write(p[:remain])
+			l.truncated = true
+			return len(p), nil
+		}
+	}
+	l.buf.Write(p)
+	return len(p), nil
+}
+
+func sanitizePatchFileFilter(wtRoot, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", fmt.Errorf("file 过滤路径包含非法 NUL 字节")
+	}
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "\\") {
+		return "", fmt.Errorf("file 过滤路径必须为相对路径，拒绝绝对路径 %q", raw)
+	}
+	if len(trimmed) >= 2 && trimmed[1] == ':' && ((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z')) {
+		return "", fmt.Errorf("file 过滤路径包含非法盘符前缀 %q", raw)
+	}
+
+	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	cleaned := path.Clean(normalized)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("file 过滤路径存在非法目录穿越 %q", raw)
+	}
+	if cleaned == ".git" || strings.HasPrefix(cleaned, ".git/") {
+		return "", fmt.Errorf("拒绝过滤读取 .git 元数据路径 %q", raw)
+	}
+
+	fullPath := filepath.Join(wtRoot, filepath.FromSlash(cleaned))
+	rel, err := filepath.Rel(wtRoot, fullPath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("file 过滤路径越界工作树根目录 %q", raw)
+	}
+	return cleaned, nil
+}
+
+func isPathWithin(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func writeUntrackedUnifiedDiff(out *limitedBuffer, wtRoot, wtRealRoot, relPath string) error {
+	fullPath := filepath.Join(wtRoot, filepath.FromSlash(relPath))
+	info, err := os.Lstat(fullPath)
+	if err != nil {
+		return err
+	}
+	if evalParent, evalErr := filepath.EvalSymlinks(filepath.Dir(fullPath)); evalErr == nil {
+		if !isPathWithin(wtRealRoot, evalParent) {
+			return fmt.Errorf("路径父目录符号链接越界工作树 %s", relPath)
+		}
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(fullPath)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "diff --git a/%s b/%s\nnew file mode 120000\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1 @@\n+%s\n\\ No newline at end of file\n",
+			relPath, relPath, relPath, target)
+		return nil
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+
+	modeStr := "100644"
+	if info.Mode()&0o111 != 0 {
+		modeStr = "100755"
+	}
+	fmt.Fprintf(out, "diff --git a/%s b/%s\nnew file mode %s\n", relPath, relPath, modeStr)
+	if info.Size() == 0 {
+		return nil
+	}
+
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	remain := out.limit - out.buf.Len()
+	readCap := int64(remain) + 4096
+	if readCap < binaryProbeBytes {
+		readCap = binaryProbeBytes
+	}
+
+	var data []byte
+	fileTruncated := false
+	if info.Size() <= readCap {
+		data, err = io.ReadAll(f)
+		if err != nil {
+			return err
+		}
+	} else {
+		data, err = io.ReadAll(io.LimitReader(f, readCap))
+		if err != nil {
+			return err
+		}
+		fileTruncated = true
+	}
+
+	probeLen := min(len(data), binaryProbeBytes)
+	if bytes.IndexByte(data[:probeLen], 0) >= 0 {
+		fmt.Fprintf(out, "Binary files /dev/null and b/%s differ\n", relPath)
+		return nil
+	}
+
+	hasTrailingNL := len(data) > 0 && data[len(data)-1] == '\n'
+	body := data
+	if hasTrailingNL {
+		body = body[:len(body)-1]
+	}
+	lines := bytes.Split(body, []byte{'\n'})
+
+	fmt.Fprintf(out, "--- /dev/null\n+++ b/%s\n", relPath)
+	if len(lines) == 1 {
+		fmt.Fprintf(out, "@@ -0,0 +1 @@\n")
+	} else {
+		fmt.Fprintf(out, "@@ -0,0 +1,%d @@\n", len(lines))
+	}
+	for _, line := range lines {
+		if out.truncated {
+			break
+		}
+		_, _ = out.Write([]byte{'+'})
+		_, _ = out.Write(line)
+		_, _ = out.Write([]byte{'\n'})
+	}
+	if fileTruncated {
+		out.truncated = true
+	} else if !hasTrailingNL && !out.truncated {
+		_, _ = out.Write([]byte("\\ No newline at end of file\n"))
+	}
+	return nil
+}
+
+func truncateBytesUTF8(b []byte, maxBytes int) []byte {
+	if maxBytes <= 0 {
+		return nil
+	}
+	if len(b) <= maxBytes {
+		return b
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+	return b[:cut]
 }
 
 func runGitLine(ctx context.Context, args ...string) (string, error) {

@@ -72,6 +72,51 @@ func TestExtractMentions(t *testing.T) {
 			text: "普通纯文本没有提及任何人",
 			want: nil,
 		},
+		{
+			name: "中文否定前缀（括号与动词）跳过误提",
+			text: "（勿抄送 @coordinator）请勿通知 @parent，切勿唤醒 @boss，不要打扰 @lead",
+			want: nil,
+		},
+		{
+			name: "中文否定前缀直连 @ 与常见变体",
+			text: "不要 @coordinator，别@boss，禁 @all，严禁唤醒 @parent，无需打扰 @ops，不抄送 @pm，不@qa，不要再通知 @cto",
+			want: nil,
+		},
+		{
+			name: "中文否定前缀含冒号与斜杠组合动词及中英混排",
+			text: "勿抄送：@coordinator，勿抄送/通知 @parent，不要 cc @boss，别 ping @all，无需 notify: @ops",
+			want: nil,
+		},
+		{
+			name: "英文否定前缀与大小写变体",
+			text: "don't cc @coordinator; Don’t @boss; DO NOT NOTIFY @parent; never ping @all; no cc: @ops; not mention @pm; try not to wake @lead",
+			want: nil,
+		},
+		{
+			name: "正常点名与否定语境混合仅保留正例",
+			text: "@verifier 请验收，勿抄送 @coordinator；ping @worker-1, not @parent；请 @qa 复核（don't cc @coordinator）",
+			want: []string{"verifier", "worker-1", "qa"},
+		},
+		{
+			name: "否定并列连词跳过同短语后续 @name 且不跨逗号或换行",
+			text: "勿抄送 @coordinator 和 @all，请 @verifier 验收；don't cc @parent or @boss\n@worker-2 请跟进（勿抄送 @a、@b / @c）",
+			want: []string{"verifier", "worker-2"},
+		},
+		{
+			name: "先否定后正面点名同一成员仍应提取",
+			text: "本阶段勿抄送 @coordinator，若验收失败请直接通知 @coordinator",
+			want: []string{"coordinator"},
+		},
+		{
+			name: "中文非否定形近词与双重否定不误杀",
+			text: "特别通知 @verifier，分别抄送 @bob，不得不通知 @carol，不能不唤醒 @dave，要不要 @eve，要不 @judy 看看，要不通知 @kate，别忘了 @frank，门禁 @grace，解禁 @heidi，行不 @ivan",
+			want: []string{"verifier", "bob", "carol", "dave", "eve", "judy", "kate", "frank", "grace", "heidi", "ivan"},
+		},
+		{
+			name: "英文非否定形近词与固定句式不误杀",
+			text: "whenever @alice posts, why not @bob, No @carol I disagree, not only @dave, don't forget to notify @eve, mapping @frank",
+			want: []string{"alice", "bob", "carol", "dave", "eve", "frank"},
+		},
 	}
 
 	for _, tc := range cases {

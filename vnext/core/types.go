@@ -280,6 +280,7 @@ type DebateParticipant struct {
 	Round       int        `json:"round,omitempty"`
 	Position    string     `json:"position,omitempty"`
 	ArtifactURI string     `json:"artifact_uri,omitempty"`
+	DurationMs  int64      `json:"duration_ms,omitempty"`
 	SubmittedAt *time.Time `json:"submitted_at,omitempty"`
 	Error       string     `json:"error,omitempty"`
 }
@@ -373,6 +374,45 @@ func (v ArbiterVerdict) Validate() error {
 		}
 	}
 	return nil
+}
+
+// ArbiterRecord 描述单次 Fresh Arbiter 裁决的持久化与跨层共享可观测记录。
+type ArbiterRecord struct {
+	ID                string          `json:"id"`
+	SwarmID           string          `json:"swarm_id"`
+	SliceID           string          `json:"slice_id,omitempty"`
+	TargetAgent       string          `json:"target_agent"`
+	ArbiterName       string          `json:"arbiter_name,omitempty"`
+	ArbiterHarness    string          `json:"arbiter_harness,omitempty"`
+	TriggerLayer      string          `json:"trigger_layer,omitempty"`
+	TriggerKind       string          `json:"trigger_kind,omitempty"`
+	TriggerReason     string          `json:"trigger_reason,omitempty"`
+	Decision          ArbiterDecision `json:"decision,omitempty"`
+	Reason            string          `json:"reason,omitempty"`
+	ReplaceBase       ReplaceBase     `json:"replace_base,omitempty"`
+	SnapshotCommit    string          `json:"snapshot_commit,omitempty"`
+	SnapshotArtifact  string          `json:"snapshot_artifact,omitempty"`
+	ReplacementAgent  string          `json:"replacement_agent,omitempty"`
+	ReplacementBranch string          `json:"replacement_branch,omitempty"`
+	EscalatedTo       string          `json:"escalated_to,omitempty"`
+	DurationMs        int64           `json:"duration_ms,omitempty"`
+	Error             string          `json:"error,omitempty"`
+	CreatedAt         time.Time       `json:"created_at"`
+}
+
+// ArbiterEscalation 描述 Fresh Arbiter 聚合后发往上级管理节点（parent 或 coordinator）的待处理升级事项。
+type ArbiterEscalation struct {
+	ID           string     `json:"id"`
+	SwarmID      string     `json:"swarm_id"`
+	SliceID      string     `json:"slice_id,omitempty"`
+	TargetAgent  string     `json:"target_agent"`
+	EscalatedTo  string     `json:"escalated_to,omitempty"`
+	Question     string     `json:"question"`
+	Reason       string     `json:"reason,omitempty"`
+	ArtifactRefs []string   `json:"artifact_refs,omitempty"`
+	Resolved     bool       `json:"resolved"`
+	ResolvedAt   *time.Time `json:"resolved_at,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
 }
 
 // HarnessCapability 描述单个节点上某个异构 Harness 的实测可用能力。

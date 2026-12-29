@@ -20,7 +20,8 @@ const (
 )
 
 // ExtractMentions 从文本中精准提取 @name 列表（去重、小写、保首次出现顺序）。
-// 自动跳过围栏代码块（``` / ~~~）、行内代码（`...`）、邮箱地址及 @scope/pkg 包名。
+// 自动跳过围栏代码块（``` / ~~~）、行内代码（`...`）、邮箱地址、@scope/pkg 包名
+// 以及否定前缀语境中的 @name（如「勿抄送 @coordinator」「don't cc @coordinator」）。
 func ExtractMentions(text string) []string {
 	if !strings.ContainsRune(text, '@') {
 		return nil
@@ -122,6 +123,7 @@ func isFenceClose(line string, ch byte, minLen int) bool {
 }
 
 func extractMentionsFromSegment(s string, seen map[string]struct{}, out *[]string) {
+	lastNegatedEnd := -1
 	for i := 0; i < len(s); {
 		switch s[i] {
 		case '`':
@@ -164,6 +166,13 @@ func extractMentionsFromSegment(s string, seen map[string]struct{}, out *[]strin
 					continue
 				}
 			}
+			// 跳过否定语境紧邻的 @name 及同一否定并列短语中的后续 @name（如「勿抄送 @a 和 @b」）。
+			if isNegatedMentionPrefix(s[:i]) || (lastNegatedEnd >= 0 && isNegationContinuation(s[lastNegatedEnd:i])) {
+				lastNegatedEnd = end
+				i = end
+				continue
+			}
+			lastNegatedEnd = -1
 			name := strings.ToLower(s[i+1 : end])
 			if _, exists := seen[name]; !exists {
 				seen[name] = struct{}{}
@@ -175,6 +184,270 @@ func extractMentionsFromSegment(s string, seen map[string]struct{}, out *[]strin
 			i += size
 		}
 	}
+}
+
+var (
+	zhNegationVerbs = []string{
+		"抄送", "通知", "唤醒", "打扰", "提及", "艾特", "点名", "惊动",
+	}
+	enNegationVerbs = []string{
+		"notifying", "mentioning", "disturbing", "pinging", "tagging", "waking", "ccing",
+		"notify", "mention", "disturb", "ping", "wake", "tag", "cc",
+	}
+	zhStrictNegations = []string{
+		"不需要", "切勿", "请勿", "严禁", "禁止", "无需", "不需", "不必", "不用", "不得", "不准", "不许", "不可", "勿",
+	}
+	zhDoubleNegationBeforeBu = []string{
+		"不得", "不能", "不可", "无", "莫", "岂", "非", "要",
+	}
+	zhNonNegationBeforeBie = map[rune]struct{}{
+		'特': {}, '分': {}, '个': {}, '区': {}, '识': {}, '告': {},
+		'级': {}, '类': {}, '辨': {}, '判': {}, '鉴': {}, '甄': {},
+		'差': {}, '性': {}, '国': {}, '语': {}, '派': {}, '宗': {},
+		'组': {}, '班': {}, '辞': {}, '离': {}, '临': {}, '送': {},
+		'挥': {}, '道': {}, '久': {}, '永': {}, '暂': {},
+	}
+	zhQuestionBeforeBu = map[rune]struct{}{
+		'好': {}, '行': {}, '对': {}, '成': {}, '是': {}, '中': {},
+	}
+)
+
+// isNegatedMentionPrefix 判断 @ 之前的同行前缀是否构成明确的否定唤醒语境。
+func isNegatedMentionPrefix(prefix string) bool {
+	if nl := strings.LastIndexByte(prefix, '\n'); nl >= 0 {
+		prefix = prefix[nl+1:]
+	}
+	rest := trimRightHorizSpace(prefix)
+	if rest == "" {
+		return false
+	}
+	// 允许否定动词或否定词后紧跟单个中英文冒号（如「勿抄送：@coordinator」「no cc: @coordinator」）。
+	if strings.HasSuffix(rest, ":") {
+		rest = trimRightHorizSpace(rest[:len(rest)-1])
+	} else if strings.HasSuffix(rest, "：") {
+		rest = trimRightHorizSpace(rest[:len(rest)-len("：")])
+	}
+	if rest == "" {
+		return false
+	}
+
+	// 剥离紧邻的可选动词（支持「抄送/通知」「cc/ping」组合）。
+	hasVerb := false
+	if stripped, ok := stripTrailingNegationVerb(rest); ok {
+		hasVerb = true
+		rest = trimRightHorizSpace(stripped)
+		for {
+			var next string
+			switch {
+			case strings.HasSuffix(rest, "/"):
+				next = trimRightHorizSpace(rest[:len(rest)-1])
+			case strings.HasSuffix(rest, "、"):
+				next = trimRightHorizSpace(rest[:len(rest)-len("、")])
+			default:
+				next = ""
+			}
+			if next == "" {
+				break
+			}
+			more, ok := stripTrailingNegationVerb(next)
+			if !ok {
+				break
+			}
+			rest = trimRightHorizSpace(more)
+		}
+	}
+
+	// 剥离可选副词「再」与英文不定式「to」（如「不要再通知」「not to ping」）。
+	if strings.HasSuffix(rest, "再") {
+		rest = trimRightHorizSpace(rest[:len(rest)-len("再")])
+	} else if beforeTo, ok := stripEnglishWordSuffix(rest, "to"); ok {
+		rest = trimRightHorizSpace(beforeTo)
+	}
+	if rest == "" {
+		return false
+	}
+
+	// 1. 中文明确否定词
+	for _, kw := range zhStrictNegations {
+		if strings.HasSuffix(rest, kw) {
+			return true
+		}
+	}
+	if strings.HasSuffix(rest, "不要") {
+		before := rest[:len(rest)-len("不要")]
+		if prev, _ := utf8.DecodeLastRuneInString(before); prev == '要' {
+			return false
+		}
+		return true
+	}
+	if strings.HasSuffix(rest, "别") {
+		before := rest[:len(rest)-len("别")]
+		if prev, _ := utf8.DecodeLastRuneInString(before); prev != utf8.RuneError {
+			if _, blocked := zhNonNegationBeforeBie[prev]; blocked {
+				return false
+			}
+		}
+		return true
+	}
+	if strings.HasSuffix(rest, "禁") {
+		before := rest[:len(rest)-len("禁")]
+		if before == "" {
+			return true
+		}
+		prev, _ := utf8.DecodeLastRuneInString(before)
+		return isNegationBoundaryRune(prev) || prev == '请'
+	}
+	if strings.HasSuffix(rest, "不") {
+		before := rest[:len(rest)-len("不")]
+		for _, dbl := range zhDoubleNegationBeforeBu {
+			if strings.HasSuffix(before, dbl) {
+				return false
+			}
+		}
+		if !hasVerb {
+			if prev, _ := utf8.DecodeLastRuneInString(before); prev != utf8.RuneError {
+				if _, q := zhQuestionBeforeBu[prev]; q {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
+	// 2. 英文否定词（大小写不敏感，强制英文词边界防 whenever/knot 误伤）
+	if _, ok := stripEnglishWordSuffix(rest, "don't"); ok {
+		return true
+	}
+	if _, ok := stripEnglishWordSuffix(rest, "dont"); ok {
+		return true
+	}
+	if _, ok := stripEnglishWordSuffix(rest, "never"); ok {
+		return true
+	}
+	if beforeNot, ok := stripEnglishWordSuffix(rest, "not"); ok {
+		trimmedBefore := trimRightHorizSpace(beforeNot)
+		if _, isDo := stripEnglishWordSuffix(trimmedBefore, "do"); isDo {
+			return true
+		}
+		if _, isWhy := stripEnglishWordSuffix(trimmedBefore, "why"); isWhy {
+			return false
+		}
+		return true
+	}
+	if hasVerb {
+		if _, ok := stripEnglishWordSuffix(rest, "no"); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// isNegationContinuation 判断两个相邻 @name 之间是否仅为同行并列连词（不跨逗号/句号/换行）。
+func isNegationContinuation(between string) bool {
+	if strings.ContainsAny(between, "\n\r") {
+		return false
+	}
+	trimmed := strings.ToLower(trimHorizSpace(between))
+	switch trimmed {
+	case "、", "/", "&", "和", "与", "及", "或", "或者", "and", "or":
+		return true
+	default:
+		return false
+	}
+}
+
+func stripTrailingNegationVerb(s string) (string, bool) {
+	for _, v := range zhNegationVerbs {
+		if strings.HasSuffix(s, v) {
+			return s[:len(s)-len(v)], true
+		}
+	}
+	for _, v := range enNegationVerbs {
+		if before, ok := stripEnglishWordSuffix(s, v); ok {
+			return before, true
+		}
+	}
+	return s, false
+}
+
+// stripEnglishWordSuffix 以大小写不敏感方式匹配末尾英文词（将弯撇号 ’ 归一为 '）并校验前词边界。
+func stripEnglishWordSuffix(s, word string) (string, bool) {
+	i := len(s)
+	j := len(word)
+	for j > 0 {
+		if i == 0 {
+			return s, false
+		}
+		r, size := utf8.DecodeLastRuneInString(s[:i])
+		if r == '\u2019' {
+			r = '\''
+		}
+		if r > 0x7f {
+			return s, false
+		}
+		ch := byte(r)
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		if ch != word[j-1] {
+			return s, false
+		}
+		i -= size
+		j--
+	}
+	if i > 0 {
+		prev, _ := utf8.DecodeLastRuneInString(s[:i])
+		if isEnglishWordRune(prev) {
+			return s, false
+		}
+	}
+	return s[:i], true
+}
+
+func isEnglishWordRune(r rune) bool {
+	if r == '\'' || r == '\u2019' || r == '_' {
+		return true
+	}
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
+func isNegationBoundaryRune(r rune) bool {
+	if isHorizSpaceRune(r) {
+		return true
+	}
+	switch r {
+	case '(', ')', '[', ']', '{', '}', '<', '>', ',', '.', ';', ':', '!', '?', '/', '\\', '-', '_', '"', '\'',
+		'（', '）', '【', '】', '《', '》', '，', '。', '；', '：', '！', '？', '、', '—', '“', '”', '‘', '’':
+		return true
+	default:
+		return false
+	}
+}
+
+func isHorizSpaceRune(r rune) bool {
+	return r == ' ' || r == '\t' || r == '\r' || r == '\u3000'
+}
+
+func trimRightHorizSpace(s string) string {
+	for len(s) > 0 {
+		r, size := utf8.DecodeLastRuneInString(s)
+		if !isHorizSpaceRune(r) {
+			break
+		}
+		s = s[:len(s)-size]
+	}
+	return s
+}
+
+func trimHorizSpace(s string) string {
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		if !isHorizSpaceRune(r) {
+			break
+		}
+		s = s[size:]
+	}
+	return trimRightHorizSpace(s)
 }
 
 func countByteRun(s string, start int, ch byte) int {

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/nerv-project/nerv/vnext/worktree"
 )
@@ -465,5 +466,212 @@ func TestDiffStatIncludesCommittedBranchChangesAndHonestDirty(t *testing.T) {
 	}
 	if !fallbackStat.Dirty || !slices.Equal(fallbackStat.ChangedFiles, wantCombinedFiles) {
 		t.Fatalf("merge-base 兜底结果不匹配 (base=%s): got=%+v wantFiles=%v", baseHead, fallbackStat, wantCombinedFiles)
+	}
+}
+
+func TestDiffPatchCommittedDirtyUntrackedFilterAndReadOnly(t *testing.T) {
+	ctx := context.Background()
+	repoDir, baseHead := initTestRepo(t)
+	mgr := worktree.NewManager(t.TempDir())
+
+	wt, err := mgr.Create(ctx, repoDir, "s-patch", "tui-diff")
+	if err != nil {
+		t.Fatalf("创建 worktree 失败: %v", err)
+	}
+
+	// 1. 干净工作树应返回空 patch 且 Dirty=false
+	cleanPatch, err := mgr.DiffPatch(ctx, wt.WorktreeDir, "", "", 0)
+	if err != nil {
+		t.Fatalf("干净工作树 DiffPatch 失败: %v", err)
+	}
+	if cleanPatch.BaseCommit != baseHead || cleanPatch.Patch != "" || cleanPatch.Dirty || cleanPatch.Truncated {
+		t.Fatalf("干净工作树 DiffPatch 返回异常: %+v", cleanPatch)
+	}
+
+	// 2. 在分支提交改动：先验证干净工作树仍能导出分支已提交改动且 Dirty=false
+	writeTestFile(t, filepath.Join(wt.WorktreeDir, "pkg", "committed.go"), "package pkg\n\nfunc Committed() string { return \"v1\" }\n")
+	mustRunGit(t, wt.WorktreeDir, "add", "pkg/committed.go")
+	mustRunGit(t, wt.WorktreeDir, "commit", "-m", "分支提交新文件")
+
+	// 推进主仓 HEAD 验证 nerv-base-commit 仍然精准锁定原基线
+	writeTestFile(t, filepath.Join(repoDir, "main_ahead.txt"), "ahead\n")
+	mustRunGit(t, repoDir, "add", "-A")
+	mustRunGit(t, repoDir, "commit", "-m", "主仓推进")
+
+	committedOnly, err := mgr.DiffPatch(ctx, wt.WorktreeDir, "", "", 0)
+	if err != nil {
+		t.Fatalf("仅含已提交改动的 DiffPatch 失败: %v", err)
+	}
+	if committedOnly.Dirty || committedOnly.BaseCommit != baseHead || !strings.Contains(committedOnly.Patch, "Committed()") {
+		t.Fatalf("仅含已提交改动的 DiffPatch 异常: dirty=%v base=%q patch=\n%s", committedOnly.Dirty, committedOnly.BaseCommit, committedOnly.Patch)
+	}
+
+	// 叠加暂存新文件 + 脏修改已追踪文件 + 新增多种未追踪文件
+	writeTestFile(t, filepath.Join(wt.WorktreeDir, "pkg", "staged.go"), "package pkg\n\nfunc Staged() bool { return true }\n")
+	mustRunGit(t, wt.WorktreeDir, "add", "pkg/staged.go")
+	writeTestFile(t, filepath.Join(wt.WorktreeDir, "README.md"), "# demo\nline2\ndirty-line\n")
+	writeTestFile(t, filepath.Join(wt.WorktreeDir, "notes", "todo.txt"), "第一行\n第二行无尾换行")
+	writeTestFile(t, filepath.Join(wt.WorktreeDir, "notes", "empty.txt"), "")
+	if err := os.WriteFile(filepath.Join(wt.WorktreeDir, "notes", "raw.bin"), []byte{0x00, 0x01, 0x02}, 0o644); err != nil {
+		t.Fatalf("写入二进制文件失败: %v", err)
+	}
+	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
+	writeTestFile(t, outsideFile, "TOP_SECRET_MUST_NOT_LEAK\n")
+	if err := os.Symlink(outsideFile, filepath.Join(wt.WorktreeDir, "notes", "ext.link")); err != nil {
+		t.Fatalf("创建符号链接失败: %v", err)
+	}
+
+	statusBefore := mustRunGit(t, wt.WorktreeDir, "status", "--porcelain=v1", "-uall")
+	headBefore := mustRunGit(t, wt.WorktreeDir, "rev-parse", "HEAD")
+
+	// 全量导出（baseRef 为空自动复用 detectWorktreeBaseCommit）
+	full, err := mgr.DiffPatch(ctx, wt.WorktreeDir, "", "", 0)
+	if err != nil {
+		t.Fatalf("全量 DiffPatch 失败: %v", err)
+	}
+	if full.BaseCommit != baseHead || !full.Dirty || full.Truncated || full.File != "" {
+		t.Fatalf("全量 DiffPatch 元数据异常: base=%q dirty=%v trunc=%v file=%q", full.BaseCommit, full.Dirty, full.Truncated, full.File)
+	}
+	for _, wantSub := range []string{
+		"diff --git a/pkg/committed.go b/pkg/committed.go",
+		`+func Committed() string { return "v1" }`,
+		"diff --git a/pkg/staged.go b/pkg/staged.go",
+		`+func Staged() bool { return true }`,
+		"diff --git a/README.md b/README.md",
+		"+dirty-line",
+		"diff --git a/notes/todo.txt b/notes/todo.txt",
+		"+第一行",
+		"+第二行无尾换行",
+		`\ No newline at end of file`,
+		"diff --git a/notes/empty.txt b/notes/empty.txt",
+		"Binary files /dev/null and b/notes/raw.bin differ",
+		"new file mode 120000",
+	} {
+		if !strings.Contains(full.Patch, wantSub) {
+			t.Fatalf("全量 DiffPatch 缺少预期片段 %q:\n%s", wantSub, full.Patch)
+		}
+	}
+	if strings.Contains(full.Patch, "TOP_SECRET_MUST_NOT_LEAK") {
+		t.Fatalf("符号链接未追踪文件绝不能跟随读取仓外文件内容:\n%s", full.Patch)
+	}
+
+	// 验证严格只读：不改变工作树、暂存区或 HEAD
+	statusAfter := mustRunGit(t, wt.WorktreeDir, "status", "--porcelain=v1", "-uall")
+	headAfter := mustRunGit(t, wt.WorktreeDir, "rev-parse", "HEAD")
+	if statusBefore != statusAfter || headBefore != headAfter {
+		t.Fatalf("DiffPatch 必须严格只读，不应修改状态或 HEAD:\n before=%q\n after =%q", statusBefore, statusAfter)
+	}
+
+	// 3. 单文件相对路径过滤（含 ./ 归一化）：分别过滤已提交文件、未追踪文件与目录前缀
+	singleTracked, err := mgr.DiffPatch(ctx, wt.WorktreeDir, "", "./pkg/committed.go", 0)
+	if err != nil {
+		t.Fatalf("按已提交文件过滤 DiffPatch 失败: %v", err)
+	}
+	if singleTracked.File != "pkg/committed.go" || !strings.Contains(singleTracked.Patch, "Committed()") || strings.Contains(singleTracked.Patch, "README.md") || strings.Contains(singleTracked.Patch, "todo.txt") {
+		t.Fatalf("单文件过滤结果异常: file=%q patch=\n%s", singleTracked.File, singleTracked.Patch)
+	}
+
+	singleUntracked, err := mgr.DiffPatch(ctx, wt.WorktreeDir, "", "notes/todo.txt", 0)
+	if err != nil {
+		t.Fatalf("按未追踪文件过滤 DiffPatch 失败: %v", err)
+	}
+	if singleUntracked.File != "notes/todo.txt" || !strings.Contains(singleUntracked.Patch, "+第一行") || strings.Contains(singleUntracked.Patch, "README.md") {
+		t.Fatalf("未追踪单文件过滤结果异常: file=%q patch=\n%s", singleUntracked.File, singleUntracked.Patch)
+	}
+
+	// 4. 显式 baseRef="HEAD" 仅包含未提交改动，不含已提交的 pkg/committed.go
+	headPatch, err := mgr.DiffPatch(ctx, wt.WorktreeDir, "HEAD", "", 0)
+	if err != nil {
+		t.Fatalf("显式 HEAD 基线 DiffPatch 失败: %v", err)
+	}
+	if headPatch.BaseCommit != headBefore || strings.Contains(headPatch.Patch, "pkg/committed.go") || !strings.Contains(headPatch.Patch, "+dirty-line") || !strings.Contains(headPatch.Patch, "notes/todo.txt") {
+		t.Fatalf("显式 HEAD 基线 DiffPatch 内容异常: base=%q patch=\n%s", headPatch.BaseCommit, headPatch.Patch)
+	}
+
+	// 5. 移除 nerv-base-commit 元文件后，仍通过 merge-base 准确回退到 baseHead
+	wtGitDir := mustRunGit(t, wt.WorktreeDir, "rev-parse", "--git-dir")
+	if !filepath.IsAbs(wtGitDir) {
+		wtGitDir = filepath.Join(wt.WorktreeDir, wtGitDir)
+	}
+	if err := os.Remove(filepath.Join(wtGitDir, "nerv-base-commit")); err != nil {
+		t.Fatalf("删除 nerv-base-commit 失败: %v", err)
+	}
+	mbPatch, err := mgr.DiffPatch(ctx, wt.WorktreeDir, "", "pkg/committed.go", 0)
+	if err != nil {
+		t.Fatalf("merge-base 兜底 DiffPatch 失败: %v", err)
+	}
+	if mbPatch.BaseCommit != baseHead || !strings.Contains(mbPatch.Patch, "Committed()") {
+		t.Fatalf("merge-base 兜底 DiffPatch 异常: base=%q want=%q patch=\n%s", mbPatch.BaseCommit, baseHead, mbPatch.Patch)
+	}
+}
+
+func TestDiffPatchUTF8TruncationAndSecurityGuards(t *testing.T) {
+	ctx := context.Background()
+	repoDir, _ := initTestRepo(t)
+	mgr := worktree.NewManager(t.TempDir())
+
+	// 非 Git 目录必须返回 ErrNotGitRepo
+	if _, err := mgr.DiffPatch(ctx, t.TempDir(), "", "", 0); !errors.Is(err, worktree.ErrNotGitRepo) {
+		t.Fatalf("非 Git 目录期望 ErrNotGitRepo，实际: %v", err)
+	}
+
+	wt, err := mgr.Create(ctx, repoDir, "s-guard", "trunc")
+	if err != nil {
+		t.Fatalf("创建 worktree 失败: %v", err)
+	}
+
+	// 写入包含多字节中文字符的大修改与大未追踪文件，验证任意 maxBytes 均不截断 UTF-8 字符
+	bigChinese := strings.Repeat("中文差异内容测试一行\n", 120)
+	writeTestFile(t, filepath.Join(wt.WorktreeDir, "README.md"), bigChinese)
+	writeTestFile(t, filepath.Join(wt.WorktreeDir, "extra_cn.txt"), strings.Repeat("未追踪中文日志片段\n", 120))
+
+	for _, limit := range []int{64, 127, 128, 129, 255, 513} {
+		res, err := mgr.DiffPatch(ctx, wt.WorktreeDir, "", "", limit)
+		if err != nil {
+			t.Fatalf("DiffPatch(maxBytes=%d) 失败: %v", limit, err)
+		}
+		if !res.Truncated {
+			t.Fatalf("maxBytes=%d 远小于完整 diff，期望 Truncated=true", limit)
+		}
+		if len(res.Patch) > limit {
+			t.Fatalf("截断后长度超限: len=%d > limit=%d", len(res.Patch), limit)
+		}
+		if !utf8.ValidString(res.Patch) {
+			t.Fatalf("maxBytes=%d 截断产生了非法 UTF-8 序列", limit)
+		}
+	}
+
+	// 单独测试超大未追踪文件按 maxBytes 截断
+	untrackedTrunc, err := mgr.DiffPatch(ctx, wt.WorktreeDir, "", "extra_cn.txt", 180)
+	if err != nil {
+		t.Fatalf("未追踪文件截断 DiffPatch 失败: %v", err)
+	}
+	if !untrackedTrunc.Truncated || len(untrackedTrunc.Patch) > 180 || !utf8.ValidString(untrackedTrunc.Patch) {
+		t.Fatalf("未追踪文件 UTF-8 截断异常: trunc=%v len=%d valid=%v", untrackedTrunc.Truncated, len(untrackedTrunc.Patch), utf8.ValidString(untrackedTrunc.Patch))
+	}
+
+	// 路径穿越、绝对路径、.git 路径、非法 baseRef 与负 maxBytes 必须全部硬拒绝
+	badFiles := []string{
+		"../secret.txt",
+		"pkg/../../outside.go",
+		"/etc/passwd",
+		`..\secret.txt`,
+		`C:\Windows\win.ini`,
+		".",
+		"..",
+		".git",
+		".git/config",
+		"bad\x00name.go",
+	}
+	for _, bf := range badFiles {
+		if _, err := mgr.DiffPatch(ctx, wt.WorktreeDir, "", bf, 0); err == nil {
+			t.Fatalf("非法过滤路径 %q 必须被硬拒绝", bf)
+		}
+	}
+	if _, err := mgr.DiffPatch(ctx, wt.WorktreeDir, "refs/heads/no-such-ref", "", 0); err == nil {
+		t.Fatal("非法 baseRef 必须报错")
+	}
+	if _, err := mgr.DiffPatch(ctx, wt.WorktreeDir, "", "", -1); err == nil {
+		t.Fatal("负 maxBytes 必须报错")
 	}
 }
