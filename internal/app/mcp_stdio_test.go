@@ -1206,14 +1206,14 @@ func TestMCPStdio_CodexStatuslineNoDaemonAndTimeoutGuard(t *testing.T) {
 }
 
 // TestMCPStdio_OpenBoardTUIHostAwarePriority 验证宿主感知 open_board_tui 提示：
-// 1. 严格遵循 HERDR_ENV=1 > HC_TERMINAL_ID > TMUX > plain 优先级；
+// 1. 严格遵循 HERDR_ENV=1 > TMUX > HC_TERMINAL_ID > plain 优先级（herdr-core 嵌套 tmux 优先识别内层 tmux）；
 // 2. nerv_swarm(start / attach / status[未绑与已绑]) 均保留原 open_board（Web Console URL）并补充准确的 open_board_tui 字段；
 // 3. Codex statusline 同步体现当前终端宿主对应的面板快捷键提示。
 func TestMCPStdio_OpenBoardTUIHostAwarePriority(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// 先验证纯环境优先级链（含三者共存时的严格优先级）
+	// 先验证纯环境优先级链（含三者共存与 hc 嵌套 tmux 时的严格优先级）
 	priorityCases := []struct {
 		name     string
 		herdr    string
@@ -1224,7 +1224,7 @@ func TestMCPStdio_OpenBoardTUIHostAwarePriority(t *testing.T) {
 		wantCode string
 	}{
 		{
-			name:     "herdr_wins_over_hc_and_tmux",
+			name:     "herdr_wins_over_tmux_and_hc",
 			herdr:    "1",
 			hc:       "t1m",
 			tmux:     "/tmp/tmux-1000/default,123,0",
@@ -1233,22 +1233,22 @@ func TestMCPStdio_OpenBoardTUIHostAwarePriority(t *testing.T) {
 			wantCode: "prefix+alt+n",
 		},
 		{
-			name:     "hc_wins_over_tmux",
+			name:     "tmux_wins_over_hc_when_nested",
 			herdr:    "",
 			hc:       "t1m",
-			tmux:     "/tmp/tmux-1000/default,123,0",
-			wantHost: "hc",
-			wantTUI:  "运行 nervctl board（或 nervctl board --bg）",
-			wantCode: "nervctl board (--bg)",
-		},
-		{
-			name:     "tmux_when_no_herdr_or_hc",
-			herdr:    "0",
-			hc:       "",
 			tmux:     "/tmp/tmux-1000/default,123,0",
 			wantHost: "tmux",
 			wantTUI:  "在 tmux 内按 Alt+N / prefix+N 弹窗或运行 nervctl board --popup",
 			wantCode: "Alt+N / prefix+N",
+		},
+		{
+			name:     "hc_when_no_herdr_or_tmux",
+			herdr:    "0",
+			hc:       "t1m",
+			tmux:     "",
+			wantHost: "hc",
+			wantTUI:  "运行 nervctl board（或 nervctl board --bg）",
+			wantCode: "nervctl board (--bg)",
 		},
 		{
 			name:     "plain_fallback",
@@ -1335,17 +1335,26 @@ func TestMCPStdio_OpenBoardTUIHostAwarePriority(t *testing.T) {
 		t.Fatalf("start open_board_tui 不符: got=%v want=%q", startRes["open_board_tui"], wantTmux)
 	}
 
-	// 3. 已绑状态下 nerv_swarm(status) 切换至 hc 环境返回 hc 提示
+	// 3. 已绑状态下 nerv_swarm(status)：hc 内嵌套 tmux 优先返回 tmux；纯 hc 环境（无 TMUX）返回 hc 提示
 	t.Setenv("HERDR_ENV", "")
 	t.Setenv("HC_TERMINAL_ID", "t9k")
 	t.Setenv("TMUX", "/tmp/tmux-1")
-	stBound, rpcErr := h.callTool(4, "nerv_swarm", map[string]any{"action": "status"})
+	stNestedTmux, rpcErr := h.callTool(4, "nerv_swarm", map[string]any{"action": "status"})
 	if rpcErr != nil {
-		t.Fatalf("已绑 nerv_swarm(status) 失败: %+v", rpcErr)
+		t.Fatalf("已绑 nerv_swarm(status) 嵌套 tmux 失败: %+v", rpcErr)
+	}
+	if stNestedTmux["open_board"] != openBoard || stNestedTmux["open_board_tui"] != wantTmux {
+		t.Fatalf("hc 嵌套 tmux 时 open_board/open_board_tui 不符: got=(%v, %v) want=(%q, %q)", stNestedTmux["open_board"], stNestedTmux["open_board_tui"], openBoard, wantTmux)
+	}
+
+	t.Setenv("TMUX", "")
+	stBoundHC, rpcErr := h.callTool(5, "nerv_swarm", map[string]any{"action": "status"})
+	if rpcErr != nil {
+		t.Fatalf("已绑 nerv_swarm(status) 纯 hc 失败: %+v", rpcErr)
 	}
 	wantHC := "运行 nervctl board（或 nervctl board --bg）"
-	if stBound["open_board"] != openBoard || stBound["open_board_tui"] != wantHC {
-		t.Fatalf("已绑 status open_board/open_board_tui 不符: got=(%v, %v) want=(%q, %q)", stBound["open_board"], stBound["open_board_tui"], openBoard, wantHC)
+	if stBoundHC["open_board"] != openBoard || stBoundHC["open_board_tui"] != wantHC {
+		t.Fatalf("纯 hc 时 open_board/open_board_tui 不符: got=(%v, %v) want=(%q, %q)", stBoundHC["open_board"], stBoundHC["open_board_tui"], openBoard, wantHC)
 	}
 
 	// 4. 新建第二会话经 nerv_swarm(attach) 附着既有 Swarm，验证 open_board + open_board_tui

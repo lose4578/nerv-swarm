@@ -4000,6 +4000,9 @@ func (b *appBackend) EmergencyStop(ctx context.Context, req *nervv1.EmergencySto
 			if err := b.transport.ControlBus().PublishControl(ctx, rec.PublishSubject, &env); err != nil {
 				return nil, err
 			}
+			if err := b.terminateExternalBridgedAgentsForStop(ctx, req, caller); err != nil {
+				return nil, err
+			}
 			rec.State = "PUBLISHED"
 			rec.PublishEnvPB = nil
 			updatedRaw, err := json.Marshal(&rec)
@@ -4128,6 +4131,10 @@ func (b *appBackend) executeClaimedStop(
 		}
 		normalizeLocalStopTargets(req, b.cfg.NodeID, resp)
 		resp.Result.Reason = formatStopControlOpReason("emergency_stop", scopeKey, resp.GetStopEpoch(), resp.Result.GetReason())
+		if err := b.terminateExternalBridgedAgentsForStop(ctx, req, caller); err != nil {
+			b.cleanupClaimedStop(opKVKey, claimRev)
+			return nil, err
+		}
 		b.publishStopControlSummary(req.GetNodeId(), req.GetSwarmId(), req.GetAgentId(), resp.GetOverallPhase(), resp.GetStopEpoch())
 		b.cancelAutoTasksForEmergencyStop(ctx, req, []string{b.cfg.NodeID})
 
@@ -4288,6 +4295,9 @@ func (b *appBackend) executeClaimedStop(
 					stoppedNodes = append(stoppedNodes, out.GetTargetId())
 				}
 			}
+			if err := b.terminateExternalBridgedAgentsForStop(ctx, req, caller); err != nil {
+				return nil, err
+			}
 			b.cancelAutoTasksForEmergencyStop(ctx, req, stoppedNodes)
 		}
 		resp := &nervv1.EmergencyStopResponse{
@@ -4404,6 +4414,9 @@ func (b *appBackend) executeClaimedStop(
 	if err := b.transport.ControlBus().PublishControl(ctx, publishSubject, env); err != nil {
 		return nil, err
 	}
+	if err := b.terminateExternalBridgedAgentsForStop(ctx, req, caller); err != nil {
+		return nil, err
+	}
 	b.publishStopControlSummary(req.GetNodeId(), req.GetSwarmId(), req.GetAgentId(), nervv1.StopPhase_STOP_PHASE_STOP_REQUESTED, epoch)
 	b.cancelAutoTasksForEmergencyStop(ctx, req, nil)
 
@@ -4423,6 +4436,111 @@ func (b *appBackend) executeClaimedStop(
 		return nil, err
 	}
 	return resp, nil
+}
+
+// isUnmanagedExternalBridgedAgent 判断 Agent 是否为无托管 Supervisor 的外部 BRIDGED 记录
+// （external_host=true，或直接登记在本节点/无归属节点且不在本地 Runner 内的 BRIDGED 记录）。
+func (b *appBackend) isUnmanagedExternalBridgedAgent(ctx context.Context, ag *nervv1.Agent) bool {
+	if ag == nil || ag.GetAgentId() == "" {
+		return false
+	}
+	if b.rt != nil && b.rt.Runner != nil {
+		if _, err := b.rt.Runner.GetAgent(ctx, ag.GetAgentId()); err == nil {
+			return false
+		}
+	}
+	if isExternalHostAgent(ag) {
+		return true
+	}
+	return ag.GetOwnership() == nervv1.OwnershipMode_OWNERSHIP_MODE_BRIDGED &&
+		(ag.GetNodeId() == "" || ag.GetNodeId() == b.cfg.NodeID)
+}
+
+// terminateExternalBridgedAgentsForStop 在 EmergencyStop 生效后，将停止作用域内无托管 Supervisor 的
+// 外部 BRIDGED Agent 在 kvBucketAgents 中推进至 RUNTIME_STATE_DEAD，吊销本机能力代理令牌并推送状态变更。
+func (b *appBackend) terminateExternalBridgedAgentsForStop(
+	ctx context.Context,
+	req *nervv1.EmergencyStopRequest,
+	caller *nervv1.Principal,
+) error {
+	if b == nil || b.kvStore() == nil || req == nil {
+		return nil
+	}
+	keys := make(map[string]struct{})
+	b.mu.RLock()
+	for k := range b.agentKeys {
+		keys[k] = struct{}{}
+	}
+	b.mu.RUnlock()
+	for _, k := range b.listBucketKeys(ctx, kvBucketAgents) {
+		keys[k] = struct{}{}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+
+	sortedKeys := make([]string, 0, len(keys))
+	for k := range keys {
+		sortedKeys = append(sortedKeys, k)
+	}
+	slices.Sort(sortedKeys)
+
+	ownerID := strings.TrimSpace(caller.GetOwnerId())
+	terminatedAny := false
+	for _, k := range sortedKeys {
+		var ag nervv1.Agent
+		if err := b.getProtoKV(ctx, kvBucketAgents, k, &ag); err != nil {
+			if isCardDefinitivelyNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if ag.GetRuntimeState() == nervv1.RuntimeState_RUNTIME_STATE_DEAD {
+			continue
+		}
+		if !b.isUnmanagedExternalBridgedAgent(ctx, &ag) {
+			continue
+		}
+
+		matched := false
+		switch {
+		case req.GetSwarmId() != "":
+			matched = ag.GetSwarmId() == req.GetSwarmId()
+		case req.GetAgentId() != "":
+			matched = ag.GetAgentId() == req.GetAgentId()
+		case req.GetNodeId() != "":
+			matched = ag.GetNodeId() == req.GetNodeId()
+		case req.GetAllOwnedNodes():
+			matched = ownerID == "" || ag.GetOwnerId() == "" || ag.GetOwnerId() == ownerID
+			if matched && b.rt != nil && ag.GetNodeId() != "" && ag.GetNodeId() != b.cfg.NodeID {
+				matched = false
+			}
+		}
+		if !matched {
+			continue
+		}
+
+		updated := proto.Clone(&ag).(*nervv1.Agent)
+		updated.RuntimeState = nervv1.RuntimeState_RUNTIME_STATE_DEAD
+		updated.TurnOpen = false
+		updated.BlockedKind = nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED
+		if b.mcpProxy != nil {
+			b.mcpProxy.RevokeInstance(updated.GetAgentId(), updated.GetInstanceId(), updated.GetRunEpoch())
+		}
+		if err := b.putProtoKV(ctx, kvBucketAgents, updated.GetAgentId(), updated); err != nil {
+			return err
+		}
+		b.appendKVIndex(ctx, kvBucketAgents, updated.GetAgentId())
+		b.mu.Lock()
+		b.agentKeys[updated.GetAgentId()] = struct{}{}
+		b.mu.Unlock()
+		b.publishAgentPresenceEvent(updated, "")
+		terminatedAny = true
+	}
+	if terminatedAny {
+		b.reapStaleAndExpiredCards(ctx)
+	}
+	return nil
 }
 
 func (b *appBackend) GetMeshOverview(ctx context.Context, _ *nervv1.GetMeshOverviewRequest) (*nervv1.GetMeshOverviewResponse, error) {

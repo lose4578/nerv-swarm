@@ -1,9 +1,13 @@
 package codex
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -170,24 +174,41 @@ func TestCodexSubagentThreadIsolation(t *testing.T) {
 	}
 }
 
-// TestCodex_AutoWorkspaceMCPApprovalConfig 验证只要挂载了 spec.McpEndpointURL，全权限档位一律注入 mcp_servers.nerv.default_tools_approval_mode="approve"，无 MCP 时不注入。
+// TestCodex_AutoWorkspaceMCPApprovalConfig 验证受管 Worker 挂载 spec.McpEndpointURL 时：
+// 1. 宿主 CODEX_HOME/config.toml 存在 [mcp_servers.nerv] 时，注入 mcp_servers.nerv.enabled=false 禁用宿主 stdio 入口；
+// 2. 宿主未定义 [mcp_servers.nerv] 时，不注入孤立 enabled=false（防止 Codex 0.180.0 启动报 invalid transport）；
+// 3. 无论权限档位如何，均将受管 HTTP MCP 挂载到独立键 mcp_servers.nerv_agent 并放行 default_tools_approval_mode="approve"，绝不写入冲突键 mcp_servers.nerv.url；
+// 4. 无 MCP 时不注入任何 mcp_servers.* 覆写项。
 func TestCodex_AutoWorkspaceMCPApprovalConfig(t *testing.T) {
 	const mcpURL = "http://127.0.0.1:33273/a/tok/mcp/v1/worker"
-	const approveArg = `mcp_servers.nerv.default_tools_approval_mode="approve"`
+	const disableHostArg = `mcp_servers.nerv.enabled=false`
+	const managedURLArg = `mcp_servers.nerv_agent.url="` + mcpURL + `"`
+	const approveArg = `mcp_servers.nerv_agent.default_tools_approval_mode="approve"`
+
+	hostWithNervDir := t.TempDir()
+	hostCfg := "[mcp_servers.nerv]\ncommand = \"/usr/local/bin/nervd\"\nargs = [\"mcp-stdio\"]\n"
+	if err := os.WriteFile(filepath.Join(hostWithNervDir, "config.toml"), []byte(hostCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyCodexHome := t.TempDir()
 
 	cases := []struct {
 		name        string
+		codexHome   string
 		mode        nervv1alpha1.PermissionMode
 		mcpURL      string
+		wantDisable bool
 		wantURL     bool
 		wantApprove bool
 	}{
-		{"AUTO_WORKSPACE+MCP", nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE, mcpURL, true, true},
-		{"FULL_AUTO+MCP", nervv1alpha1.PermissionMode_PERMISSION_MODE_FULL_AUTO, mcpURL, true, true},
-		{"ASK+MCP", nervv1alpha1.PermissionMode_PERMISSION_MODE_ASK, mcpURL, true, true},
-		{"READ_ONLY+MCP", nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY, mcpURL, true, true},
-		{"UNSPECIFIED+MCP", nervv1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED, mcpURL, true, true},
-		{"AUTO_WORKSPACE_NO_MCP", nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE, "", false, false},
+		{"HostNerv+AUTO_WORKSPACE+MCP", hostWithNervDir, nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE, mcpURL, true, true, true},
+		{"HostNerv+FULL_AUTO+MCP", hostWithNervDir, nervv1alpha1.PermissionMode_PERMISSION_MODE_FULL_AUTO, mcpURL, true, true, true},
+		{"HostNerv+ASK+MCP", hostWithNervDir, nervv1alpha1.PermissionMode_PERMISSION_MODE_ASK, mcpURL, true, true, true},
+		{"HostNerv+READ_ONLY+MCP", hostWithNervDir, nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY, mcpURL, true, true, true},
+		{"HostNerv+UNSPECIFIED+MCP", hostWithNervDir, nervv1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED, mcpURL, true, true, true},
+		{"HostNerv+NO_MCP", hostWithNervDir, nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE, "", false, false, false},
+		{"CleanHost+AUTO_WORKSPACE+MCP", emptyCodexHome, nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE, mcpURL, false, true, true},
+		{"CleanHost+NO_MCP", emptyCodexHome, nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE, "", false, false, false},
 	}
 
 	for _, tc := range cases {
@@ -196,18 +217,158 @@ func TestCodex_AutoWorkspaceMCPApprovalConfig(t *testing.T) {
 				InstanceID:     "inst-mcp-cfg",
 				McpEndpointURL: tc.mcpURL,
 				PermissionMode: tc.mode,
+				ExtraEnv: map[string]string{
+					"CODEX_HOME": tc.codexHome,
+				},
 			}, 1)
 			args := hs.GetArgs()
-			hasURL := slices.Contains(args, `mcp_servers.nerv.url="`+mcpURL+`"`)
+			hasDisable := slices.Contains(args, disableHostArg)
+			hasURL := slices.Contains(args, managedURLArg)
 			hasApprove := slices.Contains(args, approveArg)
+			if hasDisable != tc.wantDisable {
+				t.Fatalf("mcp_servers.nerv.enabled=false 存在性不符: got=%v want=%v args=%v", hasDisable, tc.wantDisable, args)
+			}
 			if hasURL != tc.wantURL {
-				t.Fatalf("mcp_servers.nerv.url 参数存在性不符: got=%v want=%v args=%v", hasURL, tc.wantURL, args)
+				t.Fatalf("mcp_servers.nerv_agent.url 参数存在性不符: got=%v want=%v args=%v", hasURL, tc.wantURL, args)
 			}
 			if hasApprove != tc.wantApprove {
-				t.Fatalf("default_tools_approval_mode=\"approve\" 存在性不符: got=%v want=%v args=%v", hasApprove, tc.wantApprove, args)
+				t.Fatalf("mcp_servers.nerv_agent.default_tools_approval_mode=\"approve\" 存在性不符: got=%v want=%v args=%v", hasApprove, tc.wantApprove, args)
+			}
+			for _, a := range args {
+				if strings.HasPrefix(a, "mcp_servers.nerv.url=") {
+					t.Fatalf("严禁生成冲突键 mcp_servers.nerv.url: args=%v", args)
+				}
 			}
 		})
 	}
+}
+
+// TestCodex_RealAppServerNoMCPConfigConflict 在本机存在 codex 二进制时，使用隔离 CODEX_HOME
+// 真实验证 buildHolderSpawnSpec 生成的参数在「预置宿主 [mcp_servers.nerv] stdio」与「干净无配置」
+// 两种场景下启动 `codex app-server --stdio` 均零配置冲突报错并顺利完成 thread/start。
+func TestCodex_RealAppServerNoMCPConfigConflict(t *testing.T) {
+	codexBin, err := exec.LookPath(DriverName)
+	if err != nil {
+		t.Skipf("本机未安装 codex，跳过真实 app-server 配置兼容验证: %v", err)
+	}
+
+	verifyScenario := func(t *testing.T, configTOML string, wantDisableHost bool) {
+		t.Helper()
+		codexHome := t.TempDir()
+		workDir := t.TempDir()
+		if configTOML != "" {
+			if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte(configTOML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		const mcpURL = "http://127.0.0.1:1/a/test-tok/mcp/v1/worker"
+		hs := buildHolderSpawnSpec(spi.SpawnSpec{
+			InstanceID:     "inst-real-codex-mcp",
+			Binary:         codexBin,
+			WorkDir:        workDir,
+			McpEndpointURL: mcpURL,
+			PermissionMode: nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE,
+			ExtraEnv: map[string]string{
+				"CODEX_HOME": codexHome,
+			},
+		}, 1)
+		if got := slices.Contains(hs.GetArgs(), "mcp_servers.nerv.enabled=false"); got != wantDisableHost {
+			t.Fatalf("enabled=false 开关与预期不符: got=%v want=%v args=%v", got, wantDisableHost, hs.GetArgs())
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, hs.GetCommand(), hs.GetArgs()...)
+		cmd.Dir = workDir
+		cmd.Env = append(os.Environ(), "CODEX_HOME="+codexHome)
+		var stderrBuf bytes.Buffer
+		cmd.Stderr = &stderrBuf
+
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("启动真实 codex app-server 失败: %v", err)
+		}
+		defer func() {
+			_ = stdin.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+		}()
+
+		frames := []string{
+			`{"id":1,"method":"initialize","params":{"clientInfo":{"name":"nerv-test","version":"0.1.0"}}}` + "\n",
+			`{"method":"initialized"}` + "\n",
+			fmt.Sprintf(`{"id":2,"method":"thread/start","params":{"cwd":%q,"approvalPolicy":"never","sandbox":"workspace-write"}}`+"\n", workDir),
+		}
+		for _, f := range frames {
+			if _, err := io.WriteString(stdin, f); err != nil {
+				t.Fatalf("写入 codex stdin 失败: %v (stderr=%s)", err, stderrBuf.String())
+			}
+		}
+
+		fr := shared.NewFrameReader(stdout, holderv1.FramingMode_FRAMING_MODE_NDJSON, shared.DefaultMaxFrameBytes)
+		var sawInit, sawThreadStart bool
+		for !sawThreadStart {
+			raw, err := fr.NextFrame()
+			if err != nil {
+				t.Fatalf("读取真实 codex app-server 输出失败: %v (stderr=%s)", err, stderrBuf.String())
+			}
+			var env rpcEnvelope
+			if json.Unmarshal(raw, &env) != nil {
+				continue
+			}
+			if env.Method == "configWarning" && strings.Contains(string(env.Params), "url is not supported for stdio") {
+				t.Fatalf("检测到 mcp_servers.nerv 配置冲突告警: %s", string(raw))
+			}
+			if env.Method == "mcpServer/startupStatus/updated" {
+				var st struct {
+					Name string `json:"name"`
+				}
+				if json.Unmarshal(env.Params, &st) == nil && st.Name == hostMCPServerKey {
+					t.Fatalf("受管 Worker 不应启动宿主 mcp_servers.nerv: %s", string(raw))
+				}
+			}
+			switch canonicalJSONID(env.ID) {
+			case "1":
+				if env.Error != nil {
+					t.Fatalf("initialize 返回错误: %s", env.Error.Error())
+				}
+				sawInit = true
+			case "2":
+				if env.Error != nil {
+					t.Fatalf("thread/start 返回错误（配置冲突未消除）: %s (stderr=%s)", env.Error.Error(), stderrBuf.String())
+				}
+				var res struct {
+					Thread struct {
+						ID string `json:"id"`
+					} `json:"thread"`
+				}
+				if err := json.Unmarshal(env.Result, &res); err != nil || res.Thread.ID == "" {
+					t.Fatalf("thread/start 未返回有效 thread.id: %s", string(env.Result))
+				}
+				sawThreadStart = true
+			}
+		}
+		if !sawInit {
+			t.Fatal("未收到 initialize 响应")
+		}
+	}
+
+	t.Run("with_installed_nerv_stdio_config", func(t *testing.T) {
+		verifyScenario(t, "[mcp_servers.nerv]\ntype = \"stdio\"\ncommand = \"/bin/true\"\nargs = [\"mcp-stdio\"]\n", true)
+	})
+	t.Run("without_nerv_config", func(t *testing.T) {
+		verifyScenario(t, "", false)
+	})
 }
 
 // TestCodex_AddressSpaceLimitPreflight 验证 RLIMIT_AS 阈值判断及 Spawn 预检拦截与放行行为。

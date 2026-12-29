@@ -523,8 +523,11 @@ func TestCodexDriver_AllMethods_Steer_Approval_2MB_Quiesce_NoGlobalConfig(t *tes
 	if strings.Contains(argsStr, "--no-daemon") {
 		t.Fatalf("绝不允许传 --no-daemon 给 codex app-server: %q", argsStr)
 	}
-	if !strings.Contains(argsStr, "mcp_servers.nerv.url=") {
-		t.Fatalf("缺少 -c mcp_servers.nerv.url 透传参数: %q", argsStr)
+	if !strings.Contains(argsStr, "mcp_servers.nerv_agent.url=") {
+		t.Fatalf("缺少 -c mcp_servers.nerv_agent.url 透传参数: %q", argsStr)
+	}
+	if strings.Contains(argsStr, "mcp_servers.nerv.url=") {
+		t.Fatalf("受管 Worker 严禁写入冲突键 mcp_servers.nerv.url: %q", argsStr)
 	}
 
 	stream, err := drv.StreamEvents(ctx, h, 0)

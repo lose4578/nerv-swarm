@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/nerv-project/nerv/internal/drivers/shared"
 	"github.com/nerv-project/nerv/internal/drivers/shared/holder"
 	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
@@ -23,6 +25,10 @@ const (
 	DriverName = "codex"
 	// DefaultMode 为 codex 实测受支持的无头协议模式。
 	DefaultMode = "app-server"
+	// hostMCPServerKey 为 `nervctl install codex` 写入用户配置中的宿主 stdio MCP 键名。
+	hostMCPServerKey = "nerv"
+	// managedMCPServerKey 为受管 Codex Worker 挂载 HTTP MCP 端点的独立键名，避免与宿主 stdio 配置逐键合并冲突。
+	managedMCPServerKey = "nerv_agent"
 )
 
 var (
@@ -1063,22 +1069,6 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64) *holderv1.HolderS
 		bin = DriverName
 	}
 
-	var args []string
-	if spec.HolderSpec != nil && len(spec.HolderSpec.GetArgs()) > 0 {
-		args = append(args, spec.HolderSpec.GetArgs()...)
-	}
-	// 严禁传 --no-daemon 给 codex app-server（--no-daemon 仅属顶层 TUI）
-	args = append(args, "app-server", "--stdio")
-	if spec.McpEndpointURL != "" {
-		// 单次 MCP 透传，绝不写 ~/.codex/config.toml
-		args = append(args, "-c", fmt.Sprintf("mcp_servers.nerv.url=%q", spec.McpEndpointURL))
-		if shouldAutoApproveNervMCP(spec.PermissionMode) {
-			// Codex 0.180.0 在 approvalPolicy="never" 且非 danger-full-access（如 AUTO_WORKSPACE）下会拒绝未豁免审批的 MCP 工具；
-			// 实证确认官方配置项 mcp_servers.nerv.default_tools_approval_mode="approve" 仅放行 nerv 控制面 MCP，保持工作区沙箱不变。
-			args = append(args, "-c", `mcp_servers.nerv.default_tools_approval_mode="approve"`)
-		}
-	}
-
 	env := make(map[string]string)
 	if spec.HolderSpec != nil {
 		for k, v := range spec.HolderSpec.GetInjectedEnv() {
@@ -1092,6 +1082,27 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64) *holderv1.HolderS
 	env["NERV_RUN_EPOCH"] = fmt.Sprintf("%d", runEpoch)
 	if spec.AgentUDS != "" {
 		env["NERV_AGENT_UDS"] = spec.AgentUDS
+	}
+
+	var args []string
+	if spec.HolderSpec != nil && len(spec.HolderSpec.GetArgs()) > 0 {
+		args = append(args, spec.HolderSpec.GetArgs()...)
+	}
+	// 严禁传 --no-daemon 给 codex app-server（--no-daemon 仅属顶层 TUI）
+	args = append(args, "app-server", "--stdio")
+	if spec.McpEndpointURL != "" {
+		// 单次 MCP 透传，绝不写 ~/.codex/config.toml；
+		// 当用户或系统配置定义了宿主 [mcp_servers.nerv]（如 nervctl install codex 写入的 stdio 入口）时显式禁用，
+		// 避免受管 Worker 误拉宿主 mcp-stdio；未定义时严禁注入孤立 enabled=false（Codex 0.180.0 会报 invalid transport）。
+		if codexStartupConfigHasMCPServer(env, hostMCPServerKey) {
+			args = append(args, "-c", fmt.Sprintf("mcp_servers.%s.enabled=false", hostMCPServerKey))
+		}
+		args = append(args, "-c", fmt.Sprintf("mcp_servers.%s.url=%q", managedMCPServerKey, spec.McpEndpointURL))
+		if shouldAutoApproveNervMCP(spec.PermissionMode) {
+			// Codex 0.180.0 在 approvalPolicy="never" 且非 danger-full-access（如 AUTO_WORKSPACE）下会拒绝未豁免审批的 MCP 工具；
+			// 实证确认官方配置项 default_tools_approval_mode="approve" 仅放行受管 nerv_agent 控制面 MCP，保持工作区沙箱不变。
+			args = append(args, "-c", fmt.Sprintf(`mcp_servers.%s.default_tools_approval_mode="approve"`, managedMCPServerKey))
+		}
 	}
 
 	var connEpoch uint64 = 1
@@ -1140,9 +1151,58 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64) *holderv1.HolderS
 	}
 }
 
-// shouldAutoApproveNervMCP 判断当前权限档位是否需要为 mcp_servers.nerv 配置 default_tools_approval_mode="approve"。
+// codexStartupConfigHasMCPServer 检查 Codex 启动阶段加载的 system/user config.toml
+// 是否已声明指定 mcp_servers.<name> 节（用于按需注入 enabled=false 禁用宿主 stdio 入口）。
+func codexStartupConfigHasMCPServer(env map[string]string, serverName string) bool {
+	for _, path := range resolveCodexStartupConfigPaths(env) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var doc struct {
+			MCPServers map[string]any `toml:"mcp_servers"`
+		}
+		if _, err := toml.Decode(string(raw), &doc); err != nil {
+			continue
+		}
+		if _, exists := doc.MCPServers[serverName]; exists {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveCodexStartupConfigPaths(env map[string]string) []string {
+	var paths []string
+	if runtime.GOOS != "windows" {
+		paths = append(paths, "/etc/codex/config.toml")
+	}
+	codexHome := lookupEffectiveEnv(env, "CODEX_HOME")
+	if codexHome == "" {
+		home := lookupEffectiveEnv(env, "HOME")
+		if home == "" {
+			home, _ = os.UserHomeDir()
+		}
+		if home != "" {
+			codexHome = filepath.Join(home, ".codex")
+		}
+	}
+	if codexHome != "" {
+		paths = append(paths, filepath.Join(codexHome, "config.toml"))
+	}
+	return paths
+}
+
+func lookupEffectiveEnv(env map[string]string, key string) string {
+	if v, ok := env[key]; ok {
+		return strings.TrimSpace(v)
+	}
+	return strings.TrimSpace(os.Getenv(key))
+}
+
+// shouldAutoApproveNervMCP 判断当前权限档位是否需要为 mcp_servers.nerv_agent 配置 default_tools_approval_mode="approve"。
 // NERV MCP 端点已按角色代理（/a/<token>/mcp/v1/<role>）与 Profile 包络统一把关最小权限隔离，
-// 因此只要挂载了 spec.McpEndpointURL，全权限档位均放行 nerv MCP 工具，避免在非自动档触发冗余审批或阻塞协作。
+// 因此只要挂载了 spec.McpEndpointURL，全权限档位均放行受管 nerv_agent MCP 工具，避免在非自动档触发冗余审批或阻塞协作。
 func shouldAutoApproveNervMCP(_ nervv1alpha1.PermissionMode) bool {
 	return true
 }

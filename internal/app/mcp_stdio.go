@@ -3309,8 +3309,8 @@ type terminalHostHints struct {
 	StatuslineAction string
 }
 
-// detectTerminalHostHints 按优先级（HERDR_ENV=1 → HC_TERMINAL_ID → TMUX → plain）
-// 返回宿主感知的终端看板打开提示与状态栏快捷键短提示。
+// detectTerminalHostHints 按优先级（herdr Gen 1: HERDR_ENV=1 → tmux: TMUX → hc Gen 2: HC_TERMINAL_ID → plain）
+// 返回宿主感知的终端看板打开提示与状态栏快捷键短提示，与 clients/cli-tui/term_host.go 严格一致。
 func detectTerminalHostHints() terminalHostHints {
 	switch {
 	case strings.TrimSpace(os.Getenv("HERDR_ENV")) == "1":
@@ -3319,17 +3319,17 @@ func detectTerminalHostHints() terminalHostHints {
 			OpenBoardTUI:     "在 herdr 内按 prefix+alt+n 弹窗或运行 nervctl board --split",
 			StatuslineAction: "herdr: prefix+alt+n | nervctl board --split",
 		}
-	case strings.TrimSpace(os.Getenv("HC_TERMINAL_ID")) != "":
-		return terminalHostHints{
-			Host:             "hc",
-			OpenBoardTUI:     "运行 nervctl board（或 nervctl board --bg）",
-			StatuslineAction: "nervctl board (--bg)",
-		}
 	case strings.TrimSpace(os.Getenv("TMUX")) != "":
 		return terminalHostHints{
 			Host:             "tmux",
 			OpenBoardTUI:     "在 tmux 内按 Alt+N / prefix+N 弹窗或运行 nervctl board --popup",
 			StatuslineAction: "tmux: Alt+N / prefix+N | nervctl board --popup",
+		}
+	case strings.TrimSpace(os.Getenv("HC_TERMINAL_ID")) != "":
+		return terminalHostHints{
+			Host:             "hc",
+			OpenBoardTUI:     "运行 nervctl board（或 nervctl board --bg）",
+			StatuslineAction: "nervctl board (--bg)",
 		}
 	default:
 		return terminalHostHints{

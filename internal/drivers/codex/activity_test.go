@@ -53,7 +53,7 @@ func TestCodexStructuredActivityExtraction(t *testing.T) {
 		"method": "item/started",
 		"params": map[string]any{
 			"threadId": "thr-subagent", "turnId": "turn-sub",
-			"item": map[string]any{"id": "sub1", "type": "mcpToolCall", "server": "nerv", "tool": "board_read"},
+			"item": map[string]any{"id": "sub1", "type": "mcpToolCall", "server": "nerv", "tool": "subagent_only_tool"},
 		},
 	})
 	push(4, map[string]any{
@@ -74,28 +74,42 @@ func TestCodexStructuredActivityExtraction(t *testing.T) {
 		"method": "item/started",
 		"params": map[string]any{
 			"threadId": "thr-main", "turnId": "turn-1",
-			"item": map[string]any{"id": "c1", "type": "commandExecution", "command": []string{"go", "test", "./..."}, "cwd": "/repo"},
+			"item": map[string]any{"id": "m2", "type": "mcpToolCall", "server": "nerv_agent", "tool": "board_read", "arguments": map[string]any{"limit": 10}},
 		},
 	})
 	push(7, map[string]any{
+		"method": "item/completed",
+		"params": map[string]any{
+			"threadId": "thr-main", "turnId": "turn-1",
+			"item": map[string]any{"id": "m2", "type": "mcpToolCall", "server": "nerv_agent", "tool": "board_read", "status": "completed", "result": map[string]any{"text": "head=9"}},
+		},
+	})
+	push(8, map[string]any{
+		"method": "item/started",
+		"params": map[string]any{
+			"threadId": "thr-main", "turnId": "turn-1",
+			"item": map[string]any{"id": "c1", "type": "commandExecution", "command": []string{"go", "test", "./..."}, "cwd": "/repo"},
+		},
+	})
+	push(9, map[string]any{
 		"method": "item/commandExecution/outputDelta",
 		"params": map[string]any{"threadId": "thr-main", "turnId": "turn-1", "itemId": "c1", "delta": "PASS\n"},
 	})
-	push(8, map[string]any{
+	push(10, map[string]any{
 		"method": "item/completed",
 		"params": map[string]any{
 			"threadId": "thr-main", "turnId": "turn-1",
 			"item": map[string]any{"id": "c1", "type": "commandExecution", "command": "go test ./...", "exitCode": exit0, "aggregatedOutput": "ok all", "status": "completed"},
 		},
 	})
-	push(9, map[string]any{
+	push(11, map[string]any{
 		"method": "item/completed",
 		"params": map[string]any{
 			"threadId": "thr-main", "turnId": "turn-1",
 			"item": map[string]any{"id": "c2", "type": "commandExecution", "command": "false", "exitCode": exit1, "stderr": "boom", "status": "failed"},
 		},
 	})
-	push(10, map[string]any{
+	push(12, map[string]any{
 		"method": "item/completed",
 		"params": map[string]any{
 			"threadId": "thr-main", "turnId": "turn-1",
@@ -105,18 +119,18 @@ func TestCodexStructuredActivityExtraction(t *testing.T) {
 			},
 		},
 	})
-	push(11, map[string]any{
+	push(13, map[string]any{
 		"method": "item/completed",
 		"params": map[string]any{
 			"threadId": "thr-main", "turnId": "turn-1",
 			"item": map[string]any{"id": "r1", "type": "reasoning", "summary": []string{"分析日志定位根因"}},
 		},
 	})
-	push(12, map[string]any{
+	push(14, map[string]any{
 		"method": "error",
 		"params": map[string]any{"threadId": "thr-main", "turnId": "turn-1", "error": map[string]any{"message": "rate limited"}},
 	})
-	push(13, map[string]any{
+	push(15, map[string]any{
 		"method": "turn/completed",
 		"params": map[string]any{"threadId": "thr-main", "turn": map[string]any{"id": "turn-1", "status": "completed"}},
 	})
@@ -136,12 +150,12 @@ func TestCodexStructuredActivityExtraction(t *testing.T) {
 	}
 
 verify:
-	var sawTask, sawMCPStart, sawMCPDone, sawCmdStart, sawPTY, sawCmdOK, sawCmdFail, sawFile, sawReason, sawErr bool
+	var sawTask, sawMCPStart, sawMCPDone, sawAgentMCPStart, sawAgentMCPDone, sawCmdStart, sawPTY, sawCmdOK, sawCmdFail, sawFile, sawReason, sawErr bool
 	for _, f := range facts {
 		if f.Kind != spi.FactSurfaceChunk {
 			continue
 		}
-		if f.Activity != nil && strings.Contains(f.Activity.Title, "board_read") {
+		if f.Activity != nil && strings.Contains(f.Activity.Title, "subagent_only_tool") {
 			t.Fatalf("子代理线程工具调用泄露至主线程: %+v", f.Activity)
 		}
 		switch {
@@ -158,6 +172,10 @@ verify:
 			sawMCPStart = true
 		case f.Activity != nil && f.Activity.Kind == nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT && f.Activity.Title == "nerv.board_post" && f.Activity.Status == "ok":
 			sawMCPDone = true
+		case f.Activity != nil && f.Activity.Kind == nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL && f.Activity.Title == "nerv_agent.board_read":
+			sawAgentMCPStart = true
+		case f.Activity != nil && f.Activity.Kind == nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_RESULT && f.Activity.Title == "nerv_agent.board_read" && f.Activity.Status == "ok":
+			sawAgentMCPDone = true
 		case f.Activity != nil && f.Activity.Kind == nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND && f.Activity.Status == "running":
 			sawCmdStart = true
 		case f.Activity != nil && f.Activity.Kind == nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_COMMAND && f.Activity.Status == "ok" && strings.Contains(f.Activity.Summary, "exit=0"):
@@ -170,9 +188,9 @@ verify:
 			sawErr = true
 		}
 	}
-	if !sawTask || !sawMCPStart || !sawMCPDone || !sawCmdStart || !sawPTY || !sawCmdOK || !sawCmdFail || !sawFile || !sawReason || !sawErr {
-		t.Fatalf("Codex 结构化活动提取不完整: task=%v mcpStart=%v mcpDone=%v cmdStart=%v pty=%v cmdOK=%v cmdFail=%v file=%v reason=%v err=%v",
-			sawTask, sawMCPStart, sawMCPDone, sawCmdStart, sawPTY, sawCmdOK, sawCmdFail, sawFile, sawReason, sawErr)
+	if !sawTask || !sawMCPStart || !sawMCPDone || !sawAgentMCPStart || !sawAgentMCPDone || !sawCmdStart || !sawPTY || !sawCmdOK || !sawCmdFail || !sawFile || !sawReason || !sawErr {
+		t.Fatalf("Codex 结构化活动提取不完整: task=%v mcpStart=%v mcpDone=%v agentMCPStart=%v agentMCPDone=%v cmdStart=%v pty=%v cmdOK=%v cmdFail=%v file=%v reason=%v err=%v",
+			sawTask, sawMCPStart, sawMCPDone, sawAgentMCPStart, sawAgentMCPDone, sawCmdStart, sawPTY, sawCmdOK, sawCmdFail, sawFile, sawReason, sawErr)
 	}
 }
 
