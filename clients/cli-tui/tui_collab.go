@@ -25,7 +25,7 @@ const (
 	blindRoundDeadline = 5 * time.Minute
 )
 
-// ---------- 选中对象的异步详情（Agent 活动 / 会议室消息） ----------
+// ---------- 当前对象的异步详情（成员活动 / 讨论室发言） ----------
 
 // agentActivity 是右栏展示用的单条 Agent 活动。
 type agentActivity struct {
@@ -56,19 +56,11 @@ type detailLoadedMsg struct {
 	messages []BoardMessageItem
 }
 
-// detailSubject 返回需要异步补全详情的对象：详情弹窗优先，其次为当前选中项。
-func (m *BoardTUIModel) detailSubject() any {
-	if m.modal.kind == modalDetail && m.modal.subject != nil {
-		return m.modal.subject
-	}
-	return m.currentSubject()
-}
-
 // syncDetail 在每次状态变更后对齐异步详情：对象变化时防抖拉取，同一对象按最短间隔刷新。
 func (m *BoardTUIModel) syncDetail() tea.Cmd {
 	key := ""
 	if m.cfg.Clients != nil {
-		switch s := m.detailSubject().(type) {
+		switch s := m.visibleSubject().(type) {
 		case BoardAgentItem, BoardRoomItem:
 			key = subjectKey(s)
 		}
@@ -90,7 +82,7 @@ func (m *BoardTUIModel) syncDetail() tea.Cmd {
 
 func (m *BoardTUIModel) cmdLoadDetail() tea.Cmd {
 	gen := m.detail.gen
-	switch s := m.detailSubject().(type) {
+	switch s := m.visibleSubject().(type) {
 	case BoardAgentItem:
 		return cmdLoadAgentActivity(m.ctx, m.cfg.Clients, m.cfg.Global, s.AgentID, gen)
 	case BoardRoomItem:
@@ -176,11 +168,11 @@ func cmdSpeakInRoom(parent context.Context, clients *Clients, g GlobalConfig, ro
 		Intent:   nervv1.IntentKind_INTENT_KIND_MESSAGE,
 		Body:     body,
 	}
-	done := "已在会议室发言"
+	done := "已在讨论室发言"
 	if isBlindRoom(room) {
 		req.Intent = nervv1.IntentKind_INTENT_KIND_ROUND_ENTRY
 		req.Round = room.Round
-		done = fmt.Sprintf("已提交第 %d 轮盲稿", room.Round)
+		done = fmt.Sprintf("已提交第 %d 轮盲评", room.Round)
 	}
 	return cmdPost(parent, clients, g, req, func(uint64) string { return done })
 }
@@ -198,11 +190,11 @@ type roomSpec struct {
 func cmdCreateRoom(parent context.Context, clients *Clients, g GlobalConfig, spec roomSpec) tea.Cmd {
 	return func() tea.Msg {
 		if clients == nil || clients.Collab == nil {
-			return actionDoneMsg{message: "未连接到 CollabService"}
+			return actionDoneMsg{message: "未连接到 NERV 服务端"}
 		}
 		id, err := uuid.NewV7()
 		if err != nil {
-			return actionDoneMsg{message: fmt.Sprintf("生成会议室 ID 失败: %v", err)}
+			return actionDoneMsg{message: fmt.Sprintf("生成讨论室 ID 失败: %v", err)}
 		}
 		roomID := "room-" + id.String()[24:]
 
@@ -252,10 +244,10 @@ func cmdCreateRoom(parent context.Context, clients *Clients, g GlobalConfig, spe
 			OpKey: opKey, ProjectId: spec.projectID, Config: cfg,
 		}))
 		if err != nil {
-			return actionDoneMsg{message: fmt.Sprintf("新建会议室失败: %v", err)}
+			return actionDoneMsg{message: fmt.Sprintf("新建讨论室失败: %v", err)}
 		}
 		if card := resp.Msg.GetPendingCardId(); card != "" {
-			return actionDoneMsg{warn: true, refresh: true, message: "跨 Owner 建房需双签确认，卡片 ID: " + card}
+			return actionDoneMsg{warn: true, refresh: true, message: "邀请了其他所有者的成员，需要双方签字确认，卡片 ID: " + card}
 		}
 		if cliErr := CheckOpResult(resp.Msg.GetResult()); cliErr != nil {
 			return actionDoneMsg{message: cliErr.Message}
@@ -263,7 +255,7 @@ func cmdCreateRoom(parent context.Context, clients *Clients, g GlobalConfig, spe
 
 		roomRef := resp.Msg.GetRoomScopeRef()
 		done := actionDoneMsg{
-			ok: true, refresh: true, selectTab: tabRooms, selectKey: "room:" + roomRef,
+			ok: true, refresh: true, selectList: tabRooms, selectKey: "room:" + roomRef,
 			message: fmt.Sprintf("已新建讨论室「%s」", spec.topic),
 		}
 		if !spec.blind {
@@ -285,7 +277,7 @@ func cmdCreateRoom(parent context.Context, clients *Clients, g GlobalConfig, spe
 			},
 		}); err != nil {
 			done.ok, done.warn = false, true
-			done.message = fmt.Sprintf("盲评室已建成，但第 1 轮开启失败: %v", err)
+			done.message = fmt.Sprintf("盲评室已建好，但第 1 轮没能开始: %v", err)
 			return done
 		}
 		done.message = fmt.Sprintf("已新建盲评室「%s」并开启第 1 轮（%d 票）", spec.topic, len(voters))
@@ -297,7 +289,7 @@ func cmdCreateRoom(parent context.Context, clients *Clients, g GlobalConfig, spe
 func cmdPromoteRoom(parent context.Context, clients *Clients, g GlobalConfig, roomRef, targetForum, title, body string) tea.Cmd {
 	return func() tea.Msg {
 		if clients == nil || clients.Collab == nil {
-			return actionDoneMsg{message: "未连接到 CollabService"}
+			return actionDoneMsg{message: "未连接到 NERV 服务端"}
 		}
 		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
 		defer cancel()
@@ -309,12 +301,12 @@ func cmdPromoteRoom(parent context.Context, clients *Clients, g GlobalConfig, ro
 			SummaryBody:    body,
 		})
 		if err != nil {
-			return actionDoneMsg{message: fmt.Sprintf("毕业沉淀失败: %v", err)}
+			return actionDoneMsg{message: fmt.Sprintf("沉淀到论坛失败: %v", err)}
 		}
 		if card := resp.GetPendingCardId(); card != "" {
-			return actionDoneMsg{warn: true, refresh: true, message: "毕业沉淀需双签确认，卡片 ID: " + card}
+			return actionDoneMsg{warn: true, refresh: true, message: "沉淀到论坛需要双方签字确认，卡片 ID: " + card}
 		}
-		return actionDoneMsg{ok: true, refresh: true, message: fmt.Sprintf("已毕业沉淀到论坛「%s」", firstNonEmpty(title, targetForum))}
+		return actionDoneMsg{ok: true, refresh: true, message: fmt.Sprintf("已沉淀到论坛「%s」", firstNonEmpty(title, targetForum))}
 	}
 }
 
@@ -356,7 +348,7 @@ type forumSearchMsg struct {
 func cmdSearchForum(parent context.Context, clients *Clients, query string, gen uint64) tea.Cmd {
 	return func() tea.Msg {
 		if clients == nil || clients.GlobalForum == nil {
-			return forumSearchMsg{gen: gen, err: fmt.Errorf("未连接到 GlobalForumService")}
+			return forumSearchMsg{gen: gen, err: fmt.Errorf("未连接到 NERV 服务端")}
 		}
 		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
 		defer cancel()
@@ -374,7 +366,7 @@ func cmdSearchForum(parent context.Context, clients *Clients, query string, gen 
 func cmdPostForum(parent context.Context, clients *Clients, g GlobalConfig, title, body string, refs []string) tea.Cmd {
 	return func() tea.Msg {
 		if clients == nil || clients.GlobalForum == nil {
-			return actionDoneMsg{message: "未连接到 GlobalForumService"}
+			return actionDoneMsg{message: "未连接到 NERV 服务端"}
 		}
 		opKey, err := g.NewOpKey(fmt.Sprintf("forum://%s/global/1", g.Issuer))
 		if err != nil {
@@ -393,8 +385,8 @@ func cmdPostForum(parent context.Context, clients *Clients, g GlobalConfig, titl
 		}
 		seq := resp.Msg.GetPost().GetRef().GetSeq()
 		return actionDoneMsg{
-			ok: true, refresh: true, selectTab: tabForum, selectKey: fmt.Sprintf("post:%d", seq),
-			message: fmt.Sprintf("已发布论坛新帖 #%d", seq),
+			ok: true, refresh: true, selectList: listForum, selectKey: fmt.Sprintf("post:%d", seq),
+			message: fmt.Sprintf("已发布新帖 #%d", seq),
 		}
 	}
 }

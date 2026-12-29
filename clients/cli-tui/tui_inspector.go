@@ -72,7 +72,7 @@ func (d *docBuilder) row(spans ...span) {
 	d.lines = append(d.lines, b.String())
 }
 
-// callout 渲染左侧竖条提示块，用于阻塞原因与安全警示。
+// callout 渲染左侧竖条提示块，用于阻塞原因与操作警示。
 func (d *docBuilder) callout(tn uiTone, title, body string) {
 	if len(d.lines) > 0 {
 		d.lines = append(d.lines, "")
@@ -89,22 +89,42 @@ func (d *docBuilder) callout(tn uiTone, title, body string) {
 	}
 }
 
+// box 渲染完整边框的醒目提示框，用于必须离开终端处理的安全事项。
+func (d *docBuilder) box(tn uiTone, title string, body ...string) {
+	if len(d.lines) > 0 {
+		d.lines = append(d.lines, "")
+	}
+	border := d.t.fg(tn)
+	d.lines = append(d.lines, buildBorderLine("╭", "─", "╮", title, "", d.w-2, border, d.t.tones[tn].solid, d.t.muted))
+	for _, text := range body {
+		for _, ln := range wrapDisplayWidth(text, d.w-4) {
+			d.lines = append(d.lines, border.Render("│")+" "+padOrTruncateANSI(d.t.strong(tn).Render(ln), d.w-4)+" "+border.Render("│"))
+		}
+	}
+	d.lines = append(d.lines, border.Render("╰"+strings.Repeat("─", d.w-2)+"╯"))
+}
+
 // ---------- 对象详情 ----------
 
-// docView 是单个对象的完整情报，同时供右栏 Inspector、中窄屏预览与详情弹窗使用。
+// docView 是单个对象的完整情报，同时供右栏详情、中窄屏预览与沉浸式大卡使用。
 type docView struct {
 	title   string // 面板标题
 	heading string
 	status  statusView
 	lines   []string
-	gist    int // 正文起始行：底部预览行数有限，列表已展示的元数据不再占位
-	actions []keyAction
+	gist    int         // 正文起始行：底部预览行数有限，列表已展示的元数据不再占位
+	actions []keyAction // 最常用的 3–4 个动作
+	more    []keyAction // 其余动作，仅在沉浸式大卡与操作菜单中展示
 }
 
 func (m *BoardTUIModel) describe(subject any, w int) docView {
 	d := &docBuilder{t: m.theme, w: w}
 	var v docView
 	switch s := subject.(type) {
+	case BoardProjectItem:
+		v = m.describeProject(d, s)
+	case BoardSwarmItem:
+		v = m.describeSwarm(d, s)
 	case BoardAgentItem:
 		v = m.describeAgent(d, s)
 	case BoardMessageItem:
@@ -117,8 +137,6 @@ func (m *BoardTUIModel) describe(subject any, w int) docView {
 		v = m.describeRoom(d, s)
 	case BoardForumPostItem:
 		v = m.describePost(d, s)
-	case BoardSwarmItem:
-		v = m.describeSwarm(d, s)
 	case BoardNodeItem:
 		v = m.describeNode(d, s)
 	case topoHub:
@@ -128,10 +146,112 @@ func (m *BoardTUIModel) describe(subject any, w int) docView {
 	return v
 }
 
+// ---------- 项目与蜂群 ----------
+
+func (m *BoardTUIModel) describeProject(d *docBuilder, p BoardProjectItem) docView {
+	d.kv(
+		kvPair{"负责人", firstNonEmpty(p.OwnerID, "未登记")},
+		kvPair{"蜂群", fmt.Sprintf("活跃 %d · 已结束 %d", p.ActiveSwarms, p.ArchivedSwarms)},
+		kvPair{"在线成员", fmt.Sprint(p.LiveAgents)},
+	)
+	if p.PendingCards > 0 {
+		d.kvStyled("待审批", fmt.Sprintf("%d 张", p.PendingCards), d.t.strong(toneDanger))
+	}
+	d.section("关联仓库", "")
+	if len(p.RepoPaths) == 0 {
+		d.lines = append(d.lines, d.t.muted.Render("未关联本地目录"))
+	}
+	for _, path := range p.RepoPaths {
+		d.text(path, d.t.text)
+	}
+	active, _ := m.projectSwarms(p.ProjectID)
+	d.section("活跃蜂群", fmt.Sprint(len(active)))
+	if len(active) == 0 {
+		d.lines = append(d.lines, d.t.muted.Render("没有正在进行的蜂群，按 N 发起一个"))
+	}
+	for _, sw := range active {
+		st := swarmStatusView(sw, false)
+		d.row(span{st.glyph + " ", d.t.strong(st.tone)}, span{swarmLabel(sw), d.t.text}, span{" · " + st.label, d.t.muted})
+	}
+	d.section("标识", "")
+	d.kv(kvPair{"项目 ID", p.ProjectID}, kvPair{"论坛", p.ForumScopeRef})
+
+	status := statusView{tuiIconIdle, "没有活跃蜂群", toneNeutral}
+	switch {
+	case p.PendingCards > 0:
+		status = statusView{tuiIconBlocked, "需要关注", toneWarn}
+	case p.ActiveSwarms > 0:
+		status = statusView{tuiIconRunning, "进行中", toneOK}
+	}
+	return docView{
+		title: "项目详情", heading: p.Name, status: status,
+		actions: []keyAction{act("N", "发起新蜂群"), act("M", "全局总览"), act("F", "广场论坛")},
+	}
+}
+
+func (m *BoardTUIModel) describeSwarm(d *docBuilder, sw BoardSwarmItem) docView {
+	d.kvStyled("蜂群 ID", sw.SwarmID, d.t.strong(toneAccent))
+	d.kv(
+		kvPair{"名称", sw.Title},
+		kvPair{"项目", firstNonEmpty(sw.ProjectName, sw.ProjectID)},
+		kvPair{"成员", swarmHeadcount(sw)},
+	)
+	if sw.PendingCards > 0 {
+		d.kvStyled("待审批", fmt.Sprintf("%d 张", sw.PendingCards), d.t.strong(toneDanger))
+	}
+	if sw.CWDMatched {
+		d.kv(kvPair{"目录", "就是你当前所在的目录"})
+	}
+	if agents := m.agentsWhere(func(ag BoardAgentItem) bool { return ag.SwarmID == sw.SwarmID }); len(agents) > 0 {
+		d.section("成员", fmt.Sprint(len(agents)))
+		m.agentRoster(d, agents, func(ag BoardAgentItem) string { return firstNonEmpty(ag.NodeID, "未绑定节点") })
+	}
+	if len(sw.RepoPaths) > 0 {
+		d.section("仓库", "")
+		for _, p := range sw.RepoPaths {
+			d.text(p, d.t.muted)
+		}
+	}
+	d.section("运行信息", "")
+	d.kv(
+		kvPair{"归属", fmt.Sprintf("%s · 代次 %d", firstNonEmpty(sw.AuthorityID, "本机"), sw.HomeEpoch)},
+		kvPair{"协作范围", labelOf(trustModeLabels, sw.TrustMode)},
+	)
+	v := docView{title: "蜂群详情", heading: swarmLabel(sw), status: swarmStatusView(sw, swarmEnded(sw, m.Snapshot.Agents))}
+	if sw.SwarmID != m.SelectedSwarm { // 项目主页或总览图中的蜂群：先进入才能操作
+		v.actions = []keyAction{actEnter("进入蜂群"), act("N", "发起新蜂群"), act("M", "全局总览")}
+		return v
+	}
+	v.actions = []keyAction{act("m", "发消息"), m.createAction()}
+	if m.ActiveTab == tabAgents {
+		v.actions = append(v.actions, act("g", "协作星图"))
+	}
+	v.more = []keyAction{act("X", "紧急停止"), act("U", "解除停止")}
+	return v
+}
+
+func (m *BoardTUIModel) agentRoster(d *docBuilder, agents []BoardAgentItem, tail func(BoardAgentItem) string) {
+	nameW := clampInt(d.w/2-2, 8, 24)
+	for _, ag := range agents {
+		st := agentStatusView(ag.State)
+		d.row(span{st.glyph + " ", d.t.strong(st.tone)}, cell(ag.Name, nameW, d.t.text), span{ag.Harness + " · " + tail(ag), d.t.muted})
+	}
+}
+
+// ---------- 成员 ----------
+
+func (m *BoardTUIModel) agentActions() (actions, more []keyAction) {
+	actions = []keyAction{act("s", "发指令"), act("e", "查卡顿"), act("c", "停本轮")}
+	if m.cfg.OnFocusAgentPane != nil {
+		actions = append(actions, act("f", "跳终端"))
+	}
+	return actions, []keyAction{act("R", "重启"), act("x", "终止")}
+}
+
 func (m *BoardTUIModel) describeAgent(d *docBuilder, ag BoardAgentItem) docView {
 	t := d.t
 	if ag.State == "BLOCKED" {
-		d.callout(toneWarn, fmt.Sprintf("%s 阻塞 · %s", tuiIconBlocked, firstNonEmpty(ag.BlockedKind, "未分类")), ag.BlockedReason)
+		d.callout(toneWarn, tuiIconBlocked+" 卡住了 · "+labelOf(blockedLabels, ag.BlockedKind), ag.BlockedReason)
 	}
 	for _, c := range m.Snapshot.InboxCards {
 		if c.AgentID != ag.AgentID {
@@ -139,55 +259,57 @@ func (m *BoardTUIModel) describeAgent(d *docBuilder, ag BoardAgentItem) docView 
 		}
 		kind, tn := inboxCardKind(c)
 		left, _ := inboxCountdown(c)
-		d.callout(tn, fmt.Sprintf("待签 %s %s · 剩余 %s", firstNonEmpty(c.ShortCode, c.CardID, c.ItemID), kind, left),
-			firstNonEmpty(c.ActionType, c.Kind)+" "+c.Summary)
+		d.callout(tn, fmt.Sprintf("%s %s · 剩余 %s", kind, firstNonEmpty(c.ShortCode, c.CardID, c.ItemID), left), firstNonEmpty(c.Summary, cardAction(c)))
 	}
 
-	d.section("运行", "")
-	d.kv(
-		kvPair{"角色", strings.Join(append([]string{firstNonEmpty(ag.Role, "-")}, ag.RoleFlags...), " + ")},
-		kvPair{"驱动", harnessModel(ag)},
-		kvPair{"强度", ag.Effort},
-		kvPair{"权限", ag.PermissionMode},
-		kvPair{"归属", ag.OwnershipMode},
-		kvPair{"节点", firstNonEmpty(ag.NodeID, "未绑定")},
-	)
+	flags := make([]string, 0, len(ag.RoleFlags)+1)
+	for _, r := range append([]string{ag.Role}, ag.RoleFlags...) {
+		flags = append(flags, labelOf(roleLabels, r))
+	}
 	turn := "空闲"
 	if ag.TurnOpen {
-		turn = "回合进行中"
+		turn = "正在工作"
 	}
-	d.kv(kvPair{"回合", strings.Trim(turn+" · "+ag.QuiesceState, " ·")})
+	d.section("运行", "")
+	d.kv(
+		kvPair{"角色", strings.Trim(strings.Join(flags, " + "), " +")},
+		kvPair{"模型", harnessModel(ag)},
+		kvPair{"思考强度", ag.Effort},
+		kvPair{"本轮", turn},
+		kvPair{"节点", firstNonEmpty(ag.NodeID, "未绑定节点")},
+		kvPair{"权限", ag.PermissionMode},
+		kvPair{"来源", labelOf(ownershipLabels, ag.OwnershipMode)},
+	)
 	detail := m.detailOf(ag)
 	if len(detail.activity) > 0 {
 		last := detail.activity[0]
 		d.kv(kvPair{"最近活动", relAge(last.at, m.now()) + " · " + longWhen(last.at)})
 	}
 
-	d.section("工作区", "")
-	d.kv(kvPair{"目录", ag.WorkDir}, kvPair{"工作树", ag.Worktree}, kvPair{"仓库", ag.RepoID}, kvPair{"基线", ag.BaseCommit})
+	d.section("工作目录", "")
+	d.kv(kvPair{"目录", ag.WorkDir}, kvPair{"工作树", ag.Worktree}, kvPair{"仓库", ag.RepoID}, kvPair{"起始提交", ag.BaseCommit})
 	if firstNonEmpty(ag.WorkDir, ag.Worktree, ag.RepoID) == "" {
-		d.lines = append(d.lines, t.muted.Render("未绑定托管工作区"))
+		d.lines = append(d.lines, t.muted.Render("没有绑定工作目录"))
 	}
 
 	m.describeActivity(d, detail)
 
 	d.section("标识", "")
 	d.kv(
-		kvPair{"Agent", ag.AgentID}, kvPair{"Swarm", ag.SwarmID}, kvPair{"Owner", ag.OwnerID},
-		kvPair{"实例", ag.InstanceID}, kvPair{"信任", ag.TrustTier},
+		kvPair{"成员 ID", ag.AgentID}, kvPair{"蜂群 ID", ag.SwarmID}, kvPair{"所有者", ag.OwnerID},
+		kvPair{"实例", ag.InstanceID}, kvPair{"信任级别", ag.TrustTier}, kvPair{"静默状态", labelOf(quiesceLabels, ag.QuiesceState)},
 	)
 	if ag.RunEpoch > 0 {
-		d.kv(kvPair{"代次", fmt.Sprintf("run %d · stop %d", ag.RunEpoch, ag.StopEpoch)})
+		d.kv(kvPair{"代次", fmt.Sprintf("运行 %d · 停止 %d", ag.RunEpoch, ag.StopEpoch)})
 	}
 	if ag.Redacted {
-		d.lines = append(d.lines, t.muted.Render("跨 Owner 视角，敏感字段已由服务端裁剪"))
+		d.lines = append(d.lines, t.muted.Render("这是其他所有者的成员，敏感信息已由服务端隐藏"))
 	}
 
-	actions := []keyAction{act("s", "引导"), act("c", "取消"), act("x", "终止"), act("R", "重拉"), act("e", "归因")}
-	if m.cfg.OnFocusAgentPane != nil {
-		actions = append(actions, act("f", "聚焦"))
-	}
-	return docView{title: "Agent 详情", heading: ag.Name, status: agentStatusView(ag.State), actions: actions}
+	v := docView{title: "成员详情", heading: ag.Name, status: agentStatusView(ag.State)}
+	v.actions, v.more = m.agentActions()
+	v.actions = append(v.actions, actEnter("放大"))
+	return v
 }
 
 // describeActivity 渲染 AgentActivityService 返回的最近活动时间线。
@@ -215,12 +337,14 @@ func (m *BoardTUIModel) describeActivity(d *docBuilder, detail detailLoader) {
 		case a.kind == "BOARD_POST" || a.kind == "TURN_END":
 			tn = toneOK
 		}
-		d.row(cell(shortWhen(a.at, m.now()), 5, t.subtle), span{a.kind + " ", t.strong(tn)}, span{oneLine(a.title), t.text})
+		d.row(cell(shortWhen(a.at, m.now()), 5, t.subtle), span{labelOf(activityLabels, a.kind) + " ", t.strong(tn)}, span{oneLine(a.title), t.text})
 		if s := oneLine(a.summary); s != "" && s != oneLine(a.title) {
 			d.row(span{"      " + s, t.muted})
 		}
 	}
 }
+
+// ---------- 聊天 ----------
 
 func (m *BoardTUIModel) describeMessage(d *docBuilder, msg BoardMessageItem) docView {
 	from := m.displayName(msg.From)
@@ -228,49 +352,58 @@ func (m *BoardTUIModel) describeMessage(d *docBuilder, msg BoardMessageItem) doc
 	d.kv(
 		kvPair{"频道", m.channelLabel(channelName(msg.Channel))},
 		kvPair{"时间", longWhen(msg.CreatedAt)},
-		kvPair{"意图", msg.Intent},
 	)
 	if len(msg.Mentions) > 0 {
-		d.kvStyled("唤醒", m.mentionList(msg.Mentions), d.t.strong(toneAccent))
+		d.kvStyled("提到", m.mentionList(msg.Mentions), d.t.strong(toneAccent))
 	}
 	d.section(firstNonEmpty(msg.Title, "正文"), "")
 	gist := len(d.lines)
 	d.text(firstNonEmpty(msg.Body, "（空）"), d.t.text)
 	if msg.EventURI != "" || len(msg.RefURIs) > 0 {
 		d.section("引用", "")
-		d.kv(kvPair{"事件", msg.EventURI})
+		d.kv(kvPair{"本条", msg.EventURI})
 		for _, u := range msg.RefURIs {
 			d.kv(kvPair{"关联", u})
 		}
 	}
-	status := statusView{tuiIconSwarm, firstNonEmpty(msg.Intent, "MESSAGE"), toneNeutral}
-	if tag, tn := messageTag(msg); tag != "" {
-		status = statusView{tuiIconSwarm, strings.Trim(tag, "[]"), tn}
+	status := statusView{tuiIconSwarm, labelOf(intentLabels, msg.Intent), toneNeutral}
+	if _, label, tn := messageTag(msg); label != "" {
+		status = statusView{tuiIconSwarm, label, tn}
 	}
-	return docView{title: "消息详情", heading: fmt.Sprintf("#%d · %s", msg.Seq, from), status: status, gist: gist, actions: []keyAction{act("m", "发消息")}}
+	return docView{
+		title: "消息详情", heading: fmt.Sprintf("#%d · %s", msg.Seq, from), status: status, gist: gist,
+		actions: []keyAction{act("m", "发消息"), actEnter("看全文")},
+	}
 }
+
+// ---------- 审批与任务 ----------
 
 func (m *BoardTUIModel) cardKVs(c BoardInboxCard) []kvPair {
 	left, _ := inboxCountdown(c)
+	swarm := c.SwarmID
+	for _, sw := range m.Snapshot.Swarms {
+		if sw.SwarmID == c.SwarmID && sw.Title != "" {
+			swarm = oneLine(sw.Title) + "（" + sw.SwarmID + "）"
+		}
+	}
 	return []kvPair{
-		{"动作", firstNonEmpty(c.ActionType, c.Kind)},
+		{"要做什么", cardAction(c)},
+		{"谁发起的", m.displayName(c.AgentID)},
+		{"所属蜂群", swarm},
+		{"剩余时间", left},
 		{"短码", c.ShortCode},
-		{"剩余", left},
-		{"类别", c.Kind},
-		{"在场要求", c.RequiredPresence},
-		{"主权分级", c.SovereignClass},
-		{"多签", strings.Join(c.RequiredSigners, ", ")},
+		{"签字要求", c.RequiredPresence},
+		{"敏感级别", c.SovereignClass},
+		{"需要签字", strings.Join(c.RequiredSigners, ", ")},
 		{"权威域", c.AuthorityName},
-		{"Swarm", c.SwarmID},
-		{"Agent", m.displayName(c.AgentID)},
 		{"卡片 ID", firstNonEmpty(c.CardID, c.ItemID)},
 	}
 }
 
-// cardParams 渲染服务端生成的权威参数；未签名的 Operator 附注单独标注，不作为签字依据。
+// cardParams 渲染服务端生成的权威参数；未签名的附注单独标注，不作为签字依据。
 func (m *BoardTUIModel) cardParams(d *docBuilder, c BoardInboxCard) {
 	if len(c.RenderedParams) > 0 {
-		d.section("参数", "")
+		d.section("参数对比", "")
 		for _, p := range c.RenderedParams {
 			val, st := p.NewValue, d.t.text
 			if p.OldValue != "" {
@@ -284,9 +417,6 @@ func (m *BoardTUIModel) cardParams(d *docBuilder, c BoardInboxCard) {
 				d.lines = append(d.lines, "  "+st.Render(ln))
 			}
 		}
-	} else if c.Summary != "" {
-		d.section("摘要", "")
-		d.text(c.Summary, d.t.text)
 	}
 	if c.OperatorSummaryUnsigned != "" {
 		d.section("未签名附注", "不作为签字依据")
@@ -296,126 +426,147 @@ func (m *BoardTUIModel) cardParams(d *docBuilder, c BoardInboxCard) {
 
 func (m *BoardTUIModel) describeCard(d *docBuilder, c BoardInboxCard) docView {
 	kind, tn := inboxCardKind(c)
-	v := docView{
-		title: "审批卡详情", heading: firstNonEmpty(c.ShortCode, c.CardID, c.ItemID),
-		status:  statusView{tuiIconBlocked, strings.Trim(kind, "[]"), tn},
-		actions: []keyAction{act("a", "批准"), act("d", "拒绝"), {key: "enter", hint: "Enter", label: "审批"}},
+	v := docView{title: "审批详情", heading: firstNonEmpty(c.ShortCode, c.CardID, c.ItemID), status: statusView{tuiIconBlocked, kind, tn}}
+	if c.Summary != "" {
+		d.text(c.Summary, d.t.bold)
 	}
 	switch {
-	case c.RequiresTCB:
-		d.callout(toneDanger, "需独立 TCB 在场验签", "终端内不可直批，请在可信确认页完成签字。")
-		v.actions = []keyAction{act("o", "打开 TCB"), {key: "enter", hint: "Enter", label: "验签指引"}}
-	case c.CardID == "":
-		v.actions = []keyAction{act("m", "发消息")}
 	case c.Kind == "QUESTION":
-		v.actions = []keyAction{{key: "enter", hint: "Enter", label: "回答"}}
+		v.actions = []keyAction{actEnter("回答")}
+	case c.CardID == "":
+		d.callout(toneWarn, "这是一条提醒，没有需要签字的内容", "选中对应成员按 e 可以查看卡在哪里。")
+		v.actions = []keyAction{actEnter("看详情")}
+	case cardNeedsBrowser(c):
+		where := buildTCBConfirmURL(m.Snapshot.TCBURL, c.CardID)
+		d.box(toneDanger, tuiIconBlocked+" 必须到浏览器签字",
+			"终端里不能直接同意。请按 o 打开签字页，核对短码一致后再签字。",
+			"短码 "+firstNonEmpty(c.ShortCode, "（无）"),
+			"签字页 "+firstNonEmpty(where, "/tcb/confirm（服务端未提供地址）"),
+			"命令行 nervctl device sign --card "+c.CardID)
+		v.actions = []keyAction{act("o", "浏览器签字"), actEnter("验签详情")}
+	default:
+		v.actions = []keyAction{act("a", "同意"), act("d", "拒绝"), act("o", "浏览器")}
 	}
 	if len(d.lines) > 0 {
 		d.lines = append(d.lines, "")
 	}
 	d.kv(m.cardKVs(c)...)
 	m.cardParams(d, c)
-	if c.RequiresTCB {
-		if u := buildTCBConfirmURL(m.Snapshot.TCBURL, c.CardID); u != "" {
-			d.section("可信确认页", "")
-			d.text(u, d.t.fg(toneInfo))
-		}
-	}
 	return v
 }
 
 func (m *BoardTUIModel) describeTask(d *docBuilder, tk BoardTaskItem) docView {
 	if tk.BlockedReason != "" {
-		d.callout(toneDanger, tuiIconBlocked+" 任务阻塞", tk.BlockedReason)
+		d.callout(toneDanger, tuiIconBlocked+" 任务受阻", tk.BlockedReason)
 		d.lines = append(d.lines, "")
 	}
+	d.text(tk.Title, d.t.bold)
 	d.kv(
-		kvPair{"优先级", tk.Priority},
+		kvPair{"优先级", labelOf(priorityLabels, tk.Priority)},
 		kvPair{"负责人", firstNonEmpty(m.displayName(tk.AssigneeAgentID), "未分配")},
-		kvPair{"主线", tk.Workstream},
-		kvPair{"频道", tk.Channel},
+		kvPair{"所属主线", tk.Workstream},
+		kvPair{"频道", m.channelLabel(channelName(tk.Channel))},
 		kvPair{"发起人", m.displayName(tk.CreatedBy)},
-		kvPair{"更新", longWhen(tk.UpdatedAt)},
+		kvPair{"更新时间", longWhen(tk.UpdatedAt)},
 		kvPair{"任务 ID", tk.TaskID},
 	)
-	d.section("标题", "")
-	d.text(tk.Title, d.t.bold)
 	if tk.Body != "" {
 		d.section("说明", "")
 		d.text(tk.Body, d.t.text)
 	}
-	return docView{title: "任务详情", heading: oneLine(tk.Title), status: taskStatusView(tk.Status), actions: []keyAction{act("m", "发消息")}}
+	return docView{
+		title: "任务详情", heading: oneLine(tk.Title), status: taskStatusView(tk.Status),
+		actions: []keyAction{act("n", "新建任务"), act("t", "改状态"), actEnter("看详情")},
+	}
 }
+
+// ---------- 讨论室与论坛 ----------
 
 func (m *BoardTUIModel) describeRoom(d *docBuilder, rm BoardRoomItem) docView {
 	t := d.t
-	blind := isBlindRoom(rm)
 	rhythm, rhythmTone := roomRhythmView(rm)
-	d.kvStyled("节奏", rhythm, t.strong(rhythmTone))
-	if blind {
-		d.kv(kvPair{"轮次", fmt.Sprintf("第 %d 轮 · %s", rm.Round, roomPhaseLabel(rm.Phase))})
+	d.kvStyled("形式", rhythm, t.strong(rhythmTone))
+	if isBlindRoom(rm) {
+		d.kv(kvPair{"轮次", fmt.Sprintf("第 %d 轮 · %s", rm.Round, labelOf(roomPhaseLabels, rm.Phase))})
 		if rm.Round > 0 {
-			d.kvStyled("收稿", progressBar(rm.CommittedCount, rm.VoterCount, 10)+fmt.Sprintf(" %d/%d", rm.CommittedCount, rm.VoterCount), t.fg(toneMauve))
+			d.kvStyled("已提交", progressBar(rm.CommittedCount, rm.VoterCount, 10)+fmt.Sprintf(" %d/%d", rm.CommittedCount, rm.VoterCount), t.fg(toneMauve))
 		}
 		if rm.MinQuorum > 0 {
-			d.kv(kvPair{"法定人数", fmt.Sprint(rm.MinQuorum)})
+			d.kv(kvPair{"最少人数", fmt.Sprint(rm.MinQuorum)})
 		}
 		if rm.Phase == "COMMITTING" {
-			d.kv(kvPair{"截止", longWhen(rm.Deadline)})
+			d.kv(kvPair{"截止时间", longWhen(rm.Deadline)})
 		}
-	}
-	names := make([]string, len(rm.Participants))
-	for i, id := range rm.Participants {
-		names[i] = m.displayName(id)
 	}
 	d.kv(
-		kvPair{"参会", strings.Join(names, "、")},
-		kvPair{"我的身份", rm.MyRole},
+		kvPair{"参会", m.nameList(rm.Participants)},
+		kvPair{"我的角色", labelOf(roomRoleLabels, rm.MyRole)},
 		kvPair{"发起人", m.displayName(rm.CreatedBy)},
-		kvPair{"创建", longWhen(rm.CreatedAt)},
-		kvPair{"作用域", rm.RoomScopeRef},
+		kvPair{"创建时间", longWhen(rm.CreatedAt)},
 	)
-
+	const previewCount = 5
 	detail := m.detailOf(rm)
-	tail := ""
-	if len(detail.messages) > 0 {
-		tail = fmt.Sprintf("%d 条 · 最新在前", len(detail.messages))
+	recent := slices.Clone(detail.messages)
+	slices.Reverse(recent)
+	d.section("最近发言", "Enter 进会议室看全部")
+	m.roomTalk(d, rm, detail, recent[:min(previewCount, len(recent))])
+	d.section("标识", "")
+	d.kv(kvPair{"讨论室", rm.RoomScopeRef})
+	return docView{
+		title: "讨论室详情", heading: oneLine(firstNonEmpty(rm.Topic, rm.RoomScopeRef)), status: roomStatusView(rm),
+		actions: append([]keyAction{actEnter("进会议室")}, append(roomActions(rm), act("n", "新建讨论室"))...),
 	}
-	d.section("会议记录", tail)
+}
+
+func (m *BoardTUIModel) nameList(ids []string) string {
+	names := make([]string, len(ids))
+	for i, id := range ids {
+		names[i] = m.displayName(id)
+	}
+	return strings.Join(names, "、")
+}
+
+// roomTalk 渲染室内发言楼层；messages 由调用方决定顺序与条数。
+func (m *BoardTUIModel) roomTalk(d *docBuilder, rm BoardRoomItem, detail detailLoader, messages []BoardMessageItem) {
+	t := d.t
 	switch {
 	case detail.err != nil:
-		d.text("会议记录不可用: "+detail.err.Error(), t.muted)
+		d.text("发言记录不可用: "+detail.err.Error(), t.muted)
 	case detail.messages == nil && m.cfg.Clients != nil:
 		d.lines = append(d.lines, t.muted.Render("正在读取…"))
+	case len(detail.messages) == 0 && isBlindRoom(rm) && rm.Phase == "COMMITTING":
+		d.text("盲评收稿中：揭晓之前，谁也看不到别人写了什么", t.muted)
 	case len(detail.messages) == 0:
-		note := "暂无发言"
-		if blind && rm.Phase == "COMMITTING" {
-			note = "盲评收稿中，立场正文在揭晓前保持密封"
-		}
-		d.text(note, t.muted)
+		d.text("还没有人发言", t.muted)
 	}
-	actions := []keyAction{{key: "enter", hint: "Enter", label: "展开"}}
-	for _, msg := range slices.Backward(detail.messages) {
+	for i, msg := range messages {
+		if i > 0 {
+			d.lines = append(d.lines, "")
+		}
 		from := m.displayName(msg.From)
 		head := []span{{from, t.speaker(from).Bold(true)}, {fmt.Sprintf(" · #%d %s", msg.Seq, shortWhen(msg.CreatedAt, m.now())), t.subtle}}
 		if msg.Round > 0 {
-			head = append(head, span{fmt.Sprintf(" · R%d", msg.Round), t.fg(toneMauve)})
+			head = append(head, span{fmt.Sprintf(" · 第 %d 轮", msg.Round), t.fg(toneMauve)})
 		}
 		d.row(head...)
 		d.text(firstNonEmpty(msg.Body, "（正文未公开）"), t.text)
-		d.lines = append(d.lines, "")
 	}
-	speak := "发言"
-	if blind {
-		speak = "提交盲稿"
-	}
+}
+
+// roomActions 返回服务端允许当前用户在该讨论室执行的写操作。
+func roomActions(rm BoardRoomItem) []keyAction {
+	var actions []keyAction
 	if roomAllows(rm, roomSpeakAction(rm)) {
-		actions = append(actions, act("m", speak))
+		label := "发言"
+		if isBlindRoom(rm) {
+			label = "提交盲评"
+		}
+		actions = append(actions, act("m", label))
 	}
 	if roomAllows(rm, "promote_to_forum") {
-		actions = append(actions, act("p", "毕业"))
+		actions = append(actions, act("p", "沉淀到论坛"))
 	}
-	return docView{title: "会议室详情", heading: oneLine(firstNonEmpty(rm.Topic, rm.RoomScopeRef)), status: roomStatusView(rm), actions: append(actions, act("n", "新建"))}
+	return actions
 }
 
 func roomSpeakAction(rm BoardRoomItem) string {
@@ -441,7 +592,7 @@ func progressBar(done, total uint32, w int) string {
 func (m *BoardTUIModel) describePost(d *docBuilder, p BoardForumPostItem) docView {
 	from := m.displayName(p.From)
 	d.kvStyled("作者", from, d.t.speaker(from))
-	d.kv(kvPair{"时间", longWhen(p.CreatedAt)}, kvPair{"事件", p.EventURI})
+	d.kv(kvPair{"时间", longWhen(p.CreatedAt)})
 	d.section("正文", "")
 	gist := len(d.lines)
 	d.text(firstNonEmpty(p.Body, "（空）"), d.t.text)
@@ -451,78 +602,32 @@ func (m *BoardTUIModel) describePost(d *docBuilder, p BoardForumPostItem) docVie
 			d.text(u, d.t.fg(toneInfo))
 		}
 	}
+	if p.EventURI != "" {
+		d.section("标识", "")
+		d.text(p.EventURI, d.t.muted)
+	}
 	return docView{
 		title: "帖子详情", heading: oneLine(firstNonEmpty(p.Title, "无标题")),
 		status:  statusView{tuiIconSwarm, fmt.Sprintf("#%d", p.Seq), toneMauve},
 		gist:    gist,
-		actions: []keyAction{{key: "enter", hint: "Enter", label: "展开"}, act("n", "发帖")},
+		actions: []keyAction{actEnter("读全文"), act("n", "发帖")},
 	}
 }
 
-func (m *BoardTUIModel) describeSwarm(d *docBuilder, sw BoardSwarmItem) docView {
-	d.kv(
-		kvPair{"标题", sw.Title},
-		kvPair{"项目", firstNonEmpty(sw.ProjectName, sw.ProjectID)},
-		kvPair{"权威", fmt.Sprintf("%s · epoch %d", firstNonEmpty(sw.AuthorityID, "local"), sw.HomeEpoch)},
-		kvPair{"信任", sw.TrustMode},
-		kvPair{"成员", fmt.Sprintf("运行 %d · 等待 %d · 阻塞 %d", sw.WorkingAgents, sw.WaitingAgents, sw.BlockedAgents)},
-	)
-	if sw.PendingCards > 0 {
-		d.kvStyled("待签", fmt.Sprintf("%d 张", sw.PendingCards), d.t.strong(toneDanger))
-	}
-	if sw.CWDMatched {
-		d.kv(kvPair{"目录", "当前工作目录命中该群"})
-	}
-	if agents := m.agentsWhere(func(ag BoardAgentItem) bool { return ag.SwarmID == sw.SwarmID }); len(agents) > 0 {
-		d.section("成员", fmt.Sprint(len(agents)))
-		m.agentRoster(d, agents, func(ag BoardAgentItem) string { return firstNonEmpty(ag.NodeID, "未绑定") })
-	}
-	if len(sw.RepoPaths) > 0 {
-		d.section("仓库", "")
-		for _, p := range sw.RepoPaths {
-			d.text(p, d.t.muted)
-		}
-	}
-	status := statusView{tuiIconWaiting, "IDLE", toneInfo}
-	switch {
-	case sw.BlockedAgents > 0 || sw.PendingCards > 0:
-		status = statusView{tuiIconBlocked, "ATTENTION", toneWarn}
-	case sw.WorkingAgents > 0:
-		status = statusView{tuiIconRunning, "ACTIVE", toneOK}
-	}
-	return docView{
-		title: "Swarm 详情", heading: sw.SwarmID, status: status,
-		actions: []keyAction{act("m", "发消息"), act("n", "拉起"), act("X", "急停"), act("U", "解锁")},
-	}
-}
+// ---------- 节点与中枢 ----------
 
-func (m *BoardTUIModel) agentsWhere(keep func(BoardAgentItem) bool) []BoardAgentItem {
-	var out []BoardAgentItem
-	for _, ag := range m.Snapshot.Agents {
-		if keep(ag) {
-			out = append(out, ag)
-		}
-	}
-	return out
-}
-
-func (m *BoardTUIModel) agentRoster(d *docBuilder, agents []BoardAgentItem, tail func(BoardAgentItem) string) {
-	nameW := clampInt(d.w/2-2, 8, 24)
-	for _, ag := range agents {
-		st := agentStatusView(ag.State)
-		d.row(span{st.glyph + " ", d.t.strong(st.tone)}, cell(ag.Name, nameW, d.t.text), span{ag.Harness + " · " + tail(ag), d.t.muted})
-	}
-}
-
-// knownHarnesses 是 NERV 原生支持的全部驱动，用于在节点情报卡中呈现完整可用性矩阵。
+// knownHarnesses 是 NERV 原生支持的全部 Harness，用于在节点详情中呈现完整可用性矩阵。
 var knownHarnesses = []string{"claude", "codex", "antigravity", "opencode", "pi", "dsh", "acp", "sdk"}
+
+func nodeStatusView(nd BoardNodeItem) statusView {
+	if nd.Online {
+		return statusView{tuiIconRunning, "在线", toneOK}
+	}
+	return statusView{tuiIconIdle, "离线", toneNeutral}
+}
 
 func (m *BoardTUIModel) describeNode(d *docBuilder, nd BoardNodeItem) docView {
 	t := d.t
-	status := statusView{tuiIconIdle, "OFFLINE", toneNeutral}
-	if nd.Online {
-		status = statusView{tuiIconRunning, "ONLINE", toneOK}
-	}
 	latency := "未测得"
 	if nd.DirectLatencyMs > 0 {
 		latency = fmt.Sprintf("%d ms", nd.DirectLatencyMs)
@@ -531,30 +636,31 @@ func (m *BoardTUIModel) describeNode(d *docBuilder, nd BoardNodeItem) docView {
 	if nd.HeartbeatAt != "" {
 		heartbeat = relAge(nd.HeartbeatAt, m.now()) + " · " + longWhen(nd.HeartbeatAt)
 	}
+	trust := ""
+	if nd.LocalTrustOnly {
+		trust = "只信任本机操作"
+	}
 	d.kv(
 		kvPair{"节点 ID", nd.NodeID},
-		kvPair{"登记态", nd.State},
-		kvPair{"直连延迟", latency},
-		kvPair{"中继", firstNonEmpty(nd.RelayRegion, "未经中继")},
-		kvPair{"心跳", heartbeat},
 		kvPair{"主机", nd.Hostname},
-		kvPair{"平台", strings.Trim(nd.OS+"/"+nd.Arch, "/")},
-		kvPair{"Owner", nd.OwnerID},
+		kvPair{"系统", strings.Trim(nd.OS+"/"+nd.Arch, "/")},
+		kvPair{"直连延迟", latency},
+		kvPair{"中继区域", firstNonEmpty(nd.RelayRegion, "未经中继")},
+		kvPair{"上次心跳", heartbeat},
+		kvPair{"登记状态", nd.State},
+		kvPair{"所有者", nd.OwnerID},
+		kvPair{"信任范围", trust},
 	)
-	if nd.LocalTrustOnly {
-		d.kv(kvPair{"信任", "LOCAL_TRUST_ONLY（仅本机信任）"})
-	}
 
-	d.section("Harness 矩阵", fmt.Sprintf("%d 可用", len(nd.Harnesses)))
+	d.section("可用 Harness", fmt.Sprintf("%d 种", len(nd.Harnesses)))
 	all := slices.Clone(knownHarnesses)
 	for _, h := range nd.Harnesses {
 		if !slices.Contains(all, h) {
 			all = append(all, h)
 		}
 	}
-	cellW := 14
-	perRow := max(1, d.w/(cellW+1))
-	for chunk := range slices.Chunk(all, perRow) {
+	const cellW = 14
+	for chunk := range slices.Chunk(all, max(1, d.w/(cellW+1))) {
 		var spans []span
 		for _, h := range chunk {
 			if slices.Contains(nd.Harnesses, h) {
@@ -567,38 +673,39 @@ func (m *BoardTUIModel) describeNode(d *docBuilder, nd BoardNodeItem) docView {
 	}
 
 	agents := m.agentsWhere(func(ag BoardAgentItem) bool { return ag.NodeID == nd.NodeID })
-	d.section("挂载 Agent", fmt.Sprint(len(agents)))
+	d.section("运行在这里的成员", fmt.Sprint(len(agents)))
 	if len(agents) == 0 {
-		d.lines = append(d.lines, t.muted.Render("该节点当前未承载 Agent"))
+		d.lines = append(d.lines, t.muted.Render("这个节点上还没有成员"))
 	}
 	m.agentRoster(d, agents, func(ag BoardAgentItem) string { return shortSwarmID(ag.SwarmID) })
 	if len(nd.LocalSwarms) > 0 {
 		d.section("承载蜂群", "")
 		d.text(strings.Join(nd.LocalSwarms, "、"), t.text)
 	}
-	return docView{title: "节点详情", heading: nd.NodeID, status: status}
+	return docView{title: "节点详情", heading: nd.NodeID, status: nodeStatusView(nd), actions: []keyAction{actEnter("放大")}}
 }
 
 func (m *BoardTUIModel) describeHub(d *docBuilder) docView {
 	s := m.Snapshot.Summary
-	stream := "轮询刷新"
+	stream := "定时轮询"
 	if m.streamLive {
-		stream = "实时事件流"
+		stream = "实时推送"
 	}
 	d.kv(
-		kvPair{"权威", m.hubAuthority()},
+		kvPair{"归属", m.hubAuthority()},
 		kvPair{"节点", fmt.Sprintf("%d 在线 / %d 登记", s.NodesOnline, s.NodesTotal)},
+		kvPair{"项目", fmt.Sprint(len(m.Snapshot.Projects))},
 		kvPair{"蜂群", fmt.Sprint(s.SwarmsTotal)},
-		kvPair{"Agent", fmt.Sprintf("运行 %d · 等待 %d · 阻塞 %d", s.WorkingAgents, s.WaitingAgents, s.BlockedAgents)},
+		kvPair{"成员", fmt.Sprintf("运行 %d · 待命 %d · 阻塞 %d", s.WorkingAgents, s.WaitingAgents, s.BlockedAgents)},
 		kvPair{"待审批", fmt.Sprint(s.PendingCards)},
-		kvPair{"同步", stream},
-		kvPair{"控制台", m.Snapshot.WebURL},
-		kvPair{"可信端", m.Snapshot.TCBURL},
+		kvPair{"数据更新", stream},
+		kvPair{"网页", m.Snapshot.WebURL},
+		kvPair{"签字页", m.Snapshot.TCBURL},
 	)
-	return docView{title: "Hub 详情", heading: m.hubAuthority(), status: statusView{tuiIconSwarm, "HUB", toneAccent}, actions: []keyAction{act("w", "网页")}}
+	return docView{title: "中枢详情", heading: m.hubAuthority(), status: statusView{tuiIconSwarm, "中枢", toneAccent}, actions: []keyAction{act("o", "打开网页")}}
 }
 
-// ---------- 右栏 Inspector 与中窄屏预览 ----------
+// ---------- 右栏详情与中窄屏预览 ----------
 
 func (m *BoardTUIModel) headingLine(v docView, w int) string {
 	pill := m.theme.pill(v.status.String(), v.status.tone)
@@ -608,7 +715,7 @@ func (m *BoardTUIModel) headingLine(v docView, w int) string {
 
 func (m *BoardTUIModel) renderInspector(r uiRect) string {
 	t, w, bodyH := m.theme, r.w-4, r.h-2
-	opts := panelBoxOpts{title: "详情", width: r.w, height: r.h, focused: m.focus == paneDetail}
+	opts := panelBoxOpts{title: "详情与动作", width: r.w, height: r.h, focused: m.focus == paneDetail}
 	subject := m.currentSubject()
 	if subject == nil {
 		opts.lines = m.emptyState(r.w-2, bodyH, "未选中条目")
@@ -617,16 +724,11 @@ func (m *BoardTUIModel) renderInspector(r uiRect) string {
 	v := m.describe(subject, w)
 	opts.title = v.title
 
-	buttons, hits := flowButtons(v.actions, w, func(a keyAction, _ int) string { return t.pill(a.hint+" "+a.label, toneAccent) })
-	foot := []string{}
+	var foot []string
+	buttons, hits := flowButtons(v.actions, w, func(a keyAction, _ int) string { return t.tones[toneAccent].soft.Render(a.button()) })
 	if len(buttons) > 0 && bodyH >= 10 {
-		foot = append(foot, t.inactiveBorder.Render(strings.Repeat("─", w)))
-		foot = append(foot, buttons...)
-		for _, h := range hits {
-			h.x += r.x + 2
-			h.y += r.y + 1 + bodyH - len(buttons)
-			m.actionHits = append(m.actionHits, h)
-		}
+		foot = append([]string{t.inactiveBorder.Render(strings.Repeat("─", w))}, buttons...)
+		m.addHits(hits, r.x+2, r.y+1+bodyH-len(buttons))
 	}
 	head := []string{m.headingLine(v, w), t.inactiveBorder.Render(strings.Repeat("─", w))}
 	viewH := max(1, bodyH-len(head)-len(foot))
@@ -638,9 +740,7 @@ func (m *BoardTUIModel) renderInspector(r uiRect) string {
 	}
 	opts.scroll = scrollInfo{offset: m.detailScroll, visible: viewH, total: len(v.lines)}
 	opts.scrollFrom = len(head)
-	if len(v.lines) > viewH {
-		opts.footer = fmt.Sprintf("%d%%", 100*(m.detailScroll+viewH)/len(v.lines))
-	}
+	opts.footer = opts.scroll.percent()
 	return renderPanelBox(t, opts)
 }
 
@@ -660,7 +760,7 @@ func (m *BoardTUIModel) renderPreview(w, avail int) []string {
 		return nil
 	}
 	v := m.describe(subject, w-2)
-	out := []string{m.theme.sectionLine(v.title, "Enter 详情", toneAccent, w), " " + m.headingLine(v, w-2)}
+	out := []string{m.theme.sectionLine(v.title, "Enter 深入", toneAccent, w), " " + m.headingLine(v, w-2)}
 	for _, ln := range v.lines[v.gist:] {
 		if len(out) == rows {
 			break

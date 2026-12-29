@@ -52,6 +52,13 @@ type boardTestStub struct {
 	now             time.Time
 
 	browseForum func(ctx context.Context) ([]*nervv1.BoardMessage, error) // 为 nil 时等同服务端未实现
+	roster      *boardRoster                                              // 非 nil 时整体替换默认的项目、蜂群与成员
+}
+
+type boardRoster struct {
+	projects []*nervv1.Project
+	swarms   []*nervv1.Swarm
+	agents   []*nervv1.Agent
 }
 
 func (s *boardTestStub) BrowseGlobalForum(ctx context.Context, _ *connect.Request[nervv1alpha1.BrowseGlobalForumRequest]) (*connect.Response[nervv1alpha1.BrowseGlobalForumResponse], error) {
@@ -162,6 +169,9 @@ func (s *boardTestStub) ListProjects(ctx context.Context, _ *connect.Request[ner
 	if err := s.sleepRPC(ctx, false); err != nil {
 		return nil, err
 	}
+	if s.roster != nil {
+		return connect.NewResponse(&nervv1.ListProjectsResponse{Projects: s.roster.projects}), nil
+	}
 	projs := []*nervv1.Project{
 		{ProjectId: "proj-alpha", Name: "Alpha", RepoIds: []string{s.repoA}},
 		{ProjectId: "proj-beta", Name: "Beta", RepoIds: []string{s.repoB}},
@@ -181,6 +191,9 @@ func (s *boardTestStub) ListSwarms(ctx context.Context, _ *connect.Request[nervv
 	s.mu.Lock()
 	s.listSwarmsCalls++
 	s.mu.Unlock()
+	if s.roster != nil {
+		return connect.NewResponse(&nervv1.ListSwarmsResponse{Swarms: s.roster.swarms}), nil
+	}
 	swarms := []*nervv1.Swarm{
 		{
 			SwarmId:     "sw-alpha",
@@ -234,6 +247,9 @@ func (s *boardTestStub) GetMeshOverview(ctx context.Context, _ *connect.Request[
 func (s *boardTestStub) ListAgents(ctx context.Context, _ *connect.Request[nervv1.ListAgentsRequest]) (*connect.Response[nervv1.ListAgentsResponse], error) {
 	if err := s.sleepRPC(ctx, false); err != nil {
 		return nil, err
+	}
+	if s.roster != nil {
+		return connect.NewResponse(&nervv1.ListAgentsResponse{Agents: s.roster.agents}), nil
 	}
 	s.mu.Lock()
 	unblock := s.unblockAgents
@@ -433,6 +449,14 @@ func TestBoardJSONSnapshotCWDMatchAndWatchStream(t *testing.T) {
 	if snap.UpdatedAt == "" {
 		t.Fatal("updated_at 不能为空")
 	}
+	// 增量字段：项目按当前目录置顶并汇总活态，蜂群补充 dead_agents
+	if ps := snap.Projects; len(ps) != 2 || ps[0].ProjectID != "proj-beta" || ps[0].Name != "Beta" || !ps[0].CWDMatched || ps[0].ActiveSwarms != 1 || ps[0].LiveAgents != 1 ||
+		!slices.Contains(ps[0].RepoPaths, repoB) || ps[1].ProjectID != "proj-alpha" || ps[1].CWDMatched || ps[1].LiveAgents != 3 || ps[1].PendingCards != 2 {
+		t.Fatalf("projects 汇总不符预期: %+v", snap.Projects)
+	}
+	if snap.Swarms[0].DeadAgents != 1 || !strings.Contains(out, `"dead_agents"`) {
+		t.Fatalf("dead_agents 应统计已退出成员: %+v", snap.Swarms[0])
+	}
 
 	// 2. --json --watch 持续输出多行 NDJSON，context 取消后以 0 干净退出
 	watchCtx, cancel := context.WithTimeout(context.Background(), 550*time.Millisecond)
@@ -456,6 +480,93 @@ func TestBoardJSONSnapshotCWDMatchAndWatchStream(t *testing.T) {
 		if frame.SelectedSwarmID != "sw-alpha" {
 			t.Fatalf("第 %d 帧未保持选中 sw-alpha: %q", i, frame.SelectedSwarmID)
 		}
+	}
+}
+
+// TestBoardProjectsAggregationAndDefaultSelection 验证项目汇总、排序、未登记项目归集，以及默认蜂群绝不落在已结束旧群上。
+func TestBoardProjectsAggregationAndDefaultSelection(t *testing.T) {
+	t.Parallel()
+	const (
+		working = nervv1.RuntimeState_RUNTIME_STATE_WORKING
+		waiting = nervv1.RuntimeState_RUNTIME_STATE_WAITING
+		dead    = nervv1.RuntimeState_RUNTIME_STATE_DEAD
+	)
+	swarm := func(id, project string) *nervv1.Swarm { return &nervv1.Swarm{SwarmId: id, ProjectId: project} }
+	agent := func(id, swarmID string, state nervv1.RuntimeState, worktree string) *nervv1.Agent {
+		return &nervv1.Agent{AgentId: id, SwarmId: swarmID, Name: id, RuntimeState: state,
+			DisplayMeta: &nervv1.AgentDisplayMeta{Tokens: map[string]string{"worktree_path": worktree}}}
+	}
+	projects := []*nervv1.Project{
+		{ProjectId: "p-zeta", Name: "zeta", RepoIds: []string{"/repo/zeta"}},
+		{ProjectId: "p-idle", Name: "idle"},
+		{ProjectId: "p-nerv", Name: "nerv", OwnerId: "human:alice", RepoIds: []string{"/repo/nerv"}, ForumScopeRef: "forum://hub-local/project.p-nerv/1"},
+	}
+	full := &boardRoster{
+		projects: projects,
+		swarms: []*nervv1.Swarm{
+			swarm("sw-1-old", "p-nerv"), swarm("sw-2-run", "p-nerv"), swarm("sw-3-new", "p-nerv"),
+			swarm("sw-4-legacy", "proj-ghost"), swarm("sw-5-loose", ""), swarm("sw-6-old", "p-zeta"),
+		},
+		agents: []*nervv1.Agent{
+			agent("ag-1", "sw-1-old", dead, ""), agent("ag-2", "sw-2-run", working, "/wt/nerv-tui"), agent("ag-2d", "sw-2-run", dead, ""),
+			agent("ag-4", "sw-4-legacy", working, ""), agent("ag-5", "sw-5-loose", waiting, ""), agent("ag-6", "sw-6-old", dead, ""),
+		},
+	}
+	ended := &boardRoster{projects: projects, swarms: []*nervv1.Swarm{full.swarms[0], full.swarms[5]}, agents: []*nervv1.Agent{full.agents[0], full.agents[5]}}
+	for _, tc := range []struct {
+		name     string
+		roster   *boardRoster
+		args     []string
+		selected string
+		order    []string
+	}{
+		{"当前目录项目置顶并跳过旧群", full, []string{"--cwd", "/repo/nerv/internal"}, "sw-2-run", []string{"nerv", "proj-ghost", "未分组", "idle", "zeta"}},
+		{"成员独立工作树同样算当前目录", full, []string{"--cwd", "/wt/nerv-tui"}, "sw-2-run", []string{"nerv", "proj-ghost", "未分组", "idle", "zeta"}},
+		{"当前目录项目只有旧群时改选其他活跃群", full, []string{"--cwd", "/repo/zeta"}, "sw-2-run", []string{"zeta", "nerv", "proj-ghost", "未分组", "idle"}},
+		{"没有匹配目录", full, []string{"--cwd", "/elsewhere"}, "sw-2-run", []string{"nerv", "proj-ghost", "未分组", "idle", "zeta"}},
+		{"显式指定旧群", full, []string{"--cwd", "/repo/nerv", "--swarm", "sw-1-old"}, "sw-1-old", nil},
+		{"全部已结束时仍给出有效蜂群", ended, []string{"--cwd", "/repo/zeta"}, "sw-6-old", []string{"zeta", "idle", "nerv"}},
+		{"只有项目没有蜂群", &boardRoster{projects: projects}, []string{"--cwd", "/elsewhere"}, "", []string{"idle", "nerv", "zeta"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ts := httptest.NewServer((&boardTestStub{roster: tc.roster, now: time.Unix(1760000000, 0)}).handler())
+			defer ts.Close()
+			code, out, errOut := runCLI(newTestApp(ts, false), append([]string{"--endpoint", ts.URL, "board", "--json"}, tc.args...)...)
+			if code != clitui.ExitOK {
+				t.Fatalf("board --json 失败: code=%d err=%s", code, errOut)
+			}
+			var snap clitui.BoardSnapshot
+			if err := json.Unmarshal([]byte(out), &snap); err != nil {
+				t.Fatalf("解析快照失败: %v", err)
+			}
+			if snap.SelectedSwarmID != tc.selected {
+				t.Fatalf("默认蜂群应为 %q，实际 %q", tc.selected, snap.SelectedSwarmID)
+			}
+			byID := map[string]clitui.BoardProjectItem{}
+			var order []string
+			for _, p := range snap.Projects {
+				byID[p.ProjectID] = p
+				order = append(order, p.Name)
+			}
+			if tc.order != nil && !slices.Equal(order, tc.order) {
+				t.Fatalf("项目顺序应为 %v，实际 %v", tc.order, order)
+			}
+			if tc.roster != full {
+				return
+			}
+			nerv := byID["p-nerv"]
+			if nerv.OwnerID != "human:alice" || nerv.ForumScopeRef != "forum://hub-local/project.p-nerv/1" || !slices.Equal(nerv.RepoPaths, []string{"/repo/nerv", "/wt/nerv-tui"}) ||
+				nerv.ActiveSwarms != 2 || nerv.ArchivedSwarms != 1 || nerv.LiveAgents != 1 {
+				t.Fatalf("nerv 项目汇总不符预期（新空群算活跃、旧群算已结束）: %+v", nerv)
+			}
+			if z := byID["p-zeta"]; z.ActiveSwarms != 0 || z.ArchivedSwarms != 1 {
+				t.Fatalf("zeta 项目应只有 1 个已结束蜂群: %+v", z)
+			}
+			if g, loose := byID["proj-ghost"], byID[""]; g.ActiveSwarms != 1 || loose.Name != "未分组" || loose.LiveAgents != 1 {
+				t.Fatalf("未登记项目的蜂群应归入兼容项目: %+v %+v", g, loose)
+			}
+		})
 	}
 }
 
@@ -512,7 +623,8 @@ func TestBoardSnapshotForumOptionalAndExtendedFields(t *testing.T) {
 			if ag := snap.Agents[i]; ag.Effort != "high" || ag.PermissionMode != "AUTO_WORKSPACE" {
 				t.Fatalf("Effort / PermissionMode 应取自服务端展示元数据: %+v", ag)
 			}
-			for _, key := range []string{`"selected_swarm_id"`, `"swarms"`, `"nodes"`, `"agents"`, `"messages"`, `"rooms"`, `"tasks"`, `"inbox_cards"`, `"summary"`, `"updated_at"`, `"agent_id"`, `"runtime_state"`, `"room_scope_ref"`, `"short_code"`} {
+			for _, key := range []string{`"selected_swarm_id"`, `"swarms"`, `"nodes"`, `"agents"`, `"messages"`, `"rooms"`, `"tasks"`, `"inbox_cards"`, `"summary"`, `"updated_at"`, `"agent_id"`, `"runtime_state"`, `"room_scope_ref"`, `"short_code"`,
+				`"project_id"`, `"working_agents"`, `"waiting_agents"`, `"blocked_agents"`, `"pending_cards"`, `"cwd_matched"`, `"tcb_url"`} {
 				if !strings.Contains(out, key) {
 					t.Fatalf("既有 JSON 字段 %s 不得改名或删除", key)
 				}
@@ -541,10 +653,10 @@ func TestBoardInteractiveTUIViewsKeysAndHerdrSidebarHook(t *testing.T) {
 	app.TermProbe = &probe
 	app.IO.In = pr
 
-	// 依次按视图热键 2 -> 3 -> 5 -> 1 -> r -> q，留足单帧渲染间隔供 Bubble Tea v2 渲染全部视图
+	// 依次浏览四个视图，再刷新并退出，留足单帧渲染间隔供 Bubble Tea v2 渲染全部视图
 	go func() {
 		defer pw.Close()
-		for _, ch := range []string{"2", "3", "5", "1", "r", "q"} {
+		for _, ch := range []string{"2", "3", "4", "1", "r", "q"} {
 			time.Sleep(45 * time.Millisecond)
 			_, _ = pw.Write([]byte(ch))
 		}
@@ -558,13 +670,15 @@ func TestBoardInteractiveTUIViewsKeysAndHerdrSidebarHook(t *testing.T) {
 		t.Fatalf("交互式 TUI 必须进入并在退出时恢复备用屏")
 	}
 	for _, want := range []string{
-		"1:Agents",
-		"2:Board",
-		"3:Inbox",
+		"1 成员",
+		"2 聊天",
+		"3 审批与任务",
+		"4 讨论室",
+		"项目与蜂群",
+		"全局总览 · 节点 1/2",
 		"sw-alpha",
-		"node-local",
 		"builder",
-		"[DONE]",
+		"[完成]",
 		"面板架构评审",
 		"PERM-7788",
 		"实现 herdr 宿主探测",
@@ -954,11 +1068,7 @@ func TestBoardTUINarrow58ColZeroWrapAllTabs(t *testing.T) {
 	dims := [][2]int{{58, 39}, {58, 24}, {48, 20}, {40, 14}, {86, 26}, {100, 30}, {120, 34}, {160, 40}}
 	for _, dim := range dims {
 		w, h := dim[0], dim[1]
-		tabLabel := "1:Agents"
-		if w < 86 {
-			tabLabel = "1:Ag"
-		}
-		for tab := 0; tab < 6; tab++ {
+		for tab := range 4 {
 			model.ActiveTab = tab
 			frame := model.Render(w, h)
 			rows := strings.Split(frame, "\n")
@@ -977,8 +1087,10 @@ func TestBoardTUINarrow58ColZeroWrapAllTabs(t *testing.T) {
 			if !strings.Contains(rows[0], "NERV") {
 				t.Fatalf("(%dx%d tab=%d) 第 0 行应为标题栏，实际: %q", w, h, tab, rows[0])
 			}
-			if !strings.Contains(rows[2], tabLabel) {
-				t.Fatalf("(%dx%d tab=%d) 第 2 行应为视图标签栏，实际: %q", w, h, tab, rows[2])
+			for _, label := range []string{"1 成员", "2 聊天", "3 审批", "4 讨论室"} {
+				if !strings.Contains(rows[2], label) {
+					t.Fatalf("(%dx%d tab=%d) 第 2 行应为完整的标签栏，缺少 %q，实际: %q", w, h, tab, label, stripANSISeq(rows[2]))
+				}
 			}
 		}
 	}
@@ -1062,7 +1174,7 @@ func TestBoardConcurrentFetchAndNonBlockingKeys(t *testing.T) {
 		t.Fatalf("fetchBoardSnapshot 应并发拉取（期望 < 380ms），实际耗时 %v（疑似退化为串行）", elapsed)
 	}
 
-	// 2. 交互 TUI 按键 0ms 非阻塞：首帧之后每次刷新耗时 400ms，连续按 j/k/2/3/1/q 总耗时应远低于 400ms
+	// 2. 交互 TUI 按键 0ms 非阻塞：首帧之后每次刷新耗时 400ms，连续切工作区、切标签并退出的总耗时应远低于 400ms
 	slowRefreshStub := &boardTestStub{repoA: repoA, repoB: repoB, pendingCards: 1, afterFirstDelay: 400 * time.Millisecond, now: now}
 	ts2 := httptest.NewServer(slowRefreshStub.handler())
 	defer ts2.Close()
@@ -1081,7 +1193,7 @@ func TestBoardConcurrentFetchAndNonBlockingKeys(t *testing.T) {
 		doneCh <- tuiApp.Run(context.Background(), []string{"--endpoint", ts2.URL, "board", "--interval", "5s"})
 	}()
 
-	// 等待首帧拉取完成（ListSwarmsCalls >= 1）后开始计时并发送触发刷新的 j/k 与导航键
+	// 等待首帧拉取完成（ListSwarmsCalls >= 1）后开始计时并发送触发刷新的切群键 ] 与导航键
 	waitInit := time.Now().Add(2 * time.Second)
 	for time.Now().Before(waitInit) {
 		slowRefreshStub.mu.Lock()
@@ -1094,7 +1206,7 @@ func TestBoardConcurrentFetchAndNonBlockingKeys(t *testing.T) {
 	}
 
 	keyStart := time.Now()
-	_, _ = pw.Write([]byte("jk231q"))
+	_, _ = pw.Write([]byte("]231q"))
 	_ = pw.Close()
 
 	tuiCode := <-doneCh
@@ -1103,10 +1215,10 @@ func TestBoardConcurrentFetchAndNonBlockingKeys(t *testing.T) {
 		t.Fatalf("异步按键测试退出码异常: code=%d err=%s", tuiCode, errBuf.String())
 	}
 	if keyElapsed >= 250*time.Millisecond {
-		t.Fatalf("j/k/2/3/1/q 按键处理耗时 %v >= 250ms，疑似被同步 doRefresh 阻塞", keyElapsed)
+		t.Fatalf("]/2/3/1/q 按键处理耗时 %v >= 250ms，疑似被同步 doRefresh 阻塞", keyElapsed)
 	}
 	if !strings.Contains(outBuf.String(), "sw-beta") {
-		t.Fatalf("按 j 后应立即从缓存快照重绘出选中 sw-beta")
+		t.Fatalf("按 ] 后应立即从缓存快照重绘出选中 sw-beta")
 	}
 }
 
@@ -1221,7 +1333,7 @@ func TestBoardHerdrDualColorTokensClearAndFocusPane(t *testing.T) {
 		return slices.Contains(args, "nerv=sw:2 ag:4") && slices.Contains(args, "--clear-token") && slices.Contains(args, "nerv_alert")
 	}, "清除陈旧 nerv_alert Token")
 
-	// 3. 在 Agents 列表（按 Name 排序: builder[0], coordinator[1], verifier[2]）
+	// 3. 在成员列表（按 Name 排序: builder[0], coordinator[1], verifier[2]）
 	// - builder (index 0) 具备 worktree_path=wtBuilder，按 f 应跳进 wA:p-builder
 	// - verifier (index 2) 无 Worktree/RepoID，回退至所属 Swarm RepoPaths[0]=repoA，按 f 应跳进 wA:p-repo
 	_, _ = pw.Write([]byte("f"))
@@ -1252,8 +1364,8 @@ func TestBoardHerdrDualColorTokensClearAndFocusPane(t *testing.T) {
 	if !slices.Equal(gotFocus, []string{"wA:p-builder", "wA:p-repo"}) {
 		t.Fatalf("f 键聚焦顺序不符预期（应先跳 worktree 再回退 Swarm RepoPaths[0]）: got=%v", gotFocus)
 	}
-	if !strings.Contains(outBuf.String(), "f 聚焦") {
-		t.Fatalf("herdr 宿主下底栏应展示 f 聚焦 提示")
+	if !strings.Contains(outBuf.String(), "f 跳终端") {
+		t.Fatalf("herdr 宿主下成员动作应展示「f 跳终端」")
 	}
 
 	// 4. 验证找不到匹配目录/面板时返回明确中文错误给 TUI Toast
@@ -1281,7 +1393,7 @@ func TestBoardHerdrDualColorTokensClearAndFocusPane(t *testing.T) {
 	if code2 != clitui.ExitOK {
 		t.Fatalf("无匹配面板场景应正常退出: code=%d err=%s", code2, errOut2)
 	}
-	if !strings.Contains(out2, "聚焦面板失败") || !strings.Contains(out2, "未在 herdr 中找到匹配工作目录") {
+	if !strings.Contains(out2, "跳转终端失败") || !strings.Contains(out2, "未在 herdr 中找到匹配工作目录") {
 		t.Fatalf("无匹配面板时 Toast 未展示明确中文错误:\n%s", out2)
 	}
 }
@@ -1480,7 +1592,7 @@ func TestBoardHerdrAutoFollowLongestPrefixAndPinnedSwarm(t *testing.T) {
 		t.Fatalf("自动跟随模式退出异常: code=%d err=%s", code, errBuf.String())
 	}
 	rendered := stripANSISeq(outBuf.String())
-	if !strings.Contains(rendered, "sw-sub") || !strings.Contains(rendered, "已跟随宿主切换至 Swarm sw-beta") {
+	if !strings.Contains(rendered, "sw-sub") || !strings.Contains(rendered, "已跟随宿主切换到蜂群 sw-beta") {
 		t.Fatalf("自动跟随未按最长路径前缀依次切群 (sw-sub -> sw-beta):\n%s", rendered)
 	}
 

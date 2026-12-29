@@ -20,7 +20,8 @@ const (
 	tuiIconDead    = "✕"
 	tuiIconDone    = "✓"
 	tuiIconSwarm   = "◆"
-	tuiIconCursor  = "▸"
+	tuiIconFolded  = "▸"
+	tuiIconOpened  = "▾"
 	tuiIconIdle    = "○"
 	tuiIconBar     = "▌"
 	tuiIconThumb   = "┃"
@@ -58,8 +59,10 @@ type tuiTheme struct {
 	bold     lipgloss.Style
 	muted    lipgloss.Style
 	subtle   lipgloss.Style
-	dimmed   lipgloss.Style // Modal 打开时的底层画面
 	selBg    color.Color
+	veil     color.Color    // 悬浮卡打开时底层画面向其渐隐的幕布色
+	veilText color.Color    // 默认前景色文字被幕布压暗后的颜色
+	shadow   lipgloss.Style // 悬浮卡右侧与底部的投影
 	speakers []lipgloss.Style
 }
 
@@ -93,8 +96,10 @@ func newTUITheme(isDark bool) tuiTheme {
 		bold:           lipgloss.NewStyle().Bold(true),
 		muted:          fg(muted),
 		subtle:         fg(pick("#8A93A8", "#6B7499")),
-		dimmed:         fg(pick("#A9B1C2", "#4A5170")),
 		selBg:          pick("#DCE6FB", "#283457"),
+		veil:           pick("#F2F4F9", "#12141F"),
+		veilText:       pick("#A9B1C2", "#59617F"),
+		shadow:         fg(pick("#9AA3B5", "#2C3148")).Background(pick("#CDD3DF", "#07080D")),
 		speakers: []lipgloss.Style{
 			fg(accent), fg(mauve), fg(teal), fg(green), fg(amber), fg(pick("#BE185D", "#FF9E9E")),
 		},
@@ -142,32 +147,32 @@ func (s statusView) String() string { return s.glyph + " " + s.label }
 func agentStatusView(state string) statusView {
 	switch state {
 	case "RUNNING":
-		return statusView{tuiIconRunning, "RUN", toneOK}
+		return statusView{tuiIconRunning, "运行", toneOK}
 	case "WAITING":
-		return statusView{tuiIconWaiting, "WAIT", toneInfo}
+		return statusView{tuiIconWaiting, "待命", toneInfo}
 	case "BLOCKED":
-		return statusView{tuiIconBlocked, "BLK", toneWarn}
+		return statusView{tuiIconBlocked, "阻塞", toneWarn}
 	case "DEAD":
-		return statusView{tuiIconDead, "DEAD", toneDanger}
+		return statusView{tuiIconDead, "退出", toneNeutral}
 	case "SUSPENDED":
-		return statusView{tuiIconIdle, "SUSP", toneNeutral}
+		return statusView{tuiIconIdle, "暂停", toneNeutral}
 	default:
-		return statusView{tuiIconIdle, firstNonEmpty(state, "UNK"), toneNeutral}
+		return statusView{tuiIconIdle, "未知", toneNeutral}
 	}
 }
 
 func taskStatusView(status string) statusView {
 	switch status {
 	case "IN_PROGRESS":
-		return statusView{tuiIconRunning, status, toneInfo}
+		return statusView{tuiIconRunning, "进行中", toneInfo}
 	case "BLOCKED":
-		return statusView{tuiIconBlocked, status, toneDanger}
+		return statusView{tuiIconBlocked, "阻塞", toneDanger}
 	case "DONE":
-		return statusView{tuiIconDone, status, toneOK}
+		return statusView{tuiIconDone, "已完成", toneOK}
 	case "OPEN":
-		return statusView{tuiIconIdle, status, toneAccent}
+		return statusView{tuiIconIdle, "待办", toneAccent}
 	default:
-		return statusView{tuiIconDead, firstNonEmpty(status, "-"), toneNeutral}
+		return statusView{tuiIconDead, "已取消", toneNeutral}
 	}
 }
 
@@ -267,9 +272,19 @@ func (s scrollInfo) thumb(rows int) (start, end int) {
 	return start, start + size
 }
 
+// percent 返回已浏览到的百分比；内容无需滚动时为空串。
+func (s scrollInfo) percent() string {
+	if s.total <= s.visible {
+		return ""
+	}
+	return fmt.Sprintf("%d%%", 100*(s.offset+s.visible)/s.total)
+}
+
 type panelBoxOpts struct {
 	title      string
 	badge      string
+	badgeTone  uiTone // 零值为弱化文字，否则以该色调加粗强调
+	note       string // 内嵌下边框左侧的弱化标识
 	footer     string
 	lines      []string
 	width      int
@@ -281,7 +296,7 @@ type panelBoxOpts struct {
 	scrollFrom int // 滚动条轨道起始正文行（跳过固定表头）
 }
 
-// renderPanelBox 渲染圆角面板：标题胶囊内嵌上边框，计数内嵌下边框，滚动条滑块叠加在右边框上。
+// renderPanelBox 渲染圆角面板：标题胶囊内嵌上边框，标识与计数内嵌下边框，滚动条滑块叠加在右边框上。
 // 严格保证宽 == width 且高 == height。
 func renderPanelBox(theme tuiTheme, opts panelBoxOpts) string {
 	w := max(4, opts.width)
@@ -300,10 +315,15 @@ func renderPanelBox(theme tuiTheme, opts panelBoxOpts) string {
 		titleSt = theme.tones[tone].solid
 	}
 
+	badgeSt := theme.muted
+	if opts.badgeTone != toneNeutral {
+		badgeSt = theme.strong(opts.badgeTone)
+	}
+
 	innerW := w - 2
 	bodyRows := h - 2
 	out := make([]string, 0, h)
-	out = append(out, buildBorderLine(bdr.TopLeft, bdr.Top, bdr.TopRight, opts.title, opts.badge, innerW, borderSt, titleSt, theme.muted))
+	out = append(out, buildBorderLine(bdr.TopLeft, bdr.Top, bdr.TopRight, opts.title, opts.badge, innerW, borderSt, titleSt, badgeSt))
 
 	leftEdge := borderSt.Render(bdr.Left)
 	rightEdge := borderSt.Render(bdr.Right)
@@ -320,7 +340,7 @@ func renderPanelBox(theme tuiTheme, opts panelBoxOpts) string {
 		}
 		out = append(out, leftEdge+padOrTruncateANSI(content, innerW)+edge)
 	}
-	out = append(out, buildBorderLine(bdr.BottomLeft, bdr.Bottom, bdr.BottomRight, "", opts.footer, innerW, borderSt, theme.muted, theme.muted))
+	out = append(out, buildBorderLine(bdr.BottomLeft, bdr.Bottom, bdr.BottomRight, opts.note, opts.footer, innerW, borderSt, theme.subtle, theme.muted))
 	return strings.Join(out, "\n")
 }
 

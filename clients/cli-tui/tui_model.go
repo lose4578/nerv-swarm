@@ -28,16 +28,35 @@ const (
 	layoutWide
 )
 
-// 六大主视图下标，与 BoardTUIModel.ActiveTab 及快捷键 1–6 一一对应。
+// 当前蜂群的四个视图下标，与 BoardTUIModel.ActiveTab 及快捷键 1–4 一一对应。
 const (
 	tabAgents = iota
 	tabBoard
 	tabInbox
-	tabTopology
 	tabRooms
-	tabForum
 	tabCount
 )
+
+// listID 标识界面上的每一份可选列表；前四个与视图下标一致。
+type listID int
+
+const (
+	listProject listID = iota + tabCount // 项目主页的蜂群
+	listTree                             // 左栏项目树
+	listMap                              // 全局总览图：全局拓扑树
+	listNodes                            // 全局总览图：节点能力矩阵
+	listStar                             // 本群协作星图
+	listForum                            // 广场论坛
+	listCards                            // 待审批中心
+	listCount
+)
+
+// listState 是单份列表的光标、滚动窗口与筛选词。
+type listState struct {
+	cursor int
+	scroll scrollState
+	filter string
+}
 
 type toastLevel int
 
@@ -114,8 +133,8 @@ func (s *scrollState) reveal(cursor, first, last, height, total int) int {
 	return s.offset
 }
 
-// BoardTUIModel 是 NERV 基于 Charm v2 (Bubble Tea v2 + Lip Gloss v2 + Bubbles v2) 的第一等交互式 TUI 模型。
-// 左栏 Swarms/Nodes、中栏六大主视图、右栏 Inspector，全部操作经北向 ConnectRPC 闭环。
+// BoardTUIModel 是 NERV 终端控制台的唯一状态机，按三维组织：
+// X 轴为左栏项目树、中栏工作区与右栏详情；Y 轴为块内条目与滚动；Z 轴为 layers 中逐层叠放的悬浮卡。
 type BoardTUIModel struct {
 	ctx    context.Context
 	cfg    BoardTUIConfig
@@ -123,9 +142,8 @@ type BoardTUIModel struct {
 	isDark bool
 
 	Host            TermHostInfo
-	ActiveTab       int // 见 tabAgents … tabForum
-	SelectedSwarm   string
-	SwarmCursor     int
+	ActiveTab       int    // 见 tabAgents … tabRooms
+	SelectedSwarm   string // 空表示左栏停在项目行或「已结束」分组上
 	Snapshot        BoardSnapshot
 	LastErr         string
 	LastRefreshTime string
@@ -133,21 +151,21 @@ type BoardTUIModel struct {
 	width  int
 	height int
 
-	focus             focusPane
-	sidebarCursor     int
-	sidebarNodeCursor int
-	sidebarScroll     scrollState
-	mainCursor        [tabCount]int
-	mainScroll        [tabCount]scrollState
-	detailScroll      int
-	boardFollow       bool // 消息流光标停在最新一条时随新消息自动跟随
+	focus        focusPane
+	lists        [listCount]listState
+	detailScroll int
+	boardFollow  bool // 消息流光标停在最新一条时随新消息自动跟随
+
+	treeKey  string          // 左栏选中行的稳定身份
+	treeOpen map[string]bool // 用户或跳转明确设置过的展开状态
+	landed   bool            // 已完成首次默认落地
 
 	filterActive bool
-	filters      [tabCount]string
+	filterList   listID
 	filterInput  textinput.Model
 
-	boardChannel string // 空表示 #all
-	topoStar     bool   // false=全局拓扑，true=群内协作星图
+	boardChannel string // 空表示全部频道
+	mapNodes     bool   // 全局总览图：false=全局拓扑树，true=节点能力矩阵
 	forum        forumSearch
 	detail       detailLoader
 
@@ -155,24 +173,21 @@ type BoardTUIModel struct {
 	refreshInFlight  bool
 	refreshGen       uint64
 	stopEpochBySwarm map[string]uint64
-	pendingSelect    [tabCount]string
+	pendingSelect    map[listID]string // 写入成功后待新快照到达时选中的条目
+	pendingOpen      string            // 创建成功后待新快照到达时打开的树行
 	toast            toastState
 	toastSeq         uint64
-	modal            tuiModalState
 
-	// 最近一次渲染的命中表（供原生鼠标点击与局部滚轮命中检测）
-	rectTopAlert   uiRect
-	rectNarrowPrev uiRect
-	rectNarrowNext uiRect
-	rectSidebar    uiRect
-	rectMain       uiRect
-	rectDetail     uiRect
-	rectTabs       [tabCount]uiRect
-	rectTopoModes  [2]uiRect
-	channelHits    []hitRect
-	sidebarHits    []hitRect
-	mainHits       []hitRect
-	actionHits     []keyHit
+	layers []*overlayLayer
+
+	// 最近一次渲染的底层命中表（供原生鼠标点击与局部滚轮命中检测）
+	rectSidebar uiRect
+	rectMain    uiRect
+	rectDetail  uiRect
+	channelHits []hitRect
+	sidebarHits []hitRect
+	mainHits    []hitRect
+	actionHits  []keyHit
 
 	// 外部联动钩子（流切换回调）
 	onSwarmChanged func(swarmID, scopeRef string)
@@ -217,7 +232,9 @@ func NewBoardTUIModelWithConfig(ctx context.Context, cfg BoardTUIConfig) *BoardT
 		focus:            paneMain,
 		boardFollow:      true,
 		filterInput:      fi,
+		treeOpen:         make(map[string]bool),
 		stopEpochBySwarm: make(map[string]uint64),
+		pendingSelect:    make(map[listID]string),
 	}
 }
 
@@ -239,55 +256,42 @@ func (m *BoardTUIModel) now() time.Time {
 
 // ---------- 快照应用与光标锚定 ----------
 
-// ApplySnapshot 将最新看板快照应用到模型。各视图光标按条目身份（而非下标）锚定，
-// 避免刷新导致条目增减时光标悄悄落到另一个 Agent 或审批卡上。
+// ApplySnapshot 将最新看板快照应用到模型。各列表光标按条目身份（而非下标）锚定，
+// 避免刷新导致条目增减时光标悄悄落到另一个成员或审批卡上。
 func (m *BoardTUIModel) ApplySnapshot(snap BoardSnapshot, err error) {
 	if err != nil {
 		m.LastErr = err.Error()
 		return
 	}
-	var anchors [tabCount]string
-	for tab := range anchors {
-		anchors[tab] = m.pendingSelect[tab]
-		if items := m.mainItems(tab); anchors[tab] == "" && len(items) > 0 {
-			anchors[tab] = subjectKey(items[clampInt(m.mainCursor[tab], 0, len(items)-1)])
+	var anchors [listCount]string
+	for id := range listCount {
+		anchors[id] = m.pendingSelect[id]
+		if items := m.items(id); anchors[id] == "" && len(items) > 0 {
+			anchors[id] = subjectKey(items[clampInt(m.lists[id].cursor, 0, len(items)-1)])
 		}
 	}
-	sideAnchor := ""
-	if entries := m.sidebarItems(); m.sidebarCursor < len(entries) {
-		sideAnchor = subjectKey(entries[m.sidebarCursor])
-	}
+	clear(m.pendingSelect)
 
 	m.LastErr = ""
 	if snap.ForumPosts == nil {
 		snap.ForumPosts = m.Snapshot.ForumPosts // 本次未取到论坛时沿用上一份，避免视图闪空
 	}
+	snap.Projects = aggregateBoardProjects(snap.Projects, snap.Swarms, snap.Agents, normalizeMatchPath(m.cfg.Cwd))
 	m.Snapshot = snap
 	m.LastRefreshTime = snap.UpdatedAt
-	if snap.SelectedSwarmID != "" {
-		m.SelectedSwarm = snap.SelectedSwarmID
-	}
-	m.syncSwarmCursor()
+	m.syncTree()
 
-	for tab, key := range anchors {
-		items := m.mainItems(tab)
-		if i := indexOfSubject(items, key); i >= 0 {
-			m.mainCursor[tab] = i
+	for id, key := range anchors {
+		if i := indexOfSubject(m.items(listID(id)), key); i >= 0 {
+			m.lists[id].cursor = i
 		}
 	}
-	m.pendingSelect = [tabCount]string{}
 	if m.boardFollow {
-		m.mainCursor[tabBoard] = max(0, len(m.mainItems(tabBoard))-1)
+		m.lists[tabBoard].cursor = max(0, len(m.items(tabBoard))-1)
 	}
-	if i := indexOfSubject(m.sidebarItems(), sideAnchor); i >= 0 && m.focus == paneSidebar {
-		m.sidebarCursor = i
-	} else {
-		m.sidebarCursor = m.SwarmCursor
-	}
-	if m.modal.subject != nil {
-		items := append(m.mainItems(m.ActiveTab), m.sidebarItems()...)
-		if i := indexOfSubject(items, subjectKey(m.modal.subject)); i >= 0 {
-			m.modal.subject = unwrapSubject(items[i])
+	for _, ly := range m.layers {
+		if fresh := m.findSubject(subjectKey(ly.subject)); fresh != nil {
+			ly.subject = fresh
 		}
 	}
 	m.clampCursors()
@@ -300,31 +304,37 @@ func indexOfSubject(items []any, key string) int {
 	return slices.IndexFunc(items, func(it any) bool { return subjectKey(it) == key })
 }
 
-func (m *BoardTUIModel) syncSwarmCursor() {
-	if len(m.Snapshot.Swarms) == 0 {
-		m.SwarmCursor = 0
-		return
+// findSubject 在最新快照中按稳定身份查找对象，供悬浮卡刷新其正在展示的内容。
+func (m *BoardTUIModel) findSubject(key string) any {
+	s := m.Snapshot
+	for _, group := range [][]any{
+		anySlice(s.Projects), anySlice(s.Swarms), anySlice(s.Agents), anySlice(s.Nodes), anySlice(s.Messages),
+		anySlice(s.Rooms), anySlice(s.Tasks), anySlice(s.InboxCards), anySlice(s.ForumPosts),
+	} {
+		if i := indexOfSubject(group, key); i >= 0 {
+			return group[i]
+		}
 	}
-	i := slices.IndexFunc(m.Snapshot.Swarms, func(sw BoardSwarmItem) bool { return sw.SwarmID == m.SelectedSwarm })
-	if i < 0 {
-		i = clampInt(m.SwarmCursor, 0, len(m.Snapshot.Swarms)-1)
-		m.SelectedSwarm = m.Snapshot.Swarms[i].SwarmID
+	return nil
+}
+
+func anySlice[T any](in []T) []any {
+	out := make([]any, len(in))
+	for i, v := range in {
+		out[i] = v
 	}
-	m.SwarmCursor = i
+	return out
 }
 
 func (m *BoardTUIModel) clampCursors() {
-	m.sidebarCursor = clampInt(m.sidebarCursor, 0, len(m.sidebarItems())-1)
-	if swarmsN := len(m.Snapshot.Swarms); m.sidebarCursor >= swarmsN && len(m.Snapshot.Nodes) > 0 {
-		m.sidebarNodeCursor = m.sidebarCursor - swarmsN
-	}
-	m.sidebarNodeCursor = clampInt(m.sidebarNodeCursor, 0, len(m.Snapshot.Nodes)-1)
-	for tab := range m.mainCursor {
-		m.mainCursor[tab] = clampInt(m.mainCursor[tab], 0, len(m.mainItems(tab))-1)
+	for id := range listCount {
+		if id != listTree {
+			m.lists[id].cursor = clampInt(m.lists[id].cursor, 0, len(m.items(id))-1)
+		}
 	}
 }
 
-// swarmDataReady 表示快照中的消息、会议室与任务确属当前选中群（切群后新快照到达前为 false）。
+// swarmDataReady 表示快照中的消息、讨论室与任务确属当前选中群（切群后新快照到达前为 false）。
 func (m *BoardTUIModel) swarmDataReady() bool {
 	return m.Snapshot.SelectedSwarmID == "" || m.Snapshot.SelectedSwarmID == m.SelectedSwarm
 }
@@ -338,37 +348,14 @@ func (m *BoardTUIModel) swarmMessages() []BoardMessageItem {
 }
 
 func (m *BoardTUIModel) resetSwarmViews() {
-	m.mainCursor = [tabCount]int{}
-	m.mainScroll = [tabCount]scrollState{}
+	for tab := range tabCount {
+		m.lists[tab] = listState{}
+	}
+	m.stopFilter()
 	m.detailScroll = 0
 	m.boardChannel = ""
 	m.boardFollow = true
 	m.clampCursors()
-}
-
-func (m *BoardTUIModel) selectSwarmByIndex(idx int) tea.Cmd {
-	n := len(m.Snapshot.Swarms)
-	if n == 0 {
-		return nil
-	}
-	idx = (idx + n) % n
-	m.sidebarCursor = idx
-	return m.switchSwarm(m.Snapshot.Swarms[idx].SwarmID)
-}
-
-func (m *BoardTUIModel) switchSwarm(swarmID string) tea.Cmd {
-	changed := swarmID != m.SelectedSwarm
-	m.SelectedSwarm = swarmID
-	if i := slices.IndexFunc(m.Snapshot.Swarms, func(sw BoardSwarmItem) bool { return sw.SwarmID == swarmID }); i >= 0 {
-		m.SwarmCursor = i
-	}
-	if changed {
-		m.resetSwarmViews()
-		if m.onSwarmChanged != nil {
-			m.onSwarmChanged(swarmID, boardScopeForSnapshotSwarm(m.Snapshot, swarmID, m.cfg.Global.Issuer))
-		}
-	}
-	return m.triggerRefresh(true)
 }
 
 func (m *BoardTUIModel) triggerRefresh(preempt bool) tea.Cmd {
@@ -446,24 +433,14 @@ func (m *BoardTUIModel) handleMsg(msg tea.Msg) tea.Cmd {
 		if sid == "" || sid == m.SelectedSwarm {
 			return nil
 		}
-		refresh := m.switchSwarm(sid)
-		if m.focus != paneSidebar || m.sidebarCursor < len(m.Snapshot.Swarms) {
-			m.sidebarCursor = m.SwarmCursor
+		refresh := m.openKey(swarmKey(sid))
+		if m.SelectedSwarm != sid {
+			return nil // 快照中尚无该蜂群
 		}
-		return tea.Batch(m.showToast(toastInfo, "已跟随宿主切换至 Swarm "+sid), refresh)
+		return tea.Batch(m.showToast(toastInfo, "已跟随宿主切换到蜂群 "+sid), refresh)
 
 	case snapshotResultMsg:
-		if msg.gen != m.refreshGen {
-			return nil
-		}
-		m.refreshInFlight = false
-		if msg.err != nil && (errors.Is(msg.err, context.Canceled) || m.ctx.Err() != nil) {
-			return nil
-		}
-		m.ApplySnapshot(msg.snap, msg.err)
-		if msg.err == nil && m.cfg.OnSnapshot != nil {
-			m.cfg.OnSnapshot(msg.snap)
-		}
+		return m.applySnapshotResult(msg)
 
 	case detailDueMsg:
 		if msg.gen == m.detail.gen {
@@ -484,9 +461,10 @@ func (m *BoardTUIModel) handleMsg(msg tea.Msg) tea.Cmd {
 		return m.applyActionDone(msg)
 
 	case explainResultMsg:
-		if m.modal.kind == modalDetail && m.modal.explainAgentID == msg.agentID {
-			m.modal.render = explainRenderer(msg.kvs, msg.err)
-			m.modal.scroll = 0
+		for _, ly := range m.layers {
+			if ag, ok := ly.subject.(BoardAgentItem); ok && ly.kind == layerExplain && ag.AgentID == msg.agentID {
+				ly.explain = &msg
+			}
 		}
 
 	case toastClearMsg:
@@ -501,24 +479,52 @@ func (m *BoardTUIModel) handleMsg(msg tea.Msg) tea.Cmd {
 		m.handleMouseWheel(msg.Mouse())
 
 	case tea.PasteMsg:
-		switch {
-		case m.modal.isOpen():
-			return m.updateModalInput(msg)
+		switch ly := m.top(); {
 		case m.filterActive:
 			return m.updateFilterInput(msg)
+		case ly != nil && ly.kind == layerForm:
+			return m.updateFormInput(ly, msg)
+		case ly != nil && ly.kind == layerPalette:
+			return m.updatePaletteInput(ly, msg)
 		}
 
 	case tea.KeyPressMsg:
-		switch {
-		case m.modal.isOpen():
-			return m.updateModal(msg)
-		case m.filterActive:
-			return m.handleFilterKey(msg)
-		default:
-			return m.handleKey(msg.String())
+		ks := msg.String()
+		if ks == "ctrl+c" {
+			return tea.Quit
 		}
+		if m.filterActive {
+			return m.handleFilterKey(ks, msg)
+		}
+		if ly := m.top(); ly != nil {
+			return m.layerKey(ly, ks, msg)
+		}
+		return m.handleKey(ks)
 	}
 	return nil
+}
+
+func (m *BoardTUIModel) applySnapshotResult(msg snapshotResultMsg) tea.Cmd {
+	if msg.gen != m.refreshGen {
+		return nil
+	}
+	m.refreshInFlight = false
+	if msg.err != nil && (errors.Is(msg.err, context.Canceled) || m.ctx.Err() != nil) {
+		return nil
+	}
+	m.ApplySnapshot(msg.snap, msg.err)
+	if msg.err != nil {
+		return nil
+	}
+	if m.cfg.OnSnapshot != nil {
+		m.cfg.OnSnapshot(msg.snap)
+	}
+	if m.pendingOpen == "" {
+		return nil
+	}
+	key := m.pendingOpen
+	m.pendingOpen = ""
+	return m.openKey(key)
 }
 
 func (m *BoardTUIModel) applyActionDone(msg actionDoneMsg) tea.Cmd {
@@ -533,8 +539,9 @@ func (m *BoardTUIModel) applyActionDone(msg actionDoneMsg) tea.Cmd {
 		m.stopEpochBySwarm[msg.stopSwarmID] = msg.stopEpoch
 	}
 	if msg.selectKey != "" {
-		m.pendingSelect[msg.selectTab] = msg.selectKey
+		m.pendingSelect[msg.selectList] = msg.selectKey
 	}
+	m.pendingOpen = msg.openKey
 	cmds := []tea.Cmd{m.showToast(lvl, msg.message)}
 	if msg.refresh {
 		m.detail.loadedAt = time.Time{} // 写入成功后立即重取当前对象详情
@@ -545,17 +552,25 @@ func (m *BoardTUIModel) applyActionDone(msg actionDoneMsg) tea.Cmd {
 
 // ---------- 筛选与论坛检索 ----------
 
-func (m *BoardTUIModel) handleFilterKey(msg tea.KeyPressMsg) tea.Cmd {
-	switch msg.String() {
-	case "ctrl+c":
-		return tea.Quit
+func (m *BoardTUIModel) startFilter(id listID) tea.Cmd {
+	m.filterActive, m.filterList = true, id
+	m.filterInput.SetValue(m.lists[id].filter)
+	return m.filterInput.Focus()
+}
+
+func (m *BoardTUIModel) stopFilter() {
+	m.filterActive = false
+	m.filterInput.Blur()
+}
+
+func (m *BoardTUIModel) handleFilterKey(ks string, msg tea.KeyPressMsg) tea.Cmd {
+	switch ks {
 	case "esc":
-		m.clearFilter()
+		m.clearFilter(m.filterList)
 		return nil
 	case "enter":
-		m.filterActive = false
-		m.filterInput.Blur()
-		if m.ActiveTab == tabForum {
+		m.stopFilter()
+		if m.filterList == listForum {
 			return m.submitForumSearch()
 		}
 		return nil
@@ -566,296 +581,332 @@ func (m *BoardTUIModel) handleFilterKey(msg tea.KeyPressMsg) tea.Cmd {
 func (m *BoardTUIModel) updateFilterInput(msg tea.Msg) tea.Cmd {
 	var cmd tea.Cmd
 	m.filterInput, cmd = m.filterInput.Update(msg)
-	m.filters[m.ActiveTab] = strings.TrimSpace(m.filterInput.Value())
-	m.mainCursor[m.ActiveTab] = 0
-	m.boardFollow = false
+	m.lists[m.filterList].filter = strings.TrimSpace(m.filterInput.Value())
+	m.lists[m.filterList].cursor = 0
+	if m.filterList == tabBoard {
+		m.boardFollow = false
+	}
 	return cmd
 }
 
-func (m *BoardTUIModel) clearFilter() {
-	m.filterActive = false
-	m.filterInput.Blur()
-	m.filterInput.SetValue("")
-	m.filters[m.ActiveTab] = ""
-	if m.ActiveTab == tabForum {
+func (m *BoardTUIModel) clearFilter(id listID) {
+	m.stopFilter()
+	m.lists[id].filter = ""
+	if id == listForum {
 		m.forum = forumSearch{gen: m.forum.gen + 1}
 	}
 	m.clampCursors()
 }
 
-// submitForumSearch 将论坛视图的本地筛选词提交为服务端 CJK FTS5 检索；空词等价于清除检索。
+// submitForumSearch 将论坛卡的本地筛选词提交为服务端 CJK FTS5 检索；空词等价于恢复全量列表。
 func (m *BoardTUIModel) submitForumSearch() tea.Cmd {
-	query := m.filters[tabForum]
+	query := m.lists[listForum].filter
 	if query == "" {
-		m.clearFilter()
+		m.clearFilter(listForum)
 		return nil
 	}
-	m.filters[tabForum] = ""
-	m.mainCursor[tabForum] = 0
+	m.lists[listForum] = listState{}
 	m.forum = forumSearch{query: query, gen: m.forum.gen + 1, loading: true}
 	return cmdSearchForum(m.ctx, m.cfg.Clients, query, m.forum.gen)
 }
 
-// ---------- 键盘 ----------
+// ---------- 键盘：底层工作台 ----------
+
+// mainList 返回中栏当前展示的列表：选中蜂群时为四视图之一，否则为项目主页。
+func (m *BoardTUIModel) mainList() listID {
+	if m.SelectedSwarm == "" {
+		return listProject
+	}
+	return listID(m.ActiveTab)
+}
 
 func (m *BoardTUIModel) setTab(tab int) {
 	m.ActiveTab = tab
 	m.focus = paneMain
 	m.detailScroll = 0
-	m.filterActive = false
-	m.filterInput.Blur()
+	m.stopFilter()
+}
+
+// globalKey 处理在任何一层都一键直达的全局入口（输入类悬浮卡除外）。
+func (m *BoardTUIModel) globalKey(ks string) (cmd tea.Cmd, handled bool) {
+	switch ks {
+	case "M":
+		m.openMap()
+	case "F":
+		m.openForum()
+	case "I":
+		m.openInbox("")
+	case "N":
+		return m.openWizard(wizardAuto), true
+	case "space", " ", "ctrl+k":
+		return m.openPalette(), true
+	case "?":
+		m.pushLayer(&overlayLayer{kind: layerHelp, tone: toneAccent})
+	case "r":
+		m.detail.loadedAt, m.detail.err = time.Time{}, nil
+		return tea.Batch(m.showToast(toastInfo, "正在刷新…"), m.triggerRefresh(true)), true
+	default:
+		return nil, false
+	}
+	return nil, true
 }
 
 func (m *BoardTUIModel) handleKey(ks string) tea.Cmd {
+	if cmd, ok := m.globalKey(ks); ok {
+		return cmd
+	}
 	switch ks {
-	case "q", "ctrl+c":
+	case "q":
 		return tea.Quit
 	case "esc":
-		m.clearFilter()
-	case "?":
-		m.openHelpModal()
-	case "1", "2", "3", "4", "5", "6":
+		m.clearFilter(m.mainList())
+	case "1", "2", "3", "4":
+		if m.SelectedSwarm == "" {
+			return m.showToast(toastInfo, "请先在左栏选中一个蜂群，或按 Enter 展开蜂群")
+		}
 		m.setTab(int(ks[0] - '1'))
 	case "tab":
 		m.cycleFocus(1)
 	case "shift+tab":
 		m.cycleFocus(-1)
 	case "l", "right":
-		return m.switchInnerTab(1)
+		return m.moveInside(1)
 	case "h", "left":
-		return m.switchInnerTab(-1)
-	case "]", "[":
-		if len(m.Snapshot.Swarms) > 1 {
-			if ks == "]" {
-				return m.selectSwarmByIndex(m.SwarmCursor + 1)
-			}
-			return m.selectSwarmByIndex(m.SwarmCursor - 1)
+		return m.moveInside(-1)
+	case "]":
+		return m.cycleWorkspace(1)
+	case "[":
+		return m.cycleWorkspace(-1)
+	case "g":
+		if m.SelectedSwarm != "" && m.ActiveTab == tabAgents {
+			m.openStar()
+			return nil
 		}
-	case "j", "down":
-		return m.moveCursor(1)
-	case "k", "up":
-		return m.moveCursor(-1)
-	case "pgdown", "ctrl+d":
-		return m.moveCursor(6)
-	case "pgup", "ctrl+u":
-		return m.moveCursor(-6)
-	case "g", "home":
-		return m.moveCursor(-1 << 20)
-	case "G", "end":
-		return m.moveCursor(1 << 20)
+		return m.moveCursor(-jumpAll)
 	case "/":
 		m.focus = paneMain
-		m.filterActive = true
-		m.filterInput.SetValue(m.filters[m.ActiveTab])
-		return m.filterInput.Focus()
-	case "r":
-		return tea.Batch(m.showToast(toastInfo, "正在刷新看板快照…"), m.triggerRefresh(true))
+		return m.startFilter(m.mainList())
 	case "enter":
 		return m.handleEnterKey()
 	case ",", "<":
 		m.cycleChannel(-1)
 	case ".", ">":
 		m.cycleChannel(1)
-	case "t", "space":
-		if m.ActiveTab == tabTopology {
-			m.setTopologyMode(!m.topoStar)
-		}
-	case "w":
-		return cmdOpenBrowser(m.cfg.OpenURLFn, "Web Console", buildWebConsoleURL(m.Snapshot.WebURL, m.SelectedSwarm, m.ActiveTab))
 	case "a", "d":
-		return m.openInboxAction(ks == "a")
-	case "o":
-		card, _ := m.actionableCard()
-		return cmdOpenBrowser(m.cfg.OpenURLFn, "TCB 确认页", buildTCBConfirmURL(m.Snapshot.TCBURL, card.CardID))
-	case "m":
-		return m.openComposeModal()
-	case "n":
-		return m.openCreateModal()
-	case "p":
-		if m.ActiveTab == tabRooms {
-			return m.openPromoteRoomModal()
+		return m.decideCard(m.actionableCard(), ks == "a")
+	default:
+		if delta, ok := cursorDelta(ks); ok {
+			return m.moveCursor(delta)
 		}
-	case "s", "c", "x", "R", "e":
-		ag, ok := m.selectedAgent()
-		if !ok {
-			return m.showToast(toastWarn, "请先选中一个 Agent")
-		}
-		return m.openAgentAction(ks, ag)
-	case "f":
-		if m.cfg.OnFocusAgentPane != nil {
-			ag, ok := m.selectedAgent()
-			if !ok {
-				return m.showToast(toastWarn, "请先选中一个 Agent")
-			}
-			return cmdFocusAgentPane(m.cfg.OnFocusAgentPane, ag)
-		}
-	case "X", "U":
-		if m.SelectedSwarm == "" {
-			return m.showToast(toastWarn, "当前未选中 Swarm")
-		}
-		kind := confirmEmergencyStop
-		if ks == "U" {
-			kind = confirmResumeStop
-		}
-		return m.openConfirmModal(kind, BoardAgentItem{}, m.SelectedSwarm)
+		return m.actionKey(ks, m.currentSubject())
 	}
 	return nil
 }
 
-// openAgentAction 打开针对单个 Agent 的操作弹窗（主界面热键与详情弹窗共用）。
-func (m *BoardTUIModel) openAgentAction(key string, ag BoardAgentItem) tea.Cmd {
+const jumpAll = 1 << 20
+
+// cursorDelta 解析纵向移动键；jumpAll 级别的位移由各列表自行夹取到首尾。
+func cursorDelta(ks string) (int, bool) {
+	switch ks {
+	case "j", "down":
+		return 1, true
+	case "k", "up":
+		return -1, true
+	case "pgdown", "ctrl+d":
+		return 8, true
+	case "pgup", "ctrl+u":
+		return -8, true
+	case "g", "home":
+		return -jumpAll, true
+	case "G", "end":
+		return jumpAll, true
+	default:
+		return 0, false
+	}
+}
+
+// actionKey 执行针对对象的动作键；底层工作台与悬浮卡共用，subject 即界面正在展示的对象。
+func (m *BoardTUIModel) actionKey(ks string, subject any) tea.Cmd {
+	switch ks {
+	case "o", "w":
+		return m.openInBrowser(ks, subject)
+	case "m":
+		if rm, ok := subject.(BoardRoomItem); ok {
+			return m.openRoomSpeakForm(rm)
+		}
+		return m.openPostMessageForm()
+	case "n":
+		return m.openCreateForm()
+	case "p":
+		if rm, ok := subject.(BoardRoomItem); ok {
+			return m.openPromoteRoomForm(rm)
+		}
+		return m.showToast(toastInfo, "请先选中一个讨论室")
+	case "t":
+		if tk, ok := subject.(BoardTaskItem); ok {
+			return m.openTaskStatusForm(tk)
+		}
+		return m.showToast(toastInfo, "请先在「3 审批与任务」中选中一个任务")
+	case "s", "c", "x", "R", "e", "f":
+		ag, ok := subject.(BoardAgentItem)
+		if !ok {
+			return m.showToast(toastWarn, "请先选中一个成员")
+		}
+		return m.agentAction(ks, ag)
+	case "X":
+		return m.openConfirm(confirmEmergencyStop, BoardAgentItem{}, m.SelectedSwarm)
+	case "U":
+		return m.openConfirm(confirmResumeStop, BoardAgentItem{}, m.SelectedSwarm)
+	}
+	return nil
+}
+
+// agentAction 执行针对单个成员的操作（主界面热键、详情卡与星图共用）。
+func (m *BoardTUIModel) agentAction(key string, ag BoardAgentItem) tea.Cmd {
 	switch key {
 	case "s":
-		return m.openSteerAgentModal(ag)
+		return m.openSteerForm(ag)
 	case "c":
-		return m.openConfirmModal(confirmCancelTurn, ag, ag.SwarmID)
+		return m.openConfirm(confirmCancelTurn, ag, ag.SwarmID)
 	case "x":
-		return m.openConfirmModal(confirmKillAgent, ag, ag.SwarmID)
+		return m.openConfirm(confirmKillAgent, ag, ag.SwarmID)
 	case "R":
-		return m.openConfirmModal(confirmRespawnAgent, ag, ag.SwarmID)
+		return m.openConfirm(confirmRespawnAgent, ag, ag.SwarmID)
+	case "e":
+		m.pushLayer(&overlayLayer{kind: layerExplain, tone: toneAccent, subject: ag})
+		return cmdExplainAgent(m.ctx, m.cfg.Clients, ag)
 	default:
-		return m.openExplainModal(ag)
+		if m.cfg.OnFocusAgentPane == nil {
+			return m.showToast(toastInfo, "当前终端不支持跳转，请在 herdr 中使用")
+		}
+		return cmdFocusAgentPane(m.cfg.OnFocusAgentPane, ag)
 	}
+}
+
+// openInBrowser 响应 o：审批卡直达独立签字页，其余对象打开网页控制台对应页面；w 始终打开控制台。
+func (m *BoardTUIModel) openInBrowser(ks string, subject any) tea.Cmd {
+	if c, ok := subject.(BoardInboxCard); ok && ks == "o" && c.CardID != "" && c.Kind != "QUESTION" {
+		return cmdOpenBrowser(m.cfg.OpenURLFn, "签字页", buildTCBConfirmURL(m.Snapshot.TCBURL, c.CardID))
+	}
+	return cmdOpenBrowser(m.cfg.OpenURLFn, "网页控制台", buildWebConsoleURL(m.Snapshot.WebURL, m.SelectedSwarm, m.webPage()))
+}
+
+// webPage 返回与当前画面对应的网页控制台页面。
+func (m *BoardTUIModel) webPage() webPage {
+	if ly := m.top(); ly != nil {
+		switch ly.kind {
+		case layerMap, layerStar:
+			return webMap
+		case layerForum:
+			return webForum
+		case layerInbox:
+			return webInbox
+		case layerRoom:
+			return webRooms
+		}
+	}
+	if m.SelectedSwarm == "" {
+		return webOverview
+	}
+	return [tabCount]webPage{webAgents, webChat, webInbox, webRooms}[m.ActiveTab]
 }
 
 // cycleFocus 仅负责在当前布局可见的大块（焦点区域）之间循环切换。
 func (m *BoardTUIModel) cycleFocus(delta int) {
 	switch m.tier() {
 	case layoutNarrow:
-		// 窄屏只有主工作区单一大块，Tab 保持在 paneMain，不越权切子标签
-		m.focus = paneMain
-		return
+		m.focus = paneMain // 窄屏只有中栏一个大块
 	case layoutMedium:
 		if m.focus == paneSidebar {
 			m.focus = paneMain
 		} else {
 			m.focus = paneSidebar
 		}
+		m.detailScroll = 0
 	case layoutWide:
 		m.focus = focusPane((int(m.focus) + delta + 3) % 3)
+		m.detailScroll = 0
 	}
-	m.detailScroll = 0
 }
 
-// switchInnerTab 处理 ←/→/h/l：只在大块内部切换子标签或分区，严禁跨大块跳焦点。
-func (m *BoardTUIModel) switchInnerTab(delta int) tea.Cmd {
-	switch m.focus {
-	case paneMain:
+// moveInside 处理 ←/→/h/l：只在大块内部切换子标签或折叠项目树，严禁跨大块跳焦点。
+func (m *BoardTUIModel) moveInside(delta int) tea.Cmd {
+	switch {
+	case m.focus == paneSidebar && delta < 0:
+		return m.foldTree()
+	case m.focus == paneSidebar:
+		return m.unfoldTree()
+	case m.focus == paneMain && m.SelectedSwarm != "":
 		m.setTab((m.ActiveTab + delta + tabCount) % tabCount)
-	case paneSidebar:
-		return m.switchSidebarSection()
-	case paneDetail:
-		// 右栏详情无内部子标签，保持焦点留在 paneDetail
 	}
 	return nil
-}
-
-// switchSidebarSection 在左栏内部的 Swarms 分区与 Nodes 分区之间快速切换（切至记忆条或首条）。
-func (m *BoardTUIModel) switchSidebarSection() tea.Cmd {
-	swarmsN, nodesN := len(m.Snapshot.Swarms), len(m.Snapshot.Nodes)
-	if swarmsN == 0 || nodesN == 0 {
-		return nil
-	}
-	if m.sidebarCursor < swarmsN {
-		return m.setSidebarCursor(swarmsN + clampInt(m.sidebarNodeCursor, 0, nodesN-1))
-	}
-	return m.setSidebarCursor(clampInt(m.SwarmCursor, 0, swarmsN-1))
 }
 
 func (m *BoardTUIModel) moveCursor(delta int) tea.Cmd {
 	switch m.focus {
 	case paneSidebar:
-		return m.setSidebarCursor(m.sidebarCursor + delta)
+		return m.moveTree(delta)
 	case paneMain:
-		m.setMainCursor(m.mainCursor[m.ActiveTab] + delta)
+		m.setCursor(m.mainList(), m.lists[m.mainList()].cursor+delta)
 	case paneDetail:
 		m.detailScroll = max(0, m.detailScroll+delta)
 	}
 	return nil
 }
 
-func (m *BoardTUIModel) setMainCursor(idx int) {
-	n := len(m.mainItems(m.ActiveTab))
-	m.mainCursor[m.ActiveTab] = clampInt(idx, 0, n-1)
+func (m *BoardTUIModel) setCursor(id listID, idx int) {
+	n := len(m.items(id))
+	m.lists[id].cursor = clampInt(idx, 0, n-1)
 	m.detailScroll = 0
-	if m.ActiveTab == tabBoard {
-		m.boardFollow = m.mainCursor[tabBoard] == n-1
+	if id == tabBoard {
+		m.boardFollow = m.lists[id].cursor == n-1
 	}
 }
 
-// setSidebarCursor 移动左栏光标：落在 Swarm 上切群，落在 Node 上记录节点记忆位并联动右栏情报卡。
-func (m *BoardTUIModel) setSidebarCursor(idx int) tea.Cmd {
-	entries := m.sidebarItems()
-	if len(entries) == 0 {
-		return nil
-	}
-	idx = clampInt(idx, 0, len(entries)-1)
-	if idx == m.sidebarCursor {
-		return nil
-	}
-	m.sidebarCursor = idx
-	m.detailScroll = 0
-	if sw, ok := entries[idx].(BoardSwarmItem); ok {
-		m.SwarmCursor = idx
-		if sw.SwarmID != m.SelectedSwarm {
-			return m.switchSwarm(sw.SwarmID)
-		}
-		return nil
-	}
-	if swarmsN := len(m.Snapshot.Swarms); idx >= swarmsN {
-		m.sidebarNodeCursor = idx - swarmsN
-	}
-	return nil
-}
-
+// handleEnterKey 向下钻取：折叠的分支先展开，项目主页的蜂群直接进入，其余对象推入 Z=+1 沉浸卡。
 func (m *BoardTUIModel) handleEnterKey() tea.Cmd {
-	subject := m.currentSubject()
-	switch s := subject.(type) {
+	if row, ok := m.currentRow(); ok && m.focus == paneSidebar &&
+		(row.kind == treeEnded || row.kind == treeProject && !m.isOpen(row)) {
+		m.toggleTree(row)
+		return nil
+	}
+	switch s := m.currentSubject().(type) {
 	case nil:
 		return nil
 	case BoardSwarmItem:
-		if s.SwarmID != m.SelectedSwarm {
-			return m.switchSwarm(s.SwarmID)
+		if m.SelectedSwarm == "" {
+			return m.openKey(swarmKey(s.SwarmID))
 		}
+		m.openDetail(s)
 	case BoardInboxCard:
-		m.openInboxModal(s, true)
+		m.openInbox(subjectKey(s))
+	case BoardRoomItem:
+		m.openRoom(s)
+	default:
+		m.openDetail(s)
+	}
+	return nil
+}
+
+// actionableCard 解析 a/d 作用的审批卡：当前选中卡 → 选中成员的卡 → 队首卡；没有待办时返回 nil。
+func (m *BoardTUIModel) actionableCard() *BoardInboxCard {
+	cards := m.orderedCards()
+	switch s := m.currentSubject().(type) {
+	case BoardInboxCard:
+		return &s
+	case BoardAgentItem:
+		if i := slices.IndexFunc(cards, func(c BoardInboxCard) bool { return c.AgentID == s.AgentID }); i >= 0 {
+			return &cards[i]
+		}
+	}
+	if len(cards) == 0 {
 		return nil
 	}
-	m.openSubjectModal(subject)
-	return nil
-}
-
-func (m *BoardTUIModel) openInboxAction(approve bool) tea.Cmd {
-	card, ok := m.actionableCard()
-	if !ok {
-		return m.showToast(toastInfo, "当前无待处理审批卡")
-	}
-	m.openInboxModal(card, approve)
-	return nil
-}
-
-// actionableCard 解析 a/d/o 作用的审批卡：当前选中卡 → 选中 Agent 的卡 → 队首卡。
-func (m *BoardTUIModel) actionableCard() (BoardInboxCard, bool) {
-	if m.ActiveTab == tabInbox {
-		if card, ok := m.currentSubject().(BoardInboxCard); ok {
-			return card, true
-		}
-	}
-	if ag, ok := m.selectedAgent(); ok {
-		for _, c := range m.Snapshot.InboxCards {
-			if c.AgentID == ag.AgentID {
-				return c, true
-			}
-		}
-	}
-	if len(m.Snapshot.InboxCards) > 0 {
-		return m.Snapshot.InboxCards[0], true
-	}
-	return BoardInboxCard{}, false
+	return &cards[0]
 }
 
 func (m *BoardTUIModel) cycleChannel(delta int) {
-	if m.ActiveTab != tabBoard {
+	if m.mainList() != tabBoard {
 		return
 	}
 	chips := m.boardChannels()
@@ -865,105 +916,63 @@ func (m *BoardTUIModel) cycleChannel(delta int) {
 
 func (m *BoardTUIModel) setChannel(name string) {
 	m.boardChannel = name
-	m.boardFollow = true
-	m.mainCursor[tabBoard] = max(0, len(m.mainItems(tabBoard))-1)
-	m.detailScroll = 0
+	m.setCursor(tabBoard, jumpAll)
 }
 
-// setTopologyMode 切换拓扑模式并尽量保持光标停在同一对象上。
-func (m *BoardTUIModel) setTopologyMode(star bool) {
-	key := ""
-	if s := m.mainSubject(); s != nil {
-		key = subjectKey(s)
-	}
-	m.topoStar = star
-	items := m.mainItems(tabTopology)
-	m.mainCursor[tabTopology] = max(0, slices.IndexFunc(items, func(it any) bool { return subjectKey(unwrapSubject(it)) == key }))
-	m.detailScroll = 0
-}
-
-// ---------- 鼠标 ----------
+// ---------- 鼠标：底层工作台 ----------
 
 func (m *BoardTUIModel) handleMouseClick(ev tea.Mouse) tea.Cmd {
 	if ev.Button != tea.MouseLeft {
 		return nil
 	}
 	x, y := ev.X, ev.Y
-
-	if m.modal.isOpen() {
-		if key, ok := hitKey(m.modal.buttons, x, y); ok {
-			return m.pressModalKey(key)
-		}
-		// 点击框外仅关闭只读浮层，避免误丢输入表单
-		if !m.modal.rect.contains(x, y) && (m.modal.kind == modalHelp || m.modal.kind == modalDetail) {
-			m.modal.close()
-		}
-		return nil
+	if ly := m.top(); ly != nil {
+		return m.clickLayer(ly, x, y)
 	}
-
-	if m.rectTopAlert.contains(x, y) {
-		m.setTab(tabInbox)
-		m.filters[tabInbox] = ""
-		m.mainCursor[tabInbox] = 0
-		return nil
-	}
-	if len(m.Snapshot.Swarms) > 1 {
-		if m.rectNarrowPrev.contains(x, y) {
-			return m.selectSwarmByIndex(m.SwarmCursor - 1)
+	if key, ok := hitKey(m.actionHits, x, y); ok {
+		if m.rectMain.contains(x, y) {
+			m.focus = paneMain // 中栏按钮作用于中栏条目，而非左栏选中的项目行
 		}
-		if m.rectNarrowNext.contains(x, y) {
-			return m.selectSwarmByIndex(m.SwarmCursor + 1)
-		}
-	}
-	for tab, r := range m.rectTabs {
-		if r.contains(x, y) {
-			m.setTab(tab)
-			return nil
-		}
-	}
-	for mode, r := range m.rectTopoModes {
-		if r.contains(x, y) {
-			m.focus = paneMain
-			m.setTopologyMode(mode == 1)
-			return nil
-		}
+		return m.handleKey(key)
 	}
 	if i, ok := hitIndex(m.channelHits, x, y); ok {
 		m.focus = paneMain
 		m.setChannel(m.boardChannels()[i].name)
 		return nil
 	}
-	if key, ok := hitKey(m.actionHits, x, y); ok {
-		return m.handleKey(key)
-	}
 
 	switch {
 	case m.rectSidebar.contains(x, y):
 		m.focus = paneSidebar
-		m.detailScroll = 0
 		if i, ok := hitIndex(m.sidebarHits, x, y); ok {
-			return m.setSidebarCursor(i)
+			return m.clickTree(m.treeRows()[i])
 		}
 	case m.rectDetail.contains(x, y):
 		if m.tier() == layoutWide {
 			m.focus = paneDetail
 			return nil
 		}
-		// 中/窄屏的底部预览区：点击展开完整详情
-		return m.handleEnterKey()
+		return m.handleEnterKey() // 中窄屏的底部预览区：点击展开完整详情
 	case m.rectMain.contains(x, y):
 		wasFocused := m.focus == paneMain
 		m.focus = paneMain
 		if i, ok := hitIndex(m.mainHits, x, y); ok {
-			again := wasFocused && i == m.mainCursor[m.ActiveTab]
-			m.setMainCursor(i)
-			// 再次点击已选中的审批卡，或在没有右栏的布局中再次点击条目，等价于 Enter
-			if again && (m.ActiveTab == tabInbox || m.tier() != layoutWide) {
+			again := wasFocused && i == m.lists[m.mainList()].cursor
+			m.setCursor(m.mainList(), i)
+			if again { // 再次点击已选中的条目等价于 Enter
 				return m.handleEnterKey()
 			}
 		}
 	}
 	return nil
+}
+
+// clickTree 点击分支即展开；「已结束」分组与已选中的项目再次点击则折叠。
+func (m *BoardTUIModel) clickTree(row treeRow) tea.Cmd {
+	if row.kind == treeEnded || row.kind == treeProject && (row.key() == m.treeKey || !m.isOpen(row)) {
+		m.toggleTree(row)
+	}
+	return m.openRow(row)
 }
 
 // handleMouseWheel 仅滚动指针悬停的单个面板视口，不移动光标、不切换选中项。
@@ -977,15 +986,17 @@ func (m *BoardTUIModel) handleMouseWheel(ev tea.Mouse) {
 	default:
 		return
 	}
+	if ly := m.top(); ly != nil {
+		m.wheelLayer(ly, ev.X, ev.Y, step)
+		return
+	}
 	switch {
-	case m.modal.isOpen():
-		m.modal.scroll = max(0, m.modal.scroll+step)
 	case m.rectSidebar.contains(ev.X, ev.Y):
-		m.sidebarScroll.offset = max(0, m.sidebarScroll.offset+step)
+		m.lists[listTree].scroll.offset += step
 	case m.rectDetail.contains(ev.X, ev.Y):
 		m.detailScroll = max(0, m.detailScroll+step)
 	case m.rectMain.contains(ev.X, ev.Y):
-		m.mainScroll[m.ActiveTab].offset = max(0, m.mainScroll[m.ActiveTab].offset+step)
+		m.lists[m.mainList()].scroll.offset += step
 	}
 }
 
@@ -998,14 +1009,16 @@ func subjectKey(item any) string {
 		return s.key
 	case topoHub:
 		return "hub"
+	case BoardProjectItem:
+		return projectKey(s.ProjectID)
 	case BoardSwarmItem:
-		return "swarm:" + s.SwarmID
+		return swarmKey(s.SwarmID)
 	case BoardNodeItem:
 		return "node:" + s.NodeID
 	case BoardAgentItem:
 		return "agent:" + s.AgentID
 	case BoardMessageItem:
-		return fmt.Sprintf("msg:%d", s.Seq)
+		return "msg:" + firstNonEmpty(s.EventURI, fmt.Sprint(s.Seq))
 	case BoardInboxCard:
 		return "card:" + firstNonEmpty(s.ItemID, s.CardID)
 	case BoardTaskItem:
@@ -1026,121 +1039,155 @@ func unwrapSubject(item any) any {
 	return item
 }
 
-// mainSubject 返回当前主视图光标所在对象；currentSubject 额外考虑左栏焦点，是右栏 Inspector 的唯一数据源。
-func (m *BoardTUIModel) mainSubject() any {
-	items := m.mainItems(m.ActiveTab)
+// listSubject 返回指定列表光标所在对象。
+func (m *BoardTUIModel) listSubject(id listID) any {
+	items := m.items(id)
 	if len(items) == 0 {
 		return nil
 	}
-	return unwrapSubject(items[clampInt(m.mainCursor[m.ActiveTab], 0, len(items)-1)])
+	return unwrapSubject(items[clampInt(m.lists[id].cursor, 0, len(items)-1)])
 }
 
+// currentSubject 是底层工作台的当前对象，也是右栏详情与全部动作键的唯一作用目标。
+// 中栏没有条目时回落到所在的蜂群或项目，保证右栏始终有内容可看、有动作可做。
 func (m *BoardTUIModel) currentSubject() any {
-	if m.focus == paneSidebar {
-		if entries := m.sidebarItems(); len(entries) > 0 {
-			return entries[clampInt(m.sidebarCursor, 0, len(entries)-1)]
+	if m.focus != paneSidebar {
+		if s := m.listSubject(m.mainList()); s != nil {
+			return s
 		}
 	}
-	return m.mainSubject()
-}
-
-// selectedAgent 返回 Inspector 正在展示的 Agent，保证操控对象与用户所见一致。
-func (m *BoardTUIModel) selectedAgent() (BoardAgentItem, bool) {
-	ag, ok := m.currentSubject().(BoardAgentItem)
-	return ag, ok
-}
-
-func (m *BoardTUIModel) sidebarItems() []any {
-	out := make([]any, 0, len(m.Snapshot.Swarms)+len(m.Snapshot.Nodes))
-	for _, sw := range m.Snapshot.Swarms {
-		out = append(out, sw)
+	row, ok := m.currentRow()
+	switch {
+	case !ok:
+		return nil
+	case row.kind == treeSwarm:
+		return row.swarm
+	default:
+		return row.project
 	}
-	for _, nd := range m.Snapshot.Nodes {
-		out = append(out, nd)
-	}
-	return out
 }
 
-// mainItems 返回指定视图经筛选后的有序条目，是光标、点击、计数与渲染的共同数据源。
-func (m *BoardTUIModel) mainItems(tab int) []any {
-	q := strings.ToLower(m.filters[tab])
-	var out []any
-	switch tab {
+// layerSubject 返回悬浮卡正在展示的对象；没有对象的卡片返回 nil。
+func (m *BoardTUIModel) layerSubject(ly *overlayLayer) any {
+	switch ly.kind {
+	case layerMap, layerForum, layerStar, layerInbox:
+		return m.listSubject(m.layerList(ly))
+	default:
+		return ly.subject
+	}
+}
+
+// visibleSubject 返回最靠前的可见对象：自顶层悬浮卡向下寻找，最后回落到底层工作台。
+func (m *BoardTUIModel) visibleSubject() any {
+	for _, ly := range slices.Backward(m.layers) {
+		if s := m.layerSubject(ly); s != nil {
+			return s
+		}
+	}
+	return m.currentSubject()
+}
+
+// items 返回指定列表经筛选后的有序条目，是光标、点击、计数与渲染的共同数据源。
+func (m *BoardTUIModel) items(id listID) []any {
+	q := strings.ToLower(m.lists[id].filter)
+	switch id {
 	case tabAgents:
-		for _, ag := range m.swarmAgents() {
-			if agentMatches(ag, q) {
-				out = append(out, ag)
-			}
-		}
+		return pick(m.swarmAgents(), func(ag BoardAgentItem) bool { return agentMatches(ag, q) })
 	case tabBoard:
-		for _, msg := range m.swarmMessages() {
-			if m.boardChannel != "" && channelName(msg.Channel) != m.boardChannel {
-				continue
-			}
-			if matches(q, msg.From, m.displayName(msg.From), msg.Channel, msg.Intent, msg.Title, msg.Body, strings.Join(msg.Mentions, " ")) {
-				out = append(out, msg)
-			}
-		}
+		return pick(m.swarmMessages(), func(msg BoardMessageItem) bool {
+			return (m.boardChannel == "" || channelName(msg.Channel) == m.boardChannel) &&
+				matches(q, msg.From, m.displayName(msg.From), msg.Channel, msg.Intent, msg.Title, msg.Body, strings.Join(msg.Mentions, " "))
+		})
 	case tabInbox:
-		for _, c := range m.Snapshot.InboxCards {
-			if matches(q, c.ShortCode, c.CardID, c.ItemID, c.ActionType, c.Kind, c.Summary, c.SwarmID, c.AgentID, m.displayName(c.AgentID), c.AuthorityName) {
-				out = append(out, c)
-			}
-		}
-		if m.swarmDataReady() {
-			for _, tk := range m.Snapshot.Tasks {
-				if matches(q, tk.TaskID, tk.Title, tk.Status, tk.Priority, tk.Workstream, tk.AssigneeAgentID, m.displayName(tk.AssigneeAgentID), tk.BlockedReason) {
-					out = append(out, tk)
-				}
-			}
-		}
-	case tabTopology:
-		for _, it := range m.topologyItems() {
-			out = append(out, it)
-		}
+		return append(m.cardItems(q), m.taskItems(q)...)
 	case tabRooms:
 		if !m.swarmDataReady() {
 			return nil
 		}
-		for _, rm := range m.Snapshot.Rooms {
-			if matches(q, rm.RoomScopeRef, rm.Topic, rm.Rhythm, rm.Phase) {
-				out = append(out, rm)
-			}
-		}
-	case tabForum:
+		return pick(m.Snapshot.Rooms, func(rm BoardRoomItem) bool { return matches(q, rm.RoomScopeRef, rm.Topic, rm.Rhythm, rm.Phase) })
+	case listProject:
+		return pick(m.homeSwarms(), func(sw BoardSwarmItem) bool { return matches(q, sw.SwarmID, sw.Title) })
+	case listMap:
+		return anySlice(m.mapItems())
+	case listNodes:
+		return pick(m.Snapshot.Nodes, func(nd BoardNodeItem) bool { return nodeMatches(nd, q) })
+	case listStar:
+		return anySlice(m.starItems())
+	case listForum:
 		posts := m.Snapshot.ForumPosts
 		if m.forum.query != "" {
 			posts = m.forum.hits
 		}
-		for _, p := range posts {
-			if matches(q, p.Title, p.Body, p.From) {
-				out = append(out, p)
-			}
+		return pick(posts, func(p BoardForumPostItem) bool { return matches(q, p.Title, p.Body, p.From) })
+	case listCards:
+		return m.cardItems("")
+	default:
+		return nil
+	}
+}
+
+func pick[T any](in []T, keep func(T) bool) []any {
+	var out []any
+	for _, v := range in {
+		if keep(v) {
+			out = append(out, v)
 		}
 	}
 	return out
+}
+
+// orderedCards 将当前蜂群的待审批卡排在其他蜂群之前。
+func (m *BoardTUIModel) orderedCards() []BoardInboxCard {
+	cards := slices.Clone(m.Snapshot.InboxCards)
+	slices.SortStableFunc(cards, func(a, b BoardInboxCard) int {
+		switch mine := a.SwarmID == m.SelectedSwarm; {
+		case mine == (b.SwarmID == m.SelectedSwarm):
+			return 0
+		case mine:
+			return -1
+		default:
+			return 1
+		}
+	})
+	return cards
+}
+
+func (m *BoardTUIModel) cardItems(q string) []any {
+	return pick(m.orderedCards(), func(c BoardInboxCard) bool {
+		return matches(q, c.ShortCode, c.CardID, c.ItemID, c.ActionType, c.Kind, c.Summary, c.SwarmID, c.AgentID, m.displayName(c.AgentID), c.AuthorityName)
+	})
+}
+
+// taskGroups 是任务分组的展示顺序。
+var taskGroups = []string{"IN_PROGRESS", "OPEN", "BLOCKED", "DONE", "CANCELLED"}
+
+func (m *BoardTUIModel) taskItems(q string) []any {
+	if !m.swarmDataReady() {
+		return nil
+	}
+	tasks := slices.Clone(m.Snapshot.Tasks)
+	slices.SortStableFunc(tasks, func(a, b BoardTaskItem) int {
+		return slices.Index(taskGroups, a.Status) - slices.Index(taskGroups, b.Status)
+	})
+	return pick(tasks, func(tk BoardTaskItem) bool {
+		return matches(q, tk.TaskID, tk.Title, tk.Status, taskStatusView(tk.Status).label, tk.Priority, tk.Workstream, tk.AssigneeAgentID, m.displayName(tk.AssigneeAgentID), tk.BlockedReason)
+	})
 }
 
 func (m *BoardTUIModel) swarmAgents() []BoardAgentItem {
-	var out []BoardAgentItem
-	for _, ag := range m.Snapshot.Agents {
-		if m.SelectedSwarm == "" || ag.SwarmID == m.SelectedSwarm {
-			out = append(out, ag)
-		}
-	}
-	return out
+	return m.agentsWhere(func(ag BoardAgentItem) bool { return ag.SwarmID == m.SelectedSwarm })
+}
+
+func (m *BoardTUIModel) agentsWhere(keep func(BoardAgentItem) bool) []BoardAgentItem {
+	return slices.DeleteFunc(slices.Clone(m.Snapshot.Agents), func(ag BoardAgentItem) bool { return !keep(ag) })
 }
 
 func (m *BoardTUIModel) currentSwarm() (BoardSwarmItem, bool) {
-	for _, sw := range m.Snapshot.Swarms {
-		if sw.SwarmID == m.SelectedSwarm {
-			return sw, true
-		}
-	}
-	return BoardSwarmItem{}, false
+	row, ok := m.currentRow()
+	return row.swarm, ok && row.kind == treeSwarm
 }
 
-// displayName 将 Agent ID 解析为可读名称；人类主体与未知 ID 原样返回。
+// displayName 将成员 ID 解析为可读名称；人类主体与未知 ID 原样返回。
 func (m *BoardTUIModel) displayName(id string) string {
 	for _, ag := range m.Snapshot.Agents {
 		if ag.AgentID == id {
@@ -1151,7 +1198,12 @@ func (m *BoardTUIModel) displayName(id string) string {
 }
 
 func agentMatches(ag BoardAgentItem, q string) bool {
-	return matches(q, ag.Name, ag.AgentID, ag.Role, ag.Harness, ag.Model, ag.Effort, ag.NodeID, ag.State, ag.BlockedKind, ag.BlockedReason, ag.Worktree)
+	return matches(q, ag.Name, ag.AgentID, ag.Role, labelOf(roleLabels, ag.Role), ag.Harness, ag.Model, ag.Effort, ag.NodeID, ag.State,
+		agentStatusView(ag.State).label, ag.BlockedKind, ag.BlockedReason, ag.Worktree)
+}
+
+func nodeMatches(nd BoardNodeItem, q string) bool {
+	return matches(q, nd.NodeID, nd.Hostname, nd.OS, nd.Arch, nd.RelayRegion, strings.Join(nd.Harnesses, " "))
 }
 
 // matches 判断小写关键词 q 是否命中任一字段；空关键词恒为命中。

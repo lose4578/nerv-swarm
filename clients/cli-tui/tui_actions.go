@@ -34,14 +34,17 @@ type actionDoneMsg struct {
 	stopSwarmID string
 	stopEpoch   uint64
 
-	// 写入成功后，下一次快照到达时在 selectTab 视图中选中 selectKey 对应条目。
-	selectTab int
-	selectKey string
+	// 写入成功后，新快照到达时在 selectList 中选中 selectKey 对应条目，或切换到 openKey 对应的树行。
+	selectList listID
+	selectKey  string
+	openKey    string
 }
 
-// explainResultMsg 承载 DiagnosticService.ExplainAgent 的白盒归因输出。
+// explainResultMsg 承载 DiagnosticService.ExplainAgent 的归因输出：先给结论，再列证据。
 type explainResultMsg struct {
 	agentID string
+	verdict string
+	reason  string
 	kvs     []kvPair
 	err     error
 }
@@ -92,34 +95,30 @@ func cmdFetchSnapshot(
 	}
 }
 
-// buildWebConsoleURL 按当前选中 Swarm 与视图构造 Web Console 精准直达 URL。
-func buildWebConsoleURL(baseWebURL, swarmID string, activeTab int) string {
+// webPage 是网页控制台中与界面各处对应的页面。
+type webPage int
+
+const (
+	webOverview webPage = iota
+	webAgents
+	webChat
+	webInbox
+	webMap
+	webRooms
+	webForum
+)
+
+// buildWebConsoleURL 按当前页面与蜂群构造网页控制台的精准直达地址。
+func buildWebConsoleURL(baseWebURL, swarmID string, page webPage) string {
 	base := strings.TrimRight(strings.TrimSpace(baseWebURL), "/")
 	if base == "" {
 		return ""
 	}
-	switch activeTab {
-	case tabBoard:
-		if strings.TrimSpace(swarmID) != "" {
-			return base + "/chat/" + url.PathEscape(swarmID)
-		}
-		return base + "/chat"
-	case tabInbox:
-		return base + "/inbox"
-	case tabAgents:
-		return base + "/agents"
-	case tabTopology:
-		if strings.TrimSpace(swarmID) != "" {
-			return base + "/map/" + url.PathEscape(swarmID)
-		}
-		return base + "/map"
-	case tabRooms:
-		return base + "/rooms"
-	case tabForum:
-		return base + "/forums"
-	default:
-		return base + "/overview"
+	path := [...]string{webOverview: "/overview", webAgents: "/agents", webChat: "/chat", webInbox: "/inbox", webMap: "/map", webRooms: "/rooms", webForum: "/forums"}[page]
+	if swarmID != "" && (page == webChat || page == webMap) {
+		path += "/" + url.PathEscape(swarmID)
 	}
+	return base + path
 }
 
 // buildTCBConfirmURL 构造物理隔离 /tcb/confirm 唯一合规链接（严禁在 URL 中透传 short_code）。
@@ -162,7 +161,7 @@ func openBrowserURL(rawURL string) error {
 func cmdOpenBrowser(openFn func(string) error, label, targetURL string) tea.Cmd {
 	return func() tea.Msg {
 		if strings.TrimSpace(targetURL) == "" {
-			return actionDoneMsg{ok: false, message: label + " 地址不可用"}
+			return actionDoneMsg{ok: false, message: label + "的地址不可用"}
 		}
 		if openFn == nil {
 			openFn = openBrowserURL
@@ -171,12 +170,12 @@ func cmdOpenBrowser(openFn func(string) error, label, targetURL string) tea.Cmd 
 			return actionDoneMsg{
 				ok:      false,
 				warn:    true,
-				message: fmt.Sprintf("打开浏览器失败（请手动复制）: %s", targetURL),
+				message: fmt.Sprintf("没能打开浏览器，请手动复制地址: %s", targetURL),
 			}
 		}
 		return actionDoneMsg{
 			ok:      true,
-			message: fmt.Sprintf("已在浏览器打开 %s: %s", label, targetURL),
+			message: fmt.Sprintf("已在浏览器打开%s: %s", label, targetURL),
 		}
 	}
 }
@@ -187,9 +186,9 @@ func cmdFocusAgentPane(fn func(BoardAgentItem) error, ag BoardAgentItem) tea.Cmd
 	}
 	return func() tea.Msg {
 		if err := fn(ag); err != nil {
-			return actionDoneMsg{ok: false, message: fmt.Sprintf("聚焦面板失败: %v", err)}
+			return actionDoneMsg{ok: false, message: fmt.Sprintf("跳转终端失败: %v", err)}
 		}
-		return actionDoneMsg{ok: true, message: fmt.Sprintf("已聚焦 Agent %s 面板", ag.Name)}
+		return actionDoneMsg{ok: true, message: fmt.Sprintf("已跳转到 %s 所在的终端", ag.Name)}
 	}
 }
 
@@ -204,14 +203,14 @@ func cmdDecideInboxCard(
 ) tea.Cmd {
 	return func() tea.Msg {
 		if clients == nil || clients.Inbox == nil {
-			return actionDoneMsg{ok: false, message: "未连接到 InboxService"}
+			return actionDoneMsg{ok: false, message: "未连接到 NERV 服务端"}
 		}
-		if card.RequiresTCB {
-			return actionDoneMsg{ok: false, message: "该卡片需独立 TCB/设备验签，TUI 禁止绕过签字"}
+		if cardNeedsBrowser(card) {
+			return actionDoneMsg{ok: false, message: "这张卡必须到浏览器签字，终端里不能处理"}
 		}
 		cardID := strings.TrimSpace(card.CardID)
 		if cardID == "" {
-			return actionDoneMsg{ok: false, message: "该条阻塞项无关联审批卡 ID，请使用 e 查看归因"}
+			return actionDoneMsg{ok: false, message: "这是一条提醒，没有需要签字的内容"}
 		}
 
 		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
@@ -229,12 +228,12 @@ func cmdDecideInboxCard(
 		}
 		// 服务端实时复核：严禁绕过高敏/在场验签/多签卡
 		if cardRequiresTCB(liveCard) {
-			return actionDoneMsg{ok: false, message: "安全拦截：该卡片要求 TCB 在场验签，请按 o 打开 /tcb/confirm 或用 nervctl device sign"}
+			return actionDoneMsg{ok: false, message: "安全拦截：这张卡必须到浏览器签字，请按 o 打开签字页，或使用 nervctl device sign"}
 		}
 
 		optionID, needSovereign := resolveSafeCardOption(liveCard.GetOptions(), approve)
 		if needSovereign {
-			return actionDoneMsg{ok: false, message: "所选授权选项要求主权在场签字，请前往 /tcb/confirm 确认"}
+			return actionDoneMsg{ok: false, message: "批准这张卡需要到浏览器签字，请按 o 打开签字页"}
 		}
 
 		opKey, err := g.NewOpKey("card:" + liveCard.GetCardId())
@@ -267,16 +266,38 @@ func cmdDecideInboxCard(
 		if cliErr := CheckOpResult(decideResp.Msg.GetResult()); cliErr != nil {
 			return actionDoneMsg{ok: false, message: cliErr.Message}
 		}
-		verb := "已批准"
+		verb := "已同意"
 		if !approve {
 			verb = "已拒绝"
 		}
 		return actionDoneMsg{
 			ok:      true,
-			message: fmt.Sprintf("%s %s (%s -> %s)", verb, firstNonEmpty(card.ShortCode, cardID), optionID, decideResp.Msg.GetCardState().String()),
+			message: fmt.Sprintf("%s %s（选项 %s，卡片%s）", verb, firstNonEmpty(card.ShortCode, cardID), optionID, cardStateLabel(decideResp.Msg.GetCardState())),
 			refresh: true,
 		}
 	}
+}
+
+// cardNeedsBrowser 判断审批卡是否必须离开终端签字：独立可信端隔离卡，
+// 以及全部批准选项都要求主权签字的卡。终端对这类卡只给出指引，不提供任何直接决定的入口。
+func cardNeedsBrowser(c BoardInboxCard) bool {
+	if c.Kind == "QUESTION" {
+		return false // 提问走自由文本回答通道，不涉及授权
+	}
+	if c.RequiresTCB {
+		return true
+	}
+	signoff, direct := false, false
+	for _, o := range c.Options {
+		switch {
+		case o.Scope == "DENY":
+		case o.RequiresSovereignSignoff:
+			signoff = true
+		default:
+			direct = true
+		}
+	}
+	return signoff && !direct
 }
 
 func resolveSafeCardOption(opts []*nervv1.PermissionOption, approve bool) (string, bool) {
@@ -325,7 +346,7 @@ func cmdAnswerQuestionCard(
 ) tea.Cmd {
 	return func() tea.Msg {
 		if clients == nil || clients.Inbox == nil {
-			return actionDoneMsg{ok: false, message: "未连接到 InboxService"}
+			return actionDoneMsg{ok: false, message: "未连接到 NERV 服务端"}
 		}
 		cardID := strings.TrimSpace(card.CardID)
 		answer := strings.TrimSpace(answerText)
@@ -355,14 +376,14 @@ func cmdAnswerQuestionCard(
 			AnswerText:      answer,
 		}))
 		if err != nil {
-			return actionDoneMsg{ok: false, message: fmt.Sprintf("提交提问回复失败: %v", err)}
+			return actionDoneMsg{ok: false, message: fmt.Sprintf("提交回答失败: %v", err)}
 		}
 		if cliErr := CheckOpResult(resp.Msg.GetResult()); cliErr != nil {
 			return actionDoneMsg{ok: false, message: cliErr.Message}
 		}
 		return actionDoneMsg{
 			ok:      true,
-			message: fmt.Sprintf("已回答提问 %s (%s)", firstNonEmpty(card.ShortCode, cardID), resp.Msg.GetCardState().String()),
+			message: fmt.Sprintf("已回答 %s（卡片%s）", firstNonEmpty(card.ShortCode, cardID), cardStateLabel(resp.Msg.GetCardState())),
 			refresh: true,
 		}
 	}
@@ -375,13 +396,13 @@ func cmdPostMessage(
 	g GlobalConfig,
 	scopeRef, channel, body string,
 ) tea.Cmd {
-	ch := firstNonEmpty(channel, "general")
+	ch := channelName(channel)
 	return cmdPost(parent, clients, g, &nervv1.PostMessageRequest{
 		ScopeRef: scopeRef,
 		Channel:  ch,
 		Intent:   nervv1.IntentKind_INTENT_KIND_MESSAGE,
 		Body:     body,
-	}, func(seq uint64) string { return fmt.Sprintf("已发送消息 #%d [%s]", seq, ch) })
+	}, func(seq uint64) string { return fmt.Sprintf("已发送消息 #%d", seq) })
 }
 
 // cmdPost 是板面与会议室共用的 CollabService.PostMessage 提交通道。
@@ -394,7 +415,7 @@ func cmdPost(
 ) tea.Cmd {
 	return func() tea.Msg {
 		if clients == nil || clients.Collab == nil {
-			return actionDoneMsg{ok: false, message: "未连接到 CollabService"}
+			return actionDoneMsg{ok: false, message: "未连接到 NERV 服务端"}
 		}
 		opKey, err := g.NewOpKey(req.GetScopeRef())
 		if err != nil {
@@ -424,11 +445,11 @@ func cmdSpawnAgent(
 ) tea.Cmd {
 	return func() tea.Msg {
 		if clients == nil || clients.AgentLifecycle == nil {
-			return actionDoneMsg{ok: false, message: "未连接到 AgentLifecycleService"}
+			return actionDoneMsg{ok: false, message: "未连接到 NERV 服务端"}
 		}
 		sid := strings.TrimSpace(swarmID)
 		if sid == "" {
-			return actionDoneMsg{ok: false, message: "请先选择一个 Swarm"}
+			return actionDoneMsg{ok: false, message: "请先选择一个蜂群"}
 		}
 		r := strings.TrimSpace(role)
 		if r == "" {
@@ -454,13 +475,13 @@ func cmdSpawnAgent(
 			WorkDir:         strings.TrimSpace(workDir),
 		}))
 		if err != nil {
-			return actionDoneMsg{ok: false, message: fmt.Sprintf("拉起 Agent 失败: %v", err)}
+			return actionDoneMsg{ok: false, message: fmt.Sprintf("添加成员失败: %v", err)}
 		}
 		if resp.Msg.GetPendingCardId() != "" {
 			return actionDoneMsg{
 				ok:      false,
 				warn:    true,
-				message: fmt.Sprintf("拉起需主权签字确认，卡片 ID: %s", resp.Msg.GetPendingCardId()),
+				message: fmt.Sprintf("添加成员需要签字确认，卡片 ID: %s", resp.Msg.GetPendingCardId()),
 				refresh: true,
 			}
 		}
@@ -470,7 +491,7 @@ func cmdSpawnAgent(
 		ag := resp.Msg.GetAgent()
 		return actionDoneMsg{
 			ok:      true,
-			message: fmt.Sprintf("已拉起 %s (%s)", firstNonEmpty(ag.GetName(), ag.GetAgentId(), name, r), ag.GetAgentId()),
+			message: fmt.Sprintf("已添加成员 %s（%s）", firstNonEmpty(ag.GetName(), ag.GetAgentId(), name, r), ag.GetAgentId()),
 			refresh: true,
 		}
 	}
@@ -486,13 +507,13 @@ func cmdSteerAgent(
 ) tea.Cmd {
 	return func() tea.Msg {
 		if clients == nil || clients.Swarm == nil {
-			return actionDoneMsg{ok: false, message: "未连接到 SwarmService"}
+			return actionDoneMsg{ok: false, message: "未连接到 NERV 服务端"}
 		}
 		text := strings.TrimSpace(body)
 		if text == "" {
-			return actionDoneMsg{ok: false, message: "引导内容不能为空"}
+			return actionDoneMsg{ok: false, message: "指令内容不能为空"}
 		}
-		return execControlAgent(parent, clients, g, ag, nervv1.AgentControlAction_AGENT_CONTROL_ACTION_STEER, text, "tui-steer", "已发送引导")
+		return execControlAgent(parent, clients, g, ag, nervv1.AgentControlAction_AGENT_CONTROL_ACTION_STEER, text, "tui-steer", "已发送指令")
 	}
 }
 
@@ -506,7 +527,7 @@ func cmdCancelTurn(
 ) tea.Cmd {
 	return func() tea.Msg {
 		if clients == nil || clients.Swarm == nil {
-			return actionDoneMsg{ok: false, message: "未连接到 SwarmService"}
+			return actionDoneMsg{ok: false, message: "未连接到 NERV 服务端"}
 		}
 		opKey, err := g.NewOpKey("agent:" + ag.AgentID)
 		if err != nil {
@@ -521,14 +542,14 @@ func cmdCancelTurn(
 			Reason:  strings.TrimSpace(reason),
 		}))
 		if err != nil {
-			return actionDoneMsg{ok: false, message: fmt.Sprintf("取消当前轮失败: %v", err)}
+			return actionDoneMsg{ok: false, message: fmt.Sprintf("停本轮失败: %v", err)}
 		}
 		if cliErr := CheckOpResult(resp.Msg.GetResult()); cliErr != nil {
 			return actionDoneMsg{ok: false, message: cliErr.Message}
 		}
 		return actionDoneMsg{
 			ok:      true,
-			message: fmt.Sprintf("已取消 %s 当前轮 (%s)", ag.Name, resp.Msg.GetResult().GetStatus().String()),
+			message: fmt.Sprintf("已停掉 %s 的本轮工作", ag.Name),
 			refresh: true,
 		}
 	}
@@ -543,7 +564,7 @@ func cmdKillAgent(
 	reason string,
 ) tea.Cmd {
 	return func() tea.Msg {
-		return execControlAgent(parent, clients, g, ag, nervv1.AgentControlAction_AGENT_CONTROL_ACTION_KILL, "", firstNonEmpty(strings.TrimSpace(reason), "tui-kill"), "已终止 Agent")
+		return execControlAgent(parent, clients, g, ag, nervv1.AgentControlAction_AGENT_CONTROL_ACTION_KILL, "", firstNonEmpty(strings.TrimSpace(reason), "tui-kill"), "已终止成员")
 	}
 }
 
@@ -556,7 +577,7 @@ func cmdRespawnAgent(
 	reason string,
 ) tea.Cmd {
 	return func() tea.Msg {
-		return execControlAgent(parent, clients, g, ag, nervv1.AgentControlAction_AGENT_CONTROL_ACTION_RESPAWN_FROM_HANDOFF, "", firstNonEmpty(strings.TrimSpace(reason), "tui-respawn"), "已触发重拉")
+		return execControlAgent(parent, clients, g, ag, nervv1.AgentControlAction_AGENT_CONTROL_ACTION_RESPAWN_FROM_HANDOFF, "", firstNonEmpty(strings.TrimSpace(reason), "tui-respawn"), "已重启成员")
 	}
 }
 
@@ -569,7 +590,7 @@ func execControlAgent(
 	steerBody, reason, okPrefix string,
 ) tea.Msg {
 	if clients == nil || clients.Swarm == nil {
-		return actionDoneMsg{ok: false, message: "未连接到 SwarmService"}
+		return actionDoneMsg{ok: false, message: "未连接到 NERV 服务端"}
 	}
 	opKey, err := g.NewOpKey("agent:" + ag.AgentID)
 	if err != nil {
@@ -592,7 +613,7 @@ func execControlAgent(
 		return actionDoneMsg{
 			ok:      false,
 			warn:    true,
-			message: fmt.Sprintf("该控制动作需主权签字确认，卡片 ID: %s", resp.Msg.GetPendingCardId()),
+			message: fmt.Sprintf("这个操作需要签字确认，卡片 ID: %s", resp.Msg.GetPendingCardId()),
 			refresh: true,
 		}
 	}
@@ -601,7 +622,7 @@ func execControlAgent(
 	}
 	return actionDoneMsg{
 		ok:      true,
-		message: fmt.Sprintf("%s: %s (%s)", okPrefix, ag.Name, resp.Msg.GetResult().GetStatus().String()),
+		message: okPrefix + " " + ag.Name,
 		refresh: true,
 	}
 }
@@ -610,7 +631,7 @@ func execControlAgent(
 func cmdExplainAgent(parent context.Context, clients *Clients, ag BoardAgentItem) tea.Cmd {
 	return func() tea.Msg {
 		if clients == nil || clients.Diagnostic == nil {
-			return explainResultMsg{agentID: ag.AgentID, err: fmt.Errorf("未连接到 DiagnosticService")}
+			return explainResultMsg{agentID: ag.AgentID, err: fmt.Errorf("未连接到 NERV 服务端")}
 		}
 		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
 		defer cancel()
@@ -623,32 +644,47 @@ func cmdExplainAgent(parent context.Context, clients *Clients, ag BoardAgentItem
 		}
 		exp := resp.Msg.GetExplanation()
 		if exp == nil {
-			return explainResultMsg{agentID: ag.AgentID, err: fmt.Errorf("服务端未返回归因数据")}
+			return explainResultMsg{agentID: ag.AgentID, err: fmt.Errorf("服务端没有返回分析结果")}
 		}
-		return explainResultMsg{agentID: ag.AgentID, kvs: explanationKVs(exp)}
+		return explainResultMsg{agentID: ag.AgentID, verdict: explanationVerdict(exp), reason: exp.GetBlockedReason(), kvs: explanationKVs(exp)}
 	}
 }
 
+// explanationVerdict 将归因结果概括为一句人话结论。
+func explanationVerdict(exp *nervv1.AgentExplanation) string {
+	st := agentStatusView(normalizeAgentBoardState(exp.GetRuntimeState()))
+	if kind := shortEnumName(exp.GetBlockedKind().String(), "BLOCKED_KIND_"); kind != "" {
+		return tuiIconBlocked + " 卡住了：" + labelOf(blockedLabels, kind)
+	}
+	return st.String() + " · 没有发现卡住的迹象"
+}
+
 func explanationKVs(exp *nervv1.AgentExplanation) []kvPair {
+	turn := "空闲"
+	if exp.GetTurnOpen() {
+		turn = "正在工作"
+	}
+	draft := "未触发"
+	if exp.GetDraftWaitActive() {
+		draft = fmt.Sprintf("等你写完草稿再继续，剩余 %d 毫秒", exp.GetDraftWaitRemainingMs())
+	}
 	kvs := []kvPair{
-		{"运行态", shortEnumName(exp.GetRuntimeState().String(), "RUNTIME_STATE_")},
-		{"阻塞分类", shortEnumName(exp.GetBlockedKind().String(), "BLOCKED_KIND_")},
-		{"阻塞原因", exp.GetBlockedReason()},
+		{"运行状态", agentStatusView(normalizeAgentBoardState(exp.GetRuntimeState())).label},
 		{"待签卡片", strings.Join(exp.GetPendingCardIds(), ", ")},
-		{"命中策略", strings.Join(exp.GetMatchedPolicyRules(), ", ")},
-		{"双谓词", fmt.Sprintf("turn_open=%v · quiesce=%s · wait_gen=%d", exp.GetTurnOpen(),
-			firstNonEmpty(shortEnumName(exp.GetQuiesceState().String(), "QUIESCE_STATE_"), "-"), exp.GetWaitGeneration())},
-		{"草稿避让", fmt.Sprintf("active=%v · 剩余 %dms", exp.GetDraftWaitActive(), exp.GetDraftWaitRemainingMs())},
-		{"上轮关闭", shortEnumName(exp.GetLastTurnCloseReason().String(), "TURN_CLOSE_REASON_")},
-		{"Agent ID", exp.GetAgentId()},
-		{"Swarm ID", exp.GetSwarmId()},
+		{"命中规则", strings.Join(exp.GetMatchedPolicyRules(), ", ")},
+		{"本轮", fmt.Sprintf("%s · 静默 %s · 等待代次 %d", turn,
+			firstNonEmpty(labelOf(quiesceLabels, shortEnumName(exp.GetQuiesceState().String(), "QUIESCE_STATE_")), "-"), exp.GetWaitGeneration())},
+		{"草稿避让", draft},
+		{"上轮结束", labelOf(turnCloseLabels, shortEnumName(exp.GetLastTurnCloseReason().String(), "TURN_CLOSE_REASON_"))},
+		{"成员 ID", exp.GetAgentId()},
+		{"蜂群 ID", exp.GetSwarmId()},
 		{"节点", exp.GetNodeId()},
-		{"实例", fmt.Sprintf("%s · run=%d · stop=%d", firstNonEmpty(exp.GetInstanceId(), "-"), exp.GetRunEpoch(), exp.GetStopEpoch())},
-		{"角色归属", firstNonEmpty(exp.GetRole(), "-") + " · " + shortEnumName(exp.GetOwnership().String(), "OWNERSHIP_MODE_")},
-		{"信任基线", fmt.Sprintf("%s · %s · rev %d",
+		{"实例", fmt.Sprintf("%s · 运行 %d · 停止 %d", firstNonEmpty(exp.GetInstanceId(), "-"), exp.GetRunEpoch(), exp.GetStopEpoch())},
+		{"角色", labelOf(roleLabels, exp.GetRole()) + " · " + labelOf(ownershipLabels, shortEnumName(exp.GetOwnership().String(), "OWNERSHIP_MODE_"))},
+		{"信任基线", fmt.Sprintf("%s · %s · 修订 %d",
 			firstNonEmpty(shortEnumName(exp.GetTrustTier().String(), "TRUST_TIER_"), "-"),
 			firstNonEmpty(shortEnumName(exp.GetPromptMode().String(), "PROMPT_MODE_"), "-"), exp.GetBaselineRev())},
-		{"MCP 端点", exp.GetMcpEndpointPath()},
+		{"工具端点", exp.GetMcpEndpointPath()},
 		{"工具摘要", exp.GetToolsListSha256()},
 	}
 	if n := exp.GetRemainingWindowWakeups(); n > 0 {
@@ -666,11 +702,11 @@ func cmdEmergencyStop(
 ) tea.Cmd {
 	return func() tea.Msg {
 		if clients == nil || clients.Swarm == nil {
-			return actionDoneMsg{ok: false, message: "未连接到 SwarmService"}
+			return actionDoneMsg{ok: false, message: "未连接到 NERV 服务端"}
 		}
 		sid := strings.TrimSpace(swarmID)
 		if sid == "" {
-			return actionDoneMsg{ok: false, message: "当前未选中 Swarm"}
+			return actionDoneMsg{ok: false, message: "当前没有选中蜂群"}
 		}
 		opKey, err := g.NewOpKey("stop::" + sid + ":")
 		if err != nil {
@@ -685,7 +721,7 @@ func cmdEmergencyStop(
 			Reason:  firstNonEmpty(strings.TrimSpace(reason), "tui-emergency-stop"),
 		}))
 		if err != nil {
-			return actionDoneMsg{ok: false, message: fmt.Sprintf("急停失败: %v", err)}
+			return actionDoneMsg{ok: false, message: fmt.Sprintf("紧急停止失败: %v", err)}
 		}
 		if cliErr := CheckOpResult(resp.Msg.GetResult()); cliErr != nil {
 			return actionDoneMsg{ok: false, message: cliErr.Message}
@@ -694,7 +730,7 @@ func cmdEmergencyStop(
 		return actionDoneMsg{
 			ok:          true,
 			warn:        true,
-			message:     fmt.Sprintf("已急停 Swarm %s (phase=%s, stop_epoch=%d)", sid, resp.Msg.GetOverallPhase().String(), epoch),
+			message:     fmt.Sprintf("已紧急停止 %s（%s，停止代次 %d）", sid, stopPhaseLabel(resp.Msg.GetOverallPhase()), epoch),
 			refresh:     true,
 			stopSwarmID: sid,
 			stopEpoch:   epoch,
@@ -713,11 +749,11 @@ func cmdResumeAfterStop(
 ) tea.Cmd {
 	return func() tea.Msg {
 		if clients == nil || clients.Swarm == nil {
-			return actionDoneMsg{ok: false, message: "未连接到 SwarmService"}
+			return actionDoneMsg{ok: false, message: "未连接到 NERV 服务端"}
 		}
 		sid := strings.TrimSpace(swarmID)
 		if sid == "" {
-			return actionDoneMsg{ok: false, message: "当前未选中 Swarm"}
+			return actionDoneMsg{ok: false, message: "当前没有选中蜂群"}
 		}
 		opKey, err := g.NewOpKey("resume::" + sid + ":")
 		if err != nil {
@@ -733,13 +769,13 @@ func cmdResumeAfterStop(
 			Reason:            firstNonEmpty(strings.TrimSpace(reason), "tui-resume"),
 		}))
 		if err != nil {
-			return actionDoneMsg{ok: false, message: fmt.Sprintf("解除急停锁失败: %v", err)}
+			return actionDoneMsg{ok: false, message: fmt.Sprintf("解除停止失败: %v", err)}
 		}
 		if resp.Msg.GetPendingCardId() != "" {
 			return actionDoneMsg{
 				ok:      false,
 				warn:    true,
-				message: fmt.Sprintf("解除急停锁需主权签字确认，卡片 ID: %s", resp.Msg.GetPendingCardId()),
+				message: fmt.Sprintf("解除停止需要签字确认，卡片 ID: %s", resp.Msg.GetPendingCardId()),
 				refresh: true,
 			}
 		}
@@ -748,8 +784,149 @@ func cmdResumeAfterStop(
 		}
 		return actionDoneMsg{
 			ok:      true,
-			message: fmt.Sprintf("已解除 Swarm %s 停止锁 (phase=%s)", sid, resp.Msg.GetOverallPhase().String()),
+			message: fmt.Sprintf("已解除 %s 的停止状态（%s）", sid, stopPhaseLabel(resp.Msg.GetOverallPhase())),
 			refresh: true,
+		}
+	}
+}
+
+// ---------- 创建项目、蜂群与任务 ----------
+
+// cmdCreateProject 创建项目并在完成后定位到该项目；repo 为空表示暂不关联本地目录。
+func cmdCreateProject(parent context.Context, clients *Clients, g GlobalConfig, name, repo string) tea.Cmd {
+	return func() tea.Msg {
+		if clients == nil || clients.Swarm == nil {
+			return actionDoneMsg{message: "未连接到 NERV 服务端"}
+		}
+		opKey, err := g.NewOpKey("projects")
+		if err != nil {
+			return actionDoneMsg{message: err.Error()}
+		}
+		req := &nervv1.CreateProjectRequest{OpKey: opKey, Name: name}
+		if repo != "" {
+			req.RepoIds = []string{repo}
+		}
+		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
+		defer cancel()
+		resp, err := clients.Swarm.CreateProject(ctx, connect.NewRequest(req))
+		if err != nil {
+			return actionDoneMsg{message: fmt.Sprintf("创建项目失败: %v", err)}
+		}
+		if cliErr := CheckOpResult(resp.Msg.GetResult()); cliErr != nil {
+			return actionDoneMsg{message: cliErr.Message}
+		}
+		return actionDoneMsg{
+			ok: true, refresh: true, openKey: projectKey(resp.Msg.GetProject().GetProjectId()),
+			message: fmt.Sprintf("已创建项目「%s」，按 N 可以在里面发起蜂群", name),
+		}
+	}
+}
+
+type swarmSpec struct {
+	projectID string
+	profile   string
+	title     string
+	body      string
+}
+
+// cmdStartSwarm 在指定项目发起新蜂群并在完成后切换过去；需要签字时提示卡片编号。
+func cmdStartSwarm(parent context.Context, clients *Clients, g GlobalConfig, spec swarmSpec) tea.Cmd {
+	return func() tea.Msg {
+		if clients == nil || clients.Swarm == nil {
+			return actionDoneMsg{message: "未连接到 NERV 服务端"}
+		}
+		opKey, err := g.NewOpKey("project:" + spec.projectID)
+		if err != nil {
+			return actionDoneMsg{message: err.Error()}
+		}
+		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
+		defer cancel()
+		resp, err := clients.Swarm.StartSwarm(ctx, connect.NewRequest(&nervv1.StartSwarmRequest{
+			OpKey:             opKey,
+			ProjectId:         spec.projectID,
+			ProfileName:       spec.profile,
+			InitialBriefTitle: spec.title,
+			InitialBriefBody:  spec.body,
+		}))
+		if err != nil {
+			return actionDoneMsg{message: fmt.Sprintf("发起蜂群失败: %v", err)}
+		}
+		if card := resp.Msg.GetPendingCardId(); card != "" {
+			return actionDoneMsg{warn: true, refresh: true, message: "发起蜂群需要你先签字确认，按 I 打开待审批中心（卡片 " + card + "）"}
+		}
+		if cliErr := CheckOpResult(resp.Msg.GetResult()); cliErr != nil {
+			return actionDoneMsg{message: cliErr.Message}
+		}
+		id := resp.Msg.GetSwarm().GetSwarmId()
+		return actionDoneMsg{
+			ok: true, refresh: true, openKey: swarmKey(id),
+			message: fmt.Sprintf("已发起蜂群「%s」，按 n 添加第一位成员", firstNonEmpty(spec.title, id)),
+		}
+	}
+}
+
+type taskSpec struct {
+	swarmID    string
+	title      string
+	body       string
+	priority   string
+	assigneeID string
+}
+
+// cmdPublishTask 在当前蜂群新建任务；指派成员时由服务端同步唤醒对方。
+func cmdPublishTask(parent context.Context, clients *Clients, g GlobalConfig, spec taskSpec) tea.Cmd {
+	return func() tea.Msg {
+		if clients == nil || clients.TaskBoard == nil {
+			return actionDoneMsg{message: "未连接到 NERV 服务端"}
+		}
+		opKey, err := g.NewOpKey("task:" + spec.swarmID)
+		if err != nil {
+			return actionDoneMsg{message: err.Error()}
+		}
+		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
+		defer cancel()
+		resp, err := clients.TaskBoard.PublishTask(ctx, connect.NewRequest(&nervv1alpha1.PublishTaskRequest{
+			OpKey: opKey, SwarmId: spec.swarmID, Title: spec.title, Body: spec.body, AssigneeAgentId: spec.assigneeID,
+			Priority:     nervv1alpha1.SwarmTaskPriority(nervv1alpha1.SwarmTaskPriority_value["SWARM_TASK_PRIORITY_"+spec.priority]),
+			WakeAssignee: true,
+		}))
+		if err != nil {
+			return actionDoneMsg{message: fmt.Sprintf("创建任务失败: %v", err)}
+		}
+		if cliErr := CheckOpResult(resp.Msg.GetResult()); cliErr != nil {
+			return actionDoneMsg{message: cliErr.Message}
+		}
+		return actionDoneMsg{
+			ok: true, refresh: true, selectList: tabInbox, selectKey: "task:" + resp.Msg.GetTask().GetTaskId(),
+			message: fmt.Sprintf("已创建任务「%s」", spec.title),
+		}
+	}
+}
+
+func cmdUpdateTaskStatus(parent context.Context, clients *Clients, g GlobalConfig, tk BoardTaskItem, status, blockedReason string) tea.Cmd {
+	return func() tea.Msg {
+		if clients == nil || clients.TaskBoard == nil {
+			return actionDoneMsg{message: "未连接到 NERV 服务端"}
+		}
+		opKey, err := g.NewOpKey("task:" + tk.SwarmID + ":" + tk.TaskID)
+		if err != nil {
+			return actionDoneMsg{message: err.Error()}
+		}
+		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
+		defer cancel()
+		resp, err := clients.TaskBoard.UpdateTask(ctx, connect.NewRequest(&nervv1alpha1.UpdateTaskRequest{
+			OpKey: opKey, SwarmId: tk.SwarmID, TaskId: tk.TaskID, BlockedReason: blockedReason,
+			Status: nervv1alpha1.SwarmTaskStatus(nervv1alpha1.SwarmTaskStatus_value["SWARM_TASK_STATUS_"+status]),
+		}))
+		if err != nil {
+			return actionDoneMsg{message: fmt.Sprintf("更新任务失败: %v", err)}
+		}
+		if cliErr := CheckOpResult(resp.Msg.GetResult()); cliErr != nil {
+			return actionDoneMsg{message: cliErr.Message}
+		}
+		return actionDoneMsg{
+			ok: true, refresh: true, selectList: tabInbox, selectKey: "task:" + tk.TaskID,
+			message: fmt.Sprintf("任务「%s」已改为%s", oneLine(tk.Title), taskStatusView(status).label),
 		}
 	}
 }

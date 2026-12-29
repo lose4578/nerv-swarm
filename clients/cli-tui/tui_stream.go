@@ -30,6 +30,8 @@ type tuiStreamManager struct {
 	rootCancel context.CancelFunc
 	wg         sync.WaitGroup
 
+	publishMu sync.Mutex // 串行化「计算在线态 → 投递」，避免多协程乱序投递留下过期状态
+
 	mu            sync.Mutex
 	summaryLive   bool
 	scopeLive     bool
@@ -64,7 +66,8 @@ func (sm *tuiStreamManager) Start(initialScopeRef string) {
 	}
 }
 
-// SwitchScope 在切换 Swarm 时严格取消旧 TailScope 订阅并建立新作用域流。
+// SwitchScope 在切换蜂群时严格取消旧 TailScope 订阅并建立新作用域流。
+// 它由界面的 Update 同步调用，而 send 会等待同一个消息循环取走消息，因此状态投递一律放到后台协程，避免自锁。
 func (sm *tuiStreamManager) SwitchScope(scopeRef string) {
 	if sm == nil || sm.clients == nil || sm.clients.Stream == nil {
 		return
@@ -77,28 +80,23 @@ func (sm *tuiStreamManager) SwitchScope(scopeRef string) {
 	prevCancel := sm.scopeCancel
 	sm.scopeRef = scopeRef
 	sm.scopeLive = false
-	if scopeRef == "" {
-		sm.scopeCancel = nil
-		sm.mu.Unlock()
-		if prevCancel != nil {
-			prevCancel()
-		}
-		sm.publishLiveState()
-		return
+	var sCtx context.Context
+	sm.scopeCancel = nil
+	if scopeRef != "" {
+		sCtx, sm.scopeCancel = context.WithCancel(sm.rootCtx)
 	}
-	sCtx, sCancel := context.WithCancel(sm.rootCtx)
-	sm.scopeCancel = sCancel
 	sm.scopeWG.Add(1)
 	sm.mu.Unlock()
 
 	if prevCancel != nil {
 		prevCancel()
 	}
-	sm.publishLiveState()
-
 	go func() {
 		defer sm.scopeWG.Done()
-		sm.runTailScopeLoop(sCtx, scopeRef)
+		sm.publishLiveState()
+		if scopeRef != "" {
+			sm.runTailScopeLoop(sCtx, scopeRef)
+		}
 	}()
 }
 
@@ -137,6 +135,8 @@ func (sm *tuiStreamManager) setScopeLive(live bool) {
 }
 
 func (sm *tuiStreamManager) publishLiveState() {
+	sm.publishMu.Lock()
+	defer sm.publishMu.Unlock()
 	sm.mu.Lock()
 	nowLive := sm.summaryLive || sm.scopeLive
 	changed := nowLive != sm.lastLive

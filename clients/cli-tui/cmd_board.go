@@ -25,6 +25,7 @@ import (
 
 // BoardSnapshot 是 `nervctl board --json` 与交互式 TUI 共享的单一数据源快照。
 type BoardSnapshot struct {
+	Projects        []BoardProjectItem `json:"projects,omitempty"`
 	Swarms          []BoardSwarmItem   `json:"swarms"`
 	Nodes           []BoardNodeItem    `json:"nodes,omitempty"`
 	SelectedSwarmID string             `json:"selected_swarm_id"`
@@ -77,6 +78,20 @@ type BoardNodeItem struct {
 	UpdatedAt       string   `json:"updated_at,omitempty"`   // 节点登记状态最近变更时间
 }
 
+// BoardProjectItem 表示看板的一等组织单元「项目」及其名下蜂群的活态汇总。
+type BoardProjectItem struct {
+	ProjectID      string   `json:"project_id"`
+	Name           string   `json:"name"`
+	OwnerID        string   `json:"owner_id,omitempty"`
+	RepoPaths      []string `json:"repo_paths,omitempty"`
+	ForumScopeRef  string   `json:"forum_scope_ref,omitempty"`
+	CWDMatched     bool     `json:"cwd_matched"`
+	ActiveSwarms   int      `json:"active_swarms"`
+	ArchivedSwarms int      `json:"archived_swarms"`
+	LiveAgents     int      `json:"live_agents"`
+	PendingCards   uint32   `json:"pending_cards"`
+}
+
 // BoardSwarmItem 表示看板中的单个 Swarm 摘要行。
 type BoardSwarmItem struct {
 	SwarmID       string   `json:"swarm_id"`
@@ -90,6 +105,7 @@ type BoardSwarmItem struct {
 	WorkingAgents uint32   `json:"working_agents"`
 	WaitingAgents uint32   `json:"waiting_agents"`
 	BlockedAgents uint32   `json:"blocked_agents"`
+	DeadAgents    uint32   `json:"dead_agents,omitempty"`
 	PendingCards  uint32   `json:"pending_cards"`
 	RepoPaths     []string `json:"repo_paths,omitempty"`
 	CWDMatched    bool     `json:"cwd_matched"`
@@ -813,6 +829,7 @@ func (a *App) fetchBoardSnapshot(
 	var (
 		overviewBySwarm = make(map[string]*nervv1.SwarmSummary)
 		projectsByID    = make(map[string]*nervv1.Project)
+		projects        []BoardProjectItem
 		allAgents       []*nervv1.Agent
 		inboxItems      []*nervv1.InboxItem
 		pendingTotal    uint32
@@ -828,6 +845,7 @@ func (a *App) fetchBoardSnapshot(
 	}
 
 	if projErr == nil {
+		projects = boardProjectsFromProto(projResp.Msg.GetProjects())
 		for _, p := range projResp.Msg.GetProjects() {
 			projectsByID[p.GetProjectId()] = p
 		}
@@ -1000,6 +1018,7 @@ func (a *App) fetchBoardSnapshot(
 			item.WorkingAgents = agg.working
 			item.WaitingAgents = agg.waiting
 			item.BlockedAgents = agg.blocked
+			item.DeadAgents = agg.dead
 			for _, p := range agg.paths {
 				if !slices.Contains(item.RepoPaths, p) {
 					item.RepoPaths = append(item.RepoPaths, p)
@@ -1031,6 +1050,7 @@ func (a *App) fetchBoardSnapshot(
 		return strings.Compare(a.SwarmID, b.SwarmID)
 	})
 
+	snap.Projects = aggregateBoardProjects(projects, snap.Swarms, nil, normCWD)
 	snap.Summary.SwarmsTotal = len(snap.Swarms)
 	snap.Summary.PendingCards = pendingTotal
 
@@ -1046,8 +1066,8 @@ func (a *App) fetchBoardSnapshot(
 
 	// 决定当前选中的 Swarm
 	selectedID := strings.TrimSpace(requestedSwarmID)
-	if selectedID == "" && len(snap.Swarms) > 0 {
-		selectedID = snap.Swarms[0].SwarmID
+	if selectedID == "" {
+		selectedID = defaultBoardSwarmID(snap)
 	}
 	snap.SelectedSwarmID = selectedID
 
@@ -1232,6 +1252,107 @@ func (a *App) fetchBoardSnapshot(
 	case <-time.After(boardForumGrace):
 	}
 	return snap, nil
+}
+
+// swarmEnded 判定蜂群是否为「已结束」的历史群：曾拉起过成员，但已无任何活跃成员与待签卡。
+// 从未拉起过成员的新空群不算结束；agents 供未携带 DeadAgents 计数的快照按成员运行态判定。
+func swarmEnded(sw BoardSwarmItem, agents []BoardAgentItem) bool {
+	if sw.WorkingAgents+sw.WaitingAgents+sw.BlockedAgents+sw.PendingCards > 0 {
+		return false
+	}
+	if sw.DeadAgents > 0 {
+		return true
+	}
+	dead := 0
+	for _, ag := range agents {
+		if ag.SwarmID != sw.SwarmID {
+			continue
+		}
+		if ag.State != "DEAD" {
+			return false
+		}
+		dead++
+	}
+	return dead > 0
+}
+
+func boardProjectsFromProto(projects []*nervv1.Project) []BoardProjectItem {
+	out := make([]BoardProjectItem, 0, len(projects))
+	for _, p := range projects {
+		out = append(out, BoardProjectItem{
+			ProjectID:     p.GetProjectId(),
+			Name:          firstNonEmpty(p.GetName(), p.GetProjectId()),
+			OwnerID:       p.GetOwnerId(),
+			RepoPaths:     slices.Clone(p.GetRepoIds()),
+			ForumScopeRef: p.GetForumScopeRef(),
+		})
+	}
+	return out
+}
+
+// aggregateBoardProjects 以已登记项目为底，汇总名下蜂群的路径与活态计数；归属未登记项目的蜂群补出兼容项目项。
+// 排序为「命中当前目录 → 有活跃蜂群 → 名称」，因此首个项目即默认落地项目。
+func aggregateBoardProjects(base []BoardProjectItem, swarms []BoardSwarmItem, agents []BoardAgentItem, normCWD string) []BoardProjectItem {
+	out := make([]BoardProjectItem, 0, len(base))
+	index := make(map[string]int, len(base))
+	for _, p := range base {
+		p.RepoPaths = slices.Clone(p.RepoPaths)
+		p.ActiveSwarms, p.ArchivedSwarms, p.LiveAgents, p.PendingCards = 0, 0, 0, 0
+		index[p.ProjectID] = len(out)
+		out = append(out, p)
+	}
+	for _, sw := range swarms {
+		i, known := index[sw.ProjectID]
+		if !known {
+			i = len(out)
+			index[sw.ProjectID] = i
+			out = append(out, BoardProjectItem{ProjectID: sw.ProjectID, Name: firstNonEmpty(sw.ProjectName, sw.ProjectID, "未分组")})
+		}
+		p := &out[i]
+		for _, path := range sw.RepoPaths {
+			if !slices.Contains(p.RepoPaths, path) {
+				p.RepoPaths = append(p.RepoPaths, path)
+			}
+		}
+		if swarmEnded(sw, agents) {
+			p.ArchivedSwarms++
+		} else {
+			p.ActiveSwarms++
+		}
+		p.LiveAgents += int(sw.WorkingAgents + sw.WaitingAgents + sw.BlockedAgents)
+		p.PendingCards += sw.PendingCards
+		p.CWDMatched = p.CWDMatched || sw.CWDMatched
+	}
+	rank := make(map[string]int, len(out))
+	for i := range out {
+		p := &out[i]
+		p.CWDMatched = p.CWDMatched || slices.ContainsFunc(p.RepoPaths, func(path string) bool { return pathMatchesCWD(normCWD, path) })
+		if !p.CWDMatched {
+			rank[p.ProjectID] += 2
+		}
+		if p.ActiveSwarms == 0 {
+			rank[p.ProjectID]++
+		}
+	}
+	slices.SortStableFunc(out, func(a, b BoardProjectItem) int {
+		return cmp.Or(rank[a.ProjectID]-rank[b.ProjectID], strings.Compare(a.Name, b.Name), strings.Compare(a.ProjectID, b.ProjectID))
+	})
+	return out
+}
+
+// defaultBoardSwarmID 选择未指定 --swarm 时的默认蜂群：匹配当前目录的活跃群 → 任意活跃群 → 首个蜂群。
+func defaultBoardSwarmID(snap BoardSnapshot) string {
+	for _, p := range snap.Projects {
+		for _, sw := range snap.Swarms {
+			if sw.ProjectID == p.ProjectID && !swarmEnded(sw, snap.Agents) {
+				return sw.SwarmID
+			}
+		}
+	}
+	if len(snap.Swarms) > 0 {
+		return snap.Swarms[0].SwarmID
+	}
+	return ""
 }
 
 // 论坛拉取自主刷新起点并行进行，独立计时；主刷新完成后最多再等 boardForumGrace，超时即放弃本次论坛数据。
