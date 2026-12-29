@@ -5,8 +5,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   consumeNdjsonChunk,
+  detectTermMultiplexer,
   NERV_BOARD_COMMAND,
-  NERV_BOARD_PANE_ID,
   normalizeBoardSnapshot,
   register,
 } from "../mod/register.mjs";
@@ -15,24 +15,20 @@ import { NERV_CLAUDE_MOD_META } from "../src/index";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
 
-// 严格对齐 clients/cli-tui/cmd_board.go BoardSnapshot 真实 JSON Tag 的样本快照
+// 对齐 clients/cli-tui/cmd_board.go BoardSnapshot 真实 JSON Tag 的样本快照
 const REAL_BOARD_SNAPSHOT = {
   swarms: [
     {
       swarm_id: "sw-alpha",
       project_id: "proj-nerv",
       project_name: "nerv",
-      authority_id: "auth-local",
-      home_epoch: 1,
       title: "Wave C Swarm",
-      trust_mode: "LOCAL",
       status_badge: "running",
       working_agents: 1,
       waiting_agents: 1,
       blocked_agents: 1,
       pending_cards: 2,
       repo_paths: ["/repo/nerv"],
-      cwd_matched: true,
     },
     {
       swarm_id: "sw-beta",
@@ -44,150 +40,16 @@ const REAL_BOARD_SNAPSHOT = {
       waiting_agents: 1,
       blocked_agents: 0,
       pending_cards: 0,
-      repo_paths: ["/repo/docs"],
-      cwd_matched: false,
-    },
-    {
-      swarm_id: "sw-stopped",
-      project_id: "proj-archive",
-      project_name: "archive",
-      title: "Archived Swarm",
-      status_badge: "stopped",
-      working_agents: 0,
-      waiting_agents: 0,
-      blocked_agents: 0,
-      pending_cards: 0,
-      repo_paths: ["/repo/archive"],
-      cwd_matched: false,
     },
   ],
   selected_swarm_id: "sw-alpha",
   agents: [
-    {
-      agent_id: "ag-1",
-      swarm_id: "sw-alpha",
-      name: "coordinator",
-      role: "coordinator",
-      harness: "claude",
-      model: "opus",
-      node_id: "node-1",
-      state: "RUNNING",
-      runtime_state: "RUNTIME_STATE_WORKING",
-      worktree: "main",
-      repo_id: "/repo/nerv",
-      pending_cards: 0,
-    },
-    {
-      agent_id: "ag-2",
-      swarm_id: "sw-alpha",
-      name: "worker-tui",
-      role: "worker",
-      harness: "codex",
-      model: "gpt-5",
-      node_id: "node-1",
-      state: "BLOCKED",
-      runtime_state: "RUNTIME_STATE_BLOCKED",
-      blocked_kind: "SOVEREIGN_SIGNOFF",
-      blocked_reason: "等待主权审批",
-      worktree: "wt/tui",
-      repo_id: "/repo/nerv",
-      pending_cards: 2,
-    },
-    {
-      agent_id: "ag-3",
-      swarm_id: "sw-alpha",
-      name: "worker-wait",
-      role: "worker",
-      harness: "pi",
-      model: "sonnet",
-      state: "WAITING",
-      runtime_state: "RUNTIME_STATE_WAITING",
-      worktree: "wt/wait",
-      pending_cards: 0,
-    },
-    {
-      agent_id: "ag-dead-alpha",
-      swarm_id: "sw-alpha",
-      name: "old-worker",
-      role: "worker",
-      harness: "codex",
-      state: "DEAD",
-      runtime_state: "RUNTIME_STATE_DEAD",
-      pending_cards: 0,
-    },
-    {
-      agent_id: "ag-beta-1",
-      swarm_id: "sw-beta",
-      name: "beta-writer",
-      role: "worker",
-      harness: "claude",
-      state: "RUNNING",
-      runtime_state: "RUNTIME_STATE_WORKING",
-      pending_cards: 0,
-    },
-    {
-      agent_id: "ag-beta-2",
-      swarm_id: "sw-beta",
-      name: "beta-reviewer",
-      role: "verifier",
-      harness: "codex",
-      state: "WAITING",
-      runtime_state: "RUNTIME_STATE_WAITING",
-      pending_cards: 0,
-    },
-    {
-      agent_id: "ag-beta-dead",
-      swarm_id: "sw-beta",
-      name: "beta-ghost",
-      role: "worker",
-      harness: "codex",
-      state: "DEAD",
-      runtime_state: "RUNTIME_STATE_DEAD",
-      pending_cards: 0,
-    },
-  ],
-  messages: [
-    {
-      seq: 71,
-      event_uri: "board://auth-local/sw-alpha/1#71",
-      channel: "general",
-      from: "coordinator",
-      intent: "MESSAGE",
-      done: false,
-      body: "请推进 nervctl board --json --watch",
-      mentions: ["worker-tui"],
-      created_at: "2026-12-28T22:32:35Z",
-    },
-    {
-      seq: 72,
-      event_uri: "board://auth-local/sw-alpha/1#72",
-      channel: "general",
-      from: "worker-tui",
-      intent: "DONE",
-      done: true,
-      body: "[done] 已完成 TUI 快照流",
-      mentions: ["coordinator"],
-      created_at: "2026-12-28T22:40:00Z",
-    },
-  ],
-  rooms: [],
-  tasks: [
-    {
-      task_id: "t-1",
-      swarm_id: "sw-alpha",
-      title: "实现 Claude Mod 侧边栏",
-      status: "IN_PROGRESS",
-      priority: "P1",
-      assignee_agent_id: "rh-anti",
-    },
-    {
-      task_id: "t-2",
-      swarm_id: "sw-alpha",
-      title: "补齐 Pi 浮层插件",
-      status: "DONE",
-      priority: "P1",
-      assignee_agent_id: "worker-ui",
-    },
+    { agent_id: "ag-1", swarm_id: "sw-alpha", name: "coordinator", state: "RUNNING" },
+    { agent_id: "ag-2", swarm_id: "sw-alpha", name: "worker-tui", state: "BLOCKED" },
+    { agent_id: "ag-3", swarm_id: "sw-alpha", name: "worker-wait", state: "WAITING" },
+    { agent_id: "ag-dead", swarm_id: "sw-alpha", name: "old-worker", state: "DEAD" },
+    { agent_id: "ag-b1", swarm_id: "sw-beta", name: "beta-1", state: "RUNNING" },
+    { agent_id: "ag-b2", swarm_id: "sw-beta", name: "beta-2", state: "WAITING" },
   ],
   inbox_cards: [
     {
@@ -196,44 +58,30 @@ const REAL_BOARD_SNAPSHOT = {
       short_code: "A7K2",
       kind: "SOVEREIGN_SIGNOFF",
       state: "OPEN",
-      action_type: "git.push",
       summary: "请求执行 git push origin main",
-      swarm_id: "sw-alpha",
-      agent_id: "ag-2",
-      expires_at: "2026-12-28T22:42:35Z",
-      expires_in_sec: 95,
       expired: false,
-      direct_hint: "nervctl inbox show card-1",
     },
     {
       item_id: "rtblk-01",
       kind: "RUNTIME_BLOCKED",
       summary: "等待工具执行授权",
-      swarm_id: "sw-alpha",
-      agent_id: "ag-2",
-      direct_hint: "nervctl agent explain ag-2",
     },
     {
-      item_id: "inb-expired",
+      item_id: "inb-done",
       card_id: "card-old",
       short_code: "Z9X1",
       kind: "SOVEREIGN_SIGNOFF",
       state: "APPROVED",
-      summary: "历史已审批卡片",
-      swarm_id: "sw-alpha",
-      agent_id: "ag-2",
+      summary: "历史已审批",
       expired: false,
     },
     {
-      item_id: "inb-timeout",
+      item_id: "inb-exp",
       card_id: "card-exp",
       short_code: "E4P8",
       kind: "SOVEREIGN_SIGNOFF",
       state: "OPEN",
       summary: "已过期卡片",
-      swarm_id: "sw-alpha",
-      agent_id: "ag-2",
-      expires_in_sec: 0,
       expired: true,
     },
   ],
@@ -245,12 +93,8 @@ const REAL_BOARD_SNAPSHOT = {
     blocked_agents: 1,
     dead_agents: 2,
     pending_cards: 2,
-    tasks_open: 0,
-    tasks_in_progress: 1,
-    tasks_blocked: 0,
-    tasks_done: 1,
-    tasks_total: 2,
   },
+  web_url: "http://127.0.0.1:4173/?swarm=sw-alpha",
   updated_at: "2026-12-28T22:41:00Z",
 };
 
@@ -275,19 +119,16 @@ function collectText(node: unknown): string {
   return "";
 }
 
-function findButton(node: unknown, key: string): MockUiNode | null {
-  if (!node || typeof node !== "object") return null;
+function findNodes(node: unknown, predicate: (n: MockUiNode) => boolean, acc: MockUiNode[] = []): MockUiNode[] {
+  if (!node || typeof node !== "object") return acc;
   if (Array.isArray(node)) {
-    for (const item of node) {
-      const hit = findButton(item, key);
-      if (hit) return hit;
-    }
-    return null;
+    for (const item of node) findNodes(item, predicate, acc);
+    return acc;
   }
   const n = node as MockUiNode;
-  if (n.type === "Button" && n.props?.key === key) return n;
-  if (n.children !== undefined) return findButton(n.children, key);
-  return null;
+  if (predicate(n)) acc.push(n);
+  if (n.children !== undefined) findNodes(n.children, predicate, acc);
+  return acc;
 }
 
 function createHarness(opts: {
@@ -295,7 +136,7 @@ function createHarness(opts: {
   openImpl?: (req: unknown) => Promise<{ token: string }>;
   readQueue?: Array<Record<string, unknown> | Error>;
   runImpl?: (argv: string[], init?: unknown) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
-}) {
+} = {}) {
   const handlers: Array<{
     event: string;
     matcher?: Record<string, unknown>;
@@ -323,26 +164,20 @@ function createHarness(opts: {
   };
 
   const registeredCommands: unknown[] = [];
-  const openedPanes: unknown[] = [];
   const invalidations: string[] = [];
   const closedTokens: unknown[] = [];
   const openCalls: unknown[] = [];
   const runCalls: Array<{ argv: string[]; init?: unknown }> = [];
   const everyTimers: Array<{ ms: number; fn: () => void; cancelled: boolean }> = [];
   const afterTimers: Array<{ ms: number; fn: () => void; cancelled: boolean }> = [];
-
   const pendingReads: Array<(piece: unknown) => void> = [];
   const queuedPieces = [...(opts.readQueue ?? [])];
 
   const makeEl = (type: string) => (props: Record<string, unknown> = {}) => {
     const { children, onPress, ...rest } = props;
     const node: MockUiNode = { type, props: rest };
-    if (children !== undefined) {
-      node.children = Array.isArray(children) ? children : [children];
-    }
-    if (typeof onPress === "function") {
-      node.onPress = onPress as () => unknown;
-    }
+    if (children !== undefined) node.children = Array.isArray(children) ? children : [children];
+    if (typeof onPress === "function") node.onPress = onPress as () => unknown;
     return node;
   };
 
@@ -372,71 +207,42 @@ function createHarness(opts: {
         if (nextItem instanceof Error) throw nextItem;
         return nextItem;
       }
-      return new Promise((resolve) => {
-        pendingReads.push(resolve);
-      });
+      return new Promise((resolve) => pendingReads.push(resolve));
     };
   }
 
   const $ = {
-    command: {
-      register: async (spec: unknown) => {
-        registeredCommands.push(spec);
-      },
-    },
+    command: { register: async (spec: unknown) => void registeredCommands.push(spec) },
     ui: {
-      open: async (pane: unknown) => {
-        openedPanes.push(pane);
-        return { isPlaced: true };
-      },
-      invalidate: (ev: string) => {
-        invalidations.push(ev);
-      },
-      resolve: () => ({
-        Box: makeEl("Box"),
-        Text: makeEl("Text"),
-        Button: makeEl("Button"),
-      }),
+      invalidate: (ev: string) => void invalidations.push(ev),
+      resolve: () => ({ Box: makeEl("Box"), Text: makeEl("Text"), Button: makeEl("Button") }),
     },
     process: processApi,
     clock: {
       every: (ms: number, fn: () => void) => {
         const entry = { ms, fn, cancelled: false };
         everyTimers.push(entry);
-        return {
-          cancel: () => {
-            entry.cancelled = true;
-          },
-        };
+        return { cancel: () => { entry.cancelled = true; } };
       },
       after: (ms: number, fn: () => void) => {
         const entry = { ms, fn, cancelled: false };
         afterTimers.push(entry);
-        return {
-          cancel: () => {
-            entry.cancelled = true;
-          },
-        };
+        return { cancel: () => { entry.cancelled = true; } };
       },
     },
   };
 
   function findHandler(event: string, match?: Record<string, unknown>) {
-    const hit = handlers.find((h) => {
-      if (h.event !== event) return false;
-      if (!match) return true;
-      return Object.entries(match).every(([k, v]) => h.matcher?.[k] === v);
-    });
+    const hit = handlers.find(
+      (h) => h.event === event && (!match || Object.entries(match).every(([k, v]) => h.matcher?.[k] === v)),
+    );
     assert.ok(hit, `应注册事件处理器 ${event} ${JSON.stringify(match ?? {})}`);
     return hit.fn;
   }
 
   function pushReadPiece(piece: unknown) {
-    if (pendingReads.length > 0) {
-      pendingReads.shift()?.(piece);
-    } else {
-      queuedPieces.push(piece as Record<string, unknown>);
-    }
+    if (pendingReads.length > 0) pendingReads.shift()?.(piece);
+    else queuedPieces.push(piece as Record<string, unknown>);
   }
 
   return {
@@ -444,7 +250,6 @@ function createHarness(opts: {
     on,
     handlers,
     registeredCommands,
-    openedPanes,
     invalidations,
     closedTokens,
     openCalls,
@@ -457,15 +262,13 @@ function createHarness(opts: {
 }
 
 async function flushMicrotasks(rounds = 6) {
-  for (let i = 0; i < rounds; i += 1) {
-    await new Promise((r) => setImmediate(r));
-  }
+  for (let i = 0; i < rounds; i += 1) await new Promise((r) => setImmediate(r));
 }
 
 test("Claude Mod 清单与目录结构：.claude-plugin/plugin.json 与 hooks/hooks.json 指向 ../mod/register.mjs", () => {
   const pluginJson = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_ROOT, NERV_CLAUDE_MOD_META.pluginManifestPath), "utf8"),
-  ) as { name: string; version: string };
+  ) as { name: string };
   const hooksJson = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_ROOT, NERV_CLAUDE_MOD_META.hooksManifestPath), "utf8"),
   ) as { modules: string[] };
@@ -477,103 +280,62 @@ test("Claude Mod 清单与目录结构：.claude-plugin/plugin.json 与 hooks/ho
   assert.ok(fs.existsSync(resolvedModPath));
 });
 
-test("真实 BoardSnapshot 契约与 NDJSON 拆行解析：字段完整对齐 cmd_board.go 且正确识别错误帧", () => {
+test("BoardSnapshot 契约、NDJSON 拆行与终端复用器探测（herdr > tmux > null）", () => {
+  assert.equal(detectTermMultiplexer({ HERDR_ENV: "1", TMUX: "/tmp/tmux" }), "herdr");
+  assert.equal(detectTermMultiplexer({ TMUX: "/tmp/tmux-1000/default,1,0" }), "tmux");
+  assert.equal(detectTermMultiplexer({}), null);
+
   const rawLine = `${JSON.stringify(REAL_BOARD_SNAPSHOT)}\n`;
-  const part1 = rawLine.slice(0, 64);
-  const part2 = rawLine.slice(64);
-
-  const r1 = consumeNdjsonChunk("", part1);
+  const r1 = consumeNdjsonChunk("", rawLine.slice(0, 64));
   assert.equal(r1.snapshots.length, 0);
-  assert.equal(r1.rest, part1);
-
-  const r2 = consumeNdjsonChunk(r1.rest, part2);
+  const r2 = consumeNdjsonChunk(r1.rest, rawLine.slice(64));
   assert.equal(r2.rest, "");
   assert.equal(r2.errors.length, 0);
   assert.equal(r2.snapshots.length, 1);
 
   const snap = r2.snapshots[0];
-  // 1. 顶部汇总计数严格消费 summary，与 nervctl status --oneline 一致且不把 DEAD 计入活跃
-  assert.equal(snap.counts.swarms, 3);
-  assert.equal(snap.counts.agents, 5);
-  assert.equal(snap.counts.blocked, 1);
-  assert.equal(snap.counts.pendingCards, 2);
-  assert.equal(snap.counts.dead, 2);
+  assert.equal(snap.selectedSwarmTitle, "Wave C Swarm");
+  assert.equal(snap.webUrl, "http://127.0.0.1:4173/?swarm=sw-alpha");
+  assert.deepEqual(snap.counts, { swarms: 3, agents: 5, blocked: 1, pendingCards: 2 });
 
-  // 2. BoardSwarmItem 消费 status_badge / working+waiting+blocked / pending_cards / repo_paths
-  const alphaSwarm = snap.swarms.find((s) => s.swarmId === "sw-alpha")!;
-  assert.equal(alphaSwarm.status, "RUNNING");
-  assert.equal(alphaSwarm.workingAgents, 1);
-  assert.equal(alphaSwarm.waitingAgents, 1);
-  assert.equal(alphaSwarm.blockedAgents, 1);
-  assert.equal(alphaSwarm.agentCount, 3);
-  assert.equal(alphaSwarm.pendingCardCount, 2);
-  assert.deepEqual(alphaSwarm.repoPaths, ["/repo/nerv"]);
-  assert.equal(alphaSwarm.workDir, "/repo/nerv");
+  // 无 summary 时按活 Agent 与有效待审批卡回退统计（排除 DEAD、已过期和已终态卡）
+  const noSummary = normalizeBoardSnapshot({ ...REAL_BOARD_SNAPSHOT, summary: undefined });
+  assert.equal(noSummary.counts.agents, 5);
+  assert.equal(noSummary.counts.pendingCards, 2);
 
-  const stoppedSwarm = snap.swarms.find((s) => s.swarmId === "sw-stopped")!;
-  assert.equal(stoppedSwarm.status, "STOPPED");
-  assert.equal(stoppedSwarm.agentCount, 0);
-
-  // 3. BoardAgentItem 按 selected_swarm_id 过滤并区分活跃与 DEAD，正确读取 pending_cards
-  assert.equal(snap.activeAgents.length, 3);
-  assert.equal(snap.deadAgents.length, 1);
-  assert.equal(snap.deadAgents[0].agentId, "ag-dead-alpha");
-  assert.ok(snap.selectedAgents.every((a) => a.swarmId === "sw-alpha"));
-  const blockedAgent = snap.activeAgents.find((a) => a.agentId === "ag-2")!;
-  assert.equal(blockedAgent.pendingCardCount, 2);
-
-  // 4. BoardTaskItem 消费真实 assignee_agent_id，并兼容回退 assignee
-  assert.equal(snap.tasks[0].assigneeAgentId, "rh-anti");
-  assert.equal(snap.tasks[0].assignee, "rh-anti");
-  const fallbackSnap = normalizeBoardSnapshot({
-    tasks: [{ task_id: "t-fb", title: "回退任务", status: "OPEN", assignee: "legacy-worker" }],
-  });
-  assert.equal(fallbackSnap.tasks[0].assignee, "legacy-worker");
-
-  // 5. BoardInboxCard：无 card 的 RUNTIME_BLOCKED 兜底 item_id，且过滤非 OPEN/已过期项
-  assert.equal(snap.pendingInboxCards.length, 2);
-  const runtimeBlocked = snap.pendingInboxCards.find((c) => c.itemId === "rtblk-01")!;
-  assert.equal(runtimeBlocked.shortCode, "rtblk-01");
-  // 无 summary 时，待审计数应仅统计过滤后的有效待处理项，而非 inbox_cards 原始长度
-  const noSummarySnap = normalizeBoardSnapshot({
-    ...REAL_BOARD_SNAPSHOT,
-    summary: undefined,
-  });
-  assert.equal(noSummarySnap.counts.pendingCards, 2);
-  assert.equal(noSummarySnap.counts.agents, 5);
-
-  // 6. watch 错误帧 {"error":"...","updated_at":"..."} 归类为错误，禁止当作空快照
+  // watch 错误帧必须抛错，严禁当作在线空快照
   const errChunk = consumeNdjsonChunk(
     "",
     `${JSON.stringify({ error: "rpc dial refused", updated_at: "2026-12-28T23:00:00Z" })}\n`,
   );
   assert.equal(errChunk.snapshots.length, 0);
   assert.deepEqual(errChunk.errors, ["rpc dial refused"]);
-  assert.equal(errChunk.events[0].kind, "error");
-  assert.throws(() => normalizeBoardSnapshot({ error: "hub timeout", updated_at: "2026-12-28T23:00:00Z" }), /hub timeout/);
+  assert.throws(() => normalizeBoardSnapshot({ error: "hub timeout" }), /hub timeout/);
   assert.throws(() => normalizeBoardSnapshot("not-an-object"));
 });
 
-test("Claude Mod 核心链路：消费真实快照流、渲染 AbovePrompt（与 status --oneline 一致）与 3 标签 Pane", async () => {
+test("Claude Mod 状态摘要渲染、待审批红字告警、零侧栏大面板与会话退出清理", async () => {
   const line = `${JSON.stringify(REAL_BOARD_SNAPSHOT)}\n`;
   const h = createHarness({
-    supportProcessOpen: true,
     readQueue: [
       { stream: "stdout", text: line.slice(0, 80) },
       { stream: "stdout", text: line.slice(80) },
     ],
   });
 
-  register(h.on, { nervctlBin: "/usr/local/bin/nervctl", pollIntervalMs: 2000 });
+  register(h.on, { nervctlBin: "/usr/local/bin/nervctl", env: { HERDR_ENV: "1" } });
 
-  // 1. session.start 注册零 LLM 命令并启动 watch 流
-  const onSessionStart = h.findHandler("session.start");
-  await onSessionStart(h.$, { cwd: "/repo/nerv" }, (e) => e);
+  // 不再注册只读 3-Tab Pane 渲染与按键处理器
+  assert.equal(
+    h.handlers.some((entry) => entry.matcher?.component === "Pane"),
+    false,
+    "瘦身后不应再维护 Claude Mod 内置 Pane 大面板",
+  );
+
+  await h.findHandler("session.start")(h.$, { cwd: "/repo/nerv" }, (e) => e);
   await flushMicrotasks();
 
-  assert.equal(h.registeredCommands.length, 1);
   assert.equal((h.registeredCommands[0] as { name: string }).name, NERV_BOARD_COMMAND);
-  assert.equal(h.openCalls.length, 1);
   assert.deepEqual((h.openCalls[0] as { argv: string[] }).argv, [
     "/usr/local/bin/nervctl",
     "board",
@@ -586,239 +348,190 @@ test("Claude Mod 核心链路：消费真实快照流、渲染 AbovePrompt（与
   ]);
   assert.ok(h.invalidations.includes("ui.render"));
 
-  // 2. /nerv-board 命令以 focus + closeOnEscape 打开 Pane，并注册 gating hook .catch 兜底
-  const cmdEntry = h.handlers.find(
-    (entry) => entry.event === "command.run" && entry.matcher?.command === NERV_BOARD_COMMAND,
-  );
-  assert.ok(cmdEntry?.catchFn, "command.run{command=nerv-board} 必须链式注册 .catch 处理器");
-  const catchRes = cmdEntry.catchFn!(h.$, new Error("ui pane open failed")) as { text: string };
-  assert.match(catchRes.text, /打开 NERV Board 失败：ui pane open failed/);
-
-  const onCommandRun = h.findHandler("command.run", { command: NERV_BOARD_COMMAND });
-  const cmdRes = (await onCommandRun(h.$, { command: NERV_BOARD_COMMAND, args: "" })) as {
-    text: string;
-  };
-  assert.match(cmdRes.text, /NERV Board/);
-  assert.equal(h.openedPanes.length, 1);
-  assert.deepEqual(h.openedPanes[0], {
-    id: NERV_BOARD_PANE_ID,
-    title: "NERV Board",
-    focus: true,
-    closeOnEscape: true,
-  });
-
-  // 3. AbovePrompt 紧凑状态带严格展示 summary 计数 sw:3 ag:5 blk:1 !2 待审批
+  // AbovePrompt 单行紧凑摘要 + 红字待审批告警
   const onAbovePrompt = h.findHandler("ui.render", { component: "AbovePrompt" });
   const aboveTree = await onAbovePrompt(h.$, { component: "AbovePrompt", props: {} }, () => null);
   const aboveText = collectText(aboveTree);
   assert.match(aboveText, /● NERV/);
   assert.match(aboveText, /sw:3 ag:5/);
   assert.match(aboveText, /blk:1/);
-  assert.match(aboveText, /!2 待审批/);
+  assert.match(aboveText, /▲ 2 待签 · \/nerv-board 或 Alt\+N/);
 
-  // 4. Pane Members 标签仅展示当前 Swarm 成员，区分历史 DEAD，且展示 Agent !2 徽标
-  const onPaneRender = h.findHandler("ui.render", {
-    component: "Pane",
-    requestId: NERV_BOARD_PANE_ID,
-  });
-  const onPaneKey = h.findHandler("ui.key", {
-    component: "Pane",
-    requestId: NERV_BOARD_PANE_ID,
-  });
-
-  const membersTree = await onPaneRender(h.$, {
-    component: "Pane",
-    requestId: NERV_BOARD_PANE_ID,
-    props: { placement: "dock", bodyColumns: 96, scroll: { bodyRows: 20 } },
-  });
-  const membersText = collectText(membersTree);
-  assert.match(membersText, /侧栏/);
-  assert.match(membersText, /Wave C Swarm/);
-  assert.match(membersText, /worker-tui.*!2/);
-  assert.match(membersText, /历史已结束 \(1\)/);
-  assert.doesNotMatch(membersText, /beta-writer/);
-  assert.doesNotMatch(membersText, /beta-ghost/);
-
-  // 按 '2' 切到 Board 标签，且验证窄屏 inline 自适应
-  await onPaneKey(h.$, { component: "Pane", requestId: NERV_BOARD_PANE_ID, key: "2" }, () => null);
-  const boardTree = await onPaneRender(h.$, {
-    component: "Pane",
-    requestId: NERV_BOARD_PANE_ID,
-    props: { placement: "inline", bodyColumns: 54, scroll: { bodyRows: 16 } },
-  });
-  const boardText = collectText(boardTree);
-  assert.match(boardText, /内联/);
-  assert.match(boardText, /#71/);
-  assert.match(boardText, /#72/);
-
-  // 按 Tab 切到 Tasks & Inbox 标签：验证 assignee_agent_id、RUNTIME_BLOCKED item_id 兜底与过滤终态卡
-  await onPaneKey(h.$, { component: "Pane", requestId: NERV_BOARD_PANE_ID, key: "tab" }, () => null);
-  const tasksTree = await onPaneRender(h.$, {
-    component: "Pane",
-    requestId: NERV_BOARD_PANE_ID,
-    props: { placement: "dock", bodyColumns: 96, scroll: { bodyRows: 20 } },
-  });
-  const tasksText = collectText(tasksTree);
-  assert.match(tasksText, /待审批卡片 \(2\)/);
-  assert.match(tasksText, /\[A7K2\]/);
-  assert.match(tasksText, /\[rtblk-01\]/);
-  assert.doesNotMatch(tasksText, /! \[\]/);
-  assert.doesNotMatch(tasksText, /Z9X1/);
-  assert.doesNotMatch(tasksText, /E4P8/);
-  assert.match(tasksText, /实现 Claude Mod 侧边栏 \(@rh-anti\)/);
-
-  // 点击成员按钮切回 Members
-  const tabMembersBtn = findButton(tasksTree, "tab-members");
-  assert.ok(tabMembersBtn?.onPress);
-  tabMembersBtn.onPress();
-  const backToMembers = collectText(
-    await onPaneRender(h.$, {
-      component: "Pane",
-      requestId: NERV_BOARD_PANE_ID,
-      props: { placement: "dock", bodyColumns: 90, scroll: { bodyRows: 20 } },
-    }),
+  const redAlert = findNodes(
+    aboveTree,
+    (n) => n.type === "Text" && n.props.color === "red" && collectText(n).includes("▲ 2 待签"),
   );
-  assert.match(backToMembers, /Wave C Swarm/);
+  assert.equal(redAlert.length, 1, "待审批告警必须以红字高亮渲染");
 
-  // 5. session.end 关闭子进程句柄
-  const onSessionEnd = h.findHandler("session.end");
-  await onSessionEnd(h.$, {}, (e) => e);
+  // hasSurvey=true 时直接透传 next，不覆盖交互问卷
+  const passthrough = await onAbovePrompt(h.$, { props: { hasSurvey: true } }, () => "survey-ui");
+  assert.equal(passthrough, "survey-ui");
+
+  // session.end 干净关闭 watch 子进程句柄
+  await h.findHandler("session.end")(h.$, {}, (e) => e);
   assert.deepEqual(h.closedTokens, ["tok-1"]);
 });
 
-test("Claude Mod Watch 错误帧降级：无论当前在线或离线，收到 {\"error\":\"...\"} 一律转入离线态并保留缓存摘要", async () => {
-  const h = createHarness({ supportProcessOpen: true });
-  register(h.on, { nervctlBin: "nervctl" });
-
-  const onSessionStart = h.findHandler("session.start");
-  const onAbovePrompt = h.findHandler("ui.render", { component: "AbovePrompt" });
-  const onPaneRender = h.findHandler("ui.render", {
-    component: "Pane",
-    requestId: NERV_BOARD_PANE_ID,
+test("Claude Mod /nerv-board 唤起统一 TUI（herdr --overlay / tmux --popup 回落）、无复用器降级与 .catch 兜底", async () => {
+  // 1. herdr 环境直接调用 nervctl board --overlay
+  const herdrH = createHarness({
+    runImpl: async () => ({ exitCode: 0, stdout: "ok", stderr: "" }),
   });
+  register(herdrH.on, { nervctlBin: "/usr/local/bin/nervctl", env: { HERDR_ENV: "1" } });
+  await herdrH.findHandler("session.start")(herdrH.$, { cwd: "/repo/nerv" }, (e) => e);
+  const herdrRes = (await herdrH.findHandler("command.run", { command: NERV_BOARD_COMMAND })(herdrH.$, {
+    command: NERV_BOARD_COMMAND,
+    args: "",
+  })) as { text: string };
+  assert.match(herdrRes.text, /已在 herdr 中打开 NERV Board/);
+  assert.deepEqual(herdrH.runCalls[0].argv, [
+    "/usr/local/bin/nervctl",
+    "board",
+    "--overlay",
+    "--cwd",
+    "/repo/nerv",
+  ]);
+  await herdrH.findHandler("session.end")(herdrH.$, {}, (e) => e);
 
-  await onSessionStart(h.$, { cwd: "/repo/nerv" }, (e) => e);
-  await flushMicrotasks();
-
-  // 1. 初始离线态收到错误帧：仍保持离线且展示错误原因，不产生空快照
-  h.pushReadPiece({
-    stream: "stdout",
-    text: `${JSON.stringify({ error: "initial hub down", updated_at: "2026-12-28T22:59:00Z" })}\n`,
+  // 2. tmux 环境下旧版 nervctl 不识别 --overlay 时自动回落 --popup
+  const tmuxH = createHarness({
+    runImpl: async (argv) => {
+      if (argv.includes("--overlay")) {
+        return { exitCode: 2, stdout: "", stderr: "参数解析失败: flag provided but not defined: -overlay" };
+      }
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    },
   });
-  await flushMicrotasks();
-  const initAbove = collectText(await onAbovePrompt(h.$, { props: {} }, () => null));
-  assert.match(initAbove, /离线/);
-  assert.match(initAbove, /initial hub down/);
+  register(tmuxH.on, { nervctlBin: "nervctl", env: { TMUX: "/tmp/tmux-1000/default,1,0" } });
+  await tmuxH.findHandler("session.start")(tmuxH.$, { cwd: "/repo/nerv" }, (e) => e);
+  const tmuxRes = (await tmuxH.findHandler("command.run", { command: NERV_BOARD_COMMAND })(tmuxH.$, {
+    command: NERV_BOARD_COMMAND,
+    args: "",
+  })) as { text: string };
+  assert.match(tmuxRes.text, /已在 tmux 中打开 NERV Board/);
+  assert.equal(tmuxH.runCalls.length, 2);
+  assert.ok(tmuxH.runCalls[0].argv.includes("--overlay"));
+  assert.ok(tmuxH.runCalls[1].argv.includes("--popup"));
+  await tmuxH.findHandler("session.end")(tmuxH.$, {}, (e) => e);
 
-  // 2. 收到正常快照进入在线态
-  h.pushReadPiece({ stream: "stdout", text: `${JSON.stringify(REAL_BOARD_SNAPSHOT)}\n` });
-  await flushMicrotasks();
-  const onlineAbove = collectText(await onAbovePrompt(h.$, { props: {} }, () => null));
-  assert.match(onlineAbove, /● NERV/);
-  assert.match(onlineAbove, /sw:3 ag:5/);
-
-  // 3. 在线态收到 watch 错误帧：必须切回离线态、标注原因并完整保留上次缓存计数与成员数据
-  h.pushReadPiece({
-    stream: "stdout",
-    text: `${JSON.stringify({ error: "rpc dial refused", updated_at: "2026-12-28T23:00:00Z" })}\n`,
+  // 3. 无复用器环境：不调用 --overlay/--popup，直接返回集群状态 + nervctl 命令 + Web URL
+  const plainH = createHarness({
+    readQueue: [{ stream: "stdout", text: `${JSON.stringify(REAL_BOARD_SNAPSHOT)}\n` }],
   });
+  register(plainH.on, { nervctlBin: "nervctl", env: {} });
+  await plainH.findHandler("session.start")(plainH.$, { cwd: "/repo/nerv" }, (e) => e);
   await flushMicrotasks();
+  const plainRes = (await plainH.findHandler("command.run", { command: NERV_BOARD_COMMAND })(plainH.$, {
+    command: NERV_BOARD_COMMAND,
+    args: "",
+  })) as { text: string };
+  assert.equal(plainH.runCalls.length, 0);
+  assert.match(plainRes.text, /sw:3 ag:5/);
+  assert.match(plainRes.text, /▲ 2 待签/);
+  assert.match(plainRes.text, /未检测到 herdr\/tmux/);
+  assert.match(plainRes.text, /`nervctl`/);
+  assert.match(plainRes.text, /http:\/\/127\.0\.0\.1:4173/);
 
-  const degradedAbove = collectText(await onAbovePrompt(h.$, { props: {} }, () => null));
-  assert.match(degradedAbove, /○ NERV\(离线:rpc dial refused\)/);
-  assert.match(degradedAbove, /sw:3 ag:5/);
+  // status 与 refresh 子参数正常返回状态摘要
+  const statusRes = (await plainH.findHandler("command.run", { command: NERV_BOARD_COMMAND })(plainH.$, {
+    command: NERV_BOARD_COMMAND,
+    args: "status",
+  })) as { text: string };
+  assert.doesNotMatch(statusRes.text, /未检测到 herdr\/tmux/);
+  assert.match(statusRes.text, /sw:3 ag:5/);
+  const refreshRes = (await plainH.findHandler("command.run", { command: NERV_BOARD_COMMAND })(plainH.$, {
+    command: NERV_BOARD_COMMAND,
+    args: "refresh",
+  })) as { text: string };
+  assert.equal(plainH.runCalls.length, 1);
+  assert.deepEqual(plainH.runCalls[0].argv, ["nervctl", "board", "--json", "--cwd", "/repo/nerv"]);
+  assert.match(refreshRes.text, /sw:3 ag:5/);
+  await plainH.findHandler("session.end")(plainH.$, {}, (e) => e);
 
-  const degradedPane = collectText(
-    await onPaneRender(h.$, {
-      component: "Pane",
-      requestId: NERV_BOARD_PANE_ID,
-      props: { placement: "dock", bodyColumns: 96, scroll: { bodyRows: 20 } },
-    }),
+  // 4. 链式 .catch 异常兜底（gating hook）且真实非零退出抛错交由 .catch 格式化
+  const failH = createHarness({
+    runImpl: async () => ({ exitCode: 1, stdout: "", stderr: "herdr socket refused" }),
+  });
+  register(failH.on, { nervctlBin: "nervctl", env: { HERDR_ENV: "1" } });
+  const cmdEntry = failH.handlers.find(
+    (entry) => entry.event === "command.run" && entry.matcher?.command === NERV_BOARD_COMMAND,
   );
-  assert.match(degradedPane, /离线降级：rpc dial refused（显示最近快照）/);
-  assert.match(degradedPane, /Wave C Swarm/);
-  assert.match(degradedPane, /worker-tui/);
+  assert.ok(cmdEntry?.catchFn, "command.run{command=nerv-board} 必须链式注册 .catch 处理器");
+  await assert.rejects(
+    () => cmdEntry.fn(failH.$, { command: NERV_BOARD_COMMAND, args: "" }) as Promise<unknown>,
+    /herdr socket refused/,
+  );
+  const caught = cmdEntry.catchFn!(failH.$, new Error("herdr socket refused")) as { text: string };
+  assert.match(caught.text, /打开 NERV Board 失败：herdr socket refused/);
+  await failH.findHandler("session.end")(failH.$, {}, (e) => e);
+});
 
-  // 4. 后续恢复推送正常快照后重新回到在线态
+test("Claude Mod Watch 错误帧降级与恢复：保留缓存计数并标注离线原因", async () => {
+  const h = createHarness();
+  register(h.on, { env: {} });
+
+  await h.findHandler("session.start")(h.$, { cwd: "/repo/nerv" }, (e) => e);
+  await flushMicrotasks();
+  const onAbovePrompt = h.findHandler("ui.render", { component: "AbovePrompt" });
+
+  // 初始离线态收到错误帧
+  h.pushReadPiece({ stream: "stdout", text: `${JSON.stringify({ error: "initial hub down" })}\n` });
+  await flushMicrotasks();
+  assert.match(collectText(await onAbovePrompt(h.$, { props: {} }, () => null)), /离线.*initial hub down/);
+
+  // 收到正常快照转在线
   h.pushReadPiece({ stream: "stdout", text: `${JSON.stringify(REAL_BOARD_SNAPSHOT)}\n` });
   await flushMicrotasks();
-  const recoveredAbove = collectText(await onAbovePrompt(h.$, { props: {} }, () => null));
-  assert.match(recoveredAbove, /● NERV/);
+  assert.match(collectText(await onAbovePrompt(h.$, { props: {} }, () => null)), /● NERV.*sw:3 ag:5/);
 
-  const onSessionEnd = h.findHandler("session.end");
-  await onSessionEnd(h.$, {}, (e) => e);
+  // 在线态收到错误帧：转离线并保留缓存计数
+  h.pushReadPiece({ stream: "stdout", text: `${JSON.stringify({ error: "rpc dial refused" })}\n` });
+  await flushMicrotasks();
+  const degraded = collectText(await onAbovePrompt(h.$, { props: {} }, () => null));
+  assert.match(degraded, /○ NERV\(离线:rpc dial refused\)/);
+  assert.match(degraded, /sw:3 ag:5/);
+
+  // 再次收到快照恢复在线
+  h.pushReadPiece({ stream: "stdout", text: `${JSON.stringify(REAL_BOARD_SNAPSHOT)}\n` });
+  await flushMicrotasks();
+  assert.match(collectText(await onAbovePrompt(h.$, { props: {} }, () => null)), /● NERV/);
+
+  await h.findHandler("session.end")(h.$, {}, (e) => e);
 });
 
-test("Claude Mod 无 $.process.open 时平滑回落至 $.clock.every 轮询 nervctl board --json", async () => {
-  const h = createHarness({
-    supportProcessOpen: false,
-    runImpl: async () => ({
-      exitCode: 0,
-      stdout: JSON.stringify(REAL_BOARD_SNAPSHOT),
-      stderr: "",
-    }),
-  });
-
-  register(h.on, { pollIntervalMs: 1500 });
-  const onSessionStart = h.findHandler("session.start");
-  await onSessionStart(h.$, { cwd: "/repo/nerv" }, (e) => e);
+test("Claude Mod 无 $.process.open 回落轮询与 ENOENT 离线重连清理", async () => {
+  // 1. 不支持 $.process.open 时回落 $.clock.every 定时轮询
+  const pollH = createHarness({ supportProcessOpen: false });
+  register(pollH.on, { pollIntervalMs: 1500, env: {} });
+  await pollH.findHandler("session.start")(pollH.$, { cwd: "/repo/nerv" }, (e) => e);
   await flushMicrotasks();
 
-  assert.equal(h.everyTimers.length, 1);
-  assert.equal(h.everyTimers[0].ms, 1500);
-  assert.equal(h.runCalls.length, 1);
-  assert.deepEqual(h.runCalls[0].argv, ["nervctl", "board", "--json", "--cwd", "/repo/nerv"]);
-
-  // 触发一次定时轮询
-  h.everyTimers[0].fn();
+  assert.equal(pollH.everyTimers.length, 1);
+  assert.equal(pollH.everyTimers[0].ms, 1500);
+  assert.deepEqual(pollH.runCalls[0].argv, ["nervctl", "board", "--json", "--cwd", "/repo/nerv"]);
+  pollH.everyTimers[0].fn();
   await flushMicrotasks();
-  assert.equal(h.runCalls.length, 2);
+  assert.equal(pollH.runCalls.length, 2);
+  await pollH.findHandler("session.end")(pollH.$, {}, (e) => e);
+  assert.equal(pollH.everyTimers[0].cancelled, true);
 
-  const onAbovePrompt = h.findHandler("ui.render", { component: "AbovePrompt" });
-  const aboveText = collectText(await onAbovePrompt(h.$, { props: {} }, () => null));
-  assert.match(aboveText, /sw:3 ag:5/);
-
-  // 结束会话应取消轮询定时器
-  const onSessionEnd = h.findHandler("session.end");
-  await onSessionEnd(h.$, {}, (e) => e);
-  assert.equal(h.everyTimers[0].cancelled, true);
-});
-
-test("Claude Mod 离线降级：nervctl 不可达时不崩溃，AbovePrompt 与 Pane 优雅展示离线态", async () => {
-  const h = createHarness({
-    supportProcessOpen: true,
+  // 2. open 抛 ENOENT 时优雅展示离线并安排重连，session.end 取消定时器
+  const offlineH = createHarness({
     openImpl: async () => {
       throw new Error("spawn nervctl ENOENT");
     },
   });
-
-  register(h.on);
-  const onSessionStart = h.findHandler("session.start");
-  await onSessionStart(h.$, { cwd: "/repo/nerv" }, (e) => e);
+  register(offlineH.on, { env: {} });
+  await offlineH.findHandler("session.start")(offlineH.$, { cwd: "/repo/nerv" }, (e) => e);
   await flushMicrotasks();
 
-  const onAbovePrompt = h.findHandler("ui.render", { component: "AbovePrompt" });
-  const aboveText = collectText(await onAbovePrompt(h.$, { props: {} }, () => null));
-  assert.match(aboveText, /离线/);
-  assert.match(aboveText, /ENOENT/);
-
-  const onPaneRender = h.findHandler("ui.render", {
-    component: "Pane",
-    requestId: NERV_BOARD_PANE_ID,
-  });
-  const paneText = collectText(
-    await onPaneRender(h.$, {
-      component: "Pane",
-      requestId: NERV_BOARD_PANE_ID,
-      props: { placement: "dock", bodyColumns: 80, scroll: { bodyRows: 20 } },
-    }),
+  const aboveText = collectText(
+    await offlineH.findHandler("ui.render", { component: "AbovePrompt" })(offlineH.$, { props: {} }, () => null),
   );
-  assert.match(paneText, /NERV 控制面离线/);
-  assert.match(paneText, /ENOENT/);
+  assert.match(aboveText, /NERV 离线/);
+  assert.match(aboveText, /ENOENT/);
+  assert.equal(offlineH.afterTimers.length, 1);
 
-  // 应安排重连定时并在 session.end 取消
-  assert.equal(h.afterTimers.length, 1);
-  const onSessionEnd = h.findHandler("session.end");
-  await onSessionEnd(h.$, {}, (e) => e);
-  assert.equal(h.afterTimers[0].cancelled, true);
+  await offlineH.findHandler("session.end")(offlineH.$, {}, (e) => e);
+  assert.equal(offlineH.afterTimers[0].cancelled, true);
 });
