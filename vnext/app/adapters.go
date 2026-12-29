@@ -338,10 +338,7 @@ func buildTransportPool(
 		return lp, lp, nil, nil
 
 	case string(transport.ModeHub), string(transport.ModeLeaf):
-		advertiseHTTP := strings.TrimSpace(cfg.AdvertiseHTTPAddr)
-		if advertiseHTTP == "" {
-			advertiseHTTP = baseURL
-		}
+		advertiseHTTP := resolveMCPBaseURL(cfg.AdvertiseHTTPAddr, baseURL)
 		artClient, cErr := transport.NewPeerArtifactClient(transport.PeerArtifactClientConfig{
 			Token:     artifactClientToken,
 			ActorHint: nodeID,

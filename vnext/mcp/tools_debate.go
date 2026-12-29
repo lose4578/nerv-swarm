@@ -678,17 +678,87 @@ func buildDebateSummary(debate core.Debate, submittedCount, timeoutCount int) st
 			parts = append(parts, fmt.Sprintf("%s=未提交(%s)", p.Name, firstLine(p.Error, 60)))
 			continue
 		}
-		parts = append(parts, fmt.Sprintf("%s: %s", p.Name, firstLine(p.Position, 80)))
+		parts = append(parts, fmt.Sprintf("%s: %s", p.Name, firstSubstantiveLine(p.Position, 80)))
 	}
 	return fmt.Sprintf("主题「%s」齐揭 %d/%d（超时 %d）| %s",
 		firstLine(debate.Topic, 60), submittedCount, len(debate.Participants), timeoutCount, strings.Join(parts, " ; "))
 }
 
+// firstSubstantiveLine 跳过前置空行、Markdown 分割线（---/***/___/===）与纯标题行（# ...），
+// 提取第一句有实质观点的正文；仅当全篇只有标题行时再回退至首个标题。
+func firstSubstantiveLine(s string, maxRunes int) string {
+	trimmedAll := strings.TrimSpace(s)
+	if trimmedAll == "" {
+		return ""
+	}
+	var fallbackHeading string
+	for _, rawLine := range strings.Split(trimmedAll, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || isMarkdownRuleLine(line) {
+			continue
+		}
+		if isMarkdownHeadingLine(line) {
+			if fallbackHeading == "" {
+				fallbackHeading = line
+			}
+			continue
+		}
+		return truncateRunes(line, maxRunes)
+	}
+	if fallbackHeading != "" {
+		return truncateRunes(fallbackHeading, maxRunes)
+	}
+	return firstLine(trimmedAll, maxRunes)
+}
+
+func isMarkdownHeadingLine(line string) bool {
+	hashes := 0
+	for hashes < len(line) && line[hashes] == '#' {
+		hashes++
+	}
+	if hashes == 0 || hashes > 6 {
+		return false
+	}
+	if hashes == len(line) {
+		return true
+	}
+	next := line[hashes]
+	if next == ' ' || next == '\t' {
+		return true
+	}
+	return hashes >= 2
+}
+
+func isMarkdownRuleLine(line string) bool {
+	var marker byte
+	count := 0
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if c == ' ' || c == '\t' {
+			continue
+		}
+		if c != '-' && c != '*' && c != '_' && c != '=' {
+			return false
+		}
+		if marker == 0 {
+			marker = c
+		} else if c != marker {
+			return false
+		}
+		count++
+	}
+	return count >= 3
+}
+
 func firstLine(s string, maxRunes int) string {
 	line, _, _ := strings.Cut(strings.TrimSpace(s), "\n")
-	runes := []rune(line)
+	return truncateRunes(strings.TrimSpace(line), maxRunes)
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	runes := []rune(s)
 	if len(runes) <= maxRunes {
-		return line
+		return s
 	}
 	return string(runes[:maxRunes]) + "..."
 }

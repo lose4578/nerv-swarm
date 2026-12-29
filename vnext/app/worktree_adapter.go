@@ -74,9 +74,26 @@ func (a *WorktreeAdapter) BranchFrom(ctx context.Context, repoDir, baseRef, swar
 	return out, nil
 }
 
-// DiffStat 统计指定工作树相对 HEAD 的差异摘要。
+// DiffStat 统计指定工作树相对基线提交的分支已提交改动与当前未提交脏改动。
 func (a *WorktreeAdapter) DiffStat(ctx context.Context, worktreeDir string) (core.WorktreeDiff, error) {
+	if info, ok := a.Lookup(worktreeDir); ok && strings.TrimSpace(info.BaseCommit) != "" {
+		return a.DiffStatAgainstBase(ctx, worktreeDir, info.BaseCommit)
+	}
 	diff, err := a.mgr.DiffStat(ctx, worktreeDir)
+	if err != nil {
+		return core.WorktreeDiff{}, mapWorktreeErr(err)
+	}
+	return core.WorktreeDiff{
+		ChangedFiles: diff.ChangedFiles,
+		Insertions:   diff.Insertions,
+		Deletions:    diff.Deletions,
+		Dirty:        diff.Dirty,
+	}, nil
+}
+
+// DiffStatAgainstBase 统计指定工作树相对 baseCommit 的分支已提交改动与工作树未提交脏改动。
+func (a *WorktreeAdapter) DiffStatAgainstBase(ctx context.Context, worktreeDir, baseCommit string) (core.WorktreeDiff, error) {
+	diff, err := a.mgr.DiffStatAgainstBase(ctx, worktreeDir, baseCommit)
 	if err != nil {
 		return core.WorktreeDiff{}, mapWorktreeErr(err)
 	}

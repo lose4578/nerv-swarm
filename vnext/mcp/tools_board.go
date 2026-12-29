@@ -145,8 +145,9 @@ func (e *Engine) handlePost(ctx context.Context, call CallContext, rawArgs json.
 		}
 	}
 
-	// 更新发言者客观通道轨迹与最后进展时间（不阻断正常发帖）。
+	// 更新发言者客观通道轨迹、已见游标与最后进展时间（不阻断正常发帖）。
 	e.touchSenderFootprint(ctx, swarm.ID, call.AgentName, saved.Channel, saved.Seq, now)
+	e.advanceMemberCursor(swarm.ID, call.AgentName, saved.Seq)
 
 	// 落盘后经 EventBus 即时唤醒被点名或私信目标成员。
 	e.bus.Publish(core.NewMessageEvent(saved))
@@ -348,7 +349,9 @@ func (e *Engine) touchSenderFootprint(ctx context.Context, swarmID, sender, chan
 		a.Footprint.ActiveChannels = dedupeStrings(append(a.Footprint.ActiveChannels, channel))
 	}
 	a.Footprint.LastProgressAt = &t
-	a.LastSeq = seq
+	if seq > a.LastSeq {
+		a.LastSeq = seq
+	}
 	a.UpdatedAt = t
 	_ = e.store.SaveAgent(ctx, a)
 }
@@ -396,6 +399,18 @@ func (e *Engine) handleRead(ctx context.Context, call CallContext, rawArgs json.
 	msgs := res.Messages
 	if msgs == nil {
 		msgs = []core.Message{}
+	}
+	var seenSeq int64
+	for _, m := range msgs {
+		if m.Seq > seenSeq {
+			seenSeq = m.Seq
+		}
+	}
+	if len(args.Seqs) == 0 && strings.TrimSpace(args.Channel) == "" && !res.Truncated && res.Head > seenSeq {
+		seenSeq = res.Head
+	}
+	if seenSeq > 0 {
+		e.advanceMemberCursor(swarm.ID, call.AgentName, seenSeq)
 	}
 	return map[string]any{
 		"messages":  msgs,
@@ -473,6 +488,9 @@ func (e *Engine) handleWait(ctx context.Context, call CallContext, rawArgs json.
 	}
 	if maxSeq > head {
 		head = maxSeq
+	}
+	if maxSeq > 0 {
+		e.advanceMemberCursor(swarm.ID, call.AgentName, maxSeq)
 	}
 	return map[string]any{
 		"status":   "events",
@@ -654,15 +672,6 @@ func (e *Engine) handleVerdict(ctx context.Context, call CallContext, rawArgs js
 		if err := e.verdictHandler(ctx, call, verdict); err != nil {
 			return nil, err
 		}
-	}
-
-	if call.SwarmID != "" {
-		e.bus.Publish(core.BusEvent{
-			Kind:        core.BusEventArbiter,
-			SwarmID:     call.SwarmID,
-			Sender:      call.AgentName,
-			PublishedAt: verdict.IssuedAt,
-		})
 	}
 
 	return map[string]any{

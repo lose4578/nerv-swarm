@@ -533,7 +533,7 @@ func (e *Engine) handleAutoEscalation(ctx context.Context, alert Alert, decision
 	}
 
 	e.appendRecord(rec)
-	e.publishArbiterEvent(alert.SwarmID, rec.ArbiterAgent, nil, rec.CompletedAt)
+	e.publishArbiterEvent(alert.SwarmID, rec, nil)
 
 	recCopy := cloneRecord(rec)
 	res := HandleResult{
@@ -672,7 +672,7 @@ func (e *Engine) handleAllowedAlert(ctx context.Context, alert Alert, decision G
 			targetAgentForEvent = &cp
 		}
 	}
-	e.publishArbiterEvent(alert.SwarmID, arbiterName, targetAgentForEvent, rec.CompletedAt)
+	e.publishArbiterEvent(alert.SwarmID, rec, targetAgentForEvent)
 
 	recCopy := cloneRecord(rec)
 	res := HandleResult{
@@ -748,7 +748,7 @@ func (e *Engine) degradeArbiter(
 	}
 
 	e.appendRecord(rec)
-	e.publishArbiterEvent(alert.SwarmID, arbiterName, nil, completedAt)
+	e.publishArbiterEvent(alert.SwarmID, rec, nil)
 
 	recCopy := cloneRecord(rec)
 	res := HandleResult{
@@ -1479,16 +1479,32 @@ func sanitizeAgentBase(raw string) string {
 	return out
 }
 
-func (e *Engine) publishArbiterEvent(swarmID, sender string, agent *core.AgentInfo, at time.Time) {
+func (e *Engine) publishArbiterEvent(swarmID string, rec Record, agent *core.AgentInfo) {
 	if e.bus == nil || strings.TrimSpace(swarmID) == "" {
 		return
+	}
+	arbiterName := firstNonEmpty(rec.ArbiterAgent, "arbiter")
+	payload := &core.ArbiterEventPayload{
+		RecordID:         rec.ID,
+		TargetAgent:      rec.TargetAgent,
+		ArbiterName:      arbiterName,
+		SnapshotArtifact: rec.SnapshotArtifactURI,
+		ReplacementAgent: rec.ReplacementAgent,
+	}
+	if rec.Verdict != nil {
+		payload.Decision = rec.Verdict.Decision
+		payload.Reason = rec.Verdict.Reason
+		payload.ReplaceBase = rec.Verdict.ReplaceBase
+	} else if rec.Error != "" {
+		payload.Reason = rec.Error
 	}
 	e.bus.Publish(core.BusEvent{
 		Kind:        core.BusEventArbiter,
 		SwarmID:     swarmID,
-		Sender:      firstNonEmpty(sender, "arbiter"),
+		Sender:      arbiterName,
 		Agent:       agent,
-		PublishedAt: at,
+		Arbiter:     payload,
+		PublishedAt: rec.CompletedAt,
 	})
 }
 

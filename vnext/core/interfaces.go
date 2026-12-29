@@ -163,6 +163,7 @@ type WorktreeManager interface {
 	Create(ctx context.Context, repoDir, swarmID, agentName string) (WorktreeInfo, error)
 	BranchFrom(ctx context.Context, repoDir, baseRef, swarmID, agentName string) (WorktreeInfo, error)
 	DiffStat(ctx context.Context, worktreeDir string) (WorktreeDiff, error)
+	DiffStatAgainstBase(ctx context.Context, worktreeDir, baseCommit string) (WorktreeDiff, error)
 	SnapshotDirty(ctx context.Context, worktreeDir, agentName string) (WorktreeSnapshot, error)
 	Cleanup(ctx context.Context, repoDir, worktreeDir, branch string, force bool) error
 }
@@ -177,18 +178,31 @@ const (
 	BusEventArbiter    BusEventKind = "arbiter"
 )
 
+// ArbiterEventPayload 描述 Fresh Arbiter 裁决执行完成后的完整结构化事件载荷。
+type ArbiterEventPayload struct {
+	RecordID         string          `json:"record_id,omitempty"`
+	TargetAgent      string          `json:"target_agent,omitempty"`
+	ArbiterName      string          `json:"arbiter_name,omitempty"`
+	Decision         ArbiterDecision `json:"decision,omitempty"`
+	Reason           string          `json:"reason,omitempty"`
+	ReplaceBase      ReplaceBase     `json:"replace_base,omitempty"`
+	SnapshotArtifact string          `json:"snapshot_artifact,omitempty"`
+	ReplacementAgent string          `json:"replacement_agent,omitempty"`
+}
+
 // BusEvent 表示通过 EventBus 广播并驱动零轮询唤醒的单条事件。
 type BusEvent struct {
-	Kind        BusEventKind `json:"kind"`
-	SwarmID     string       `json:"swarm_id"`
-	Seq         int64        `json:"seq,omitempty"`
-	Channel     string       `json:"channel,omitempty"`
-	Sender      string       `json:"sender,omitempty"`
-	Mentions    []string     `json:"mentions,omitempty"`
-	Message     *Message     `json:"message,omitempty"`
-	Agent       *AgentInfo   `json:"agent,omitempty"`
-	Debate      *Debate      `json:"debate,omitempty"`
-	PublishedAt time.Time    `json:"published_at"`
+	Kind        BusEventKind         `json:"kind"`
+	SwarmID     string               `json:"swarm_id"`
+	Seq         int64                `json:"seq,omitempty"`
+	Channel     string               `json:"channel,omitempty"`
+	Sender      string               `json:"sender,omitempty"`
+	Mentions    []string             `json:"mentions,omitempty"`
+	Message     *Message             `json:"message,omitempty"`
+	Agent       *AgentInfo           `json:"agent,omitempty"`
+	Debate      *Debate              `json:"debate,omitempty"`
+	Arbiter     *ArbiterEventPayload `json:"arbiter,omitempty"`
+	PublishedAt time.Time            `json:"published_at"`
 }
 
 // NewMessageEvent 将已定序的 Message 封装为标准 BusEventMessage。

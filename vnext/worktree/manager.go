@@ -26,6 +26,7 @@ const (
 
 	defaultWorktreesRelDir = ".nerv-next/worktrees"
 	defaultExcludePattern  = "/.nerv-next/"
+	baseCommitMetaFile     = "nerv-base-commit"
 	binaryProbeBytes       = 8000
 )
 
@@ -143,6 +144,10 @@ func (m *Manager) BranchFrom(ctx context.Context, repoDir, baseRef, swarmID, age
 	if _, err := runGitRaw(ctx, "-C", repoRoot, "worktree", "add", "-b", branch, worktreeDir, baseCommit); err != nil {
 		return Info{}, fmt.Errorf("创建隔离 Git worktree 失败 (repo=%s, branch=%s, base=%s): %w", repoRoot, branch, baseCommit, err)
 	}
+	// 在联接工作树私有 gitdir 中记录基线提交，重启后仍可准确统计分支相对基线的已提交改动。
+	if gitDir, gdErr := resolveGitDir(ctx, worktreeDir); gdErr == nil && gitDir != "" {
+		_ = os.WriteFile(filepath.Join(gitDir, baseCommitMetaFile), []byte(baseCommit+"\n"), 0o644)
+	}
 
 	return Info{
 		RepoRoot:    repoRoot,
@@ -152,8 +157,16 @@ func (m *Manager) BranchFrom(ctx context.Context, repoDir, baseRef, swarmID, age
 	}, nil
 }
 
-// DiffStat 统计工作树相对于 HEAD 的修改文件、未追踪文件、增删行数与脏状态。
+// DiffStat 统计工作树相对基线提交（联接 worktree 自动读取记录的 base_commit 或 merge-base，主仓库默认 HEAD）
+// 的已提交改动与工作树未提交/未追踪脏改动；Dirty 始终仅反映是否存在未提交脏改动。
 func (m *Manager) DiffStat(ctx context.Context, worktreeDir string) (DiffSummary, error) {
+	return m.DiffStatAgainstBase(ctx, worktreeDir, "")
+}
+
+// DiffStatAgainstBase 统计工作树相对指定 baseCommit 的分支已提交改动与当前工作树未提交/未追踪改动；
+// 当 baseCommit 为空时，联接 worktree 自动读取创建基线或 merge-base，主仓库回退为 HEAD。
+// Dirty 字段严格诚实表示工作树是否存在未提交或未追踪脏改动。
+func (m *Manager) DiffStatAgainstBase(ctx context.Context, worktreeDir, baseCommit string) (DiffSummary, error) {
 	wtRoot, err := detectGitRepoRoot(ctx, worktreeDir)
 	if err != nil {
 		return DiffSummary{}, err
@@ -164,16 +177,41 @@ func (m *Manager) DiffStat(ctx context.Context, worktreeDir string) (DiffSummary
 		return DiffSummary{}, fmt.Errorf("获取 worktree 状态失败 %s: %w", wtRoot, err)
 	}
 
-	changedSet, untrackedSet := parseStatusPorcelainZ(statusRaw)
-	if len(changedSet) == 0 {
+	dirtyChangedSet, untrackedSet := parseStatusPorcelainZ(statusRaw)
+	dirty := len(dirtyChangedSet) > 0
+
+	headSHA, headErr := resolveCommit(ctx, wtRoot, "HEAD")
+	baseRef := "HEAD"
+	if rawBase := strings.TrimSpace(baseCommit); rawBase != "" {
+		resolved, rErr := resolveCommit(ctx, wtRoot, rawBase)
+		if rErr != nil {
+			return DiffSummary{}, fmt.Errorf("解析基线提交 %q 失败: %w", rawBase, rErr)
+		}
+		baseRef = resolved
+	} else if detected := detectWorktreeBaseCommit(ctx, wtRoot); detected != "" {
+		baseRef = detected
+	}
+
+	if !dirty && (baseRef == "HEAD" || (headErr == nil && baseRef == headSHA)) {
 		return DiffSummary{}, nil
 	}
 
-	numstatRaw, err := runGitRaw(ctx, "-C", wtRoot, "diff", "--numstat", "-z", "HEAD")
+	numstatRaw, err := runGitRaw(ctx, "-C", wtRoot, "diff", "--numstat", "-z", baseRef)
 	if err != nil {
-		return DiffSummary{}, fmt.Errorf("获取 worktree diff 行数统计失败 %s: %w", wtRoot, err)
+		return DiffSummary{}, fmt.Errorf("获取 worktree diff 行数统计失败 %s (base=%s): %w", wtRoot, baseRef, err)
 	}
-	insertions, deletions := parseDiffNumstatZ(numstatRaw)
+	diffFiles, insertions, deletions := parseDiffNumstatWithFilesZ(numstatRaw)
+
+	changedSet := make(map[string]struct{}, len(diffFiles)+len(dirtyChangedSet))
+	for _, p := range diffFiles {
+		changedSet[p] = struct{}{}
+	}
+	for p := range dirtyChangedSet {
+		changedSet[p] = struct{}{}
+	}
+	if len(changedSet) == 0 && !dirty {
+		return DiffSummary{}, nil
+	}
 
 	untracked := make([]string, 0, len(untrackedSet))
 	for p := range untrackedSet {
@@ -197,7 +235,7 @@ func (m *Manager) DiffStat(ctx context.Context, worktreeDir string) (DiffSummary
 		Untracked:    untracked,
 		Insertions:   insertions,
 		Deletions:    deletions,
-		Dirty:        true,
+		Dirty:        dirty,
 	}, nil
 }
 
@@ -215,7 +253,7 @@ func (m *Manager) SnapshotDirty(ctx context.Context, worktreeDir, agentName stri
 		return SnapshotResult{}, fmt.Errorf("获取快照前 HEAD 失败 %s: %w", wtRoot, err)
 	}
 
-	summary, err := m.DiffStat(ctx, wtRoot)
+	summary, err := m.DiffStatAgainstBase(ctx, wtRoot, "HEAD")
 	if err != nil {
 		return SnapshotResult{}, err
 	}
@@ -473,6 +511,52 @@ func resolveGitCommonDir(ctx context.Context, dir string) (string, error) {
 	return filepath.Clean(commonDir), nil
 }
 
+func resolveGitDir(ctx context.Context, dir string) (string, error) {
+	gitDir, err := runGitLine(ctx, "-C", dir, "rev-parse", "--git-dir")
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(dir, gitDir)
+	}
+	return filepath.Clean(gitDir), nil
+}
+
+func isLinkedWorktreeDir(dir string) bool {
+	info, err := os.Stat(filepath.Join(dir, ".git"))
+	return err == nil && !info.IsDir()
+}
+
+// detectWorktreeBaseCommit 仅对联接 worktree 解析分支创建基线：
+// 优先读取私有 gitdir 中记录的 nerv-base-commit，不存在时回退计算与主仓 HEAD 的 merge-base。
+func detectWorktreeBaseCommit(ctx context.Context, wtRoot string) string {
+	if !isLinkedWorktreeDir(wtRoot) {
+		return ""
+	}
+	if gitDir, err := resolveGitDir(ctx, wtRoot); err == nil && gitDir != "" {
+		if raw, rErr := os.ReadFile(filepath.Join(gitDir, baseCommitMetaFile)); rErr == nil {
+			if candidate := strings.TrimSpace(string(raw)); candidate != "" {
+				if sha, vErr := resolveCommit(ctx, wtRoot, candidate); vErr == nil && sha != "" {
+					return sha
+				}
+			}
+		}
+	}
+	commonDir, err := resolveGitCommonDir(ctx, wtRoot)
+	if err != nil || commonDir == "" {
+		return ""
+	}
+	mainHead, err := runGitLine(ctx, "--git-dir", commonDir, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil || mainHead == "" {
+		return ""
+	}
+	mb, err := runGitLine(ctx, "-C", wtRoot, "merge-base", "HEAD", mainHead)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(mb)
+}
+
 func resolveCommit(ctx context.Context, dir, ref string) (string, error) {
 	return runGitLine(ctx, "-C", dir, "rev-parse", "--verify", ref+"^{commit}")
 }
@@ -555,9 +639,9 @@ func parseStatusPorcelainZ(raw []byte) (changed map[string]struct{}, untracked m
 	return changed, untracked
 }
 
-func parseDiffNumstatZ(raw []byte) (insertions, deletions int) {
+func parseDiffNumstatWithFilesZ(raw []byte) (files []string, insertions, deletions int) {
 	if len(raw) == 0 {
-		return 0, 0
+		return nil, 0, 0
 	}
 
 	parts := bytes.Split(raw, []byte{0})
@@ -582,10 +666,17 @@ func parseDiffNumstatZ(raw []byte) (insertions, deletions int) {
 		}
 		// 重命名/复制格式为 "<ins>\t<del>\t\0<old>\0<new>\0"。
 		if fields[2] == "" {
+			if i+2 < len(parts) {
+				if newPath := string(parts[i+2]); newPath != "" {
+					files = append(files, newPath)
+				}
+			}
 			i += 2
+		} else {
+			files = append(files, fields[2])
 		}
 	}
-	return insertions, deletions
+	return files, insertions, deletions
 }
 
 func countUntrackedFileLines(fullPath string) (int, error) {

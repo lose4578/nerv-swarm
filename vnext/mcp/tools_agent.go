@@ -133,6 +133,9 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 		forkSource = &src
 		if h, ok := e.getSession(swarm.ID, src.Name); ok {
 			forkSourceHandle = h
+			if sid := strings.TrimSpace(src.SessionID); sid != "" {
+				forkSourceHandle.SessionID = sid
+			}
 		} else {
 			forkSourceHandle = core.SessionHandle{
 				AgentID:   src.ID,
@@ -289,9 +292,9 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 			PublishedAt: now,
 		})
 
-		// 将 Brief 公开写入群板并经事件总线唤醒目标成员。
+		// 将 Brief 公开写入群板，仅归属目标成员自身，绝不对 brief 正文提取 @mention 误唤醒其他成员。
 		briefText := fmt.Sprintf("@%s %s", t.name, t.brief)
-		mentions := dedupeStrings(append([]string{t.name}, core.ExtractMentions(t.brief)...))
+		mentions := []string{t.name}
 		savedMsg, err := e.store.AppendMessage(ctx, core.Message{
 			SwarmID:    swarm.ID,
 			SenderName: call.AgentName,
