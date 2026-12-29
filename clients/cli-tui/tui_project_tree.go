@@ -125,16 +125,22 @@ func (m *BoardTUIModel) revealSwarm(swarmID string) bool {
 	return true
 }
 
-// landTree 决定首次拿到快照时的落点：当前目录项目的首个活跃蜂群 → 当前目录项目行 →
-// 首个有活跃蜂群的项目 → 首个项目行。绝不落在已结束的旧群上。
+// landTree 决定首次拿到快照时的落点：显式 --project 优先，否则按
+// 「当前目录项目的首个活跃蜂群 → 当前目录项目行 → 首个有活跃蜂群的项目 → 首个项目行」。绝不落在已结束的旧群上。
 func (m *BoardTUIModel) landTree() {
 	projects := m.Snapshot.Projects
 	if len(projects) == 0 {
 		m.treeKey, m.SelectedSwarm = "", ""
 		return
 	}
-	// 项目已按「当前目录 → 有活跃蜂群 → 名称」排序，首个项目即落点所在项目
 	home := projects[0]
+	if target := strings.TrimSpace(m.cfg.InitialProject); target != "" {
+		if idx := findMatchingProjectIndex(projects, target); idx >= 0 {
+			home = projects[idx]
+		} else {
+			_ = m.showToast(toastWarn, "找不到指定的项目 "+target+"，已切换到默认工作区")
+		}
+	}
 	m.treeOpen[projectKey(home.ProjectID)] = true
 	if active, _ := m.projectSwarms(home.ProjectID); len(active) > 0 {
 		m.treeKey, m.SelectedSwarm = swarmKey(active[0].SwarmID), active[0].SwarmID
@@ -183,16 +189,12 @@ func (m *BoardTUIModel) openRow(r treeRow) tea.Cmd {
 	m.SelectedSwarm = r.swarm.SwarmID
 	m.resetSwarmViews()
 	if m.onSwarmChanged != nil {
-		scope := ""
-		if m.SelectedSwarm != "" {
-			scope = boardScopeForSnapshotSwarm(m.Snapshot, m.SelectedSwarm, m.cfg.Global.Issuer)
-		}
-		m.onSwarmChanged(m.SelectedSwarm, scope)
+		m.onSwarmChanged(m.SelectedSwarm)
 	}
 	return m.triggerRefresh(true)
 }
 
-// openKey 展开并选中指定身份的树行（穿透跳转、外部联动与创建完成后的定位共用）。
+// openKey 展开并选中指定身份的树行（穿透跳转与创建完成后的定位共用）。
 func (m *BoardTUIModel) openKey(key string) tea.Cmd {
 	if id, ok := strings.CutPrefix(key, "swarm:"); ok {
 		m.revealSwarm(id)
@@ -297,10 +299,7 @@ func (m *BoardTUIModel) workspaceName() string {
 
 // ---------- 左栏渲染 ----------
 
-const (
-	newWorkspaceEntry      = "+ [N] 新建项目 / 发起蜂群"
-	vnextNewWorkspaceEntry = "+ [N] 发起新蜂群"
-)
+const newWorkspaceEntry = "+ [N] 发起新蜂群"
 
 func (m *BoardTUIModel) renderSidebar(r uiRect) string {
 	t, innerW := m.theme, r.w-2
@@ -313,20 +312,12 @@ func (m *BoardTUIModel) renderSidebar(r uiRect) string {
 		doc.add(i, m.treeLine(row, innerW, rowStateOf(row.key() == m.treeKey, focused)))
 	}
 	if len(rows) == 0 {
-		if m.isVNext() {
-			doc.note(t.muted.Render(" 还没有蜂群"), t.muted.Render(" 按 N 发起第一个蜂群"))
-		} else {
-			doc.note(t.muted.Render(" 还没有项目"), t.muted.Render(" 按 N 创建第一个项目"))
-		}
+		doc.note(t.muted.Render(" 还没有蜂群"), t.muted.Render(" 按 N 发起第一个蜂群"))
 	}
 	lines, hits, scroll := doc.window(&m.lists[listTree].scroll, cursor, uiRect{r.x + 1, r.y + 1, innerW, listH})
 	m.sidebarHits = hits
 	lines = append(lines, make([]string, listH-len(lines))...)
-	entry := newWorkspaceEntry
-	if m.isVNext() {
-		entry = vnextNewWorkspaceEntry
-	}
-	lines = append(lines, t.inactiveBorder.Render(strings.Repeat("─", innerW)), " "+t.strong(toneAccent).Render(entry))
+	lines = append(lines, t.inactiveBorder.Render(strings.Repeat("─", innerW)), " "+t.strong(toneAccent).Render(newWorkspaceEntry))
 	m.actionHits = append(m.actionHits, keyHit{uiRect{r.x + 1, r.y + r.h - 2, innerW, 1}, "N"})
 	return renderPanelBox(t, panelBoxOpts{
 		title: "项目与蜂群", badge: fmt.Sprintf("%d 个项目", len(m.Snapshot.Projects)), lines: lines,
@@ -350,32 +341,32 @@ func (m *BoardTUIModel) treeLine(r treeRow, w int, state rowState) string {
 	if r.project.CWDMatched {
 		tags = append(tags, span{" [当前]", t.strong(toneOK)})
 	}
-	badges := alertBadge(t, r.project.PendingCards)
+	badges := alertBadge(t, r.project.PendingEscalations)
 	if n := r.project.ActiveSwarms; n > 0 {
 		badges = append([]span{{fmt.Sprintf(" %d 群", n), t.muted}}, badges...)
 	}
 	return t.labelRow([]span{{fold + " ", t.fg(toneAccent)}}, span{r.project.Name, t.bold}, tags, badges, w, state)
 }
 
-func alertBadge(t tuiTheme, cards uint32) []span {
-	if cards == 0 {
+func alertBadge(t tuiTheme, escalations int) []span {
+	if escalations <= 0 {
 		return nil
 	}
-	return []span{{fmt.Sprintf(" %s%d", tuiIconBlocked, cards), t.strong(toneDanger)}}
+	return []span{{fmt.Sprintf(" %s%d", tuiIconBlocked, escalations), t.strong(toneDanger)}}
 }
 
-// swarmLine 渲染「状态点 标题 短标识 …… 运行/在线 ▲待签」；同项目内标题重复时优先保住短标识以便区分。
+// swarmLine 渲染「状态点 标题 短标识 …… 运行/在线 ▲待介入」；同项目内标题重复时优先保住短标识以便区分。
 func (m *BoardTUIModel) swarmLine(r treeRow, w int, state rowState) string {
 	t, sw := m.theme, r.swarm
 	st := swarmStatusView(sw, r.ended)
 	lead := []span{{"  " + st.glyph + " ", t.fg(st.tone)}}
 	var badges []span
-	if live := sw.WorkingAgents + sw.WaitingAgents + sw.BlockedAgents; live > 0 {
+	if live := sw.WorkingAgents + sw.WaitingAgents; live > 0 {
 		badges = append(badges, span{fmt.Sprintf(" %d/%d", sw.WorkingAgents, live), t.muted})
 	} else if !r.ended {
 		badges = append(badges, span{" 新群", t.fg(toneInfo)})
 	}
-	badges = append(badges, alertBadge(t, sw.PendingCards)...)
+	badges = append(badges, alertBadge(t, sw.PendingEscalations)...)
 
 	nameSt := t.text
 	if r.key() == m.treeKey {
@@ -442,26 +433,21 @@ func (m *BoardTUIModel) projectHead(w int) []string {
 		title += "  " + t.pill("[当前目录]", toneOK)
 	}
 	d.lines = append(d.lines, title)
-	d.kv(kvPair{"负责人", firstNonEmpty(p.OwnerID, "未登记")})
 	if len(p.RepoPaths) == 0 {
-		d.kv(kvPair{"仓库", "未关联本地目录"})
+		d.kv(kvPair{"工作目录", "未关联本地目录"})
 	}
 	const maxRepos = 3
 	for i, path := range p.RepoPaths[:min(maxRepos, len(p.RepoPaths))] {
 		label := ""
 		if i == 0 {
-			label = "仓库"
+			label = "工作目录"
 		}
 		d.lines = append(d.lines, t.muted.Render(padDisplayWidth(label, kvLabelWidth))+t.text.Render(pathTail(sanitizeSingleLine(path), d.w-kvLabelWidth)))
 	}
 	if more := len(p.RepoPaths) - maxRepos; more > 0 {
 		d.kv(kvPair{"", fmt.Sprintf("另有 %d 个目录，Enter 查看项目详情", more)})
 	}
-	if m.isVNext() {
-		d.kv(kvPair{"项目活记忆", fmt.Sprintf("%d 条 · 按 F 查看活记忆", p.MemoryCount)})
-	} else {
-		d.kv(kvPair{"项目论坛", p.ForumScopeRef})
-	}
+	d.kv(kvPair{"项目活记忆", fmt.Sprintf("%d 条 · 按 F 查看活记忆", p.MemoryCount)})
 	out := make([]string, 0, len(d.lines)+2)
 	for _, ln := range d.lines {
 		out = append(out, " "+ln)
@@ -483,12 +469,7 @@ func (m *BoardTUIModel) projectFoot(w int) ([]string, []keyHit) {
 	}
 	out = append(out, t.sectionLine("接下来可以", "", toneAccent, w))
 	buttons := []keyAction{
-		act("N", "在此项目发起新蜂群"), actEnter("展开蜂群"), act("M", "打开全局总览图"), act("F", "打开广场论坛"),
-	}
-	if m.isVNext() {
-		buttons = []keyAction{
-			act("N", "发起新蜂群"), actEnter("展开蜂群"), act("M", "打开全局总览图"), act("F", "查看活记忆"),
-		}
+		act("N", "发起新蜂群"), actEnter("展开蜂群"), act("M", "打开全局总览图"), act("F", "查看活记忆"),
 	}
 	lines, hits := flowButtons(buttons, w-2, func(a keyAction, _ int) string { return t.tones[toneAccent].soft.Render("[" + a.hint + "] " + a.label) })
 	for i := range hits {
@@ -507,7 +488,7 @@ func (m *BoardTUIModel) swarmCards(items []any, w int, state func(int) rowState)
 	for i, it := range items {
 		sw := it.(BoardSwarmItem)
 		st := swarmStatusView(sw, swarmEnded(sw, m.Snapshot.Agents))
-		badges := append([]span{{" " + st.label, t.fg(st.tone)}}, alertBadge(t, sw.PendingCards)...)
+		badges := append([]span{{" " + st.label, t.fg(st.tone)}}, alertBadge(t, sw.PendingEscalations)...)
 		doc.add(i,
 			t.labelRow([]span{{st.glyph + " ", t.strong(st.tone)}}, span{swarmLabel(sw), t.bold}, nil, badges, w, state(i)),
 			t.labelRow([]span{{"  ", t.text}}, span{swarmHeadcount(sw), t.muted}, nil, []span{{" " + sw.SwarmID, t.subtle}}, w, state(i)),

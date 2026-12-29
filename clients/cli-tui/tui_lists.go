@@ -2,7 +2,6 @@ package clitui
 
 import (
 	"cmp"
-	"encoding/hex"
 	"fmt"
 	"slices"
 	"strings"
@@ -86,39 +85,21 @@ func (m *BoardTUIModel) rowState(id listID, index int) rowState {
 func (m *BoardTUIModel) listDocOf(id listID, items []any, w int) (doc *listDoc, header string) {
 	switch id {
 	case tabAgents:
-		if m.isVNext() {
-			return m.vnextAgentsDoc(items, w)
-		}
-		return m.agentsDoc(items, w)
+		return m.vnextAgentsDoc(items, w)
 	case tabBoard:
-		if m.isVNext() {
-			return m.vnextBoardDoc(items, w), ""
-		}
-		return m.boardDoc(items, w), ""
-	case tabInbox:
-		if m.isVNext() {
-			return m.vnextInboxDoc(items, w), ""
-		}
-		return m.inboxDoc(items, w), ""
-	case tabRooms:
-		if m.isVNext() {
-			return m.vnextDebatesDoc(items, w)
-		}
-		return m.roomsDoc(items, w)
+		return m.vnextBoardDoc(items, w), ""
+	case tabVerdicts:
+		return m.vnextInboxDoc(items, w), ""
+	case tabDebates:
+		return m.vnextDebatesDoc(items, w)
 	case listMap:
 		return m.mapDoc(w - 2).indent(), ""
 	case listNodes:
-		if m.isVNext() {
-			return m.vnextNodesDoc(items, w)
-		}
-		return m.nodesDoc(items, w)
+		return m.vnextNodesDoc(items, w)
 	case listStar:
 		return m.starDoc(w - 2).indent(), ""
-	case listForum:
-		if m.isVNext() {
-			return m.vnextMemoryDoc(items, w), ""
-		}
-		return m.forumDoc(items, w), ""
+	case listMemory:
+		return m.vnextMemoryDoc(items, w), ""
 	default:
 		return m.swarmCards(items, w, func(i int) rowState { return m.rowState(id, i) }), ""
 	}
@@ -231,7 +212,7 @@ func pathTail(p string, w int) string {
 	return "…" + string(runes)
 }
 
-// ---------- 1 成员 ----------
+// ---------- 成员与聊天通用排版辅助 ----------
 
 func harnessModel(ag BoardAgentItem) string {
 	if ag.Model == "" {
@@ -239,33 +220,6 @@ func harnessModel(ag BoardAgentItem) string {
 	}
 	return ag.Harness + "/" + ag.Model
 }
-
-func (m *BoardTUIModel) agentsDoc(items []any, w int) (*listDoc, string) {
-	t := m.theme
-	rows := make([][]span, len(items))
-	for i, it := range items {
-		ag := it.(BoardAgentItem)
-		st := agentStatusView(ag.State)
-		last := span{firstNonEmpty(ag.Worktree, ag.WorkDir, ag.RepoID), t.subtle}
-		if ag.State == "BLOCKED" {
-			last = span{firstNonEmpty(ag.BlockedReason, labelOf(blockedLabels, ag.BlockedKind)), t.fg(toneWarn)}
-		}
-		card := ""
-		if ag.PendingCards > 0 {
-			card = fmt.Sprintf("%s%d", tuiIconBlocked, ag.PendingCards)
-		}
-		rows[i] = []span{
-			{st.String(), t.strong(st.tone)}, {ag.Name, t.bold}, {card, t.strong(toneDanger)}, {labelOf(roleLabels, ag.Role), t.muted},
-			{harnessModel(ag), t.muted}, {ag.Effort, t.subtle}, {ag.NodeID, t.subtle}, last,
-		}
-	}
-	return m.tableDoc(tabAgents, []column{
-		{"状态", 6, 6, 0}, {"名称", 10, 24, 1}, {"待签", 4, 4, 2}, {"角色", 6, 12, 4},
-		{"模型", 10, 28, 3}, {"强度", 4, 6, 7}, {"节点", 8, 18, 6}, {"工作目录 / 卡在哪", 12, 48, 5},
-	}, rows, 7, w)
-}
-
-// ---------- 2 聊天 ----------
 
 // messageTag 识别协作语义标签：完成以权威意图为准，其余来自正文约定标记。
 func messageTag(msg BoardMessageItem) (tag, label string, tn uiTone) {
@@ -321,32 +275,6 @@ func (t tuiTheme) mentionSpans(text string, base lipgloss.Style) []span {
 	return append(out, span{text, base})
 }
 
-func (m *BoardTUIModel) boardDoc(items []any, w int) *listDoc {
-	t, doc := m.theme, &listDoc{}
-	fromW := clampInt(w/6, 8, 16)
-	for i, it := range items {
-		msg := it.(BoardMessageItem)
-		from := m.displayName(msg.From)
-		spans := []span{
-			cell(fmt.Sprintf("#%d", msg.Seq), 4, t.subtle),
-			cell(shortWhen(msg.CreatedAt, m.now()), 5, t.subtle),
-			cell(from, fromW, t.speaker(from)),
-		}
-		body := oneLine(firstNonEmpty(msg.Body, msg.Title))
-		if tag, label, tn := messageTag(msg); tag != "" {
-			spans = append(spans, span{"[" + label + "] ", t.strong(tn)})
-			if j := indexTag(body, tag); j >= 0 {
-				body = strings.TrimSpace(body[:j] + strings.TrimLeft(body[j+len(tag):], " "))
-			}
-		}
-		if len(msg.Mentions) > 0 && !strings.Contains(body, "@") {
-			spans = append(spans, span{m.mentionList(msg.Mentions) + " ", t.strong(toneAccent)})
-		}
-		doc.add(i, t.renderRow(append(spans, t.mentionSpans(body, t.text)...), w, m.rowState(tabBoard, i)))
-	}
-	return doc
-}
-
 func (m *BoardTUIModel) mentionList(ids []string) string {
 	names := make([]string, len(ids))
 	for i, id := range ids {
@@ -362,7 +290,7 @@ type channelChip struct {
 	count int
 }
 
-// channelLabel 返回频道展示名；支持 vNext 明文 dm:<peer> 与旧私信频道 dm.v2.<hex>_<hex>。
+// channelLabel 返回频道展示名，支持主频道与明文私信 dm:<peer>。
 func (m *BoardTUIModel) channelLabel(name string) string {
 	if name == mainChannel {
 		return "#" + mainChannelLabel
@@ -370,21 +298,11 @@ func (m *BoardTUIModel) channelLabel(name string) string {
 	if peer, ok := strings.CutPrefix(name, "dm:"); ok && peer != "" {
 		return "私信 @" + m.displayName(peer)
 	}
-	pair, isDM := strings.CutPrefix(name, "dm.v2.")
-	if !isDM {
-		return "#" + name
-	}
-	left, right, _ := strings.Cut(pair, "_")
-	a, errA := hex.DecodeString(left)
-	b, errB := hex.DecodeString(right)
-	if errA != nil || errB != nil {
-		return "#" + name
-	}
-	return "私信 " + m.displayName(string(a)) + "↔" + m.displayName(string(b))
+	return "#" + name
 }
 
 func isDMChannel(name string) bool {
-	return strings.HasPrefix(name, "dm:") || strings.HasPrefix(name, "dm.")
+	return strings.HasPrefix(name, "dm:")
 }
 
 // boardChannels 返回 #全部、#主频道 及消息流中出现过的其他频道，私信排在最后。
@@ -455,172 +373,6 @@ func (m *BoardTUIModel) renderChannelBar(w, x, y int) string {
 		col += widths[i]
 	}
 	return line
-}
-
-// ---------- 3 审批与任务 ----------
-
-func inboxCardKind(c BoardInboxCard) (label string, tn uiTone) {
-	switch {
-	case c.Kind == "QUESTION":
-		return "提问", toneInfo
-	case c.CardID == "":
-		return "提醒", toneWarn
-	case cardNeedsBrowser(c):
-		return "需签字", toneDanger
-	default:
-		return "待同意", toneWarn
-	}
-}
-
-func inboxCountdown(c BoardInboxCard) (string, uiTone) {
-	switch {
-	case c.Expired:
-		return "已过期", toneDanger
-	case c.ExpiresInSec <= 0:
-		return "-", toneNeutral
-	case c.ExpiresInSec < 60:
-		return formatCountdown(c.ExpiresInSec), toneDanger
-	default:
-		return formatCountdown(c.ExpiresInSec), toneNeutral
-	}
-}
-
-// inboxDoc 将待审批卡以红框置顶，其下为按状态分组的任务。
-func (m *BoardTUIModel) inboxDoc(items []any, w int) *listDoc {
-	t, doc := m.theme, &listDoc{}
-	cards := slices.IndexFunc(items, func(it any) bool { _, isTask := it.(BoardTaskItem); return isTask })
-	if cards < 0 {
-		cards = len(items)
-	}
-	if cards > 0 {
-		border := t.fg(toneDanger)
-		doc.note(buildBorderLine("╭", "─", "╮", fmt.Sprintf("%s %d 张待你确认", tuiIconBlocked, cards), "", w-2, border, t.tones[toneDanger].solid, t.muted))
-		for i, it := range items[:cards] {
-			row := t.renderRow(m.cardSpans(it.(BoardInboxCard), w-2), w-2, m.rowState(tabInbox, i))
-			doc.add(i, border.Render("│")+row+border.Render("│"))
-		}
-		doc.note(border.Render("╰" + strings.Repeat("─", w-2) + "╯"))
-	}
-	group := ""
-	for i, it := range items[cards:] {
-		tk := it.(BoardTaskItem)
-		if tk.Status != group {
-			group = tk.Status
-			n := 0
-			for _, other := range items[cards:] {
-				if other.(BoardTaskItem).Status == group {
-					n++
-				}
-			}
-			st := taskStatusView(group)
-			doc.note(t.sectionLine(st.String(), fmt.Sprint(n), st.tone, w))
-		}
-		doc.add(cards+i, t.renderRow(m.taskSpans(tk), w, m.rowState(tabInbox, cards+i)))
-	}
-	return doc
-}
-
-func (m *BoardTUIModel) cardSpans(c BoardInboxCard, w int) []span {
-	t := m.theme
-	kind, kindTone := inboxCardKind(c)
-	left, leftTone := inboxCountdown(c)
-	spans := []span{
-		cell(firstNonEmpty(c.ShortCode, c.CardID, c.ItemID), clampInt(w/6, 9, 14), t.bold),
-		cell(kind, 6, t.strong(kindTone)),
-		cell(left, 6, t.fg(leftTone)),
-	}
-	if c.SwarmID != m.SelectedSwarm {
-		spans = append(spans, span{"[其他蜂群] ", t.subtle})
-	}
-	return append(spans, span{firstNonEmpty(oneLine(c.Summary), cardAction(c)), t.text})
-}
-
-func (m *BoardTUIModel) taskSpans(tk BoardTaskItem) []span {
-	t := m.theme
-	spans := []span{{"  ", t.text}}
-	if tk.Priority == "HIGH" || tk.Priority == "URGENT" {
-		spans = append(spans, span{"[" + labelOf(priorityLabels, tk.Priority) + "] ", t.strong(toneWarn)})
-	}
-	spans = append(spans, span{oneLine(tk.Title), t.text})
-	if tk.BlockedReason != "" {
-		spans = append(spans, span{" · " + oneLine(tk.BlockedReason), t.fg(toneDanger)})
-	}
-	if tk.AssigneeAgentID != "" {
-		spans = append(spans, span{"  @" + m.displayName(tk.AssigneeAgentID), t.fg(toneAccent)})
-	}
-	return spans
-}
-
-// ---------- 4 讨论室 ----------
-
-func roomStatusView(rm BoardRoomItem) statusView {
-	if rm.Closed {
-		return statusView{tuiIconDead, "已关闭", toneNeutral}
-	}
-	return statusView{tuiIconRunning, "进行中", toneOK}
-}
-
-func roomRhythmView(rm BoardRoomItem) (string, uiTone) {
-	if isBlindRoom(rm) {
-		return "盲评", toneMauve
-	}
-	return "自由讨论", toneInfo
-}
-
-func roomProgress(rm BoardRoomItem) string {
-	switch {
-	case !isBlindRoom(rm):
-		return "-"
-	case rm.Round == 0:
-		return "未开轮"
-	default:
-		return fmt.Sprintf("第%d轮 %d/%d %s", rm.Round, rm.CommittedCount, rm.VoterCount, labelOf(roomPhaseLabels, rm.Phase))
-	}
-}
-
-func (m *BoardTUIModel) roomsDoc(items []any, w int) (*listDoc, string) {
-	t := m.theme
-	rows := make([][]span, len(items))
-	for i, it := range items {
-		rm := it.(BoardRoomItem)
-		st := roomStatusView(rm)
-		rhythm, rhythmTone := roomRhythmView(rm)
-		topicSt := t.bold
-		if rm.Closed {
-			topicSt = t.muted
-		}
-		created := ""
-		if rm.CreatedAt != "" {
-			created = shortWhen(rm.CreatedAt, m.now())
-		}
-		rows[i] = []span{
-			{st.String(), t.strong(st.tone)}, {oneLine(firstNonEmpty(rm.Topic, rm.RoomScopeRef)), topicSt},
-			{rhythm, t.fg(rhythmTone)}, {roomProgress(rm), t.muted}, {created, t.subtle},
-		}
-	}
-	return m.tableDoc(tabRooms, []column{
-		{"状态", 8, 8, 0}, {"议题", 16, 60, 1}, {"形式", 8, 8, 3}, {"收稿进度", 13, 18, 2}, {"创建", 5, 5, 4},
-	}, rows, -1, w)
-}
-
-// ---------- 广场论坛 ----------
-
-func (m *BoardTUIModel) forumDoc(items []any, w int) *listDoc {
-	t, doc := m.theme, &listDoc{}
-	for i, it := range items {
-		p := it.(BoardForumPostItem)
-		state := m.rowState(listForum, i)
-		meta := m.displayName(p.From) + " · " + shortWhen(p.CreatedAt, m.now())
-		if n := len(p.RefURIs); n > 0 {
-			meta += fmt.Sprintf(" · 引用 %d", n)
-		}
-		seq := fmt.Sprintf("#%-4d", p.Seq)
-		doc.add(i,
-			t.renderRow([]span{{seq, t.subtle}, {oneLine(firstNonEmpty(p.Title, p.Body)), t.bold}}, w, state),
-			t.renderRow([]span{{strings.Repeat(" ", displayWidth(seq)) + sanitizeSingleLine(meta), t.muted}}, w, state),
-		)
-	}
-	return doc
 }
 
 // ---------- 时间格式 ----------

@@ -8,7 +8,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
-// 本文件是中文操作菜单：把当前能做的事列成一张可搜索的清单，新手不需要记任何快捷键。
+// 本文件是中文操作菜单：把玻璃观察窗当前能做的核心操作列成一张可搜索的清单，支持中文与拼音首字母检索。
 
 type paletteState struct {
 	input  textinput.Model
@@ -26,40 +26,14 @@ type command struct {
 
 // commandText 将各处按钮的短标签对应到菜单中的完整名称与说明。
 var commandText = map[string][2]string{
-	"发指令":   {"发指令", "补充要求或纠正方向，成员马上能看到"},
-	"查卡顿":   {"查卡顿原因", "看看它为什么停住不动"},
-	"停本轮":   {"停本轮", "打断正在做的事，成员保留"},
-	"跳终端":   {"跳到终端", "切到该成员所在的终端窗口"},
-	"重启":    {"重启成员", "从最近的交接记录重新拉起"},
-	"终止":    {"终止成员", "永久结束并删除工作目录，需要二次确认"},
-	"放大":    {"放大详情", "用大卡查看完整信息与活动记录"},
-	"看详情":   {"查看详情", "用大卡查看完整信息"},
-	"看全文":   {"查看全文", "用大卡阅读完整内容"},
-	"进入蜂群":  {"进入蜂群", "查看它的成员、聊天和任务"},
-	"同意":    {"同意", "批准这次操作"},
-	"拒绝":    {"拒绝", "不允许这次操作"},
-	"浏览器":   {"用浏览器处理", "打开签字页查看并处理"},
-	"浏览器签字": {"用浏览器签字", "这张卡必须到签字页确认"},
-	"验签详情":  {"查看验签详情", "核对短码与签字方式"},
-	"回答":    {"回答提问", "成员正在等你的答复"},
-	"改状态":   {"改任务状态", "待办、进行中、受阻或完成"},
-	"进会议室":  {"进会议室", "查看全部发言"},
-	"发言":    {"在讨论室发言", "参与当前讨论"},
-	"提交盲评":  {"提交盲评", "独立给出意见，揭晓前别人看不到"},
-	"沉淀到论坛": {"沉淀到论坛", "把讨论结论写成帖子"},
-	"紧急停止":  {"紧急停止蜂群", "全部成员立刻停下，需要二次确认"},
-	"解除停止":  {"解除停止", "让停下的蜂群恢复工作"},
-
-	"发消息":   {"发聊天消息", "写 @成员名 可以直接叫醒对方"},
-	"添加成员":  {"添加 AI 成员", "给当前蜂群增加一位成员"},
-	"新建任务":  {"新建任务", "写清要做什么，交给成员"},
-	"新建讨论室": {"新建讨论室", "让多位成员讨论，或独立盲评"},
-	"协作星图":  {"打开本群星图", "看成员之间怎么协作"},
-	"发起新蜂群": {"发起新蜂群", "在项目里组建一组 AI 成员"},
-	"全局总览":  {"打开全局总览图", "所有节点、项目、蜂群一眼看全"},
-	"广场论坛":  {"打开广场论坛", "看帖、搜索、发帖"},
-
-	// vNext 玻璃观察窗专属命令文案。
+	"放大":     {"放大详情", "用大卡查看完整画像与关联裁决"},
+	"看详情":    {"查看详情", "用大卡查看完整信息"},
+	"看全文":    {"查看全文", "用大卡阅读完整内容"},
+	"读全文":    {"阅读全文", "用大卡阅读完整内容"},
+	"进入蜂群":   {"进入蜂群", "查看它的成员画像、聊天、裁决与盲评"},
+	"协作星图":   {"打开本群星图", "查看主控居中协作拓扑与 Context 异常预警"},
+	"发起新蜂群":  {"发起新蜂群", "指定工作目录与可选目标，启动一组自治成员"},
+	"全局总览":   {"打开全局总览图", "所有算力节点、项目、蜂群一眼看全"},
 	"项目活记忆":  {"打开项目活记忆", "查看并全文检索项目沉淀的活记忆"},
 	"主对话":    {"发主对话消息", "直发当前蜂群 @coordinator 并自动消解旧升级红点"},
 	"交付Diff": {"查看交付 Diff", "查看该成员工作树相对基线的着色代码变更"},
@@ -78,69 +52,6 @@ func (m *BoardTUIModel) openPalette() tea.Cmd {
 	return ly.palette.input.Focus()
 }
 
-// commonCommands 随底层当前对象动态生成最相关的动作，与右栏按钮同源。
-func (m *BoardTUIModel) commonCommands() []command {
-	if m.isVNext() {
-		return m.vnextCommonCommands()
-	}
-	subject := m.currentSubject()
-	if subject == nil {
-		return nil
-	}
-	v := m.describe(subject, 40)
-	var out []command
-	add := func(a keyAction, run func() tea.Cmd) {
-		text := commandText[a.label]
-		if !slices.ContainsFunc(out, func(c command) bool { return c.title == text[0] }) {
-			out = append(out, command{title: text[0], desc: text[1], hint: a.hint, run: run})
-		}
-	}
-	for _, a := range slices.Concat(v.actions, v.more) {
-		add(a, func() tea.Cmd { return m.handleKey(a.key) })
-	}
-	if m.SelectedSwarm != "" && len(out) < 3 { // 动作较少的对象补上蜂群内最常用的两件事
-		add(act("m", "发消息"), m.openPostMessageForm)
-		add(m.createAction(), m.openCreateForm)
-	}
-	return out[:min(6, len(out))]
-}
-
-func (m *BoardTUIModel) globalCommands() []command {
-	if m.isVNext() {
-		return m.vnextGlobalCommands()
-	}
-	press := func(key string) func() tea.Cmd { return func() tea.Cmd { return m.handleKey(key) } }
-	webKey := "o"
-	if _, ok := m.currentSubject().(BoardInboxCard); ok {
-		webKey = "w" // 选中审批卡时 o 直达签字页
-	}
-	item := func(label, hint string, run func() tea.Cmd) command {
-		return command{commandText[label][0], commandText[label][1], hint, run}
-	}
-	return []command{
-		item("发起新蜂群", "N", func() tea.Cmd { return m.openWizard(wizardSwarm) }),
-		{"创建新项目", "关联一份代码仓库", "N", func() tea.Cmd { return m.openWizard(wizardProject) }},
-		item("添加成员", "1 n", m.openSpawnForm),
-		item("发消息", "2 m", m.openPostMessageForm),
-		item("新建任务", "3 n", m.openTaskForm),
-		item("新建讨论室", "4 n", m.openRoomForm),
-		item("全局总览", "M", press("M")),
-		item("广场论坛", "F", press("F")),
-		{"打开待审批中心", "集中处理需要你确认的事", "I", press("I")},
-		item("协作星图", "1 g", func() tea.Cmd {
-			if m.SelectedSwarm == "" {
-				return m.needSwarm()
-			}
-			m.openStar()
-			return nil
-		}),
-		{"打开网页控制台", "在浏览器里查看当前内容", webKey, press("w")},
-		{"刷新", "立即获取最新状态", "r", press("r")},
-		{"查看快捷键帮助", "全部按键与鼠标操作", "?", press("?")},
-		{"退出", "关闭控制台，成员继续工作", "q", press("q")},
-	}
-}
-
 type commandGroup struct {
 	title    string
 	commands []command
@@ -148,7 +59,7 @@ type commandGroup struct {
 
 // paletteGroups 返回菜单内容：未输入时分为「当前最常用」与「创建与全局」两组，输入后合并为按匹配度排序的结果。
 func (m *BoardTUIModel) paletteGroups(ly *overlayLayer) []commandGroup {
-	common, global := m.commonCommands(), m.globalCommands()
+	common, global := m.vnextCommonCommands(), m.vnextGlobalCommands()
 	global = slices.DeleteFunc(global, func(g command) bool {
 		return slices.ContainsFunc(common, func(c command) bool { return c.title == g.title })
 	})
@@ -218,10 +129,10 @@ func isSubsequence(q, s string) bool {
 var pinyinTable = func() map[rune]rune {
 	table := map[rune]rune{}
 	for initial, chars := range map[rune]string{
-		'b': "本帮比辩", 'c': "查重成处沉除场创出", 'd': "顿到端大答淀打待对档当", 'f': "发放蜂付复", 'g': "改广归工", 'h': "回会话活",
-		'j': "进拒绝交紧急解加建局捷键记介级", 'k': "卡看开快控", 'l': "令轮浏览理论聊", 'm': "盲目", 'p': "评批",
-		'q': "启情全群器签起前", 'r': "入任人", 's': "室审刷溯升", 't': "停跳同提讨坛天添图台退态", 'w': "文问务网",
-		'x': "详消息新星项心", 'y': "原因员用意验议言页忆引源", 'z': "指终止字状在总中制助主展",
+		'b': "本帮比辩", 'c': "查出", 'd': "大打待对档当读", 'f': "发放蜂付复", 'g': "归工", 'h': "回会话活",
+		'j': "进交局捷键记介级", 'k': "看开快", 'l': "览", 'm': "盲目", 'p': "评",
+		'q': "情全群起前", 'r': "入人", 's': "刷溯升", 't': "停图退", 'w': "文",
+		'x': "详消息新星项", 'y': "原用忆引源阅", 'z': "止总助主展",
 	} {
 		for _, r := range chars {
 			table[r] = initial

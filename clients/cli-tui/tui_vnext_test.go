@@ -363,7 +363,7 @@ func newVNextAPIStub(token, workDirMain, workDirSide string) *vnextAPIStub {
 					"slice_id":      "slice-tui",
 					"target_agent":  "worker-r1",
 					"escalated_to":  "human",
-					"question":      "是否默认自动探测 ~/.nerv-next/serve.addr 切入 vNext 观察窗？",
+					"question":      "是否默认自动探测 ~/.nerv-swarm/serve.addr 切入观察窗？",
 					"reason":        "需人类拍板默认 CLI 探测优先级策略",
 					"artifact_refs": []string{"artifact://" + stubSnapshotSHA},
 					"resolved":      false,
@@ -927,17 +927,14 @@ func TestVNextBackendRESTAndLoopbackProxyBypass(t *testing.T) {
 		Token:   "secret-vnext-tok",
 		NowFn:   func() time.Time { return stub.now },
 	})
-	if backend.Mode() != "vnext" {
-		t.Fatalf("backend.Mode() 期望 vnext，实际 %q", backend.Mode())
-	}
 
 	// 1. 拉取完整快照并核验所有契约字段。
 	snap, err := backend.FetchSnapshot(ctx, "", workMain)
 	if err != nil {
 		t.Fatalf("FetchSnapshot 失败: %v", err)
 	}
-	if !snap.VNext || snap.NodeID != "node-hub" {
-		t.Fatalf("快照 vNext 元信息异常: vnext=%v node_id=%q", snap.VNext, snap.NodeID)
+	if snap.NodeID != "node-hub" {
+		t.Fatalf("快照控制节点元信息异常: node_id=%q", snap.NodeID)
 	}
 	if snap.SelectedSwarmID != "sw-vnext-1" {
 		t.Fatalf("期望自动选中匹配当前目录的活跃群 sw-vnext-1，实际 %q", snap.SelectedSwarmID)
@@ -997,8 +994,8 @@ func TestVNextBackendRESTAndLoopbackProxyBypass(t *testing.T) {
 	if err != nil {
 		t.Fatalf("回复后重新拉取快照失败: %v", err)
 	}
-	if snapAfterChat.Summary.PendingCards != 0 || !snapAfterChat.Escalations[0].Resolved {
-		t.Fatalf("人类主对话回复后应自动消解待介入升级红点: pending=%d esc=%+v", snapAfterChat.Summary.PendingCards, snapAfterChat.Escalations)
+	if snapAfterChat.Summary.PendingEscalations != 0 || !snapAfterChat.Escalations[0].Resolved {
+		t.Fatalf("人类主对话回复后应自动消解待介入升级红点: pending=%d esc=%+v", snapAfterChat.Summary.PendingEscalations, snapAfterChat.Escalations)
 	}
 
 	created, err := backend.StartSwarm(ctx, workMain, "新建并发优化群")
@@ -1025,9 +1022,12 @@ func slicesContains(list []string, target string) bool {
 	return false
 }
 
-func TestVNextBoardCLIAutoDiscoveryAndFlags(t *testing.T) {
+func TestBoardCLIAutoDiscoveryFlagsDemoAndOverlay(t *testing.T) {
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
 	t.Setenv("ALL_PROXY", "socks5://127.0.0.1:1")
+	t.Setenv("NERV_SWARM_ADDR", "")
+	t.Setenv("NERV_SWARM_TOKEN", "")
+	t.Setenv("NERV_SWARM_DATA_DIR", "")
 
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -1037,81 +1037,125 @@ func TestVNextBoardCLIAutoDiscoveryAndFlags(t *testing.T) {
 	ts := httptest.NewServer(stub.handler())
 	defer ts.Close()
 
-	// 1. 显式 --vnext --vnext-addr --vnext-token --json
+	// 1. 显式 --addr --token --cwd --json
 	var out, errBuf bytes.Buffer
-	app := clitui.NewApp(clitui.IOStreams{In: strings.NewReader(""), Out: &out, Err: &errBuf})
-	code := app.Run(context.Background(), []string{"board", "--vnext", "--vnext-addr", ts.URL, "--vnext-token", "tok-cli-vnext", "--cwd", workMain, "--json"})
+	code := clitui.Run(context.Background(), []string{
+		"--addr", ts.URL, "--token", "tok-cli-vnext", "--cwd", workMain, "--json",
+	}, clitui.IOStreams{In: strings.NewReader(""), Out: &out, Err: &errBuf})
 	if code != 0 {
-		t.Fatalf("nervctl board --vnext --json 退出码=%d stderr=%s", code, errBuf.String())
+		t.Fatalf("nerv-board --addr --json 退出码=%d stderr=%s", code, errBuf.String())
 	}
 	var snap clitui.BoardSnapshot
 	if err := json.Unmarshal(out.Bytes(), &snap); err != nil {
-		t.Fatalf("解析 vNext JSON 快照失败: %v\nraw=%s", err, out.String())
+		t.Fatalf("解析 JSON 快照失败: %v\nraw=%s", err, out.String())
 	}
-	if !snap.VNext || snap.SelectedSwarmID != "sw-vnext-1" || len(snap.Debates) != 1 || len(snap.ArbiterRecords) != 1 {
-		t.Fatalf("CLI vNext JSON 快照内容缺失: %+v", snap)
+	if snap.SelectedSwarmID != "sw-vnext-1" || len(snap.Debates) != 1 || len(snap.ArbiterRecords) != 1 {
+		t.Fatalf("CLI JSON 快照内容缺失: %+v", snap)
 	}
 
-	// 2. 自动发现 ~/.nerv-next/serve.addr（无 --vnext / --endpoint 时自动切入 vNext）
+	// 2. --project 按项目名/ID 定位非当前目录项目
+	out.Reset()
+	errBuf.Reset()
+	code = clitui.Run(context.Background(), []string{
+		"--addr", ts.URL, "--token", "tok-cli-vnext", "--cwd", workMain, "--project", "project.side", "--json",
+	}, clitui.IOStreams{In: strings.NewReader(""), Out: &out, Err: &errBuf})
+	if code != 0 {
+		t.Fatalf("nerv-board --project --json 退出码=%d stderr=%s", code, errBuf.String())
+	}
+	var sideSnap clitui.BoardSnapshot
+	if err := json.Unmarshal(out.Bytes(), &sideSnap); err != nil {
+		t.Fatalf("解析 --project JSON 失败: %v", err)
+	}
+	if sideSnap.SelectedSwarmID != "sw-vnext-side" {
+		t.Fatalf("--project project.side 期望选中 sw-vnext-side，实际 %q", sideSnap.SelectedSwarmID)
+	}
+
+	// 3. 自动发现 ~/.nerv-swarm/serve.addr
 	stubNoAuth := newVNextAPIStub("", workMain, workSide)
 	tsNoAuth := httptest.NewServer(stubNoAuth.handler())
 	defer tsNoAuth.Close()
 
-	addrDir := filepath.Join(home, ".nerv-next")
+	addrDir := filepath.Join(home, ".nerv-swarm")
 	if err := os.MkdirAll(addrDir, 0o755); err != nil {
-		t.Fatalf("创建 ~/.nerv-next 失败: %v", err)
+		t.Fatalf("创建 ~/.nerv-swarm 失败: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(addrDir, "serve.addr"), []byte(tsNoAuth.URL+"\n"), 0o600); err != nil {
-		t.Fatalf("写入 serve.addr 失败: %v", err)
+		t.Fatalf("写入 ~/.nerv-swarm/serve.addr 失败: %v", err)
 	}
 
 	out.Reset()
 	errBuf.Reset()
-	appAuto := clitui.NewApp(clitui.IOStreams{In: strings.NewReader(""), Out: &out, Err: &errBuf})
-	code = appAuto.Run(context.Background(), []string{"board", "--cwd", workMain, "--json"})
+	code = clitui.Run(context.Background(), []string{"--cwd", workMain, "--json"}, clitui.IOStreams{In: strings.NewReader(""), Out: &out, Err: &errBuf})
 	if code != 0 {
-		t.Fatalf("自动发现 serve.addr 执行失败: code=%d stderr=%s", code, errBuf.String())
+		t.Fatalf("自动发现 ~/.nerv-swarm/serve.addr 执行失败: code=%d stderr=%s", code, errBuf.String())
 	}
 	var autoSnap clitui.BoardSnapshot
 	if err := json.Unmarshal(out.Bytes(), &autoSnap); err != nil {
 		t.Fatalf("解析自动发现 JSON 失败: %v", err)
 	}
-	if !autoSnap.VNext || autoSnap.SelectedSwarmID != "sw-vnext-1" {
-		t.Fatalf("未自动切入 vNext 模式: %+v", autoSnap)
+	if autoSnap.SelectedSwarmID != "sw-vnext-1" {
+		t.Fatalf("自动发现后选中蜂群不符: %+v", autoSnap)
 	}
 
-	// 3. 验证 --overlay 布局转发：--vnext/--vnext-addr 与 NERV_VNEXT_TOKEN 经环境变量透传且不暴露于命令参数
-	var gotOverlayReq map[string]any
+	// 4. NERV_SWARM_DATA_DIR 覆盖默认数据目录发现，以及 NERV_SWARM_ADDR / NERV_SWARM_TOKEN 环境变量
+	customDataDir := filepath.Join(t.TempDir(), "custom-swarm-data")
+	if err := os.MkdirAll(customDataDir, 0o755); err != nil {
+		t.Fatalf("创建自定义数据目录失败: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(customDataDir, "serve.addr"), []byte(ts.URL+"\n"), 0o600); err != nil {
+		t.Fatalf("写入自定义 serve.addr 失败: %v", err)
+	}
+	if got := clitui.ResolveServeAddr("", "", customDataDir, home); got != ts.URL {
+		t.Fatalf("NERV_SWARM_DATA_DIR 应优先于 ~/.nerv-swarm，期望 %q 实际 %q", ts.URL, got)
+	}
+	if got := clitui.ResolveServeAddr("", "http://127.0.0.1:8899", customDataDir, home); got != "http://127.0.0.1:8899" {
+		t.Fatalf("NERV_SWARM_ADDR 应优先于 serve.addr，实际 %q", got)
+	}
+	if got := clitui.ResolveServeAddr("", "", filepath.Join(t.TempDir(), "missing"), filepath.Join(t.TempDir(), "empty-home")); got != "http://127.0.0.1:7620" {
+		t.Fatalf("无配置时应回退默认 http://127.0.0.1:7620，实际 %q", got)
+	}
+
+	// 5. --demo --json 零网络离线预览与 --watch NDJSON 流
 	out.Reset()
 	errBuf.Reset()
-	appOverlay := clitui.NewApp(clitui.IOStreams{In: strings.NewReader(""), Out: &out, Err: &errBuf})
-	herdrProbe := fakeProbe(
-		map[string]string{
-			"HERDR_ENV":         "1",
-			"HERDR_SOCKET_PATH": "/tmp/mock-herdr-vnext.sock",
-			"HERDR_PANE_ID":     "w1:p1",
-		},
-		map[string]string{"herdr": "/bin/herdr"},
-		t.TempDir(),
-	)
-	appOverlay.TermProbe = &herdrProbe
-	appOverlay.HerdrSocketCall = func(_ context.Context, _ string, req map[string]any) ([]byte, error) {
-		gotOverlayReq = req
-		return []byte(`{"ok":true,"result":{"pane_id":"w1:ov1"}}`), nil
-	}
-	code = appOverlay.Run(context.Background(), []string{
-		"board", "--overlay", "--vnext", "--vnext-addr", ts.URL, "--vnext-token", "tok-secret-env-only", "--table",
-	})
+	code = clitui.Run(context.Background(), []string{"--demo", "--json"}, clitui.IOStreams{In: strings.NewReader(""), Out: &out, Err: &errBuf})
 	if code != 0 {
-		t.Fatalf("--overlay --vnext 转发失败: code=%d stderr=%s", code, errBuf.String())
+		t.Fatalf("--demo --json 退出码=%d stderr=%s", code, errBuf.String())
 	}
-	params, _ := gotOverlayReq["params"].(map[string]any)
-	envMap, _ := params["env"].(map[string]string)
-	if envMap["NERV_VNEXT"] != "1" || envMap["NERV_VNEXT_ADDR"] != ts.URL || envMap["NERV_VNEXT_TOKEN"] != "tok-secret-env-only" {
-		t.Fatalf("--overlay vNext 环境变量转发不符: %+v", envMap)
+	var demoSnap clitui.BoardSnapshot
+	if err := json.Unmarshal(out.Bytes(), &demoSnap); err != nil {
+		t.Fatalf("解析 --demo JSON 失败: %v", err)
 	}
-	if rawArgs, _ := json.Marshal(params["args"]); strings.Contains(string(rawArgs), "tok-secret-env-only") {
-		t.Fatalf("--vnext-token 绝不能出现在命令行参数中: %s", rawArgs)
+	if !demoSnap.Demo || demoSnap.SelectedSwarmID != "sw-demo-main" || len(demoSnap.Nodes) != 2 || len(demoSnap.Debates) != 1 {
+		t.Fatalf("--demo 快照数据不完整: %+v", demoSnap)
+	}
+
+	watchCtx, watchCancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer watchCancel()
+	out.Reset()
+	errBuf.Reset()
+	code = clitui.Run(watchCtx, []string{"--demo", "--json", "--watch", "--interval", "200ms"}, clitui.IOStreams{In: strings.NewReader(""), Out: &out, Err: &errBuf})
+	if code != 0 {
+		t.Fatalf("--demo --json --watch 退出码=%d stderr=%s", code, errBuf.String())
+	}
+	ndLines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(ndLines) < 1 || !strings.Contains(ndLines[0], `"demo":true`) {
+		t.Fatalf("--watch NDJSON 输出异常: %q", out.String())
+	}
+
+	// 6. --help / --version 与非法参数校验
+	out.Reset()
+	errBuf.Reset()
+	if code := clitui.Run(context.Background(), []string{"--version"}, clitui.IOStreams{Out: &out, Err: &errBuf}); code != 0 || !strings.Contains(out.String(), "nerv-board ") {
+		t.Fatalf("--version 输出异常: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	if code := clitui.Run(context.Background(), []string{"--help"}, clitui.IOStreams{Out: &out, Err: &errBuf}); code != 0 || !strings.Contains(out.String(), "~/.nerv-swarm/serve.addr") || !strings.Contains(out.String(), "--overlay") {
+		t.Fatalf("--help 输出异常: code=%d out=%q", code, out.String())
+	}
+	errBuf.Reset()
+	if code := clitui.Run(context.Background(), []string{"--overlay", "invalid-layer"}, clitui.IOStreams{Out: &out, Err: &errBuf}); code == 0 || !strings.Contains(errBuf.String(), "不支持的 --overlay") {
+		t.Fatalf("非法 --overlay 应返回非零退出码: code=%d err=%q", code, errBuf.String())
 	}
 }
 
@@ -1226,9 +1270,7 @@ func TestVNextTUIFourTabsAndContextFootprintHonesty(t *testing.T) {
 	}
 
 	m := clitui.NewBoardTUIModelWithConfig(context.Background(), clitui.BoardTUIConfig{
-		Host:         clitui.TermHostInfo{Kind: clitui.TermHostPlain},
 		Backend:      backend,
-		VNextMode:    true,
 		InitialSwarm: "sw-vnext-1",
 		Cwd:          workMain,
 		FetchFn: func(ctx context.Context, sid string) (clitui.BoardSnapshot, error) {
@@ -1423,9 +1465,7 @@ func TestVNextTUIOverlaysMemoryMapInboxWizardPaletteAndStop(t *testing.T) {
 	}
 
 	m := clitui.NewBoardTUIModelWithConfig(context.Background(), clitui.BoardTUIConfig{
-		Host:         clitui.TermHostInfo{Kind: clitui.TermHostPlain},
 		Backend:      backend,
-		VNextMode:    true,
 		InitialSwarm: "sw-vnext-1",
 		Cwd:          workMain,
 		FetchFn: func(ctx context.Context, sid string) (clitui.BoardSnapshot, error) {
@@ -1580,15 +1620,13 @@ func TestVNextRunBoardTUILiveAndCleanShutdown(t *testing.T) {
 	doneCh := make(chan error, 1)
 	go func() {
 		doneCh <- clitui.RunBoardTUI(ctx, clitui.BoardTUIConfig{
-			IO:        clitui.IOStreams{In: inR, Out: safeOut, Err: io.Discard},
-			Host:      clitui.TermHostInfo{Kind: clitui.TermHostPlain},
-			Backend:   backend,
-			VNextMode: true,
-			Cwd:       workMain,
-			Interval:  5 * time.Second,
-			NowFn:     func() time.Time { return stub.now },
-			Width:     132,
-			Height:    34,
+			IO:       clitui.IOStreams{In: inR, Out: safeOut, Err: io.Discard},
+			Backend:  backend,
+			Cwd:      workMain,
+			Interval: 5 * time.Second,
+			NowFn:    func() time.Time { return stub.now },
+			Width:    132,
+			Height:   34,
 		})
 	}()
 
@@ -1685,7 +1723,7 @@ func TestVNextWorktreeDiffArrayContract(t *testing.T) {
 				{
 					"id": "ag-dirty", "swarm_id": "sw-wt", "name": "dirty-w", "role": "worker",
 					"state": "working", "workspace": "worktree", "work_dir": workDir,
-					"worktree_branch": "nerv-next/sw-wt/dirty-w",
+					"worktree_branch": "nerv-swarm/sw-wt/dirty-w",
 					"worktree_diff": map[string]any{
 						"changed_files": []string{"a.go", "sub/b.go"},
 						"insertions":    18,
@@ -1696,7 +1734,7 @@ func TestVNextWorktreeDiffArrayContract(t *testing.T) {
 				{
 					"id": "ag-clean", "swarm_id": "sw-wt", "name": "clean-w", "role": "worker",
 					"state": "waiting", "workspace": "worktree", "work_dir": workDir,
-					"worktree_branch": "nerv-next/sw-wt/clean-w",
+					"worktree_branch": "nerv-swarm/sw-wt/clean-w",
 					"worktree_diff": map[string]any{
 						"insertions": 0,
 						"deletions":  0,

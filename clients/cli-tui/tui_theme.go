@@ -165,21 +165,6 @@ func agentStatusView(state string) statusView {
 	}
 }
 
-func taskStatusView(status string) statusView {
-	switch status {
-	case "IN_PROGRESS":
-		return statusView{tuiIconRunning, "进行中", toneInfo}
-	case "BLOCKED":
-		return statusView{tuiIconBlocked, "阻塞", toneDanger}
-	case "DONE":
-		return statusView{tuiIconDone, "已完成", toneOK}
-	case "OPEN":
-		return statusView{tuiIconIdle, "待办", toneAccent}
-	default:
-		return statusView{tuiIconDead, "已取消", toneNeutral}
-	}
-}
-
 // ---------- 行与胶囊排版 ----------
 
 // span 是一段单一样式的单行文本。列表行以 span 组装，选中底色由 renderRow 统一叠加，不会被内部样式重置打断。

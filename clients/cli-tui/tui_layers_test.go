@@ -1,0 +1,359 @@
+package clitui_test
+
+import (
+	"context"
+	"fmt"
+	"image/color"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+	"unicode"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	clitui "github.com/nerv-project/nerv/clients/cli-tui"
+)
+
+var layerTestDims = [][2]int{
+	{150, 40}, // 宽屏三栏
+	{120, 34}, // 宽屏边界
+	{100, 32}, // 中屏双栏 + 底部预览
+	{58, 30},  // 窄屏单栏
+}
+
+func newDemoTestModel(t *testing.T, cfg clitui.BoardTUIConfig) (*clitui.BoardTUIModel, *clitui.DemoBackend) {
+	t.Helper()
+	fixedNow := time.Date(2026, 12, 29, 22, 30, 0, 0, time.UTC)
+	cwd := cfg.Cwd
+	if cwd == "" {
+		cwd = "/workspace/nerv-swarm"
+	}
+	demo := clitui.NewDemoBackend(cwd, func() time.Time { return fixedNow })
+	cfg.Backend = demo
+	cfg.Cwd = cwd
+	if cfg.NowFn == nil {
+		cfg.NowFn = func() time.Time { return fixedNow }
+	}
+	if cfg.FetchFn == nil {
+		cfg.FetchFn = func(ctx context.Context, sid string) (clitui.BoardSnapshot, error) {
+			return demo.FetchSnapshot(ctx, sid, cwd)
+		}
+	}
+	if cfg.Width == 0 {
+		cfg.Width = 150
+	}
+	if cfg.Height == 0 {
+		cfg.Height = 40
+	}
+	m := clitui.NewBoardTUIModelWithConfig(context.Background(), cfg)
+	snap, err := cfg.FetchFn(context.Background(), cfg.InitialSwarm)
+	if err != nil {
+		t.Fatalf("加载演示快照失败: %v", err)
+	}
+	m.ApplySnapshot(snap, nil)
+	return m, demo
+}
+
+func assertExactFrame(t *testing.T, name, frame string, w, h int) {
+	t.Helper()
+	rows := strings.Split(frame, "\n")
+	if len(rows) != h {
+		t.Fatalf("%s 渲染行数=%d，期望=%d", name, len(rows), h)
+	}
+	for i, row := range rows {
+		plain := stripANSIForTest(row)
+		if cols := lipgloss.Width(plain); cols > w {
+			t.Fatalf("%s 第 %d 行超宽（%d > %d）: %q", name, i+1, cols, w, plain)
+		}
+		for _, r := range plain {
+			if unicode.Is(unicode.Co, r) {
+				t.Fatalf("%s 第 %d 行包含私有区字符 U+%04X（严禁依赖 Nerd Fonts）: %q", name, i+1, r, plain)
+			}
+		}
+	}
+}
+
+func layerCellBG(frame string, w, h, x, y int) color.Color {
+	return lipgloss.NewCanvas(w, h).Compose(lipgloss.NewLayer(frame)).CellAt(x, y).Style.Bg
+}
+
+func layerRowBrightness(frame string, w, h, y int) float64 {
+	canvas := lipgloss.NewCanvas(w, h).Compose(lipgloss.NewLayer(frame))
+	sum, n := 0.0, 0
+	for x := range w {
+		if c := canvas.CellAt(x, y); c.Style.Fg != nil && strings.TrimSpace(c.Content) != "" {
+			r, g, b, _ := c.Style.Fg.RGBA()
+			sum += float64(r+g+b) / 3
+			n++
+		}
+	}
+	return sum / float64(max(1, n))
+}
+
+func clickRenderedText(t *testing.T, m *clitui.BoardTUIModel, w, h int, needle string) {
+	t.Helper()
+	rows := strings.Split(m.Render(w, h), "\n")
+	for y, r := range rows {
+		plain := stripANSIForTest(r)
+		if idx := strings.Index(plain, needle); idx >= 0 {
+			x := lipgloss.Width(plain[:idx]) + 1
+			drainModelMsg(m, tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft}, 0)
+			return
+		}
+	}
+	t.Fatalf("未在 %dx%d 画面中找到可点击文本 %q", w, h, needle)
+}
+
+// TestTUIEveryViewZeroOverflow 验证四档尺寸、深浅主题下全部四个视图与空态均精确对齐零超宽、零私有区字符。
+func TestTUIEveryViewZeroOverflow(t *testing.T) {
+	t.Parallel()
+	views := []struct {
+		name string
+		key  string
+		want []string
+	}{
+		{"成员", "1", []string{"1 成员", "coordinator", "STALE", "Context 健康", "[g] 本群协作星图"}},
+		{"聊天", "2", []string{"2 聊天", "#全部", "#主频道", "私信 @verifier", "[📎 溢出 · v 展开]"}},
+		{"裁决与交付", "3", []string{"3 裁决", "待人工介入", "Worktree 交付分支", "Fresh Arbiter 裁决时间线"}},
+		{"盲评辩论", "4", []string{"辩论", "盲评 R1", "已完成"}},
+	}
+
+	for _, light := range []bool{false, true} {
+		for _, dim := range layerTestDims {
+			w, h := dim[0], dim[1]
+			for _, v := range views {
+				m, _ := newDemoTestModel(t, clitui.BoardTUIConfig{Width: w, Height: h})
+				if light {
+					drainModelMsg(m, tea.BackgroundColorMsg{Color: color.White}, 0)
+				}
+				_ = m.Render(w, h)
+				runVNextKey(m, v.key)
+				frame := m.Render(w, h)
+				name := fmt.Sprintf("%s(%dx%d,light=%t)", v.name, w, h, light)
+				assertExactFrame(t, name, frame, w, h)
+				plain := stripANSIForTest(frame)
+				for _, want := range v.want {
+					if !strings.Contains(plain, want) {
+						t.Fatalf("%s 缺少关键内容 %q\n%s", name, want, plain)
+					}
+				}
+			}
+
+			// 空快照安全渲染
+			empty := clitui.NewBoardTUIModel("")
+			empty.ApplySnapshot(clitui.BoardSnapshot{UpdatedAt: "2026-12-29T22:30:00Z"}, nil)
+			assertExactFrame(t, fmt.Sprintf("空快照(%dx%d)", w, h), empty.Render(w, h), w, h)
+		}
+	}
+}
+
+// TestTUIEveryCardZeroOverflow 逐一打开全部 Z=+1 悬浮大卡与 Z=+2 表单，验证四档标准尺寸与 40x14 极小视口均零溢出。
+func TestTUIEveryCardZeroOverflow(t *testing.T) {
+	t.Parallel()
+	cards := []struct {
+		name string
+		keys []string
+		want string
+	}{
+		{"全局拓扑树", []string{"M"}, "node-local"},
+		{"节点能力矩阵", []string{"M", "right"}, "实测 Harness"},
+		{"项目活记忆", []string{"F"}, "mem://mem-demo-1"},
+		{"待人工介入", []string{"I"}, "待人工介入"},
+		{"中文操作菜单", []string{"space"}, "发起新蜂群"},
+		{"快捷键帮助", []string{"?"}, "蜂群观察与主对话"},
+		{"本群协作星图", []string{"g"}, "worker-r1 ↶"},
+		{"成员详情放大", []string{"enter"}, "Context 画像"},
+		{"聊天原文放大", []string{"2", "v"}, "依赖隔离与渲染压测报告"},
+		{"Worktree Diff 浮层", []string{"3", "j", "enter"}, "交付 Diff：worker-r1"},
+		{"异构盲评对比大卡", []string{"4", "enter"}, "claude-reviewer"},
+		{"2 字段发起新蜂群", []string{"N"}, "工作目录"},
+		{"干净主对话表单", []string{"m"}, "唯一人类主对话入口"},
+		{"停群二次确认表单", []string{"X"}, "将停止本蜂群全部运行中成员"},
+	}
+
+	for _, dim := range layerTestDims {
+		w, h := dim[0], dim[1]
+		t.Run(fmt.Sprintf("%dx%d", w, h), func(t *testing.T) {
+			t.Parallel()
+			for _, c := range cards {
+				m, _ := newDemoTestModel(t, clitui.BoardTUIConfig{Width: w, Height: h})
+				_ = m.Render(w, h)
+				for _, k := range c.keys {
+					runVNextKey(m, k)
+				}
+				frame := m.Render(w, h)
+				assertExactFrame(t, c.name, frame, w, h)
+				plain := stripANSIForTest(frame)
+				if !strings.Contains(plain, "[Esc 返回]") {
+					t.Fatalf("%s 缺少 [Esc 返回] 按钮\n%s", c.name, plain)
+				}
+				// 滚动验证正文可达
+				found := strings.Contains(plain, c.want)
+				for i := 0; i < 40 && !found; i++ {
+					runVNextKey(m, "down")
+					found = strings.Contains(stripANSIForTest(m.Render(w, h)), c.want)
+				}
+				if !found {
+					t.Fatalf("%s 未渲染出期望正文 %q\n%s", c.name, c.want, plain)
+				}
+				// 极小视口不崩不溢出
+				assertExactFrame(t, c.name+"(40x14)", m.Render(40, 14), 40, 14)
+			}
+		})
+	}
+}
+
+// TestTUILayerStackDepthDimmingShadowAndMouseIsolation 验证 Z=0/+1/+2 逐层幕布压暗、右下投影、Esc 像素还原与鼠标事件隔离。
+func TestTUILayerStackDepthDimmingShadowAndMouseIsolation(t *testing.T) {
+	t.Parallel()
+	const w, h = 150, 40
+	m, _ := newDemoTestModel(t, clitui.BoardTUIConfig{Width: w, Height: h})
+	base := m.Render(w, h)
+
+	// Z=+1 活记忆大卡
+	runVNextKey(m, "F")
+	one := m.Render(w, h)
+	if !strings.Contains(stripANSIForTest(one), "工作台 › 项目活记忆") {
+		t.Fatalf("Z=+1 缺少面包屑\n%s", stripANSIForTest(one))
+	}
+
+	// Z=+2 在活记忆大卡上按 N 叠出新建蜂群表单
+	runVNextKey(m, "N")
+	two := m.Render(w, h)
+	if !strings.Contains(stripANSIForTest(two), "项目活记忆 › 发起新蜂群") {
+		t.Fatalf("Z=+2 缺少叠加表单面包屑\n%s", stripANSIForTest(two))
+	}
+
+	// 逐层压暗：底层外露行亮度严格递减 b0 > b1 > b2
+	b0, b1, b2 := layerRowBrightness(base, w, h, 1), layerRowBrightness(one, w, h, 1), layerRowBrightness(two, w, h, 1)
+	if !(b0 > b1 && b1 > b2) {
+		t.Fatalf("期望逐层幕布压暗亮度递减 b0 > b1 > b2，实际 %.0f → %.0f → %.0f", b0, b1, b2)
+	}
+
+	// 右下投影检测：表单卡片右侧两列有投影底色，更远处与顶行保持透明底
+	rows := strings.Split(two, "\n")
+	topRow := slices.IndexFunc(rows, func(r string) bool { return strings.Contains(stripANSIForTest(r), "› 发起新蜂群") })
+	if topRow < 0 {
+		t.Fatal("未定位到 Z=+2 顶边框行")
+	}
+	plainTop := stripANSIForTest(rows[topRow])
+	marker := "[Esc 返回] ─╮"
+	idx := strings.Index(plainTop, marker)
+	if idx < 0 {
+		t.Fatalf("未找到顶边框右端标记 %q: %q", marker, plainTop)
+	}
+	right := lipgloss.Width(plainTop[:idx+len(marker)])
+	if layerCellBG(two, w, h, right, topRow+3) == nil || layerCellBG(two, w, h, right+1, topRow+3) == nil {
+		t.Fatal("悬浮卡右侧应存在两列投影底色")
+	}
+	if layerCellBG(two, w, h, right+3, topRow+3) != nil || layerCellBG(two, w, h, right, topRow) != nil {
+		t.Fatal("投影仅应向右下偏移，背景其余区域必须保持透明底")
+	}
+
+	// 鼠标点在 Z=+2 之外但 Z=+1 之内：只关闭 Z=+2 表单，保留 Z=+1 活记忆大卡
+	drainModelMsg(m, tea.MouseClickMsg{X: 12, Y: 6, Button: tea.MouseLeft}, 0)
+	if m.Render(w, h) != one {
+		t.Fatal("点击 Z=+2 外部暗处应退回 Z=+1，且画面与先前完全一致")
+	}
+
+	// 鼠标点在 Z=+1 之外（压在顶栏 (0,0) 上）：退回 Z=0 且绝不穿透触发顶栏
+	drainModelMsg(m, tea.MouseClickMsg{X: 0, Y: 0, Button: tea.MouseLeft}, 0)
+	if m.Render(w, h) != base {
+		t.Fatal("点击 Z=+1 外部暗处应退回 Z=0，且底层画面像素级完全还原")
+	}
+
+	// 大卡之间直达切换不堆叠：M → F → I 后一次 Esc 即回底层
+	runVNextKey(m, "M")
+	runVNextKey(m, "F")
+	runVNextKey(m, "I")
+	runVNextKey(m, "esc")
+	if m.Render(w, h) != base {
+		t.Fatal("Z=+1 大卡直达切换后一次 Esc 应直接回到底层工作台")
+	}
+}
+
+// TestTUIInitialOverlayAndProjectLanding 验证 --overlay 直达任意 Z=+1 悬浮卡与 --project 初始项目定位。
+func TestTUIInitialOverlayAndProjectLanding(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		overlay string
+		want    string
+	}{
+		{"map", "工作台 › 全局总览图"},
+		{"nodes", "实测 Harness 能力"},
+		{"memory", "工作台 › 项目活记忆"},
+		{"inbox", "工作台 › 待人工介入"},
+		{"star", "本群协作星图"},
+		{"palette", "工作台 › 操作菜单"},
+		{"help", "工作台 › 快捷键帮助"},
+	}
+	for _, tc := range cases {
+		m, _ := newDemoTestModel(t, clitui.BoardTUIConfig{InitialOverlay: tc.overlay})
+		plain := stripANSIForTest(m.Render(150, 40))
+		if !strings.Contains(plain, tc.want) {
+			t.Fatalf("--overlay %s 未在首帧打开对应浮层（缺少 %q）\n%s", tc.overlay, tc.want, plain)
+		}
+	}
+
+	// --project 定位到副项目 nerv-swarm-docs
+	mProj, _ := newDemoTestModel(t, clitui.BoardTUIConfig{InitialProject: "nerv-swarm-docs"})
+	if mProj.SelectedSwarm != "sw-demo-docs" {
+		t.Fatalf("--project nerv-swarm-docs 期望落在 sw-demo-docs，实际 %q", mProj.SelectedSwarm)
+	}
+}
+
+// TestTUIDemoInteractiveFullLoop 验证 --demo 模式零网络下的完整交互闭环（查看 Diff、展开原文、回复消解红点、活记忆搜索、建群、停群）。
+func TestTUIDemoInteractiveFullLoop(t *testing.T) {
+	t.Parallel()
+	m, _ := newDemoTestModel(t, clitui.BoardTUIConfig{Width: 140, Height: 38})
+
+	plain0 := stripANSIForTest(m.Render(140, 38))
+	if !strings.Contains(plain0, "◆ NERV-SWARM") || !strings.Contains(plain0, "◆ DEMO") || !strings.Contains(plain0, "[I ▲1 待介入]") {
+		t.Fatalf("--demo 顶栏缺少品牌、DEMO 标识或升级红点\n%s", plain0)
+	}
+
+	// 1. 点击左栏切换到「已结束」分组并展开
+	clickRenderedText(t, m, 140, 38, "已结束 (1)")
+	if !strings.Contains(stripANSIForTest(m.Render(140, 38)), "已完成历史蜂群") {
+		t.Fatal("点击已结束分组应展开历史蜂群")
+	}
+	clickRenderedText(t, m, 140, 38, "▲ 3D 分层")
+	if m.SelectedSwarm != "sw-demo-main" {
+		t.Fatalf("点击活跃蜂群应切回 sw-demo-main，实际 %q", m.SelectedSwarm)
+	}
+
+	// 2. 通过 I 回复待介入升级，验证红点自动消解
+	runVNextKey(m, "I")
+	runVNextKey(m, "enter")
+	runVNextText(m, "批准合并，确认使用 ~/.nerv-swarm")
+	runVNextKey(m, "ctrl+s")
+	runVNextKey(m, "esc")
+	if strings.Contains(stripANSIForTest(m.Render(140, 38)), "[I ▲1 待介入]") {
+		t.Fatal("演示模式下回复主对话后升级红点应自动消解")
+	}
+
+	// 3. F 活记忆全文搜索
+	runVNextKey(m, "F")
+	runVNextKey(m, "/")
+	runVNextText(m, "serve.addr")
+	runVNextKey(m, "enter")
+	if !strings.Contains(stripANSIForTest(m.Render(140, 38)), "命中 1 条活记忆") {
+		t.Fatal("演示模式活记忆搜索应命中 1 条")
+	}
+	runVNextKey(m, "esc")
+
+	// 4. N 新建演示蜂群并 X 停止
+	runVNextKey(m, "N")
+	runVNextText(m, "演示新建联调群")
+	runVNextKey(m, "enter")
+	if m.SelectedSwarm != "sw-demo-new-1" {
+		t.Fatalf("N 新建演示蜂群后应自动切入 sw-demo-new-1，实际 %q", m.SelectedSwarm)
+	}
+	runVNextKey(m, "X")
+	runVNextText(m, "stop")
+	runVNextKey(m, "enter")
+	if !strings.Contains(stripANSIForTest(m.Render(140, 38)), "已结束") {
+		t.Fatal("X 停止演示蜂群后应更新为已结束状态")
+	}
+}

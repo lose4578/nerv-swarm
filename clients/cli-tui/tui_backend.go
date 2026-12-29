@@ -1,24 +1,30 @@
 package clitui
 
-import "context"
+import (
+	"context"
+	"strings"
+	"time"
 
-// 本文件定义 TUI 渲染层与后端传输协议之间的极薄接口，以及 vNext 玻璃观察窗专用的领域视图结构。
-// 严禁导入 vnext/**、internal/** 或 pkg/spi，确保原仓与 vNext 单向隔离。
+	tea "charm.land/bubbletea/v2"
+)
 
-// BoardStream 抽象 TUI 实时事件流生命周期，屏蔽底层 ConnectRPC 或 vNext SSE 实现差异。
+// 本文件定义 TUI 渲染层与后端传输协议之间的极薄接口、领域视图结构及通用异步消息类型。
+// 严禁导入 vnext/**、internal/**、pkg/**、sdk/** 或 connectrpc，保持 100% 无头单向隔离。
+
+const tuiActionTimeout = 10 * time.Second
+
+// BoardStream 抽象 TUI 实时事件流生命周期（双路 SSE：全局 + 当前蜂群）。
 type BoardStream interface {
-	// Start 启动全局与初始目标（蜂群 ID 或作用域）的实时订阅。
-	Start(initialTarget string)
-	// SwitchTarget 在切换当前选中蜂群时取消旧单群流并切换至新目标。
-	SwitchTarget(target string)
+	// Start 启动全局与初始蜂群的实时订阅。
+	Start(initialSwarmID string)
+	// SwitchTarget 在切换当前选中蜂群时取消旧单群流并切换至新蜂群。
+	SwitchTarget(swarmID string)
 	// Close 停止全部实时订阅并等待后台协程彻底回收。
 	Close()
 }
 
-// BoardBackend 抽象看板 TUI 的数据源与极简人类控制边界（支持 vNext HTTP/JSON + SSE）。
+// BoardBackend 抽象看板 TUI 的数据源与极简人类控制边界（HTTP/JSON + SSE 或离线演示后端）。
 type BoardBackend interface {
-	// Mode 返回后端模式标识（"vnext" 表示 vNext 玻璃观察窗模式）。
-	Mode() string
 	// FetchSnapshot 拉取全局节点、蜂群列表及当前选中蜂群的完整观测快照。
 	FetchSnapshot(ctx context.Context, swarmID, cwd string) (BoardSnapshot, error)
 	// SearchMemory 执行项目活记忆 CJK FTS5 检索（GET /v1/memory）。
@@ -37,7 +43,7 @@ type BoardBackend interface {
 	StartStream(ctx context.Context, send func(any)) BoardStream
 }
 
-// BoardContextFootprint 描述 vNext 旁路采集的二维亲和性与上下文健康画像。
+// BoardContextFootprint 描述旁路采集的二维亲和性与上下文健康画像。
 // CompactCount 与 FillRatio 为 nil 时严格表示驱动未上报，界面绝不伪造 0% 或 0。
 type BoardContextFootprint struct {
 	OwnedScope           string   `json:"owned_scope,omitempty"`
@@ -182,4 +188,124 @@ type BoardMemoryEntry struct {
 // BoardDeliveryItem 表示「3 裁决与交付」视图中的单条 Worktree 交付分支摘要项。
 type BoardDeliveryItem struct {
 	Agent BoardAgentItem
+}
+
+// ---------- Bubble Tea 通用异步消息与基础辅助 ----------
+
+// streamStatusMsg 通知 TUI 当前实时事件流是否处于在线直连态（● LIVE / ○ 轮询）。
+type streamStatusMsg struct {
+	live bool
+}
+
+// streamEventMsg 表示从双路 SSE 收到实时变更信号，驱动快照刷新。
+type streamEventMsg struct {
+	source string
+}
+
+// snapshotResultMsg 承载异步快照拉取结果（携带递增代次，自动丢弃过期返回）。
+type snapshotResultMsg struct {
+	gen  uint64
+	snap BoardSnapshot
+	err  error
+}
+
+// actionDoneMsg 承载写操作完成后的状态反馈与后续刷新指令。
+type actionDoneMsg struct {
+	ok      bool
+	warn    bool
+	message string
+	refresh bool
+
+	// 写入成功后，新快照到达时在 selectList 中选中 selectKey 对应条目，或切换到 openKey 对应的树行。
+	selectList listID
+	selectKey  string
+	openKey    string
+}
+
+// pollTickMsg 触发周期性保底快照刷新。
+type pollTickMsg struct{}
+
+// toastClearMsg 按递增 ID 清除已过期的底部 Toast 提示。
+type toastClearMsg struct {
+	id uint64
+}
+
+func cmdPollTick(interval time.Duration) tea.Cmd {
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	return tea.Tick(interval, func(time.Time) tea.Msg {
+		return pollTickMsg{}
+	})
+}
+
+func cmdToastTimeout(id uint64, d time.Duration) tea.Cmd {
+	return tea.Tick(d, func(time.Time) tea.Msg {
+		return toastClearMsg{id: id}
+	})
+}
+
+func cmdFetchSnapshot(
+	parent context.Context,
+	fetchFn func(context.Context, string) (BoardSnapshot, error),
+	gen uint64,
+	swarmID string,
+) tea.Cmd {
+	if fetchFn == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		snap, err := fetchFn(parentOrBg(parent), swarmID)
+		return snapshotResultMsg{gen: gen, snap: snap, err: err}
+	}
+}
+
+func parentOrBg(ctx context.Context) context.Context {
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func isAgentInactiveState(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "dead", "stopped", "killed":
+		return true
+	default:
+		return false
+	}
 }
