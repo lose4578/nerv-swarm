@@ -212,29 +212,21 @@ func TestCut3ArbiterAndSSEObservationWindowE2E(t *testing.T) {
 					arbiterErrCh <- fmt.Errorf("Fresh Arbiter Spawn 不应携带 InitialPrompt，避免与 SendTurn 重复触发首回合")
 					return nil
 				}
-				if !strings.HasSuffix(spawnReq.MCPEndpointURL, mcp.PathArbiter) {
-					arbiterErrCh <- fmt.Errorf("Arbiter MCPEndpointURL 必须以 %s 结尾，实际: %q", mcp.PathArbiter, spawnReq.MCPEndpointURL)
+				if !strings.Contains(spawnReq.MCPEndpointURL, mcp.PathAttributedPrefix) || !strings.HasSuffix(spawnReq.MCPEndpointURL, "/arbiter") {
+					arbiterErrCh <- fmt.Errorf("Arbiter MCPEndpointURL 必须为归因路径 %s<token>/arbiter，实际: %q", mcp.PathAttributedPrefix, spawnReq.MCPEndpointURL)
 					return nil
 				}
 				arbiterHarnessCh <- handle.Harness
 
-				headers := map[string]string{
-					mcp.HeaderSwarm: spawnReq.SwarmID,
-					mcp.HeaderAgent: spawnReq.AgentName,
-					mcp.HeaderRole:  "arbiter",
-				}
-				// 模拟独立子进程发起真实 HTTP 请求（不绑定会被 Kill 立即取消的 turnCtx）。
+				// 故意不携带任何 X-Nerv-Swarm / X-Nerv-Agent / X-Nerv-Role 请求头，验证 P0-1 路径归因闭环。
 				rpcCtx, rpcCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer rpcCancel()
 
-				// 先验证 /mcp/arbiter 只读 2 工具端点。
+				// 先验证 /mcp/a/{token}/arbiter 只读 2 工具端点。
 				listReq, _ := http.NewRequestWithContext(rpcCtx, http.MethodPost, spawnReq.MCPEndpointURL, bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)))
 				listReq.Header.Set("Content-Type", "application/json")
-				for k, v := range headers {
-					listReq.Header.Set(k, v)
-				}
 				if listResp, err := httpClient.Do(listReq); err != nil {
-					arbiterErrCh <- fmt.Errorf("Arbiter 查询 /mcp/arbiter tools/list 失败: %w", err)
+					arbiterErrCh <- fmt.Errorf("Arbiter 查询归因端点 tools/list 失败: %w", err)
 					return nil
 				} else {
 					rawList, _ := io.ReadAll(listResp.Body)
@@ -254,7 +246,7 @@ func TestCut3ArbiterAndSSEObservationWindowE2E(t *testing.T) {
 					}
 				}
 
-				// 经真实 HTTP POST /mcp/arbiter 提交 replace_with_ground_truth(snapshot) 裁决。
+				// 经真实无头 HTTP POST /mcp/a/{token}/arbiter 提交 replace_with_ground_truth(snapshot) 裁决。
 				callPayload, _ := json.Marshal(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      2,
@@ -271,9 +263,6 @@ func TestCut3ArbiterAndSSEObservationWindowE2E(t *testing.T) {
 				})
 				vReq, _ := http.NewRequestWithContext(rpcCtx, http.MethodPost, spawnReq.MCPEndpointURL, bytes.NewReader(callPayload))
 				vReq.Header.Set("Content-Type", "application/json")
-				for k, v := range headers {
-					vReq.Header.Set(k, v)
-				}
 				vResp, err := httpClient.Do(vReq)
 				if err != nil {
 					arbiterErrCh <- fmt.Errorf("Arbiter 提交 HTTP /mcp/arbiter verdict 失败: %w", err)
@@ -485,8 +474,9 @@ func TestCut3ArbiterAndSSEObservationWindowE2E(t *testing.T) {
 	}
 
 	// 校验新干净 Worker 开出独立新 worktree 分支、未提交代码零丢失、且未伪造 CompactCount/FillRatio。
-	if newAgentView.State != core.AgentStateWorking {
-		t.Fatalf("换血新成员 coder-a-r1 状态必须为 working，实际: %s", newAgentView.State)
+	// 回合结束后状态机已真实流转为 waiting，因此活跃态为 working 或 waiting。
+	if newAgentView.State != core.AgentStateWorking && newAgentView.State != core.AgentStateWaiting {
+		t.Fatalf("换血新成员 coder-a-r1 状态必须为活跃态 working/waiting，实际: %s", newAgentView.State)
 	}
 	if newAgentView.WorktreeBranch == "" || newAgentView.WorktreeBranch == w1Branch {
 		t.Fatalf("新成员必须开出独立新 worktree 分支，old=%q new=%q", w1Branch, newAgentView.WorktreeBranch)
@@ -1291,4 +1281,3 @@ func TestBug3ExplicitNodeRoutingAndErrorContract(t *testing.T) {
 		t.Fatalf("单机模式指定未知节点应返回错误，实际 isErr=%v msg=%q", isErr, errMsg)
 	}
 }
-

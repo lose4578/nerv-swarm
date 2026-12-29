@@ -95,7 +95,17 @@ func runPureStdlibSDKWorker(r io.Reader, w io.Writer) error {
 						"activity_status":  "ok",
 					})
 					if mcpURL != "" && os.Getenv("NERV_SWARM_ID") != "" {
-						_ = postFromSDKSubprocess(mcpURL, os.Getenv("NERV_SWARM_ID"), os.Getenv("NERV_AGENT_NAME"), "@coordinator 真实 sdk 子进程冒烟汇报完成")
+						report := "@coordinator 真实 sdk 子进程冒烟汇报完成"
+						if os.Getenv("NERV_P04B_ECHO_ENV") == "1" {
+							_, hasUnset := os.LookupEnv("NERV_P04B_UNSET_VAR")
+							report = fmt.Sprintf(
+								"@coordinator env_probe test=%s unset_exists=%v no_proxy=%s",
+								os.Getenv("NERV_P04B_TEST_VAR"),
+								hasUnset,
+								os.Getenv("NO_PROXY"),
+							)
+						}
+						_ = postFromSDKSubprocess(mcpURL, os.Getenv("NERV_SWARM_ID"), os.Getenv("NERV_AGENT_NAME"), report)
 					}
 					_ = send(map[string]any{
 						"type":          "surface_chunk",
@@ -544,10 +554,11 @@ func TestMVPEndToEndLoop(t *testing.T) {
 		t.Fatalf("verifier 必须为 inherit+只读模式: %+v", ver)
 	}
 
-	// 验证所有派生子进程均被注入本地受管 HTTP /mcp/worker 端点。
+	// 验证所有派生子进程均被注入零头依赖的归因路径端点 /mcp/a/{token}/worker。
 	for _, sp := range mockRunner.RecordedSpawns() {
-		if sp.MCPEndpointURL != rt.BaseURL()+mcp.PathWorker {
-			t.Fatalf("受管成员 %s 缺少正确 MCP 端点 URL: got=%q want=%q", sp.AgentName, sp.MCPEndpointURL, rt.BaseURL()+mcp.PathWorker)
+		prefix := rt.BaseURL() + mcp.PathAttributedPrefix
+		if !strings.HasPrefix(sp.MCPEndpointURL, prefix) || !strings.HasSuffix(sp.MCPEndpointURL, "/worker") {
+			t.Fatalf("受管成员 %s 缺少正确归因 MCP 端点 URL: got=%q want=%s<token>/worker", sp.AgentName, sp.MCPEndpointURL, prefix)
 		}
 	}
 

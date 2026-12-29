@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,9 +14,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nerv-project/nerv/vnext/api"
 	"github.com/nerv-project/nerv/vnext/arbiter"
@@ -56,6 +60,7 @@ type Config struct {
 	VerdictHandler     mcp.VerdictHandler
 	PoolProvider       mcp.PoolProvider
 	DriverConfig       driverbridge.Config
+	HarnessEnv         map[string]driverbridge.HarnessEnvSpec
 
 	// Cut 3：Fresh Arbiter 动态裁决装配选项。
 	ArbiterConfig       arbiter.Config
@@ -124,7 +129,9 @@ type Runtime struct {
 
 	rawStore     *storage.SQLiteStore
 	store        core.Store
-	bus          *core.MemoryBus
+	rawBus       *core.MemoryBus
+	bus          *deliveryBus
+	delivery     *deliveryPump
 	wtAdapter    *WorktreeAdapter
 	worktree     core.WorktreeManager
 	rawRunner    core.Runner
@@ -201,10 +208,11 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		}
 	}()
 
-	bus, err := core.NewMemoryBus(0)
+	rawBus, err := core.NewMemoryBus(0)
 	if err != nil {
 		return nil, fmt.Errorf("初始化内存事件总线失败: %w", err)
 	}
+	bus := &deliveryBus{MemoryBus: rawBus}
 
 	wtAdapter := NewWorktreeAdapter(worktree.NewManager(cfg.WorktreeBaseDir))
 
@@ -220,6 +228,12 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		}
 		if strings.TrimSpace(dcfg.NodeID) == "" {
 			dcfg.NodeID = nodeID
+		}
+		if len(cfg.HarnessEnv) > 0 {
+			mergedEnv := make(map[string]driverbridge.HarnessEnvSpec, len(dcfg.HarnessEnv)+len(cfg.HarnessEnv))
+			maps.Copy(mergedEnv, dcfg.HarnessEnv)
+			maps.Copy(mergedEnv, cfg.HarnessEnv)
+			dcfg.HarnessEnv = mergedEnv
 		}
 		ownedBridge, err = driverbridge.NewBridgeRunner(dcfg)
 		if err != nil {
@@ -261,6 +275,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	}()
 
 	tracker := newFootprintTracker(rawStore, wtAdapter)
+	bus.tracker = tracker
 	rt := &Runtime{
 		dataDir:        dataDir,
 		workDir:        workDir,
@@ -274,6 +289,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		spillThreshold: cfg.SpillThreshold,
 		startedAt:      time.Now().UTC(),
 		rawStore:       rawStore,
+		rawBus:         rawBus,
 		bus:            bus,
 		wtAdapter:      wtAdapter,
 		worktree:       wtAdapter,
@@ -318,6 +334,9 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 			}
 		},
 		onAgentSaved: func(ag core.AgentInfo) {
+			if rt.delivery != nil {
+				rt.delivery.syncAgentMeta(ag)
+			}
 			if rt.arbiter != nil && (ag.State == core.AgentStateKilled || ag.State == core.AgentStateStopped) {
 				rt.arbiter.UntrackAgent(ag.SwarmID, ag.Name)
 			}
@@ -340,6 +359,11 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		sessions: make(map[string]trackedSession),
 	}
 
+	rt.delivery = newDeliveryPump(watchCtx, rawBus, rt.runner, func(swarmID, agentName string) bool {
+		return rt.engine != nil && rt.engine.IsWaiting(swarmID, agentName)
+	})
+	bus.pump = rt.delivery
+
 	arbCfg := cfg.ArbiterConfig
 	if arbCfg.Store == nil {
 		arbCfg.Store = rt.store
@@ -355,6 +379,51 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	}
 	if strings.TrimSpace(arbCfg.MCPBaseURL) == "" {
 		arbCfg.MCPBaseURL = baseURL
+	}
+	arbMCPBase := strings.TrimRight(strings.TrimSpace(arbCfg.MCPBaseURL), "/")
+	if arbCfg.ArbiterEndpointFunc == nil && arbMCPBase != "" {
+		arbCfg.ArbiterEndpointFunc = func(swarmID, arbiterName string) (string, func()) {
+			if rt.engine == nil {
+				return "", nil
+			}
+			effOwner := rt.ownerID
+			if sw, swErr := rt.rawStore.GetSwarm(context.Background(), swarmID); swErr == nil && strings.TrimSpace(sw.OwnerID) != "" {
+				effOwner = sw.OwnerID
+			}
+			tok := rt.engine.RegisterSessionToken(mcp.SessionBinding{
+				SwarmID:   swarmID,
+				AgentName: arbiterName,
+				Role:      core.AgentRoleArbiter,
+				OwnerID:   effOwner,
+			})
+			return arbMCPBase + mcp.AttributedHTTPPath(tok, mcp.RoleArbiter), func() {
+				rt.engine.RevokeSessionToken(tok)
+			}
+		}
+	}
+	if arbCfg.WorkerEndpointFunc == nil && arbMCPBase != "" {
+		arbCfg.WorkerEndpointFunc = func(swarmID, agentName string, role core.AgentRole, ownerID string) (string, func()) {
+			if rt.engine == nil {
+				return "", nil
+			}
+			effRole := role
+			if effRole != core.AgentRoleVerifier {
+				effRole = core.AgentRoleWorker
+			}
+			effOwner := strings.TrimSpace(ownerID)
+			if effOwner == "" {
+				effOwner = rt.ownerID
+			}
+			tok := rt.engine.RegisterSessionToken(mcp.SessionBinding{
+				SwarmID:   swarmID,
+				AgentName: agentName,
+				Role:      effRole,
+				OwnerID:   effOwner,
+			})
+			return arbMCPBase + mcp.AttributedHTTPPath(tok, mcp.RoleWorker), func() {
+				rt.engine.RevokeSessionToken(tok)
+			}
+		}
 	}
 	if arbCfg.Executor == nil {
 		arbCfg.Executor = cfg.ArbiterExecutor
@@ -455,6 +524,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		}
 	}
 
+	rt.delivery.Start()
 	rt.startArbiterLoop(evalInterval)
 	return rt, nil
 }
@@ -546,9 +616,12 @@ func (r *Runtime) Close(ctx context.Context) error {
 		}
 		var errs []error
 
-		// 先关闭 SSE 长连接与取消后台监测/Arbiter 循环，避免 HTTP Shutdown 阻塞。
+		// 先关闭 SSE 长连接与取消后台监测/投递泵/Arbiter 循环，避免 HTTP Shutdown 阻塞。
 		if r.apiServer != nil {
 			r.apiServer.Close()
+		}
+		if r.delivery != nil {
+			r.delivery.BeginClose()
 		}
 		r.watchCancel()
 
@@ -564,8 +637,11 @@ func (r *Runtime) Close(ctx context.Context) error {
 			}
 		}
 
-		// 等待全部旁路事件监听、EvaluateDue 与在途 HandleAlert 退出，避免继续写 SQLite。
+		// 等待全部旁路事件监听、投递泵、EvaluateDue 与在途 HandleAlert 退出，避免继续写 SQLite。
 		r.watchWG.Wait()
+		if r.delivery != nil {
+			r.delivery.Wait()
+		}
 
 		// 在关闭 MeshPool 之前终止残留会话，确保远端 kill RPC 可正常送达。
 		if r.runner != nil {
@@ -637,6 +713,7 @@ func (r *Runtime) buildHTTPHandler(artifactAuth core.Authenticator, artifactAuth
 	mux.Handle(mcp.PathWorker, mcpHandler)
 	mux.Handle(mcp.PathCoordinator, mcpHandler)
 	mux.Handle(mcp.PathArbiter, mcpHandler)
+	mux.Handle(mcp.PathAttributedPrefix, mcpHandler)
 	mux.HandleFunc("/status", r.handleStatus)
 	if r.meshPool != nil {
 		mux.Handle(transport.ArtifactHTTPPathPrefix, r.meshPool.ArtifactHandler(artifactAuth, artifactAuthz))
@@ -732,7 +809,7 @@ func (r *Runtime) defaultDebateRunner(ctx context.Context, req mcp.DebatePartici
 		harness = r.firstAvailableHarness(ctx)
 	}
 
-	prompt := buildDebatePrompt(req)
+	prompt := r.buildDebatePrompt(ctx, req)
 	agentID := fmt.Sprintf("debp-%s-r%d-%s-%s", req.DebateID, req.Round, req.Participant.Name, shortHex())
 	handle, err := runner.Spawn(ctx, core.SpawnRequest{
 		SwarmID:      req.SwarmID,
@@ -820,6 +897,8 @@ func (r *Runtime) defaultDebateRunner(ctx context.Context, req mcp.DebatePartici
 	}
 }
 
+const maxDebateContextRefBytes = 8 * 1024
+
 func (r *Runtime) firstAvailableHarness(ctx context.Context) string {
 	runner := r.poolRunner
 	if runner == nil {
@@ -827,17 +906,69 @@ func (r *Runtime) firstAvailableHarness(ctx context.Context) string {
 	}
 	if runner != nil {
 		if caps, err := runner.Harnesses(ctx); err == nil {
-			for _, c := range caps {
-				if c.Available && c.Name != "" {
-					return c.Name
-				}
+			if best := selectPreferredHarness(caps); best != "" {
+				return best
 			}
 		}
 	}
 	return "codex"
 }
 
-func buildDebatePrompt(req mcp.DebateParticipantRequest) string {
+// selectPreferredHarness 优先选择真实异构主驱动（claude / codex / antigravity 及其他非别名驱动），
+// 仅在没有任何真实主驱动可用时才退回 sdk / acp，避免 acp 字典序第一顶掉真实驱动。
+func selectPreferredHarness(caps []core.HarnessCapability) string {
+	var primary, fallback []core.HarnessCapability
+	for _, c := range caps {
+		if !c.Available || strings.TrimSpace(c.Name) == "" {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(c.Name))
+		if name == "acp" || name == "sdk" {
+			fallback = append(fallback, c)
+		} else {
+			primary = append(primary, c)
+		}
+	}
+	if len(primary) > 0 {
+		slices.SortStableFunc(primary, func(a, b core.HarnessCapability) int {
+			pa := preferredHarnessPriority(a.Name)
+			pb := preferredHarnessPriority(b.Name)
+			if pa < pb {
+				return -1
+			}
+			if pa > pb {
+				return 1
+			}
+			return 0
+		})
+		return strings.TrimSpace(primary[0].Name)
+	}
+	if len(fallback) > 0 {
+		// 仅剩退化候选时优先选 sdk，其次 acp。
+		for _, c := range fallback {
+			if strings.EqualFold(strings.TrimSpace(c.Name), "sdk") {
+				return strings.TrimSpace(c.Name)
+			}
+		}
+		return strings.TrimSpace(fallback[0].Name)
+	}
+	return ""
+}
+
+func preferredHarnessPriority(name string) int {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "claude":
+		return 0
+	case "codex":
+		return 1
+	case "antigravity":
+		return 2
+	default:
+		return 10
+	}
+}
+
+func (r *Runtime) buildDebatePrompt(ctx context.Context, req mcp.DebateParticipantRequest) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "议题：%s\n轮次：%d", req.Topic, req.Round)
 	if req.Blind && req.Round == 1 {
@@ -845,11 +976,133 @@ func buildDebatePrompt(req mcp.DebateParticipantRequest) string {
 	}
 	if len(req.ContextRefs) > 0 {
 		fmt.Fprintf(&b, "\n参考引用：%s", strings.Join(req.ContextRefs, ", "))
+		if expanded := expandDebateContextRefs(ctx, r.store, req.SwarmID, req.ContextRefs, maxDebateContextRefBytes); expanded != "" {
+			fmt.Fprintf(&b, "\n\n参考材料（已只读内联展开）：\n%s", expanded)
+		}
 	}
 	if strings.TrimSpace(req.PreviousSummary) != "" {
 		fmt.Fprintf(&b, "\n\n前序已齐揭立场：\n%s", req.PreviousSummary)
 	}
 	return b.String()
+}
+
+func expandDebateContextRefs(ctx context.Context, store core.Store, swarmID string, refs []string, maxBytesPerRef int) string {
+	if len(refs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	idx := 0
+	for _, rawRef := range refs {
+		ref := strings.TrimSpace(rawRef)
+		if ref == "" {
+			continue
+		}
+		idx++
+		if idx > 1 {
+			b.WriteByte('\n')
+		}
+		header, body := resolveDebateContextRef(ctx, store, swarmID, ref, maxBytesPerRef)
+		fmt.Fprintf(&b, "--- [%d] %s ---\n%s\n--- [/%d] ---", idx, header, body, idx)
+	}
+	return b.String()
+}
+
+func resolveDebateContextRef(ctx context.Context, store core.Store, swarmID, ref string, maxBytes int) (header, body string) {
+	if store == nil {
+		return ref, "[缺失: 未配置存储底座，无法读取参考材料]"
+	}
+	switch {
+	case strings.HasPrefix(ref, "artifact://"):
+		if _, err := core.ParseArtifactURI(ref); err != nil {
+			return ref, fmt.Sprintf("[缺失: 非法 artifact 引用 (%v)]", err)
+		}
+		art, err := store.GetArtifact(ctx, ref)
+		if err != nil {
+			return ref, fmt.Sprintf("[缺失: 无法读取对象 %s (%v)]", ref, err)
+		}
+		meta := make([]string, 0, 3)
+		if fn := strings.TrimSpace(art.Filename); fn != "" {
+			meta = append(meta, "file="+fn)
+		}
+		if ct := strings.TrimSpace(art.ContentType); ct != "" {
+			meta = append(meta, ct)
+		}
+		meta = append(meta, fmt.Sprintf("%dB", len(art.Data)))
+		hdr := fmt.Sprintf("%s (%s)", ref, strings.Join(meta, ", "))
+
+		var content string
+		if utf8.Valid(art.Data) {
+			content = string(art.Data)
+		} else {
+			content = "[base64] " + base64.StdEncoding.EncodeToString(art.Data)
+		}
+		return hdr, truncateContextText(content, maxBytes)
+
+	case strings.HasPrefix(ref, "msg://"):
+		seqStr := strings.TrimSpace(strings.TrimPrefix(ref, "msg://"))
+		seq, err := strconv.ParseInt(seqStr, 10, 64)
+		if err != nil || seq <= 0 {
+			return ref, fmt.Sprintf("[缺失: 非法消息引用 %s]", ref)
+		}
+		res, err := store.ReadMessages(ctx, core.ReadMessagesQuery{
+			SwarmID: swarmID,
+			Seqs:    []int64{seq},
+		})
+		if err != nil {
+			return ref, fmt.Sprintf("[缺失: 读取消息 %s 失败 (%v)]", ref, err)
+		}
+		if len(res.Messages) == 0 {
+			return ref, fmt.Sprintf("[缺失: 未找到消息 %s]", ref)
+		}
+		m := res.Messages[0]
+		hdr := fmt.Sprintf("%s (sender=%s", ref, m.SenderName)
+		if ch := strings.TrimSpace(m.Channel); ch != "" {
+			hdr += ", channel=" + ch
+		}
+		hdr += ")"
+
+		content := m.Text
+		if uri := strings.TrimSpace(m.SpilledURI); uri != "" {
+			if art, aErr := store.GetArtifact(ctx, uri); aErr == nil && utf8.Valid(art.Data) {
+				content = string(art.Data)
+			}
+		}
+		return hdr, truncateContextText(content, maxBytes)
+
+	case strings.HasPrefix(ref, "mem://"):
+		id := strings.TrimSpace(strings.TrimPrefix(ref, "mem://"))
+		if id == "" {
+			return ref, fmt.Sprintf("[缺失: 非法记忆引用 %s]", ref)
+		}
+		entry, err := store.GetMemory(ctx, id)
+		if err != nil {
+			return ref, fmt.Sprintf("[缺失: 未找到项目记忆 %s (%v)]", ref, err)
+		}
+		hdr := ref
+		if author := strings.TrimSpace(entry.Author); author != "" {
+			hdr = fmt.Sprintf("%s (author=%s)", ref, author)
+		}
+		var mb strings.Builder
+		mb.WriteString(entry.Note)
+		if len(entry.SourceRefs) > 0 {
+			fmt.Fprintf(&mb, "\nsource_refs: %s", strings.Join(entry.SourceRefs, ", "))
+		}
+		return hdr, truncateContextText(mb.String(), maxBytes)
+
+	default:
+		return ref, fmt.Sprintf("[未展开: 不支持的参考引用协议 %s]", ref)
+	}
+}
+
+func truncateContextText(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return fmt.Sprintf("%s\n... [已截断：展示前 %d / 共 %d 字节]", s[:cut], cut, len(s))
 }
 
 type trackedSession struct {
@@ -932,6 +1185,9 @@ func (o *observingRunner) Kill(ctx context.Context, handle core.SessionHandle) e
 	if ok && ts.watchCancel != nil {
 		ts.watchCancel()
 	}
+	if ok && o.rt.delivery != nil {
+		o.rt.delivery.unregister(ts.swarmID, ts.agentName, ts.handle.AgentID)
+	}
 	if ok && ts.role != core.AgentRoleArbiter && o.rt.arbiter != nil {
 		o.rt.arbiter.UntrackAgent(ts.swarmID, ts.agentName)
 	}
@@ -966,6 +1222,9 @@ func (o *observingRunner) killAll(ctx context.Context) error {
 
 	var errs []error
 	for _, ts := range list {
+		if o.rt.delivery != nil {
+			o.rt.delivery.unregister(ts.swarmID, ts.agentName, ts.handle.AgentID)
+		}
 		if ts.role != core.AgentRoleArbiter && o.rt.arbiter != nil {
 			o.rt.arbiter.UntrackAgent(ts.swarmID, ts.agentName)
 		}
@@ -1066,6 +1325,10 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 	}
 	o.mu.Unlock()
 
+	if o.rt.delivery != nil {
+		o.rt.delivery.register(req, handle)
+	}
+
 	o.rt.watchWG.Add(1)
 	go func() {
 		defer o.rt.watchWG.Done()
@@ -1080,7 +1343,37 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 				if !ok || sessCtx.Err() != nil {
 					return
 				}
-				diff := o.rt.tracker.applyEvent(sessCtx, req.SwarmID, req.AgentName, agentID, req.WorkDir, ev)
+				diff, stateChanged := o.rt.tracker.applyEvent(sessCtx, req.SwarmID, req.AgentName, agentID, req.WorkDir, ev)
+				if stateChanged != nil {
+					publishedAt := ev.ObservedAt
+					if publishedAt.IsZero() {
+						publishedAt = time.Now().UTC()
+					} else {
+						publishedAt = publishedAt.UTC()
+					}
+					o.rt.bus.Publish(core.BusEvent{
+						Kind:        core.BusEventAgentState,
+						SwarmID:     req.SwarmID,
+						Sender:      req.AgentName,
+						Agent:       stateChanged,
+						PublishedAt: publishedAt,
+					})
+				}
+
+				switch ev.Kind {
+				case core.RunnerEventTurnStarted:
+					if o.rt.delivery != nil {
+						o.rt.delivery.onTurnStarted(req.SwarmID, req.AgentName, agentID)
+					}
+				case core.RunnerEventTurnDone, core.RunnerEventTurnFailed:
+					if o.rt.delivery != nil {
+						o.rt.delivery.onTurnIdle(req.SwarmID, req.AgentName, agentID)
+					}
+				case core.RunnerEventExited:
+					if o.rt.delivery != nil {
+						o.rt.delivery.unregister(req.SwarmID, req.AgentName, agentID)
+					}
+				}
 
 				if o.rt.arbiter != nil && req.Role != core.AgentRoleArbiter && req.Role != core.AgentRoleCoordinator {
 					if alert, triggered := o.rt.arbiter.Monitor().Observe(req.SwarmID, req.AgentName, ev); triggered {

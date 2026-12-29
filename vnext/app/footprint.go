@@ -17,8 +17,10 @@ import (
 )
 
 type footprintEntry struct {
-	agentID string
-	fp      core.ContextFootprint
+	agentID  string
+	fp       core.ContextFootprint
+	hasState bool
+	state    core.AgentState
 }
 
 // footprintTracker 维护活跃 Agent 的客观旁路 ContextFootprint（绝不伪造 CompactCount/FillRatio），
@@ -55,9 +57,9 @@ func (t *footprintTracker) reset(swarmID, agentName, agentID string) {
 	t.mu.Unlock()
 }
 
-func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, agentID, workDir string, ev core.RunnerEvent) *core.WorktreeDiff {
+func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, agentID, workDir string, ev core.RunnerEvent) (*core.WorktreeDiff, *core.AgentInfo) {
 	if strings.TrimSpace(swarmID) == "" || strings.TrimSpace(agentName) == "" {
-		return nil
+		return nil, nil
 	}
 	observed := ev.ObservedAt
 	if observed.IsZero() {
@@ -73,7 +75,7 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 		if diff, err := t.worktree.DiffStat(diffCtx, workDir); err == nil {
 			d := diff
 			diffSnap = &d
-			diffFiles = diff.ChangedFiles
+			diffFiles = normalizeTouchedPaths(diff.ChangedFiles, workDir)
 		}
 		cancel()
 	}
@@ -87,11 +89,19 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 	}
 	if ent.agentID != agentID {
 		t.mu.Unlock()
-		return diffSnap
+		return diffSnap, nil
 	}
 
-	changed := false
+	fpChanged := false
+	stateEvent := false
 	switch ev.Kind {
+	case core.RunnerEventTurnStarted:
+		if !(ent.hasState && (ent.state == core.AgentStateKilled || ent.state == core.AgentStateStopped)) {
+			ent.state = core.AgentStateWorking
+			ent.hasState = true
+			stateEvent = true
+		}
+
 	case core.RunnerEventTurnDone:
 		ent.fp.AgeTurns++
 		ent.fp.ErrorStreak = 0
@@ -101,20 +111,37 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 		if len(diffFiles) > 0 {
 			ent.fp.TouchedPaths = mergePaths(ent.fp.TouchedPaths, diffFiles)
 		}
-		changed = true
+		fpChanged = true
+		if !(ent.hasState && (ent.state == core.AgentStateKilled || ent.state == core.AgentStateStopped)) {
+			ent.state = core.AgentStateWaiting
+			ent.hasState = true
+			stateEvent = true
+		}
 
 	case core.RunnerEventTurnFailed:
 		ent.fp.AgeTurns++
 		recordErrorFingerprint(&ent.fp, ev.Error)
-		changed = true
+		fpChanged = true
+		if !(ent.hasState && (ent.state == core.AgentStateKilled || ent.state == core.AgentStateStopped)) {
+			ent.state = core.AgentStateWaiting
+			ent.hasState = true
+			stateEvent = true
+		}
+
+	case core.RunnerEventExited:
+		if !(ent.hasState && ent.state == core.AgentStateKilled) {
+			ent.state = core.AgentStateStopped
+			ent.hasState = true
+			stateEvent = true
+		}
 
 	case core.RunnerEventOutputDelta:
 		ts := observed
 		ent.fp.LastProgressAt = &ts
-		changed = true
+		fpChanged = true
 
 	case core.RunnerEventToolCall:
-		if paths := extractTouchedPaths(ev); len(paths) > 0 {
+		if paths := extractTouchedPaths(ev, workDir); len(paths) > 0 {
 			ent.fp.TouchedPaths = mergePaths(ent.fp.TouchedPaths, paths)
 		}
 		if strings.TrimSpace(ev.Error) != "" {
@@ -123,48 +150,82 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 			ts := observed
 			ent.fp.LastProgressAt = &ts
 		}
-		changed = true
+		fpChanged = true
 
 	case core.RunnerEventCompacted:
 		if ev.CompactCount != nil && *ev.CompactCount >= 0 {
 			v := *ev.CompactCount
 			ent.fp.CompactCount = &v
-			changed = true
+			fpChanged = true
 		}
 
 	case core.RunnerEventUsage:
 		if ev.FillRatio != nil && *ev.FillRatio >= 0 && *ev.FillRatio <= 1 {
 			v := *ev.FillRatio
 			ent.fp.FillRatio = &v
-			changed = true
+			fpChanged = true
 		}
 	}
 
-	if changed {
+	if fpChanged {
 		ent.fp.Badge = computeHealthBadge(&ent.fp)
 	}
 	t.mu.Unlock()
 
-	if !changed || ctx.Err() != nil {
-		return diffSnap
+	if (!fpChanged && !stateEvent) || ctx.Err() != nil {
+		return diffSnap, nil
 	}
-	t.persist(ctx, swarmID, agentName, agentID)
-	return diffSnap
+	stateChanged := t.persist(ctx, swarmID, agentName, agentID, observed, stateEvent)
+	return diffSnap, stateChanged
 }
 
-func (t *footprintTracker) persist(ctx context.Context, swarmID, agentName, agentID string) {
+func (t *footprintTracker) persist(ctx context.Context, swarmID, agentName, agentID string, observed time.Time, stateEvent bool) *core.AgentInfo {
 	t.persistMu.Lock()
 	defer t.persistMu.Unlock()
 	if ctx.Err() != nil {
-		return
+		return nil
 	}
 	agent, err := t.rawStore.GetAgent(ctx, swarmID, agentName)
 	if err != nil || agent.ID != agentID {
+		return nil
+	}
+	if agent.State == core.AgentStateKilled {
+		// 已显式标记为 killed 的成员绝不被后续迟到事件覆盖为 stopped/waiting/working。
+		t.markTerminalState(swarmID, agentName, agentID, core.AgentStateKilled)
+		return nil
+	}
+	prevState := agent.State
+	t.overlayLocked(&agent)
+	if observed.IsZero() {
+		agent.UpdatedAt = time.Now().UTC()
+	} else {
+		agent.UpdatedAt = observed.UTC()
+	}
+	if err := t.rawStore.SaveAgent(ctx, agent); err != nil {
+		return nil
+	}
+	if stateEvent && agent.State != prevState {
+		cp := agent
+		return &cp
+	}
+	return nil
+}
+
+func (t *footprintTracker) markTerminalState(swarmID, agentName, agentID string, state core.AgentState) {
+	if state != core.AgentStateKilled && state != core.AgentStateStopped {
 		return
 	}
-	t.overlayLocked(&agent)
-	agent.UpdatedAt = time.Now().UTC()
-	_ = t.rawStore.SaveAgent(ctx, agent)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ent := t.entries[fpKey(swarmID, agentName)]
+	if ent == nil || (ent.agentID != "" && agentID != "" && ent.agentID != agentID) {
+		return
+	}
+	if ent.hasState && ent.state == core.AgentStateKilled && state == core.AgentStateStopped {
+		return
+	}
+	ent.state = state
+	ent.hasState = true
 }
 
 func (t *footprintTracker) overlayLocked(agent *core.AgentInfo) {
@@ -176,6 +237,12 @@ func (t *footprintTracker) overlayLocked(agent *core.AgentInfo) {
 	}
 	merged := mergeFootprint(agent.Footprint, &ent.fp)
 	agent.Footprint = &merged
+	if ent.hasState && agent.State != core.AgentStateKilled {
+		if agent.State == core.AgentStateStopped && ent.state != core.AgentStateKilled {
+			return
+		}
+		agent.State = ent.state
+	}
 }
 
 type footprintStore struct {
@@ -211,6 +278,9 @@ func (s *footprintStore) AppendMessage(ctx context.Context, msg core.Message) (c
 func (s *footprintStore) SaveAgent(ctx context.Context, agent core.AgentInfo) error {
 	s.tracker.persistMu.Lock()
 	defer s.tracker.persistMu.Unlock()
+	if agent.State == core.AgentStateKilled || agent.State == core.AgentStateStopped {
+		s.tracker.markTerminalState(agent.SwarmID, agent.Name, agent.ID, agent.State)
+	}
 	s.tracker.overlayLocked(&agent)
 	s.overlayNode(&agent)
 	if err := s.Store.SaveAgent(ctx, agent); err != nil {
@@ -338,20 +408,21 @@ func errorFingerprint(raw string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-func extractTouchedPaths(ev core.RunnerEvent) []string {
+func extractTouchedPaths(ev core.RunnerEvent, workDir string) []string {
 	var paths []string
 	args := strings.TrimSpace(ev.ToolArgs)
 	if strings.HasPrefix(args, "{") {
 		var obj struct {
-			Path       string   `json:"path"`
-			File       string   `json:"file"`
-			FilePath   string   `json:"file_path"`
-			TargetFile string   `json:"target_file"`
-			Paths      []string `json:"paths"`
+			Path         string   `json:"path"`
+			File         string   `json:"file"`
+			FilePath     string   `json:"file_path"`
+			TargetFile   string   `json:"target_file"`
+			AbsolutePath string   `json:"absolute_path"`
+			Paths        []string `json:"paths"`
 		}
 		if json.Unmarshal([]byte(args), &obj) == nil {
-			for _, p := range append([]string{obj.Path, obj.File, obj.FilePath, obj.TargetFile}, obj.Paths...) {
-				if clean := normalizeTouchedPath(p); clean != "" {
+			for _, p := range append([]string{obj.Path, obj.File, obj.FilePath, obj.TargetFile, obj.AbsolutePath}, obj.Paths...) {
+				if clean := normalizeTouchedPath(p, workDir); clean != "" {
 					paths = append(paths, clean)
 				}
 			}
@@ -366,24 +437,116 @@ func extractTouchedPaths(ev core.RunnerEvent) []string {
 		case strings.HasPrefix(trimmed, "--- a/"):
 			raw = strings.TrimPrefix(trimmed, "--- a/")
 		}
-		if clean := normalizeTouchedPath(raw); clean != "" {
+		if clean := normalizeTouchedPath(raw, workDir); clean != "" {
 			paths = append(paths, clean)
 		}
 	}
 	return mergePaths(nil, paths)
 }
 
-func normalizeTouchedPath(raw string) string {
+func normalizeTouchedPaths(rawPaths []string, workDir string) []string {
+	if len(rawPaths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(rawPaths))
+	for _, p := range rawPaths {
+		if clean := normalizeTouchedPath(p, workDir); clean != "" {
+			out = append(out, clean)
+		}
+	}
+	return mergePaths(nil, out)
+}
+
+// normalizeTouchedPath 将工具调用或 diff 中提取的文件路径统一相对化到 Agent 的 workDir，
+// 彻底过滤 workDir 之外的只读配置/内部路径（如 ~/.gemini/antigravity-cli/mcp/...），消除绝对与相对路径重复。
+func normalizeTouchedPath(raw, workDir string) string {
 	p := strings.TrimSpace(raw)
 	if p == "" || p == "/dev/null" {
 		return ""
 	}
-	p = filepath.ToSlash(filepath.Clean(p))
-	p = strings.TrimPrefix(p, "./")
-	if p == "." {
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			p = filepath.Join(home, p[2:])
+		} else {
+			return ""
+		}
+	}
+
+	wd := strings.TrimSpace(workDir)
+	if filepath.IsAbs(p) {
+		if wd == "" {
+			return ""
+		}
+		rel, ok := relativizeWithinDir(wd, p)
+		if !ok {
+			return ""
+		}
+		return rel
+	}
+
+	cleaned := filepath.ToSlash(filepath.Clean(p))
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return ""
 	}
-	return p
+	return cleaned
+}
+
+func relativizeWithinDir(baseDir, absPath string) (string, bool) {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", false
+	}
+	absBase = filepath.Clean(absBase)
+	absTarget := filepath.Clean(absPath)
+
+	if rel, ok := strictRelPath(absBase, absTarget); ok {
+		return rel, true
+	}
+
+	// 兼容 /tmp、/var 等软链接工作区路径：解析真实目录后再做一次严格包含校验。
+	realBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil || realBase == absBase {
+		return "", false
+	}
+	realTarget := evalPathWithMissingLeaf(absTarget)
+	return strictRelPath(filepath.Clean(realBase), filepath.Clean(realTarget))
+}
+
+func strictRelPath(baseDir, targetPath string) (string, bool) {
+	rel, err := filepath.Rel(baseDir, targetPath)
+	if err != nil {
+		return "", false
+	}
+	rel = filepath.ToSlash(filepath.Clean(rel))
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", false
+	}
+	return rel, true
+}
+
+func evalPathWithMissingLeaf(absPath string) string {
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		return resolved
+	}
+	var tail []string
+	cur := absPath
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return absPath
+		}
+		tail = append(tail, filepath.Base(cur))
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+		cur = parent
+	}
 }
 
 func mergePaths(existing, incoming []string) []string {

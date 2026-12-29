@@ -9,15 +9,25 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/nerv-project/nerv/vnext/app"
 	"github.com/nerv-project/nerv/vnext/driverbridge"
+	"github.com/nerv-project/nerv/vnext/mcp"
+)
+
+const (
+	serveAddrFilename        = "serve.addr"
+	defaultHarnessesFilename = "harnesses.json"
+	healthzProbeTimeout      = 1500 * time.Millisecond
 )
 
 func main() {
@@ -80,6 +90,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 	authToken := fs.String("auth-token", "", "HTTP/API/MCP 可选 Bearer 令牌（留空则免认证直通）")
 	corsOrigin := fs.String("cors-origin", "", "可选 HTTP API CORS Allow-Origin（如 http://localhost:5173）")
 	advertiseHTTP := fs.String("advertise-http", "", "多机模式下本节点对外可达对象拉取 HTTP 地址（留空自动推导）")
+	harnessEnvPath := fs.String("harness-env", "", "可选：按 Harness 隔离环境变量的 JSON 配置文件路径（默认自动探测 harnesses.json）")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -87,8 +98,17 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 
+	resolvedDataDir, err := resolveLocalPath(*dataDir)
+	if err != nil {
+		return err
+	}
+	harnessEnv, err := resolveHarnessEnv(*harnessEnvPath, resolvedDataDir, defaultData)
+	if err != nil {
+		return err
+	}
+
 	rt, err := app.New(ctx, app.Config{
-		DataDir:           *dataDir,
+		DataDir:           resolvedDataDir,
 		WorkDir:           *workDir,
 		ListenAddr:        *listen,
 		NodeID:            *nodeID,
@@ -99,17 +119,29 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 		AuthToken:         *authToken,
 		CORSAllowOrigin:   *corsOrigin,
 		AdvertiseHTTPAddr: *advertiseHTTP,
+		HarnessEnv:        harnessEnv,
 	})
 	if err != nil {
 		return err
 	}
+
+	addrFile := filepath.Join(resolvedDataDir, serveAddrFilename)
+	if err := writeServeAddrFile(addrFile, rt.BaseURL()); err != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = rt.Close(closeCtx)
+		cancel()
+		return err
+	}
+	defer removeServeAddrFileIfMatch(addrFile, rt.BaseURL())
+
 	if leafURL := rt.LeafURL(); leafURL != "" {
-		fmt.Fprintf(stderr, "nerv-next Headless Hub 已启动: %s (leaf=%s, data-dir=%s)\n", rt.BaseURL(), leafURL, *dataDir)
+		fmt.Fprintf(stderr, "nerv-next Headless Hub 已启动: %s (leaf=%s, data-dir=%s)\n", rt.BaseURL(), leafURL, resolvedDataDir)
 	} else {
-		fmt.Fprintf(stderr, "nerv-next Headless 服务已启动: %s (mode=%s, data-dir=%s)\n", rt.BaseURL(), *mode, *dataDir)
+		fmt.Fprintf(stderr, "nerv-next Headless 服务已启动: %s (mode=%s, data-dir=%s)\n", rt.BaseURL(), *mode, resolvedDataDir)
 	}
 
 	<-ctx.Done()
+	removeServeAddrFileIfMatch(addrFile, rt.BaseURL())
 	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return rt.Close(closeCtx)
@@ -131,6 +163,7 @@ func runJoin(ctx context.Context, args []string, stderr io.Writer) error {
 	workDir := fs.String("work-dir", ".", "默认项目工作目录")
 	advertiseHTTP := fs.String("advertise-http", "", "本节点对外可达对象拉取 HTTP 地址（留空自动推导）")
 	corsOrigin := fs.String("cors-origin", "", "可选 HTTP API CORS Allow-Origin")
+	harnessEnvPath := fs.String("harness-env", "", "可选：按 Harness 隔离环境变量的 JSON 配置文件路径（默认自动探测 harnesses.json）")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -141,8 +174,17 @@ func runJoin(ctx context.Context, args []string, stderr io.Writer) error {
 		return errors.New("join 必须通过 --hub 指定远端 Hub LeafNode 地址")
 	}
 
+	resolvedDataDir, err := resolveLocalPath(*dataDir)
+	if err != nil {
+		return err
+	}
+	harnessEnv, err := resolveHarnessEnv(*harnessEnvPath, resolvedDataDir, defaultData)
+	if err != nil {
+		return err
+	}
+
 	rt, err := app.New(ctx, app.Config{
-		DataDir:           *dataDir,
+		DataDir:           resolvedDataDir,
 		WorkDir:           *workDir,
 		ListenAddr:        *listen,
 		NodeID:            sanitizeNodeID(*nodeID),
@@ -152,11 +194,12 @@ func runJoin(ctx context.Context, args []string, stderr io.Writer) error {
 		AuthToken:         *authToken,
 		CORSAllowOrigin:   *corsOrigin,
 		AdvertiseHTTPAddr: *advertiseHTTP,
+		HarnessEnv:        harnessEnv,
 	})
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stderr, "nerv-next Leaf 节点 %s 已接入 %s (http=%s, data-dir=%s)\n", sanitizeNodeID(*nodeID), *hubURL, rt.BaseURL(), *dataDir)
+	fmt.Fprintf(stderr, "nerv-next Leaf 节点 %s 已接入 %s (http=%s, data-dir=%s)\n", sanitizeNodeID(*nodeID), *hubURL, rt.BaseURL(), resolvedDataDir)
 
 	<-ctx.Done()
 	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -173,6 +216,9 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	fs.SetOutput(stderr)
 	dataDir := fs.String("data-dir", defaultData, "持久化状态与对象柜目录")
 	workDir := fs.String("work-dir", ".", "默认项目工作目录")
+	addr := fs.String("addr", "", "可选：显式附着运行中的 nerv-next serve 基地址（如 http://127.0.0.1:7620）")
+	token := fs.String("token", "", "可选：附着运行中 serve 时的 Bearer 访问令牌")
+	harnessEnvPath := fs.String("harness-env", "", "可选：按 Harness 隔离环境变量的 JSON 配置文件路径（默认自动探测 harnesses.json）")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -180,10 +226,42 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		return err
 	}
 
+	resolvedDataDir, err := resolveLocalPath(*dataDir)
+	if err != nil {
+		return err
+	}
+	resolvedWorkDir, err := resolveLocalPath(*workDir)
+	if err != nil {
+		return err
+	}
+
+	// 1. 显式指定 --addr 时直接探活并附着，不可达立即报错，绝不静默降级造成双脑割裂。
+	if explicitAddr := strings.TrimSpace(*addr); explicitAddr != "" {
+		endpoint := normalizeHTTPBaseURL(explicitAddr)
+		if err := probeServeHealthz(ctx, endpoint); err != nil {
+			return fmt.Errorf("无法附着指定的 nerv-next serve 地址 %s: %w", endpoint, err)
+		}
+		return serveMCPProxy(ctx, stdin, stdout, endpoint, strings.TrimSpace(*token), resolvedWorkDir)
+	}
+
+	// 2. 自动探测 <dataDir>/serve.addr 并绕过本机代理探活 /healthz；命中则共享唯一 serve 控制面。
+	if discovered, ok := readServeAddrFile(filepath.Join(resolvedDataDir, serveAddrFilename)); ok {
+		endpoint := normalizeHTTPBaseURL(discovered)
+		if probeServeHealthz(ctx, endpoint) == nil {
+			return serveMCPProxy(ctx, stdin, stdout, endpoint, strings.TrimSpace(*token), resolvedWorkDir)
+		}
+	}
+
+	// 3. 本机无存活 serve 时回退启动进程内独立 Runtime。
+	harnessEnv, err := resolveHarnessEnv(*harnessEnvPath, resolvedDataDir, defaultData)
+	if err != nil {
+		return err
+	}
 	rt, err := app.New(ctx, app.Config{
-		DataDir:    *dataDir,
-		WorkDir:    *workDir,
+		DataDir:    resolvedDataDir,
+		WorkDir:    resolvedWorkDir,
 		ListenAddr: "127.0.0.1:0",
+		HarnessEnv: harnessEnv,
 	})
 	if err != nil {
 		return err
@@ -195,6 +273,17 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	}()
 
 	return rt.ServeStdio(ctx, stdin, stdout)
+}
+
+func serveMCPProxy(ctx context.Context, stdin io.Reader, stdout io.Writer, baseURL, authToken, workDir string) error {
+	httpClient := newLoopbackSafeHTTPClient(0)
+	defer httpClient.CloseIdleConnections()
+	return mcp.ServeStdioProxy(ctx, stdin, stdout, mcp.StdioProxyConfig{
+		BaseURL:    baseURL,
+		AuthToken:  authToken,
+		WorkDir:    workDir,
+		HTTPClient: httpClient,
+	})
 }
 
 func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -250,7 +339,9 @@ func fetchStatusEndpoint(ctx context.Context, url, token string) (int, []byte, e
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("X-Nerv-Token", token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	client := newLoopbackSafeHTTPClient(5 * time.Second)
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, nil, fmt.Errorf("请求 %s 失败: %w", url, err)
 	}
@@ -288,13 +379,201 @@ func sanitizeNodeID(raw string) string {
 	return out
 }
 
+func resolveLocalPath(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		var err error
+		p, err = os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("获取当前工作目录失败: %w", err)
+		}
+	} else if strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("解析用户主目录失败: %w", err)
+		}
+		p = filepath.Join(home, p[2:])
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("解析本地路径 %s 失败: %w", raw, err)
+	}
+	return filepath.Clean(abs), nil
+}
+
+// resolveHarnessEnv 按「显式 --harness-env > <dataDir>/harnesses.json > ~/.nerv-next/harnesses.json」
+// 加载按 Harness 隔离环境变量配置；自动探测文件缺失时静默跳过，显式文件缺失或 JSON 非法时直接报错。
+func resolveHarnessEnv(explicitPath, resolvedDataDir, defaultDataDir string) (map[string]driverbridge.HarnessEnvSpec, error) {
+	if explicit := strings.TrimSpace(explicitPath); explicit != "" {
+		path, err := resolveLocalPath(explicit)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := os.Stat(path); err != nil {
+			return nil, fmt.Errorf("指定的 Harness 环境配置文件不可用 %s: %w", path, err)
+		}
+		return driverbridge.LoadHarnessEnvFile(path)
+	}
+
+	candidates := make([]string, 0, 2)
+	if strings.TrimSpace(resolvedDataDir) != "" {
+		candidates = append(candidates, filepath.Join(resolvedDataDir, defaultHarnessesFilename))
+	}
+	if strings.TrimSpace(defaultDataDir) != "" {
+		if defAbs, err := resolveLocalPath(defaultDataDir); err == nil {
+			cand := filepath.Join(defAbs, defaultHarnessesFilename)
+			if len(candidates) == 0 || cand != candidates[0] {
+				candidates = append(candidates, cand)
+			}
+		}
+	}
+
+	for _, cand := range candidates {
+		_, err := os.Stat(cand)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("检查 Harness 环境配置文件 %s 失败: %w", cand, err)
+		}
+		return driverbridge.LoadHarnessEnvFile(cand)
+	}
+	return nil, nil
+}
+
+func writeServeAddrFile(addrFile, baseURL string) error {
+	dir := filepath.Dir(addrFile)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("创建 serve.addr 所在目录 %s 失败: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".serve.addr.*")
+	if err != nil {
+		return fmt.Errorf("创建 serve.addr 临时文件失败: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	content := normalizeHTTPBaseURL(baseURL) + "\n"
+	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("写入 serve.addr 失败: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("刷盘 serve.addr 失败: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("关闭 serve.addr 临时文件失败: %w", err)
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return fmt.Errorf("设置 serve.addr 权限失败: %w", err)
+	}
+	if err := os.Rename(tmpPath, addrFile); err != nil {
+		return fmt.Errorf("原子替换 serve.addr 失败: %w", err)
+	}
+	cleanupTmp = false
+	return nil
+}
+
+func readServeAddrFile(addrFile string) (string, bool) {
+	raw, err := os.ReadFile(addrFile)
+	if err != nil {
+		return "", false
+	}
+	addr := strings.TrimSpace(string(raw))
+	if addr == "" {
+		return "", false
+	}
+	return addr, true
+}
+
+func removeServeAddrFileIfMatch(addrFile, expectedBaseURL string) {
+	cur, ok := readServeAddrFile(addrFile)
+	if !ok {
+		return
+	}
+	if normalizeHTTPBaseURL(cur) == normalizeHTTPBaseURL(expectedBaseURL) {
+		_ = os.Remove(addrFile)
+	}
+}
+
+func normalizeHTTPBaseURL(raw string) string {
+	endpoint := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if endpoint == "" {
+		return ""
+	}
+	if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
+		endpoint = "http://" + endpoint
+	}
+	return endpoint
+}
+
+func probeServeHealthz(ctx context.Context, baseURL string) error {
+	probeCtx, cancel := context.WithTimeout(ctx, healthzProbeTimeout)
+	defer cancel()
+
+	url := normalizeHTTPBaseURL(baseURL) + "/healthz"
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return fmt.Errorf("构造 /healthz 探活请求失败: %w", err)
+	}
+	client := newLoopbackSafeHTTPClient(healthzProbeTimeout)
+	defer client.CloseIdleConnections()
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("请求 %s 失败: %w", url, err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s 返回异常状态码 %d", url, resp.StatusCode)
+	}
+	return nil
+}
+
+func newLoopbackSafeHTTPClient(timeout time.Duration) *http.Client {
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		if isLoopbackHost(req.URL.Hostname()) {
+			return nil, nil
+		}
+		return http.ProxyFromEnvironment(req)
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
 func printUsage(w io.Writer) {
 	fmt.Fprintf(w, `nerv-next (%s) — NERV vNext 纯 Headless 多智能体协作运行时
 
 用法:
-  nerv-next serve  [--listen 127.0.0.1:7620] [--mode local|hub|leaf] [--leaf-listen ...] [--hub ...] [--pool-token ...] [--auth-token ...] [--cors-origin ...] [--data-dir ~/.nerv-next] [--work-dir .]
-  nerv-next join   --hub <nats-leaf-url> [--listen 127.0.0.1:0] [--node-id ...] [--pool-token ...] [--data-dir ~/.nerv-next]
-  nerv-next mcp    [--data-dir ~/.nerv-next] [--work-dir .]
+  nerv-next serve  [--listen 127.0.0.1:7620] [--mode local|hub|leaf] [--leaf-listen ...] [--hub ...] [--pool-token ...] [--auth-token ...] [--cors-origin ...] [--harness-env ...] [--data-dir ~/.nerv-next] [--work-dir .]
+  nerv-next join   --hub <nats-leaf-url> [--listen 127.0.0.1:0] [--node-id ...] [--pool-token ...] [--harness-env ...] [--data-dir ~/.nerv-next]
+  nerv-next mcp    [--addr http://127.0.0.1:7620] [--token ...] [--harness-env ...] [--data-dir ~/.nerv-next] [--work-dir .]
   nerv-next status [--addr http://127.0.0.1:7620] [--token ...]
   nerv-next holder [holder 参数]
   nerv-next version
