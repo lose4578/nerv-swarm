@@ -785,6 +785,10 @@ export function register(on, options = {}) {
     }
     await openBoardPane($, state);
     return { text: `已打开 NERV Board（${TAB_LABELS[state.activeTab]}）。` };
+  }).catch(($, a, b) => {
+    const err = a instanceof Error ? a : b instanceof Error ? b : (b ?? a);
+    const msg = err instanceof Error ? err.message : String(err ?? "unknown");
+    return { text: `打开 NERV Board 失败：${msg}` };
   });
 
   on("ui.render", { component: "AbovePrompt" }, async ($, e, next) => {

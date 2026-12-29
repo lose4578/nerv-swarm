@@ -312,6 +312,7 @@ func renderHerdrPluginManifest(nervctlPath string) []byte {
 	b.WriteString("name = \"NERV Board\"\n")
 	b.WriteString("version = \"0.1.0\"\n")
 	b.WriteString("min_herdr_version = \"0.9.0\"\n")
+	b.WriteString("platforms = [\"linux\", \"macos\"]\n")
 	b.WriteString("description = \"NERV multi-agent swarm board popup\"\n\n")
 	b.WriteString("[[panes]]\n")
 	b.WriteString("id = \"board\"\n")
@@ -852,8 +853,8 @@ func executeInstallTmux(ctx context.Context, env terminalInstallEnv) ([]installC
 	}
 	changes = append(changes, ch)
 
-	// 真实 $HOME 且当前处于 $TMUX 会话中时热重载 tmux 配置
-	if !env.DryRun && env.UsingRealHome && strings.TrimSpace(env.Probe.getenv("TMUX")) != "" {
+	// 真实 $HOME 下若处于 $TMUX 会话，或默认 tmux server 正在运行（tmux list-sessions 成功），自动执行 source-file 热重载。
+	if !env.DryRun && env.UsingRealHome {
 		if tmuxBin, lookErr := env.Probe.lookPath("tmux"); lookErr == nil && tmuxBin != "" {
 			if _, statErr := os.Stat(cfgPath); statErr == nil {
 				runner := env.Runner
@@ -862,10 +863,24 @@ func executeInstallTmux(ctx context.Context, env terminalInstallEnv) ([]installC
 				}
 				reloadCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				defer cancel()
-				if _, rErr := runner.Run(reloadCtx, tmuxBin, "source-file", cfgPath); rErr != nil {
-					notes = append(notes, fmt.Sprintf("tmux source-file 热重载提示: %v", rErr))
+
+				inTmux := strings.TrimSpace(env.Probe.getenv("TMUX")) != ""
+				serverRunning := inTmux
+				if !serverRunning {
+					if _, lsErr := runner.Run(reloadCtx, tmuxBin, "list-sessions"); lsErr == nil {
+						serverRunning = true
+					}
+				}
+				if serverRunning {
+					if _, rErr := runner.Run(reloadCtx, tmuxBin, "source-file", cfgPath); rErr != nil {
+						notes = append(notes, fmt.Sprintf("tmux source-file 热重载提示: %v", rErr))
+					} else if inTmux {
+						notes = append(notes, "已执行 tmux source-file 热重载生效。")
+					} else {
+						notes = append(notes, "检测到运行中的 tmux server，已执行 tmux source-file 热重载生效。")
+					}
 				} else {
-					notes = append(notes, "已执行 tmux source-file 热重载生效。")
+					notes = append(notes, "未检测到运行中的 tmux server，下次启动 tmux 自动生效。")
 				}
 			}
 		}

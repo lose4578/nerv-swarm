@@ -2,6 +2,7 @@ package clitui_test
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,6 +35,37 @@ func verifyRealHerdrConfigCheck(t *testing.T, cfgPath string) {
 	if err != nil {
 		raw, _ := os.ReadFile(cfgPath)
 		t.Fatalf("真实 herdr config check 失败: %v\n输出: %s\n文件内容:\n%s", err, string(out), string(raw))
+	}
+}
+
+// verifyRealHerdrPluginManifest 若宿主机安装了 herdr，则在完全隔离的临时 HOME 中执行 herdr plugin link/list 验证零告警。
+func verifyRealHerdrPluginManifest(t *testing.T, pluginDir string) {
+	t.Helper()
+	herdrBin, err := exec.LookPath("herdr")
+	if err != nil {
+		return
+	}
+	isoHome := t.TempDir()
+	isoEnv := append(os.Environ(),
+		"HOME="+isoHome,
+		"XDG_CONFIG_HOME="+filepath.Join(isoHome, ".config"),
+		"HERDR_CONFIG_PATH="+filepath.Join(isoHome, ".config", "herdr", "config.toml"),
+		"HERDR_SOCKET_PATH="+filepath.Join(isoHome, "nonexistent.sock"),
+	)
+	linkCmd := exec.Command(herdrBin, "plugin", "link", pluginDir)
+	linkCmd.Env = isoEnv
+	if out, err := linkCmd.CombinedOutput(); err != nil {
+		t.Fatalf("真实 herdr plugin link 失败: %v\n输出: %s", err, string(out))
+	}
+	listCmd := exec.Command(herdrBin, "plugin", "list")
+	listCmd.Env = isoEnv
+	out, err := listCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("真实 herdr plugin list 失败: %v\n输出: %s", err, string(out))
+	}
+	listStr := string(out)
+	if !strings.Contains(listStr, "nerv (NERV Board)") || strings.Contains(strings.ToLower(listStr), "warning") {
+		t.Fatalf("真实 herdr plugin list 存在告警或未识别插件:\n%s", listStr)
 	}
 }
 
@@ -148,6 +180,11 @@ tab_bar_right = [{ type = "command", command = "hostname", interval_seconds = 60
 			if pluginDoc["id"] != "nerv" {
 				t.Fatalf("herdr-plugin.toml id 不符: %+v", pluginDoc)
 			}
+			rawPlatforms, _ := pluginDoc["platforms"].([]any)
+			if len(rawPlatforms) != 2 || rawPlatforms[0] != "linux" || rawPlatforms[1] != "macos" {
+				t.Fatalf("herdr-plugin.toml 缺少合法 platforms 字段: %+v", pluginDoc["platforms"])
+			}
+			verifyRealHerdrPluginManifest(t, filepath.Dir(pluginPath))
 
 			// 2. 二次安装严格幂等（全部 unchanged）
 			code, out, errOut := runCLI(app, "install", "herdr", "--home", home, "--nervctl", nervctlPath)
@@ -597,4 +634,92 @@ func TestInstallTmuxEscapingSpecialPathCharacters(t *testing.T) {
 	if strings.Contains(string(afterUninstall), "nerv managed") {
 		t.Fatalf("卸载后仍残留 tmux 托管块:\n%s", string(afterUninstall))
 	}
+}
+
+// TestInstallTmuxHotReloadOutsideTmuxEnv 验证脱离 $TMUX 会话时自动探测默认 tmux server 并热重载（且 --home/--dry-run 仍严格隔离）。
+func TestInstallTmuxHotReloadOutsideTmuxEnv(t *testing.T) {
+	nervctlPath := createFakeNervctl(t, t.TempDir())
+
+	t.Run("outside_tmux_server_running_reloads", func(t *testing.T) {
+		fakeRealHome := t.TempDir()
+		t.Setenv("HOME", fakeRealHome)
+		runner := &mockTermRunner{
+			handler: func(_ string, args []string) ([]byte, error) {
+				if len(args) == 1 && args[0] == "list-sessions" {
+					return []byte("main: 1 windows\n"), nil
+				}
+				return nil, nil
+			},
+		}
+		probe := fakeProbe(map[string]string{}, map[string]string{"tmux": "/usr/bin/tmux"}, fakeRealHome)
+		app := newTestApp(nil, false)
+		app.TermRunner = runner
+		app.TermProbe = &probe
+
+		code, _, errOut := runCLI(app, "install", "tmux", "--nervctl", nervctlPath)
+		if code != clitui.ExitOK {
+			t.Fatalf("脱离 $TMUX 安装失败: code=%d err=%s", code, errOut)
+		}
+		calls := runner.snapshotCalls()
+		var seenList, seenSource bool
+		for _, c := range calls {
+			if c.Name == "/usr/bin/tmux" && len(c.Args) == 1 && c.Args[0] == "list-sessions" {
+				seenList = true
+			}
+			if c.Name == "/usr/bin/tmux" && len(c.Args) == 2 && c.Args[0] == "source-file" && c.Args[1] == filepath.Join(fakeRealHome, ".tmux.conf") {
+				seenSource = true
+			}
+		}
+		if !seenList || !seenSource {
+			t.Fatalf("脱离 $TMUX 且运行中 tmux server 应执行 list-sessions + source-file，实际: %+v", calls)
+		}
+	})
+
+	t.Run("outside_tmux_no_server_skips_source_file", func(t *testing.T) {
+		fakeRealHome := t.TempDir()
+		t.Setenv("HOME", fakeRealHome)
+		runner := &mockTermRunner{
+			handler: func(_ string, args []string) ([]byte, error) {
+				if len(args) == 1 && args[0] == "list-sessions" {
+					return nil, errors.New("no server running")
+				}
+				return nil, nil
+			},
+		}
+		probe := fakeProbe(map[string]string{}, map[string]string{"tmux": "/usr/bin/tmux"}, fakeRealHome)
+		app := newTestApp(nil, false)
+		app.TermRunner = runner
+		app.TermProbe = &probe
+
+		code, _, errOut := runCLI(app, "install", "tmux", "--nervctl", nervctlPath)
+		if code != clitui.ExitOK {
+			t.Fatalf("无运行中 tmux server 时安装应成功: code=%d err=%s", code, errOut)
+		}
+		for _, c := range runner.snapshotCalls() {
+			if len(c.Args) > 0 && c.Args[0] == "source-file" {
+				t.Fatalf("无运行中 tmux server 时不应调用 source-file: %+v", runner.snapshotCalls())
+			}
+		}
+	})
+
+	t.Run("isolated_home_and_dry_run_never_touch_host_tmux", func(t *testing.T) {
+		runner := &mockTermRunner{}
+		isoHome := t.TempDir()
+		probe := fakeProbe(map[string]string{}, map[string]string{"tmux": "/usr/bin/tmux"}, isoHome)
+		app := newTestApp(nil, false)
+		app.TermRunner = runner
+		app.TermProbe = &probe
+
+		if code, _, errOut := runCLI(app, "install", "tmux", "--home", isoHome, "--nervctl", nervctlPath); code != clitui.ExitOK {
+			t.Fatalf("--home 安装失败: code=%d err=%s", code, errOut)
+		}
+		fakeRealHome := t.TempDir()
+		t.Setenv("HOME", fakeRealHome)
+		if code, _, errOut := runCLI(app, "install", "tmux", "--dry-run", "--nervctl", nervctlPath); code != clitui.ExitOK {
+			t.Fatalf("--dry-run 安装失败: code=%d err=%s", code, errOut)
+		}
+		if len(runner.snapshotCalls()) != 0 {
+			t.Fatalf("--home 与 --dry-run 严禁触碰宿主机 tmux，实际调用: %+v", runner.snapshotCalls())
+		}
+	})
 }

@@ -2,7 +2,6 @@ package clitui_test
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -62,7 +61,7 @@ func fakeProbe(env map[string]string, bins map[string]string, home string) clitu
 func TestDetectTermHostPriorityAndOverrides(t *testing.T) {
 	home := t.TempDir()
 
-	// 1. 全量环境变量共存时，必须严格遵守 herdr > hc > tmux > plain
+	// 1. 全量环境变量共存时，必须严格遵守 herdr > tmux > hc > plain
 	allEnv := map[string]string{
 		"HERDR_ENV":          "1",
 		"HERDR_SOCKET_PATH":  "/tmp/herdr.sock",
@@ -86,20 +85,27 @@ func TestDetectTermHostPriorityAndOverrides(t *testing.T) {
 		t.Fatalf("最高优先级应命中 herdr，实际: %+v", info)
 	}
 
-	// 2. 无 herdr（或 herdr 不可执行）时降级到 hc（Gen 2）
-	info, err = clitui.DetectTermHost(clitui.TermHostAuto, fakeProbe(allEnv, map[string]string{"tmux": "/usr/bin/tmux"}, home))
+	// 2. herdr-app/hc 外层嵌套 tmux 时（无 herdr Gen 1），必须优先识别内层具备布局 API 的 tmux
+	hcNestedTmuxEnv := map[string]string{
+		"HC_TERMINAL_ID":     "t1m",
+		"HC_TERMINAL_SOCKET": "/tmp/hc.sock",
+		"TMUX":               "/tmp/tmux-1000/default,123,0",
+	}
+	info, err = clitui.DetectTermHost(clitui.TermHostAuto, fakeProbe(hcNestedTmuxEnv, allBins, home))
+	if err != nil {
+		t.Fatalf("探测嵌套 tmux 失败: %v", err)
+	}
+	if info.Kind != clitui.TermHostTmux || info.TmuxBin != "/usr/bin/tmux" {
+		t.Fatalf("hc 内嵌套 tmux 应优先命中 tmux，实际: %+v", info)
+	}
+
+	// 3. 无 herdr 且无 tmux（或 tmux 不可执行）时降级到 hc（Gen 2）
+	info, err = clitui.DetectTermHost(clitui.TermHostAuto, fakeProbe(hcNestedTmuxEnv, map[string]string{}, home))
 	if err != nil {
 		t.Fatalf("探测 hc 失败: %v", err)
 	}
 	if info.Kind != clitui.TermHostHC || info.HCTerminalID != "t1m" || info.HCTerminalSocket != "/tmp/hc.sock" {
-		t.Fatalf("次高优先级应命中 hc（凭 HC_TERMINAL_SOCKET），实际: %+v", info)
-	}
-
-	// 3. 无 herdr 且无 hc 时降级到 tmux
-	tmuxOnlyEnv := map[string]string{"TMUX": "/tmp/tmux-1000/default,1,0"}
-	info, err = clitui.DetectTermHost(clitui.TermHostAuto, fakeProbe(tmuxOnlyEnv, allBins, home))
-	if err != nil || info.Kind != clitui.TermHostTmux || info.TmuxBin != "/usr/bin/tmux" {
-		t.Fatalf("应命中 tmux，实际: info=%+v err=%v", info, err)
+		t.Fatalf("次优先级应命中 hc（凭 HC_TERMINAL_SOCKET），实际: %+v", info)
 	}
 
 	// 4. 普通终端兜底 plain
@@ -109,6 +115,10 @@ func TestDetectTermHostPriorityAndOverrides(t *testing.T) {
 	}
 
 	// 5. 显式 --host 覆写与非法值拦截
+	info, err = clitui.DetectTermHost(clitui.TermHostHC, fakeProbe(allEnv, allBins, home))
+	if err != nil || info.Kind != clitui.TermHostHC {
+		t.Fatalf("--host hc 覆写失败: info=%+v err=%v", info, err)
+	}
 	info, err = clitui.DetectTermHost(clitui.TermHostTmux, fakeProbe(allEnv, allBins, home))
 	if err != nil || info.Kind != clitui.TermHostTmux {
 		t.Fatalf("--host tmux 覆写失败: info=%+v err=%v", info, err)
@@ -227,26 +237,24 @@ func TestLaunchBoardInHerdrSplitTabPopupAndHelpers(t *testing.T) {
 		t.Fatalf("herdr tab 参数不符: %+v", tabCalls)
 	}
 
-	// 4. --popup 无插件时提示 prefix+alt+n / nervctl install herdr 并回落 --split
-	var warnBuf bytes.Buffer
+	// 4. --popup 无插件时经 LaunchResult.Notice 返回单次提示（prefix+alt+n / nervctl install herdr）并干净回落 --split
 	res, err = clitui.LaunchBoardInHost(ctx, clitui.BoardLaunchOptions{
 		Host:       host,
 		Mode:       clitui.BoardLaunchPopup,
 		Cwd:        "/work/repo",
 		NervctlBin: "/usr/local/bin/nervctl",
 		HomeDir:    home,
-		WarnOut:    &warnBuf,
 		Runner:     narrowRunner,
 		Probe:      fakeProbe(nil, nil, home),
 	})
 	if err != nil || res.ActualAction != "herdr_split_fallback" {
 		t.Fatalf("无插件时应干净回落 split，实际 res=%+v err=%v", res, err)
 	}
-	if !strings.Contains(warnBuf.String(), "prefix+alt+n") || !strings.Contains(warnBuf.String(), "nervctl install herdr") {
-		t.Fatalf("缺少回落提示文案: %q", warnBuf.String())
+	if !strings.Contains(res.Notice, "prefix+alt+n") || !strings.Contains(res.Notice, "nervctl install herdr") {
+		t.Fatalf("缺少回落提示文案: %q", res.Notice)
 	}
 
-	// 5. --popup 存在用户目录插件清单 + 真实本地 UDS NDJSON 服务端（测真实默认 UDS 通道！）
+	// 5. --popup 存在用户目录插件清单 + 真实本地 UDS NDJSON 服务端（测真实默认 UDS 通道，并严检禁止传 workspace_id / target_pane_id）
 	manifestPath := filepath.Join(home, ".config", "nerv", "herdr-plugin", "herdr-plugin.toml")
 	if err := os.MkdirAll(filepath.Dir(manifestPath), 0o755); err != nil {
 		t.Fatal(err)
@@ -297,8 +305,34 @@ func TestLaunchBoardInHerdrSplitTabPopupAndHelpers(t *testing.T) {
 	if params["plugin_id"] != "nerv" || params["entrypoint"] != "board" || params["placement"] != "popup" || params["width"] != "85%" || params["height"] != "85%" || params["focus"] != true {
 		t.Fatalf("UDS plugin.pane.open 参数不符: %+v", params)
 	}
+	if _, hasWS := params["workspace_id"]; hasWS {
+		t.Fatalf("placement=popup 严禁传 workspace_id: %+v", params)
+	}
+	if _, hasPane := params["target_pane_id"]; hasPane {
+		t.Fatalf("placement=popup 严禁传 target_pane_id: %+v", params)
+	}
 
-	// 6. 辅助展示方法：ReportHerdrWorkspaceToken & NotifyHerdrPendingCards
+	// 5b. --popup 收到 RPC 错误时，回落提示必须透出原始 RPC 错误信息
+	res, err = clitui.LaunchBoardInHost(ctx, clitui.BoardLaunchOptions{
+		Host:       hostWithSock,
+		Mode:       clitui.BoardLaunchPopup,
+		Cwd:        "/work/repo",
+		NervctlBin: "/usr/local/bin/nervctl",
+		HomeDir:    home,
+		Runner:     narrowRunner,
+		HerdrSocketCall: func(_ context.Context, _ string, _ map[string]any) ([]byte, error) {
+			return []byte(`{"id":"nerv-board-popup","error":{"code":"plugin_not_found","message":"plugin nerv is not linked"}}`), nil
+		},
+		Probe: fakeProbe(nil, nil, home),
+	})
+	if err != nil || res.ActualAction != "herdr_split_fallback" {
+		t.Fatalf("RPC 失败时应回落 split，实际 res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(res.Notice, "plugin_not_found") || !strings.Contains(res.Notice, "plugin nerv is not linked") {
+		t.Fatalf("回落提示未透出原始 RPC 错误: %q", res.Notice)
+	}
+
+	// 6. 辅助展示方法：ReportHerdrWorkspaceToken（位置参数 <WORKSPACE_ID> 必须在选项前）& NotifyHerdrPendingCards
 	auxRunner := &mockTermRunner{}
 	if err := clitui.ReportHerdrWorkspaceToken(ctx, auxRunner, host, "sw:2 ag:5 !1"); err != nil {
 		t.Fatalf("ReportHerdrWorkspaceToken 失败: %v", err)
@@ -307,10 +341,10 @@ func TestLaunchBoardInHerdrSplitTabPopupAndHelpers(t *testing.T) {
 		t.Fatalf("NotifyHerdrPendingCards 失败: %v", err)
 	}
 	auxCalls := auxRunner.snapshotCalls()
-	wantMeta := []string{"workspace", "report-metadata", "--source", "nerv", "--token", "nerv=sw:2 ag:5 !1", "--ttl-ms", "30000", "w1"}
+	wantMeta := []string{"workspace", "report-metadata", "w1", "--source", "nerv", "--token", "nerv=sw:2 ag:5 !1", "--ttl-ms", "30000"}
 	wantNotify := []string{"notification", "show", "NERV 待审批", "--body", "2 张待审批卡（ABCD-1234）", "--sound", "request"}
 	if len(auxCalls) != 2 || !reflect.DeepEqual(auxCalls[0].Args, wantMeta) || !reflect.DeepEqual(auxCalls[1].Args, wantNotify) {
-		t.Fatalf("herdr 辅助展示参数不符: %+v", auxCalls)
+		t.Fatalf("herdr 辅助展示参数不符:\n got=%+v\nwantMeta=%v", auxCalls, wantMeta)
 	}
 }
 

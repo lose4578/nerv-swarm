@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"connectrpc.com/connect"
 	clitui "github.com/nerv-project/nerv/clients/cli-tui"
@@ -33,7 +37,32 @@ type boardTestStub struct {
 	repoB           string
 	pendingCards    uint32
 	listSwarmsCalls int
+	rpcDelay        time.Duration
+	afterFirstDelay time.Duration
 	now             time.Time
+}
+
+func (s *boardTestStub) sleepRPC(ctx context.Context, isListSwarms bool) error {
+	s.mu.Lock()
+	d := s.rpcDelay
+	if !isListSwarms && s.afterFirstDelay > 0 && s.listSwarmsCalls > 1 {
+		d = s.afterFirstDelay
+	}
+	if isListSwarms && s.afterFirstDelay > 0 && s.listSwarmsCalls >= 1 {
+		d = s.afterFirstDelay
+	}
+	s.mu.Unlock()
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (s *boardTestStub) handler() http.Handler {
@@ -51,7 +80,10 @@ func (s *boardTestStub) handler() http.Handler {
 	return mux
 }
 
-func (s *boardTestStub) GetCapabilities(_ context.Context, _ *connect.Request[nervv1.GetCapabilitiesRequest]) (*connect.Response[nervv1.GetCapabilitiesResponse], error) {
+func (s *boardTestStub) GetCapabilities(ctx context.Context, _ *connect.Request[nervv1.GetCapabilitiesRequest]) (*connect.Response[nervv1.GetCapabilitiesResponse], error) {
+	if err := s.sleepRPC(ctx, false); err != nil {
+		return nil, err
+	}
 	return connect.NewResponse(&nervv1.GetCapabilitiesResponse{
 		ProtocolVersion: "nerv/1",
 		AuthorityId:     "hub-local",
@@ -61,7 +93,10 @@ func (s *boardTestStub) GetCapabilities(_ context.Context, _ *connect.Request[ne
 	}), nil
 }
 
-func (s *boardTestStub) ListProjects(_ context.Context, _ *connect.Request[nervv1.ListProjectsRequest]) (*connect.Response[nervv1.ListProjectsResponse], error) {
+func (s *boardTestStub) ListProjects(ctx context.Context, _ *connect.Request[nervv1.ListProjectsRequest]) (*connect.Response[nervv1.ListProjectsResponse], error) {
+	if err := s.sleepRPC(ctx, false); err != nil {
+		return nil, err
+	}
 	return connect.NewResponse(&nervv1.ListProjectsResponse{
 		Projects: []*nervv1.Project{
 			{ProjectId: "proj-alpha", Name: "Alpha", RepoIds: []string{s.repoA}},
@@ -70,7 +105,10 @@ func (s *boardTestStub) ListProjects(_ context.Context, _ *connect.Request[nervv
 	}), nil
 }
 
-func (s *boardTestStub) ListSwarms(_ context.Context, _ *connect.Request[nervv1.ListSwarmsRequest]) (*connect.Response[nervv1.ListSwarmsResponse], error) {
+func (s *boardTestStub) ListSwarms(ctx context.Context, _ *connect.Request[nervv1.ListSwarmsRequest]) (*connect.Response[nervv1.ListSwarmsResponse], error) {
+	if err := s.sleepRPC(ctx, true); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	s.listSwarmsCalls++
 	s.mu.Unlock()
@@ -96,7 +134,10 @@ func (s *boardTestStub) ListSwarms(_ context.Context, _ *connect.Request[nervv1.
 	}), nil
 }
 
-func (s *boardTestStub) GetMeshOverview(_ context.Context, _ *connect.Request[nervv1.GetMeshOverviewRequest]) (*connect.Response[nervv1.GetMeshOverviewResponse], error) {
+func (s *boardTestStub) GetMeshOverview(ctx context.Context, _ *connect.Request[nervv1.GetMeshOverviewRequest]) (*connect.Response[nervv1.GetMeshOverviewResponse], error) {
+	if err := s.sleepRPC(ctx, false); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	pc := s.pendingCards
 	s.mu.Unlock()
@@ -110,7 +151,10 @@ func (s *boardTestStub) GetMeshOverview(_ context.Context, _ *connect.Request[ne
 	}), nil
 }
 
-func (s *boardTestStub) ListAgents(_ context.Context, _ *connect.Request[nervv1.ListAgentsRequest]) (*connect.Response[nervv1.ListAgentsResponse], error) {
+func (s *boardTestStub) ListAgents(ctx context.Context, _ *connect.Request[nervv1.ListAgentsRequest]) (*connect.Response[nervv1.ListAgentsResponse], error) {
+	if err := s.sleepRPC(ctx, false); err != nil {
+		return nil, err
+	}
 	return connect.NewResponse(&nervv1.ListAgentsResponse{
 		Agents: []*nervv1.Agent{
 			{
@@ -164,7 +208,10 @@ func (s *boardTestStub) ListAgents(_ context.Context, _ *connect.Request[nervv1.
 	}), nil
 }
 
-func (s *boardTestStub) ReadMessages(_ context.Context, req *connect.Request[nervv1.ReadMessagesRequest]) (*connect.Response[nervv1.ReadMessagesResponse], error) {
+func (s *boardTestStub) ReadMessages(ctx context.Context, req *connect.Request[nervv1.ReadMessagesRequest]) (*connect.Response[nervv1.ReadMessagesResponse], error) {
+	if err := s.sleepRPC(ctx, false); err != nil {
+		return nil, err
+	}
 	return connect.NewResponse(&nervv1.ReadMessagesResponse{
 		Messages: []*nervv1.BoardMessage{
 			{
@@ -182,7 +229,10 @@ func (s *boardTestStub) ReadMessages(_ context.Context, req *connect.Request[ner
 	}), nil
 }
 
-func (s *boardTestStub) ListRooms(_ context.Context, _ *connect.Request[nervv1.ListRoomsRequest]) (*connect.Response[nervv1.ListRoomsResponse], error) {
+func (s *boardTestStub) ListRooms(ctx context.Context, _ *connect.Request[nervv1.ListRoomsRequest]) (*connect.Response[nervv1.ListRoomsResponse], error) {
+	if err := s.sleepRPC(ctx, false); err != nil {
+		return nil, err
+	}
 	return connect.NewResponse(&nervv1.ListRoomsResponse{
 		Rooms: []*nervv1.RoomSummary{
 			{
@@ -195,7 +245,10 @@ func (s *boardTestStub) ListRooms(_ context.Context, _ *connect.Request[nervv1.L
 	}), nil
 }
 
-func (s *boardTestStub) ListTasks(_ context.Context, req *connect.Request[nervv1alpha1.ListTasksRequest]) (*connect.Response[nervv1alpha1.ListTasksResponse], error) {
+func (s *boardTestStub) ListTasks(ctx context.Context, req *connect.Request[nervv1alpha1.ListTasksRequest]) (*connect.Response[nervv1alpha1.ListTasksResponse], error) {
+	if err := s.sleepRPC(ctx, false); err != nil {
+		return nil, err
+	}
 	return connect.NewResponse(&nervv1alpha1.ListTasksResponse{
 		Tasks: []*nervv1alpha1.SwarmTask{
 			{TaskId: "tk-1", SwarmId: req.Msg.GetSwarmId(), Title: "实现 herdr 宿主探测", Status: nervv1alpha1.SwarmTaskStatus_SWARM_TASK_STATUS_DONE, Priority: nervv1alpha1.SwarmTaskPriority_SWARM_TASK_PRIORITY_HIGH, AssigneeAgentId: "ag-a1"},
@@ -205,7 +258,10 @@ func (s *boardTestStub) ListTasks(_ context.Context, req *connect.Request[nervv1
 	}), nil
 }
 
-func (s *boardTestStub) ListInbox(_ context.Context, _ *connect.Request[nervv1.ListInboxRequest]) (*connect.Response[nervv1.ListInboxResponse], error) {
+func (s *boardTestStub) ListInbox(ctx context.Context, _ *connect.Request[nervv1.ListInboxRequest]) (*connect.Response[nervv1.ListInboxResponse], error) {
+	if err := s.sleepRPC(ctx, false); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	pc := s.pendingCards
 	s.mu.Unlock()
@@ -345,7 +401,7 @@ func TestBoardInteractiveTUIViewsKeysAndHerdrSidebarHook(t *testing.T) {
 	foundMeta := false
 	for time.Now().Before(deadline) {
 		for _, c := range runner.snapshotCalls() {
-			if c.Name == "/bin/herdr" && len(c.Args) >= 2 && c.Args[0] == "workspace" && c.Args[1] == "report-metadata" {
+			if c.Name == "/bin/herdr" && len(c.Args) >= 4 && c.Args[0] == "workspace" && c.Args[1] == "report-metadata" && c.Args[2] == "wA" && c.Args[3] == "--source" {
 				foundMeta = true
 				break
 			}
@@ -356,7 +412,7 @@ func TestBoardInteractiveTUIViewsKeysAndHerdrSidebarHook(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if !foundMeta {
-		t.Fatalf("在 HERDR_ENV=1 下交互看板应异步上报 herdr workspace report-metadata，实际调用: %+v", runner.snapshotCalls())
+		t.Fatalf("在 HERDR_ENV=1 下交互看板应按 <WORKSPACE_ID> 前置顺序上报 herdr workspace report-metadata，实际调用: %+v", runner.snapshotCalls())
 	}
 
 	// 验证按键解析器（方向键、ESC、Ctrl-C）
@@ -482,5 +538,324 @@ func TestStatusOnelineOnlineOfflineAndCWD(t *testing.T) {
 	}
 	if slowElapsed > 950*time.Millisecond {
 		t.Fatalf("慢服务端超时未严守 800ms 预算: %v", slowElapsed)
+	}
+}
+
+func testVisibleCols(s string) int {
+	w := 0
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && !(s[j] >= 0x40 && s[j] <= 0x7e) {
+				j++
+			}
+			if j < len(s) {
+				i = j + 1
+				continue
+			}
+			break
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		i += sz
+		if r < 0x20 || (r >= 0x7f && r < 0xa0) || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if unicode.Is(unicode.Han, r) ||
+			(r >= 0x1100 && r <= 0x115f) ||
+			(r >= 0x2e80 && r <= 0x33ff) ||
+			(r >= 0x3400 && r <= 0x4dbf) ||
+			(r >= 0x4e00 && r <= 0xa4cf) ||
+			(r >= 0xac00 && r <= 0xd7a3) ||
+			(r >= 0xf900 && r <= 0xfaff) ||
+			(r >= 0xfe10 && r <= 0xfe6f) ||
+			(r >= 0xff00 && r <= 0xff60) ||
+			(r >= 0xffe0 && r <= 0xffe6) ||
+			(r >= 0x1f300 && r <= 0x1faff) {
+			w += 2
+		} else {
+			w += 1
+		}
+	}
+	return w
+}
+
+// TestBoardTUINarrow58ColZeroWrapAllTabs 验证 58 列及更窄分屏下含中文双宽与超长名称的所有视图严格零折行，不顶出标题栏与标签栏。
+func TestBoardTUINarrow58ColZeroWrapAllTabs(t *testing.T) {
+	model := clitui.NewBoardTUIModel(clitui.TermHostInfo{Kind: clitui.TermHostTmux}, "swarm_very_long_production_identifier_9013e7eb")
+	model.ApplySnapshot(clitui.BoardSnapshot{
+		SelectedSwarmID: "swarm_very_long_production_identifier_9013e7eb",
+		UpdatedAt:       "2026-12-29T03:55:18Z",
+		Summary: clitui.BoardSummaryCounts{
+			SwarmsTotal:   12,
+			LiveAgents:    18,
+			WorkingAgents: 5,
+			WaitingAgents: 10,
+			BlockedAgents: 3,
+			DeadAgents:    4,
+			PendingCards:  7,
+			TasksTotal:    25,
+			TasksOpen:     8,
+			TasksInProg:   6,
+			TasksBlocked:  4,
+			TasksDone:     7,
+		},
+		Swarms: []clitui.BoardSwarmItem{
+			{
+				SwarmID:       "swarm_very_long_production_identifier_9013e7eb",
+				ProjectID:     "proj_c31c5aa1_中文项目",
+				Title:         "超长中文集群标题验证窄分屏零折行测试",
+				WorkingAgents: 3,
+				WaitingAgents: 2,
+				BlockedAgents: 1,
+				PendingCards:  2,
+				CWDMatched:    true,
+			},
+		},
+		Agents: []clitui.BoardAgentItem{
+			{
+				AgentID:       "ag-1",
+				SwarmID:       "swarm_very_long_production_identifier_9013e7eb",
+				Name:          "中文长名称协调员_coordinator_01",
+				Role:          "coordinator",
+				Harness:       "claude",
+				Model:         "claude-opus-4-6-long-model",
+				State:         "RUNNING",
+				Worktree:      "worktrees/super-long-branch-name-中文",
+				PendingCards:  2,
+			},
+			{
+				AgentID:       "ag-2",
+				SwarmID:       "swarm_very_long_production_identifier_9013e7eb",
+				Name:          "real-e2e-builder-very-long-name",
+				Role:          "worker",
+				Harness:       "codex",
+				Model:         "gpt-5.4-codex",
+				State:         "BLOCKED",
+				BlockedKind:   "PERMISSION",
+				BlockedReason: "等待写入关键配置文件的人工审批签字确认",
+				Worktree:      "feat/narrow-screen-fix",
+				PendingCards:  1,
+			},
+			{
+				AgentID:  "ag-3",
+				SwarmID:  "swarm_very_long_production_identifier_9013e7eb",
+				Name:     "echo-check-worker",
+				Role:     "verifier",
+				Harness:  "opencode",
+				Model:    "sonnet",
+				State:    "DEAD",
+				Worktree: "-",
+			},
+			{
+				AgentID:  "ag-4",
+				SwarmID:  "swarm_very_long_production_identifier_9013e7eb",
+				Name:     "中文暂停代理",
+				Role:     "worker",
+				Harness:  "antigravity",
+				Model:    "gemini",
+				State:    "SUSPENDED",
+				Worktree: "wt/中文路径",
+			},
+		},
+		Messages: []clitui.BoardMessageItem{
+			{
+				Seq:       128,
+				From:      "中文发信代理很长名字",
+				Done:      true,
+				Body:      "已完成 58 列窄分屏与双宽中文截断修复\n附带多行正文测试避免折行",
+				Mentions:  []string{"coordinator", "real-e2e-verifier"},
+				CreatedAt: "2026-12-29T03:55:18Z",
+			},
+		},
+		Rooms: []clitui.BoardRoomItem{
+			{
+				RoomScopeRef:   "room://hub-aws/rm-architecture-review-2026/1",
+				Rhythm:         "BLIND_ROUND",
+				Phase:          "COMMITTING",
+				Round:          2,
+				CommittedCount: 3,
+				VoterCount:     4,
+				Topic:          "超长中文盲评会议室主题零折行回归验证",
+			},
+		},
+		Tasks: []clitui.BoardTaskItem{
+			{
+				TaskID:          "task-9013e7eb",
+				SwarmID:         "swarm_very_long_production_identifier_9013e7eb",
+				Title:           "修复五十八列窄屏标题栏与标签栏被顶出屏幕问题",
+				Status:          "BLOCKED",
+				Priority:        "HIGH",
+				AssigneeAgentID: "中文负责代理名",
+				BlockedReason:   "等待主权审批签字与真机复测",
+			},
+		},
+		InboxCards: []clitui.BoardInboxCard{
+			{
+				ItemID:       "item-1",
+				CardID:       "card-very-long-id-12345",
+				ShortCode:    "PERM-998877",
+				Kind:         "SOVEREIGN_SIGNOFF",
+				ActionType:   "workspace_write_file",
+				Summary:      "允许写入超长中文描述的目标路径文件并验证零折行",
+				ExpiresInSec: 3665,
+				DirectHint:   "nervctl inbox show card-very-long-id-12345 | TCB: https://tcb.example.com/approve/998877",
+			},
+		},
+	}, nil)
+	model.LastErr = "模拟网络抖动错误\n包含第二行错误信息用于检验单行折叠与截断"
+
+	dims := [][2]int{{58, 39}, {58, 24}, {48, 20}, {40, 14}, {100, 30}}
+	for _, dim := range dims {
+		w, h := dim[0], dim[1]
+		for tab := 0; tab < 3; tab++ {
+			model.ActiveTab = tab
+			frame := model.Render(w, h)
+			body := strings.TrimPrefix(frame, "\x1b[H\x1b[2J")
+			rows := strings.Split(body, "\r\n")
+			if len(rows) > h {
+				t.Fatalf("(%dx%d tab=%d) 渲染总行数 %d 超过屏高 %d，会顶出标题栏", w, h, tab, len(rows), h)
+			}
+			for idx, row := range rows {
+				if strings.ContainsAny(row, "\r\n") {
+					t.Fatalf("(%dx%d tab=%d) 第 %d 行残留未折叠换行符: %q", w, h, tab, idx, row)
+				}
+				cols := testVisibleCols(row)
+				if cols > w {
+					t.Fatalf("(%dx%d tab=%d) 第 %d 行可见列宽 %d > %d 必然折行:\nraw=%q", w, h, tab, idx, cols, w, row)
+				}
+			}
+			if !strings.Contains(rows[0], "NERV") {
+				t.Fatalf("(%dx%d tab=%d) 第 0 行应为标题栏，实际: %q", w, h, tab, rows[0])
+			}
+			if !strings.Contains(rows[1], "1:Members") {
+				t.Fatalf("(%dx%d tab=%d) 第 1 行应为标签栏，实际: %q", w, h, tab, rows[1])
+			}
+		}
+	}
+}
+
+// TestBoardPopupFallbackSingleNoticeAndRPCError 验证 board --popup 回退提示仅打印 1 次且透出真实 RPC 错误。
+func TestBoardPopupFallbackSingleNoticeAndRPCError(t *testing.T) {
+	home := t.TempDir()
+	manifestPath := filepath.Join(home, ".config", "nerv", "herdr-plugin", "herdr-plugin.toml")
+	if err := os.MkdirAll(filepath.Dir(manifestPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, []byte("id = \"nerv\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &mockTermRunner{
+		handler: func(_ string, args []string) ([]byte, error) {
+			if len(args) >= 2 && args[0] == "pane" && args[1] == "layout" {
+				return []byte(`{"ok":true,"result":{"layout":{"panes":[{"pane_id":"w1:p1","focused":true,"rect":{"width":120,"height":40}}]}}}`), nil
+			}
+			if len(args) >= 2 && args[0] == "pane" && args[1] == "split" {
+				return []byte(`{"ok":true,"result":{"pane":{"pane_id":"w1:p2"}}}`), nil
+			}
+			return []byte(`{"ok":true}`), nil
+		},
+	}
+	probe := fakeProbe(
+		map[string]string{
+			"HERDR_ENV":         "1",
+			"HERDR_SOCKET_PATH": filepath.Join(home, "herdr.sock"),
+			"HERDR_PANE_ID":     "w1:p1",
+		},
+		map[string]string{"herdr": "/bin/herdr"},
+		home,
+	)
+
+	t.Setenv("HOME", home)
+	app := newTestApp(nil, true)
+	app.TermRunner = runner
+	app.TermProbe = &probe
+	app.HerdrSocketCall = func(_ context.Context, _ string, _ map[string]any) ([]byte, error) {
+		return []byte(`{"error":{"code":"invalid_params","message":"overlay and popup plugin panes target the active pane"}}`), nil
+	}
+
+	code, out, errOut := runCLI(app, "board", "--popup", "--table")
+	if code != clitui.ExitOK {
+		t.Fatalf("board --popup 回退应成功退出 0，实际 code=%d err=%s", code, errOut)
+	}
+	if errOut != "" {
+		t.Fatalf("回退提示不应重复打印到 stderr，实际 stderr=%q", errOut)
+	}
+	if cnt := strings.Count(out, "已自动回落为 herdr 分屏打开"); cnt != 1 {
+		t.Fatalf("回退提示应仅出现 1 次，实际出现 %d 次:\n%s", cnt, out)
+	}
+	if !strings.Contains(out, "invalid_params") || !strings.Contains(out, "overlay and popup plugin panes target the active pane") {
+		t.Fatalf("回退提示未透出原始 RPC 错误:\n%s", out)
+	}
+}
+
+// TestBoardConcurrentFetchAndNonBlockingKeys 验证 fetchBoardSnapshot 并发拉取显著压缩总延迟，且 TUI 按键 0ms 响应不被慢刷新阻塞。
+func TestBoardConcurrentFetchAndNonBlockingKeys(t *testing.T) {
+	now := time.Unix(1760000000, 0)
+	repoA := filepath.Join(t.TempDir(), "alpha-repo")
+	repoB := filepath.Join(t.TempDir(), "beta-repo")
+
+	// 1. 9 个 RPC 各延迟 60ms：串行需 >= 540ms，两波并发约 ~120ms
+	stub := &boardTestStub{repoA: repoA, repoB: repoB, pendingCards: 1, rpcDelay: 60 * time.Millisecond, now: now}
+	ts := httptest.NewServer(stub.handler())
+	defer ts.Close()
+
+	app := newTestApp(ts, false)
+	app.NowUnix = func() int64 { return now.Unix() }
+	start := time.Now()
+	code, _, errOut := runCLI(app, "--endpoint", ts.URL, "board", "--json")
+	elapsed := time.Since(start)
+	if code != clitui.ExitOK {
+		t.Fatalf("并发 board --json 失败: code=%d err=%s", code, errOut)
+	}
+	if elapsed >= 380*time.Millisecond {
+		t.Fatalf("fetchBoardSnapshot 应并发拉取（期望 < 380ms），实际耗时 %v（疑似退化为串行）", elapsed)
+	}
+
+	// 2. 交互 TUI 按键 0ms 非阻塞：首帧之后每次刷新耗时 400ms，连续按 j/k/2/3/1/q 总耗时应远低于 400ms
+	slowRefreshStub := &boardTestStub{repoA: repoA, repoB: repoB, pendingCards: 1, afterFirstDelay: 400 * time.Millisecond, now: now}
+	ts2 := httptest.NewServer(slowRefreshStub.handler())
+	defer ts2.Close()
+
+	pr, pw := io.Pipe()
+	tuiApp := newTestApp(ts2, true)
+	tuiApp.NowUnix = func() int64 { return now.Unix() }
+	tuiApp.IO.In = pr
+
+	doneCh := make(chan int, 1)
+	var outBuf, errBuf bytes.Buffer
+	tuiApp.IO.Out = &outBuf
+	tuiApp.IO.Err = &errBuf
+
+	go func() {
+		doneCh <- tuiApp.Run(context.Background(), []string{"--endpoint", ts2.URL, "board", "--interval", "5s"})
+	}()
+
+	// 等待首帧拉取完成（ListSwarmsCalls >= 1）后开始计时并发送触发刷新的 j/k 与导航键
+	waitInit := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitInit) {
+		slowRefreshStub.mu.Lock()
+		n := slowRefreshStub.listSwarmsCalls
+		slowRefreshStub.mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	keyStart := time.Now()
+	_, _ = pw.Write([]byte("jk231q"))
+	_ = pw.Close()
+
+	tuiCode := <-doneCh
+	keyElapsed := time.Since(keyStart)
+	if tuiCode != clitui.ExitOK {
+		t.Fatalf("异步按键测试退出码异常: code=%d err=%s", tuiCode, errBuf.String())
+	}
+	if keyElapsed >= 250*time.Millisecond {
+		t.Fatalf("j/k/2/3/1/q 按键处理耗时 %v >= 250ms，疑似被同步 doRefresh 阻塞", keyElapsed)
+	}
+	if !strings.Contains(outBuf.String(), "sw-beta") {
+		t.Fatalf("按 j 后应立即从缓存快照重绘出选中 sw-beta")
 	}
 }

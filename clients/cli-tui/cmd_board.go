@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -279,7 +280,6 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 			ForwardArgs:     fwdArgs,
 			ForwardEnv:      fwdEnv,
 			HomeDir:         g.HomeDir,
-			WarnOut:         a.IO.Err,
 			Runner:          a.TermRunner,
 			HerdrSocketCall: a.HerdrSocketCall,
 			Probe:           probe,
@@ -513,13 +513,57 @@ func (a *App) fetchBoardSnapshot(
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	// 1. 核心拉取：Swarm 列表（必需，失败直接报错）
-	swarmsResp, err := c.Swarm.ListSwarms(reqCtx, connect.NewRequest(&nervv1.ListSwarmsRequest{}))
-	if err != nil {
-		return snap, err
+	// 1. 第一波并发拉取：Swarms、MeshOverview、Projects、Agents、Inbox、Capabilities 互无依赖，并发执行压缩 WAN RTT。
+	var (
+		swarmsResp *connect.Response[nervv1.ListSwarmsResponse]
+		swarmsErr  error
+		ovResp     *connect.Response[nervv1.GetMeshOverviewResponse]
+		ovErr      error
+		projResp   *connect.Response[nervv1.ListProjectsResponse]
+		projErr    error
+		agResp     *connect.Response[nervv1.ListAgentsResponse]
+		agErr      error
+		inbResp    *connect.Response[nervv1.ListInboxResponse]
+		inbErr     error
+		capResp    *connect.Response[nervv1.GetCapabilitiesResponse]
+		capErr     error
+	)
+
+	var wave1 sync.WaitGroup
+	wave1.Add(6)
+	go func() {
+		defer wave1.Done()
+		swarmsResp, swarmsErr = c.Swarm.ListSwarms(reqCtx, connect.NewRequest(&nervv1.ListSwarmsRequest{}))
+	}()
+	go func() {
+		defer wave1.Done()
+		ovResp, ovErr = c.Swarm.GetMeshOverview(reqCtx, connect.NewRequest(&nervv1.GetMeshOverviewRequest{}))
+	}()
+	go func() {
+		defer wave1.Done()
+		projResp, projErr = c.Swarm.ListProjects(reqCtx, connect.NewRequest(&nervv1.ListProjectsRequest{}))
+	}()
+	go func() {
+		defer wave1.Done()
+		agResp, agErr = c.Swarm.ListAgents(reqCtx, connect.NewRequest(&nervv1.ListAgentsRequest{}))
+	}()
+	go func() {
+		defer wave1.Done()
+		inbResp, inbErr = c.Inbox.ListInbox(reqCtx, connect.NewRequest(&nervv1.ListInboxRequest{
+			ClientId: g.ClientID,
+		}))
+	}()
+	go func() {
+		defer wave1.Done()
+		capResp, capErr = c.Diagnostic.GetCapabilities(reqCtx, connect.NewRequest(&nervv1.GetCapabilitiesRequest{}))
+	}()
+	wave1.Wait()
+
+	// 核心拉取 ListSwarms 必需成功，其余按确定性顺序校验非可选错误。
+	if swarmsErr != nil {
+		return snap, swarmsErr
 	}
 
-	// 2. 并行/轻量补充拉取：MeshOverview、Projects、Agents、Inbox、Capabilities
 	var (
 		overviewBySwarm = make(map[string]*nervv1.SwarmSummary)
 		projectsByID    = make(map[string]*nervv1.Project)
@@ -528,7 +572,7 @@ func (a *App) fetchBoardSnapshot(
 		pendingTotal    uint32
 	)
 
-	if ovResp, ovErr := c.Swarm.GetMeshOverview(reqCtx, connect.NewRequest(&nervv1.GetMeshOverviewRequest{})); ovErr == nil {
+	if ovErr == nil {
 		pendingTotal = ovResp.Msg.GetPendingCardsTotal()
 		for _, s := range ovResp.Msg.GetSwarms() {
 			overviewBySwarm[s.GetSwarmId()] = s
@@ -537,23 +581,21 @@ func (a *App) fetchBoardSnapshot(
 		return snap, ovErr
 	}
 
-	if projResp, pErr := c.Swarm.ListProjects(reqCtx, connect.NewRequest(&nervv1.ListProjectsRequest{})); pErr == nil {
+	if projErr == nil {
 		for _, p := range projResp.Msg.GetProjects() {
 			projectsByID[p.GetProjectId()] = p
 		}
-	} else if !isOptionalRPCErr(pErr) {
-		return snap, pErr
+	} else if !isOptionalRPCErr(projErr) {
+		return snap, projErr
 	}
 
-	if agResp, agErr := c.Swarm.ListAgents(reqCtx, connect.NewRequest(&nervv1.ListAgentsRequest{})); agErr == nil {
+	if agErr == nil {
 		allAgents = agResp.Msg.GetAgents()
 	} else if !isOptionalRPCErr(agErr) {
 		return snap, agErr
 	}
 
-	if inbResp, inbErr := c.Inbox.ListInbox(reqCtx, connect.NewRequest(&nervv1.ListInboxRequest{
-		ClientId: g.ClientID,
-	})); inbErr == nil {
+	if inbErr == nil {
 		inboxItems = inbResp.Msg.GetItems()
 		if inbResp.Msg.GetPendingCardsTotal() > pendingTotal {
 			pendingTotal = inbResp.Msg.GetPendingCardsTotal()
@@ -562,7 +604,7 @@ func (a *App) fetchBoardSnapshot(
 		return snap, inbErr
 	}
 
-	if capResp, capErr := c.Diagnostic.GetCapabilities(reqCtx, connect.NewRequest(&nervv1.GetCapabilitiesRequest{})); capErr == nil {
+	if capErr == nil {
 		snap.TCBURL = deriveTCBURL(capResp.Msg)
 	}
 
@@ -761,15 +803,50 @@ func (a *App) fetchBoardSnapshot(
 		return strings.Compare(a.Name, b.Name)
 	})
 
-	// 3. 拉取当前选中 Swarm 的最新消息流、关联会议室与任务看板
+	// 2. 第二波并发拉取：当前选中 Swarm 的最新消息流、关联会议室与任务看板
 	if selectedID != "" {
 		selectedSwarm := swarmByID[selectedID]
 		scopeRef := boardScopeForSwarm(selectedSwarm, selectedID, g.Issuer)
-		if msgResp, mErr := c.Collab.ReadMessages(reqCtx, connect.NewRequest(&nervv1.ReadMessagesRequest{
-			ScopeRef: scopeRef,
-			Latest:   true,
-			Limit:    50,
-		})); mErr == nil {
+		projID := ""
+		if selectedSwarm != nil {
+			projID = selectedSwarm.GetProjectId()
+		}
+
+		var (
+			msgResp  *connect.Response[nervv1.ReadMessagesResponse]
+			mErr     error
+			roomResp *connect.Response[nervv1.ListRoomsResponse]
+			rErr     error
+			taskResp *connect.Response[nervv1alpha1.ListTasksResponse]
+			tErr     error
+		)
+
+		var wave2 sync.WaitGroup
+		wave2.Add(3)
+		go func() {
+			defer wave2.Done()
+			msgResp, mErr = c.Collab.ReadMessages(reqCtx, connect.NewRequest(&nervv1.ReadMessagesRequest{
+				ScopeRef: scopeRef,
+				Latest:   true,
+				Limit:    50,
+			}))
+		}()
+		go func() {
+			defer wave2.Done()
+			roomResp, rErr = c.Collab.ListRooms(reqCtx, connect.NewRequest(&nervv1.ListRoomsRequest{
+				ProjectId: projID,
+				SwarmId:   selectedID,
+			}))
+		}()
+		go func() {
+			defer wave2.Done()
+			taskResp, tErr = c.TaskBoard.ListTasks(reqCtx, connect.NewRequest(&nervv1alpha1.ListTasksRequest{
+				SwarmId: selectedID,
+			}))
+		}()
+		wave2.Wait()
+
+		if mErr == nil {
 			for _, m := range msgResp.Msg.GetMessages() {
 				mentions := m.GetResolvedMentions()
 				if len(mentions) == 0 {
@@ -796,14 +873,7 @@ func (a *App) fetchBoardSnapshot(
 			return snap, mErr
 		}
 
-		projID := ""
-		if selectedSwarm != nil {
-			projID = selectedSwarm.GetProjectId()
-		}
-		if roomResp, rErr := c.Collab.ListRooms(reqCtx, connect.NewRequest(&nervv1.ListRoomsRequest{
-			ProjectId: projID,
-			SwarmId:   selectedID,
-		})); rErr == nil {
+		if rErr == nil {
 			for _, rm := range roomResp.Msg.GetRooms() {
 				snap.Rooms = append(snap.Rooms, BoardRoomItem{
 					RoomScopeRef:   rm.GetRoomScopeRef(),
@@ -819,9 +889,7 @@ func (a *App) fetchBoardSnapshot(
 			}
 		}
 
-		if taskResp, tErr := c.TaskBoard.ListTasks(reqCtx, connect.NewRequest(&nervv1alpha1.ListTasksRequest{
-			SwarmId: selectedID,
-		})); tErr == nil {
+		if tErr == nil {
 			for _, tk := range taskResp.Msg.GetTasks() {
 				st := shortEnumName(tk.GetStatus().String(), "SWARM_TASK_STATUS_")
 				switch tk.GetStatus() {

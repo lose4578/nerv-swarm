@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// TermHostKind 标识当前运行终端宿主类型（严格按 herdr -> hc -> tmux -> plain 优先级探测）。
+// TermHostKind 标识当前运行终端宿主类型（严格按 herdr -> tmux -> hc -> plain 优先级探测）。
 type TermHostKind string
 
 const (
@@ -171,8 +171,8 @@ func ParseTermHostKind(raw string) (TermHostKind, error) {
 
 // DetectTermHost 按严格优先级探测当前运行终端宿主：
 // 1. herdr (Gen 1): HERDR_ENV == "1" 且 herdr 可执行；
-// 2. hc (Gen 2, herdr-core): HC_TERMINAL_ID != "" 且 (HC_TERMINAL_SOCKET != "" 或 hc 可执行)；
-// 3. tmux: TMUX != "" 且 tmux 可执行；
+// 2. tmux: TMUX != "" 且 tmux 可执行（优先于外层无布局 API 的 hc，避免 herdr-app/hc 内嵌套 tmux 时误判）；
+// 3. hc (Gen 2, herdr-core): HC_TERMINAL_ID != "" 且 (HC_TERMINAL_SOCKET != "" 或 hc 可执行)；
 // 4. plain: 普通 TTY 前景兜底。
 func DetectTermHost(override TermHostKind, probe TermHostProbe) (TermHostInfo, error) {
 	norm, err := ParseTermHostKind(string(override))
@@ -240,20 +240,20 @@ func DetectTermHost(override TermHostKind, probe TermHostProbe) (TermHostInfo, e
 		}
 	}
 
-	// 2. hc Gen 2（herdr-core 宿主）
+	// 2. tmux 次优先（外层若为无布局 API 的 herdr-core/hc，嵌套 tmux 仍可提供原生 popup/split/tab）
+	if strings.TrimSpace(probe.getenv("TMUX")) != "" {
+		if bin, err := probe.lookPath("tmux"); err == nil && bin != "" {
+			return buildTmuxInfo(bin), nil
+		}
+	}
+
+	// 3. hc Gen 2（herdr-core 宿主）
 	hcID := strings.TrimSpace(probe.getenv("HC_TERMINAL_ID"))
 	hcSock := strings.TrimSpace(probe.getenv("HC_TERMINAL_SOCKET"))
 	if hcID != "" {
 		hcBin, hcErr := probe.lookPath("hc")
 		if hcSock != "" || (hcErr == nil && hcBin != "") {
 			return buildHCInfo(hcBin), nil
-		}
-	}
-
-	// 3. tmux 第二优先
-	if strings.TrimSpace(probe.getenv("TMUX")) != "" {
-		if bin, err := probe.lookPath("tmux"); err == nil && bin != "" {
-			return buildTmuxInfo(bin), nil
 		}
 	}
 
@@ -283,7 +283,6 @@ type BoardLaunchOptions struct {
 	ForwardArgs     []string
 	ForwardEnv      map[string]string
 	HomeDir         string
-	WarnOut         io.Writer
 	Runner          TermCommandRunner
 	HerdrSocketCall HerdrSocketCaller
 	Probe           TermHostProbe
@@ -406,7 +405,9 @@ func launchBoardInHerdr(
 			}
 		}
 
+		var popupErr error
 		if hasManifest && strings.TrimSpace(opts.Host.HerdrSocketPath) != "" {
+			// herdr 0.9.1 明确要求 overlay/popup 插件面板固定锚定当前活动 pane，严禁传 workspace_id 与 target_pane_id。
 			params := map[string]any{
 				"plugin_id":  "nerv",
 				"entrypoint": "board",
@@ -415,12 +416,6 @@ func launchBoardInHerdr(
 				"height":     "85%",
 				"focus":      true,
 				"cwd":        cwd,
-			}
-			if opts.Host.HerdrWorkspaceID != "" {
-				params["workspace_id"] = opts.Host.HerdrWorkspaceID
-			}
-			if opts.Host.HerdrPaneID != "" {
-				params["target_pane_id"] = opts.Host.HerdrPaneID
 			}
 			if len(opts.ForwardEnv) > 0 {
 				params["env"] = opts.ForwardEnv
@@ -431,8 +426,11 @@ func launchBoardInHerdr(
 				"params": params,
 			}
 			rawResp, err := sockCall(ctx, opts.Host.HerdrSocketPath, req)
-			if err == nil {
-				if paneID, ok, rpcErr := parseHerdrPluginPopupResponse(rawResp); ok && rpcErr == nil {
+			if err != nil {
+				popupErr = err
+			} else {
+				paneID, ok, rpcErr := parseHerdrPluginPopupResponse(rawResp)
+				if ok && rpcErr == nil {
 					return LaunchResult{
 						Host:         TermHostHerdr,
 						Mode:         string(BoardLaunchPopup),
@@ -440,13 +438,19 @@ func launchBoardInHerdr(
 						PaneID:       paneID,
 					}, nil
 				}
+				popupErr = rpcErr
 			}
 		}
 
-		// 未安装插件或 UDS 不可用时清晰提示 prefix+alt+n / nervctl install herdr，并干净回落 --split
-		notice := "未检测到已链接的 herdr nerv 弹窗插件或 UDS 暂不可用；建议使用快捷键 prefix+alt+n（或先执行 nervctl install herdr），已自动回落为 herdr 分屏打开。"
-		if opts.WarnOut != nil {
-			fmt.Fprintln(opts.WarnOut, "提示:", notice)
+		// 未安装插件、UDS 不可用或 RPC 失败时透出真实错误，并经 LaunchResult.Notice 由调用方单次输出（避免 stderr/stdout 重复打印）。
+		var notice string
+		switch {
+		case popupErr != nil:
+			notice = fmt.Sprintf("herdr 弹窗打开失败（%v）；建议使用快捷键 prefix+alt+n（或先执行 nervctl install herdr），已自动回落为 herdr 分屏打开。", popupErr)
+		case !hasManifest:
+			notice = "未检测到已安装的 herdr nerv 弹窗插件；建议使用快捷键 prefix+alt+n（或先执行 nervctl install herdr），已自动回落为 herdr 分屏打开。"
+		default:
+			notice = "未检测到 herdr UDS 路径；建议使用快捷键 prefix+alt+n（或先执行 nervctl install herdr），已自动回落为 herdr 分屏打开。"
 		}
 		res, err := launchHerdrSplit(ctx, runner, herdrBin, opts.Host.HerdrPaneID, "auto", cwd, childCmdLine)
 		if err != nil {
@@ -705,14 +709,15 @@ func ReportHerdrWorkspaceToken(ctx context.Context, runner TermCommandRunner, ho
 	if val == "" {
 		return nil
 	}
+	// herdr 0.9.1 要求位置参数 <WORKSPACE_ID> 位于 --source 等选项之前。
 	_, err := runner.Run(
 		ctx,
 		host.HerdrBin,
 		"workspace", "report-metadata",
+		host.HerdrWorkspaceID,
 		"--source", "nerv",
 		"--token", "nerv="+val,
 		"--ttl-ms", "30000",
-		host.HerdrWorkspaceID,
 	)
 	return err
 }
@@ -853,7 +858,8 @@ func parseHerdrPluginPopupResponse(raw []byte) (string, bool, error) {
 	var envelope struct {
 		OK     *bool `json:"ok"`
 		Result *struct {
-			Pane *struct {
+			PaneID string `json:"pane_id"`
+			Pane   *struct {
 				PaneID string `json:"pane_id"`
 			} `json:"pane"`
 			PluginPane *struct {
@@ -878,7 +884,9 @@ func parseHerdrPluginPopupResponse(raw []byte) (string, bool, error) {
 	}
 	var paneID string
 	if envelope.Result != nil {
-		if envelope.Result.Pane != nil {
+		if envelope.Result.PaneID != "" {
+			paneID = envelope.Result.PaneID
+		} else if envelope.Result.Pane != nil {
 			paneID = envelope.Result.Pane.PaneID
 		} else if envelope.Result.PluginPane != nil && envelope.Result.PluginPane.Pane != nil {
 			paneID = envelope.Result.PluginPane.Pane.PaneID

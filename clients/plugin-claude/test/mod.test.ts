@@ -300,6 +300,7 @@ function createHarness(opts: {
     event: string;
     matcher?: Record<string, unknown>;
     fn: (engine: unknown, e: unknown, next?: (ev: unknown) => unknown) => unknown;
+    catchFn?: (engine: unknown, a: unknown, b?: unknown) => unknown;
   }> = [];
 
   const on = (
@@ -307,11 +308,18 @@ function createHarness(opts: {
     matcherOrFn: Record<string, unknown> | ((...args: unknown[]) => unknown),
     maybeFn?: (...args: unknown[]) => unknown,
   ) => {
-    if (typeof matcherOrFn === "function") {
-      handlers.push({ event, fn: matcherOrFn as never });
-    } else {
-      handlers.push({ event, matcher: matcherOrFn, fn: maybeFn as never });
-    }
+    const entry: (typeof handlers)[number] =
+      typeof matcherOrFn === "function"
+        ? { event, fn: matcherOrFn as never }
+        : { event, matcher: matcherOrFn, fn: maybeFn as never };
+    handlers.push(entry);
+    const reg = {
+      catch(fn: (engine: unknown, a: unknown, b?: unknown) => unknown) {
+        entry.catchFn = fn;
+        return reg;
+      },
+    };
+    return reg;
   };
 
   const registeredCommands: unknown[] = [];
@@ -578,7 +586,14 @@ test("Claude Mod 核心链路：消费真实快照流、渲染 AbovePrompt（与
   ]);
   assert.ok(h.invalidations.includes("ui.render"));
 
-  // 2. /nerv-board 命令以 focus + closeOnEscape 打开 Pane
+  // 2. /nerv-board 命令以 focus + closeOnEscape 打开 Pane，并注册 gating hook .catch 兜底
+  const cmdEntry = h.handlers.find(
+    (entry) => entry.event === "command.run" && entry.matcher?.command === NERV_BOARD_COMMAND,
+  );
+  assert.ok(cmdEntry?.catchFn, "command.run{command=nerv-board} 必须链式注册 .catch 处理器");
+  const catchRes = cmdEntry.catchFn!(h.$, new Error("ui pane open failed")) as { text: string };
+  assert.match(catchRes.text, /打开 NERV Board 失败：ui pane open failed/);
+
   const onCommandRun = h.findHandler("command.run", { command: NERV_BOARD_COMMAND });
   const cmdRes = (await onCommandRun(h.$, { command: NERV_BOARD_COMMAND, args: "" })) as {
     text: string;

@@ -643,7 +643,8 @@ func applyCodexTOMLChange(target, cfgPath, nervdPath string, uninstall, dryRun b
 }
 
 func renderCodexNervTOMLSection(nervdPath string) string {
-	return fmt.Sprintf("[mcp_servers.nerv]\ntype = \"stdio\"\ncommand = %s\nargs = [%s]\n",
+	// Codex 会依据 command 自动推断 stdio 传输，写入 type = "stdio" 会触发 unrecognized configuration setting 告警。
+	return fmt.Sprintf("[mcp_servers.nerv]\ncommand = %s\nargs = [%s]\n",
 		strconv.Quote(nervdPath),
 		strconv.Quote(installMCPArgStdio),
 	)

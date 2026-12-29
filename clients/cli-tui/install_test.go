@@ -232,8 +232,15 @@ enabled = true
 		t.Fatalf("原有 mcp_servers.serena 丢失: %+v", mcpServers)
 	}
 	nervCfg := mcpServers["nerv"].(map[string]any)
-	if nervCfg["command"] != nervdPath || nervCfg["type"] != "stdio" {
-		t.Fatalf("mcp_servers.nerv 不符: %+v", nervCfg)
+	if nervCfg["command"] != nervdPath {
+		t.Fatalf("mcp_servers.nerv.command 不符: %+v", nervCfg)
+	}
+	if _, hasType := nervCfg["type"]; hasType {
+		t.Fatalf("Codex [mcp_servers.nerv] 不应写入 type 字段（会触发 Codex unrecognized configuration setting 告警）: %+v", nervCfg)
+	}
+	nervArgs, _ := nervCfg["args"].([]any)
+	if len(nervArgs) != 1 || nervArgs[0] != "mcp-stdio" {
+		t.Fatalf("mcp_servers.nerv.args 不符: %+v", nervCfg)
 	}
 	assertSkillBundleInstalled(t, filepath.Join(home, ".codex", "skills"))
 
