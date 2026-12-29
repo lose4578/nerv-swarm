@@ -20,6 +20,7 @@ const (
 	installMCPServerKey = "nerv"
 	installMCPArgStdio  = "mcp-stdio"
 	openCodeSchemaURL   = "https://opencode.ai/config.json"
+	skillManagedMarker  = "<!-- nerv:managed -->"
 )
 
 var allInstallTargets = []string{"claude", "codex", "antigravity", "opencode", "pi"}
@@ -42,15 +43,16 @@ type installReport struct {
 	Notes   []string        `json:"notes,omitempty"`
 }
 
-// runInstall 实现 `nervctl install <claude|codex|antigravity|opencode|pi|all|herdr|tmux|terminal> [--uninstall] [--dry-run] [--nervd <path>] [--nervctl <path>] [--home <dir>]`。
-// 原子、无损、可逆地向各家 Coding Agent 写入 MCP/Skill，或向 herdr/tmux 写入原生状态栏与弹窗快捷键。
+// runInstall 实现 `nervctl install [<claude|codex|antigravity|opencode|pi|all|herdr|tmux|terminal>] [--uninstall] [--dry-run] [--with-subskills] [--nervd <path>] [--nervctl <path>] [--home <dir>]`。
+// 省略目标参数时自动委托执行 `nervctl setup`；指定目标时原子、无损、可逆地向目标 Agent 写入 MCP/精简入口或终端宿主集成。
 func (a *App) runInstall(ctx context.Context, g *GlobalConfig, args []string) error {
 	fs := newFlagSet("install")
 	bindGlobalFlags(fs, g, false)
-	var uninstall, dryRun bool
+	var uninstall, dryRun, withSubskills bool
 	var nervdOverride, nervctlOverride, homeOverride string
 	fs.BoolVar(&uninstall, "uninstall", false, "精确卸载 NERV 写入的 MCP/Skill 或终端宿主托管配置")
 	fs.BoolVar(&dryRun, "dry-run", false, "仅预览计划变更，不修改磁盘文件")
+	fs.BoolVar(&withSubskills, "with-subskills", false, "额外将 5 份 L4 按需子 Skill 导出到磁盘（默认关闭，推荐由 nerv_skill 按需加载）")
 	fs.StringVar(&nervdOverride, "nervd", "", "显式指定 nervd 可执行文件路径（Agent 目标使用；默认同目录 -> PATH）")
 	fs.StringVar(&nervctlOverride, "nervctl", "", "显式指定 nervctl 可执行文件路径（herdr/tmux/terminal 目标使用；默认当前二进制）")
 	fs.StringVar(&homeOverride, "home", "", "覆写用户主目录")
@@ -59,12 +61,15 @@ func (a *App) runInstall(ctx context.Context, g *GlobalConfig, args []string) er
 	if err != nil {
 		return err
 	}
-	if len(pos) != 1 {
+	if len(pos) == 0 {
+		return a.runSetup(ctx, g, args)
+	}
+	if len(pos) > 1 {
 		return NewCLIError(
 			ExitInvalidArgument,
 			"invalid_argument",
-			"install 需要且仅需指定一个目标宿主",
-			"用法: nervctl install <claude|codex|antigravity|opencode|pi|all|herdr|tmux|terminal> [--uninstall] [--dry-run] [--nervd <path>] [--nervctl <path>] [--home <dir>]",
+			"install 最多指定一个目标宿主（不传目标将自动执行 nervctl setup）",
+			"用法: nervctl install [<claude|codex|antigravity|opencode|pi|all|herdr|tmux|terminal>] [--uninstall] [--dry-run] [--with-subskills] [--nervd <path>] [--nervctl <path>] [--home <dir>]",
 			"",
 		)
 	}
@@ -138,7 +143,7 @@ func (a *App) runInstall(ctx context.Context, g *GlobalConfig, args []string) er
 				Probe:         probe,
 			})
 		} else {
-			changes, notes, err = executeInstallTarget(target, homeDir, nervdPath, uninstall, dryRun)
+			changes, notes, err = executeInstallTarget(target, homeDir, nervdPath, uninstall, dryRun, withSubskills)
 		}
 		if err != nil {
 			return err
@@ -250,7 +255,7 @@ func resolveInstallNervdPath(explicit string) (string, error) {
 	)
 }
 
-func executeInstallTarget(target, homeDir, nervdPath string, uninstall, dryRun bool) ([]installChange, []string, error) {
+func executeInstallTarget(target, homeDir, nervdPath string, uninstall, dryRun, withSubskills bool) ([]installChange, []string, error) {
 	var changes []installChange
 	var notes []string
 
@@ -268,18 +273,26 @@ func executeInstallTarget(target, homeDir, nervdPath string, uninstall, dryRun b
 		}
 		changes = append(changes, ch)
 
+		// Claude 默认仅维护单一 /nerv 命令入口，不再重复写入 ~/.claude/skills/nerv/SKILL.md 与 5 份 L4 子 Skill。
 		cmdPath := filepath.Join(homeDir, ".claude", "commands", "nerv.md")
-		cmdCh, err := applyManagedFileChange(target, "command", cmdPath, renderCoordinatorSkillFile(), uninstall, dryRun, false)
+		cmdCh, err := applyManagedSkillFileChange(target, "command", cmdPath, renderCoordinatorSkillFile(), isManagedNervCoordinatorSkill, uninstall, dryRun, false)
 		if err != nil {
 			return nil, nil, err
 		}
 		changes = append(changes, cmdCh)
 
-		skillChs, err := applySkillBundle(target, filepath.Join(homeDir, ".claude", "skills"), uninstall, dryRun)
+		claudeSkillsRoot := filepath.Join(homeDir, ".claude", "skills")
+		if dupCh, removed, err := cleanupManagedSkillIfExists(target, filepath.Join(claudeSkillsRoot, "nerv", "SKILL.md"), isManagedNervCoordinatorSkill, dryRun); err != nil {
+			return nil, nil, err
+		} else if removed {
+			changes = append(changes, dupCh)
+		}
+
+		subChs, err := applySubSkills(target, claudeSkillsRoot, uninstall, dryRun, withSubskills)
 		if err != nil {
 			return nil, nil, err
 		}
-		changes = append(changes, skillChs...)
+		changes = append(changes, subChs...)
 
 	case "codex":
 		cfgPath := filepath.Join(homeDir, ".codex", "config.toml")
@@ -289,7 +302,7 @@ func executeInstallTarget(target, homeDir, nervdPath string, uninstall, dryRun b
 		}
 		changes = append(changes, ch)
 
-		skillChs, err := applySkillBundle(target, filepath.Join(homeDir, ".codex", "skills"), uninstall, dryRun)
+		skillChs, err := applyAgentEntryAndSubSkills(target, filepath.Join(homeDir, ".codex", "skills"), uninstall, dryRun, withSubskills)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -318,7 +331,7 @@ func executeInstallTarget(target, homeDir, nervdPath string, uninstall, dryRun b
 			changes = append(changes, legacyCh)
 		}
 
-		skillChs, err := applySkillBundle(target, filepath.Join(homeDir, ".gemini", "config", "skills"), uninstall, dryRun)
+		skillChs, err := applyAgentEntryAndSubSkills(target, filepath.Join(homeDir, ".gemini", "config", "skills"), uninstall, dryRun, withSubskills)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -340,7 +353,7 @@ func executeInstallTarget(target, homeDir, nervdPath string, uninstall, dryRun b
 		}
 		changes = append(changes, ch)
 
-		skillChs, err := applySkillBundle(target, filepath.Join(homeDir, ".config", "opencode", "skills"), uninstall, dryRun)
+		skillChs, err := applyAgentEntryAndSubSkills(target, filepath.Join(homeDir, ".config", "opencode", "skills"), uninstall, dryRun, withSubskills)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -358,14 +371,14 @@ func executeInstallTarget(target, homeDir, nervdPath string, uninstall, dryRun b
 		}
 		changes = append(changes, ch)
 
-		skillChs, err := applySkillBundle(target, filepath.Join(homeDir, ".pi", "agent", "skills"), uninstall, dryRun)
+		skillChs, err := applyAgentEntryAndSubSkills(target, filepath.Join(homeDir, ".pi", "agent", "skills"), uninstall, dryRun, withSubskills)
 		if err != nil {
 			return nil, nil, err
 		}
 		changes = append(changes, skillChs...)
 
 		if !uninstall {
-			notes = append(notes, fmt.Sprintf("Pi 技能已安装至 %s，MCP 条目已写入 %s；若使用 pi-mcp-adapter 或 Pi 原生 MCP 请在会话中执行 /reload 生效。", filepath.Join(homeDir, ".pi", "agent", "skills"), cfgPath))
+			notes = append(notes, fmt.Sprintf("Pi 入口技能已安装至 %s，MCP 条目已写入 %s；若使用 pi-mcp-adapter 或 Pi 原生 MCP 请在会话中执行 /reload 生效。", filepath.Join(homeDir, ".pi", "agent", "skills", "nerv", "SKILL.md"), cfgPath))
 		}
 
 	default:
@@ -375,41 +388,142 @@ func executeInstallTarget(target, homeDir, nervdPath string, uninstall, dryRun b
 	return changes, notes, nil
 }
 
-// renderCoordinatorSkillFile 从 sdk/go/skills 单一真源生成入口 /nerv SKILL.md（仅将 frontmatter name 设为 nerv 以匹配 /nerv 触发名）。
+// renderCoordinatorSkillFile 从 sdk/go/skills 单一真源生成入口 /nerv SKILL.md（仅将 frontmatter name 设为 nerv 以匹配 /nerv 触发名，并附托管标记）。
 func renderCoordinatorSkillFile() []byte {
 	md := skills.CoordinatorSkillMarkdown()
 	md = strings.Replace(md, "\nname: nerv-swarm\n", "\nname: nerv\n", 1)
-	return []byte(md + "\n")
+	return []byte(md + "\n\n" + skillManagedMarker + "\n")
 }
 
-func applySkillBundle(target, skillsRoot string, uninstall, dryRun bool) ([]installChange, error) {
-	type skillFileSpec struct {
-		dirName string
-		content []byte
+func renderSubSkillFile(sub skills.SubSkillMeta) []byte {
+	return []byte(sub.Content + "\n\n" + skillManagedMarker + "\n")
+}
+
+func isManagedNervCoordinatorSkill(data []byte) bool {
+	s := string(data)
+	if strings.Contains(s, skillManagedMarker) {
+		return true
 	}
+	// 兼容旧版未附带 <!-- nerv:managed --> 标记的 NERV 入口 Skill
+	return strings.Contains(s, "name: nerv\n") && strings.Contains(s, "# 你是 NERV Swarm 协调员")
+}
+
+func isManagedNervSubSkill(data []byte, sub skills.SubSkillMeta) bool {
+	s := string(data)
+	if strings.Contains(s, skillManagedMarker) {
+		return true
+	}
+	if strings.TrimRight(s, "\n") == sub.Content {
+		return true
+	}
+	// 兼容早期版本未附带 <!-- nerv:managed --> 标记的 NERV 托管 L4 子 Skill
+	return strings.Contains(s, "name: "+sub.Name+"\n") &&
+		strings.Contains(s, "disable-slash-command: true\n") &&
+		strings.Contains(s, "ONLY load when")
+}
+
+// applyAgentEntryAndSubSkills 维护单一入口 Skill（nerv/SKILL.md），并在默认安装或卸载时清理历史残留的 5 份 NERV 托管 L4 子 Skill。
+func applyAgentEntryAndSubSkills(target, skillsRoot string, uninstall, dryRun, withSubskills bool) ([]installChange, error) {
+	entryPath := filepath.Join(skillsRoot, "nerv", "SKILL.md")
+	entryCh, err := applyManagedSkillFileChange(target, "skill", entryPath, renderCoordinatorSkillFile(), isManagedNervCoordinatorSkill, uninstall, dryRun, true)
+	if err != nil {
+		return nil, err
+	}
+	changes := []installChange{entryCh}
+
+	subChs, err := applySubSkills(target, skillsRoot, uninstall, dryRun, withSubskills)
+	if err != nil {
+		return nil, err
+	}
+	changes = append(changes, subChs...)
+	return changes, nil
+}
+
+func applySubSkills(target, skillsRoot string, uninstall, dryRun, withSubskills bool) ([]installChange, error) {
 	subs := skills.AllSubSkills()
-	bundle := make([]skillFileSpec, 0, 1+len(subs))
-	bundle = append(bundle, skillFileSpec{
-		dirName: "nerv",
-		content: renderCoordinatorSkillFile(),
-	})
-	for _, sub := range subs {
-		bundle = append(bundle, skillFileSpec{
-			dirName: sub.Name,
-			content: []byte(sub.Content + "\n"),
-		})
+	if !uninstall && withSubskills {
+		changes := make([]installChange, 0, len(subs))
+		for _, sub := range subs {
+			path := filepath.Join(skillsRoot, sub.Name, "SKILL.md")
+			ch, err := applyManagedSkillFileChange(target, "skill", path, renderSubSkillFile(sub), func(b []byte) bool {
+				return isManagedNervSubSkill(b, sub)
+			}, false, dryRun, true)
+			if err != nil {
+				return nil, err
+			}
+			changes = append(changes, ch)
+		}
+		return changes, nil
 	}
 
-	changes := make([]installChange, 0, len(bundle))
-	for _, sf := range bundle {
-		path := filepath.Join(skillsRoot, sf.dirName, "SKILL.md")
-		ch, err := applyManagedFileChange(target, "skill", path, sf.content, uninstall, dryRun, true)
+	// 默认安装（!withSubskills）与卸载模式下：仅清理包含 NERV 托管标记或旧版 NERV 签名的 L4 子 Skill，绝不误删用户自定义 Skill。
+	var changes []installChange
+	for _, sub := range subs {
+		path := filepath.Join(skillsRoot, sub.Name, "SKILL.md")
+		ch, deleted, err := cleanupManagedSkillIfExists(target, path, func(b []byte) bool {
+			return isManagedNervSubSkill(b, sub)
+		}, dryRun)
 		if err != nil {
 			return nil, err
 		}
-		changes = append(changes, ch)
+		if deleted {
+			changes = append(changes, ch)
+		}
 	}
 	return changes, nil
+}
+
+func cleanupManagedSkillIfExists(target, path string, isManaged func([]byte) bool, dryRun bool) (installChange, bool, error) {
+	orig, exists, _, err := readInstallFile(path)
+	if err != nil {
+		return installChange{}, false, err
+	}
+	if !exists || !isManaged(orig) {
+		return installChange{}, false, nil
+	}
+	if !dryRun {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return installChange{}, false, err
+		}
+		_ = os.Remove(filepath.Dir(path))
+	}
+	return installChange{Target: target, Kind: "skill", Action: "delete", Path: path}, true, nil
+}
+
+func applyManagedSkillFileChange(target, kind, path string, content []byte, isManaged func([]byte) bool, uninstall, dryRun, removeEmptyParent bool) (installChange, error) {
+	orig, exists, perm, err := readInstallFile(path)
+	if err != nil {
+		return installChange{}, err
+	}
+
+	if uninstall {
+		if !exists || !isManaged(orig) {
+			return installChange{Target: target, Kind: kind, Action: "noop", Path: path}, nil
+		}
+		if !dryRun {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return installChange{}, err
+			}
+			if removeEmptyParent {
+				_ = os.Remove(filepath.Dir(path))
+			}
+		}
+		return installChange{Target: target, Kind: kind, Action: "delete", Path: path}, nil
+	}
+
+	if exists && bytes.Equal(orig, content) {
+		return installChange{Target: target, Kind: kind, Action: "unchanged", Path: path}, nil
+	}
+	action := "create"
+	if exists {
+		action = "update"
+	}
+	if !dryRun {
+		if err := atomicWriteInstallFile(path, content, perm); err != nil {
+			return installChange{}, err
+		}
+	}
+	return installChange{Target: target, Kind: kind, Action: action, Path: path}, nil
 }
 
 func applyManagedFileChange(target, kind, path string, content []byte, uninstall, dryRun, removeEmptyParent bool) (installChange, error) {

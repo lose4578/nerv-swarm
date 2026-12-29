@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
+
+	"github.com/mattn/go-isatty"
 )
 
 // DaemonLauncher 用于 nervctl up 在本机 standalone 守护进程未运行时拉起 nervd。
@@ -165,6 +168,16 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return ExitOK
 	}
 
+	// 无参且处于真实交互终端（输入输出同为 TTY、未指定 --help / --json）时直接进入全屏看板 TUI。
+	if len(rest) == 0 && !showHelp && !g.JSON && isInteractiveTTY(a.IO) {
+		if err := a.runBoard(ctx, &g, nil); err != nil {
+			cliErr := ErrorFromRPC(err, "")
+			WriteError(a.IO, ResolveFormat(g, a.IO), cliErr)
+			return cliErr.Code
+		}
+		return ExitOK
+	}
+
 	if showHelp || len(rest) == 0 {
 		a.printHelp()
 		if len(rest) == 0 && !showHelp {
@@ -181,13 +194,15 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	case "help":
 		a.printHelp()
 		return ExitOK
+	case "setup":
+		err = a.runSetup(ctx, &g, subArgs)
 	case "up":
 		err = a.runUp(ctx, &g, subArgs)
 	case "down":
 		err = a.runDown(ctx, &g, subArgs)
 	case "status":
 		err = a.runStatus(ctx, &g, subArgs)
-	case "board":
+	case "board", "ui":
 		err = a.runBoard(ctx, &g, subArgs)
 	case "logs":
 		err = a.runLogs(ctx, &g, subArgs)
@@ -264,49 +279,71 @@ func (a *App) clients(g GlobalConfig) (*Clients, error) {
 	return NewClients(g, a.HTTPClient)
 }
 
+// isInteractiveTTY 判断标准输出与标准输入是否同时处于交互式终端（避免管道、重定向或无输入单测误入交互模式）。
+func isInteractiveTTY(s IOStreams) bool {
+	if !s.IsTTY() || s.In == nil {
+		return false
+	}
+	if s.ForceTTY != nil {
+		return *s.ForceTTY
+	}
+	inFile, ok := s.In.(*os.File)
+	if !ok {
+		return false
+	}
+	fd := inFile.Fd()
+	return isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd)
+}
+
 func (a *App) printHelp() {
-	fmt.Fprintln(a.IO.Out, `nervctl — nerv 平台统一命令行控制面（Headless ConnectRPC）
+	fmt.Fprintln(a.IO.Out, `nervctl — NERV 多 Agent 协作平台统一命令行与看板控制面
+
+核心常用（日常只需这 6 条）:
+  nervctl                           在交互终端中直接打开交互式看板 TUI（别名: ui / board）
+  setup [--dry-run|--uninstall]     一键自动探测并配置本机 Agent MCP 与终端宿主（herdr/tmux）
+  up / down                         拉起或停止本机 standalone nervd 守护进程
+  status [--oneline]                查看守护进程、端点、Swarm 与待签卡状态（--oneline 供状态栏轮询）
+  doctor                            自检二进制、配置、UDS、网关、TCB 隔离与本机 Harness
+  stop / resume                     紧急刹车（EmergencyStop）与显式授权解除停止锁
+
+协作与高级/脚本命令:
+  [看板、配置与日志]
+    ui / board [--popup|--split|--tab|--bg]  打开看板 TUI、拉起宿主面板或输出 --json [--watch]
+    logs [-n N] [-f]                         查看或实时追踪守护进程日志（~/.nerv/logs/nervd.log）
+    init                                     交互或参数化生成 nervd.toml 声明式配置
+    install [<target>]                       单目标细粒度配置（无参等价 nervctl setup）
+    hooks install|uninstall <harness>        高级/可选 Hook 工具：显式可逆安装/卸载托管 Hook（T15 零残留）
+
+  [协作查询与房间/论坛]
+    project list|create                      列出或创建 Project（支持 --name 与 --path）
+    swarm start|list                         启动或列出 Swarm
+    chat <swarm> post|read|tail              群体直聊、读取、尾随与 draft_wait 状态上报
+    room start|list                          创建或列出自由讨论室 / 盲评室（blind_round 自动开轮）
+    forum browse|search|post|promote         公共广场论坛浏览、CJK 检索、发帖与盲评室毕业沉淀
+    inbox list|show|answer                   无头 Attention Inbox 查看与答复
+
+  [Agent 与节点控制]
+    node list                                列出集群节点与在线/Harness 状态
+    agent list|spawn|explain|cancel|steer|kill|respawn  Agent 列表、拉起、卡住处置与白盒归因
+    promote                                  就地升格（默认 ForkFromHandoff + Link）
+    notify self                              本地会话自报通知（NotifySelf）
+
+  [安全、认证与联邦治理]
+    auth login|logout|whoami|token           登录/登出、查当前主体与个人 API 令牌管理
+    device init|enroll|list|revoke|sign      Ed25519 独立设备初始化、在线热登记、吊销与签字
+    prepare / sign-request                   无头端发起 SSH Device-Code 签字请求
+    federation propose|sign|delegate|revoke|status  多签治理、委托与可证伪撤权
+    proposal list / peer list                列出多签治理提案与跨 Operator mTLS 对端
+    operation get|list / api schema          查询操作最终回执与网关能力清单
 
 全局选项:
-  --endpoint <url>   服务地址（http://、https:// 或 unix:///path.sock，默认 NERV_ENDPOINT、已登录凭据或本机 UDS）
+  --endpoint <url>   服务地址（http://、https:// 或 unix:///path.sock，默认 NERV_ENDPOINT、凭据或本机 UDS）
   --socks5 <addr>    显式 SOCKS5 代理地址（覆盖 ALL_PROXY/HTTP_PROXY，默认读 NERV_SOCKS5_PROXY）
   --json / --table   强制输出格式（默认终端表格、管道自动 JSON）
-  --issuer <id>      调用方签发域（默认 NERV_ISSUER、已登录凭据或 local）
-  --subject <id>     调用方主体标识（默认 NERV_SUBJECT）
-  --owner <id>       调用方主权者 ID（默认 NERV_OWNER）
-  --token <tok>      Bearer 认证令牌（默认读 NERV_TOKEN 或 ~/.nerv/credentials.json）
-  --skill            输出单一真源 Skill 基线（支持 --coordinator 打印 L2 主 Skill、--sub <name> 打印 L4 子 Skill）
+  --issuer <id> / --subject <id> / --owner <id> / --token <tok>  调用方身份与 Bearer 令牌
+  --skill [--coordinator | --sub <name>]  输出单一真源 Skill 基线
 
-常用子命令:
-  up                                幂等探测或拉起本机 standalone nervd（LOCAL_TRUST_ONLY）
-  down                              停止本机 nervd 守护进程（读 ~/.nerv/nervd.pid）
-  status [--oneline]                查看本机守护进程、端点、TCB 与 Swarm 概览状态（--oneline 供状态栏极速轮询）
-  board [--popup|--split|--tab|--bg] 交互式单二进制看板 TUI（herdr 一等优先 / tmux 次优先，支持 --json / --watch）
-  logs [-n N] [-f]                  查看或实时追踪守护进程日志（~/.nerv/logs/nervd.log）
-  doctor                            自检二进制、配置、UDS、网关、TCB 隔离与本机 Harness
-  init                              交互或参数化生成 nervd.toml 声明式配置
-  install <target>                  一键安装或卸载 MCP/Skill（claude/codex/antigravity/opencode/pi/all）或终端宿主集成（herdr/tmux/terminal）
-  resume                            急停后显式授权解除停止锁（SwarmService.ResumeAfterStop）
-  node list                         列出集群节点与在线/Harness 状态
-  project list|create               列出或创建 Project（支持 --name 与 --path）
-  swarm start|list                  一键启动或列出 Swarm
-  chat <swarm> post|read|tail       群体直聊、读取、尾随与 draft_wait 状态上报
-  room start|list                   创建或列出自由讨论室/盲评室（blind_round 自动开轮）
-  forum browse|search|post|promote  公共广场论坛浏览、CJK 检索、发帖与盲评室毕业沉淀
-  agent list|spawn|explain|cancel|steer|kill|respawn  Agent 列表、拉起、卡住处置与白盒归因
-  promote                           就地升格（默认 ForkFromHandoff + Link）
-  api schema                        查询网关能力与支持服务清单
-  inbox list|show|answer            无头 Attention Inbox 查看与答复
-  auth login|logout|whoami|token    登录/登出、查当前主体与个人 API 令牌管理
-  device init|enroll|list|revoke|sign  Ed25519 独立设备初始化、在线热登记、吊销与签字
-  prepare / sign-request            无头端发起 SSH Device-Code 签字请求（仅输出短码与权威名）
-  hooks install|uninstall <harness> 显式可逆托管 Hook 安装与卸载（T15 零残留）
-  federation propose|sign|delegate|revoke|status  多签治理、委托与可证伪撤权
-  proposal list                     列出多签治理提案
-  peer list                         列出跨 Operator mTLS 对端与撤权状态
-  operation get|list                查询操作最终回执与回执列表（同范围鉴权）
-  stop                              紧急刹车（EmergencyStop）
-  notify self                       本地会话自报通知（NotifySelf）`)
+提示: 运行 nervctl <子命令> --help 查看具体选项。`)
 }
 
 // newFlagSet 创建静默的 FlagSet，避免默认向 stderr 打印混乱英文用法。

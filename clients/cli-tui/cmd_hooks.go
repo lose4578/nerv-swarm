@@ -27,6 +27,8 @@ type hookTargetSpec struct {
 
 const hookManagedJSONKey = "nerv_managed_hook"
 
+var allHookHarnesses = []string{"claude", "codex", "antigravity", "opencode", "pi", "dsh"}
+
 var supportedHookTargets = map[string]hookTargetSpec{
 	"claude":      {Harness: "claude", RelPath: filepath.Join(".claude", "settings.json"), Format: hookFormatJSON},
 	"codex":       {Harness: "codex", RelPath: filepath.Join(".codex", "config.toml"), Format: hookFormatTOML},
@@ -51,12 +53,28 @@ func HookConfigPath(homeDir, harness string) (string, error) {
 	return filepath.Join(homeDir, spec.RelPath), nil
 }
 
-// runHooks 派发 `nervctl hooks install|uninstall <harness> [--home DIR]`（满足 T15 零套壳配置差分门禁）。
+// runHooks 派发 `nervctl hooks install|uninstall <harness> [--home DIR]`（高级/可选 Hook 工具，满足 T15 零套壳配置差分门禁）。
 func (a *App) runHooks(_ context.Context, g *GlobalConfig, args []string) error {
 	if len(args) == 0 {
-		return NewCLIError(ExitInvalidArgument, "invalid_argument", "hooks 缺少子命令", "支持: install | uninstall", "")
+		return NewCLIError(
+			ExitInvalidArgument,
+			"invalid_argument",
+			"hooks 缺少子命令",
+			"高级/可选 Hook 工具（日常配置推荐使用 nervctl setup）；用法: nervctl hooks install|uninstall <harness> [--home DIR]",
+			"",
+		)
 	}
 	action := args[0]
+	if action == "-h" || action == "--help" || action == "help" {
+		fmt.Fprintln(a.IO.Out, `用法: nervctl hooks <install|uninstall> <harness> [--home <dir>]
+
+高级/可选 Hook 工具（满足 T15 零残留可逆契约）:
+  日常一键安装配置请直接使用 nervctl setup；仅在需要为指定 Harness 单独挂接自报 Hook 时使用本命令。
+  运行 nervctl setup --uninstall 时会自动清理所有已存在的 NERV 托管 Hook。
+
+支持 Harness: claude | codex | antigravity | opencode | pi | dsh`)
+		return nil
+	}
 	if action != "install" && action != "uninstall" {
 		return NewCLIError(ExitInvalidArgument, "invalid_argument", fmt.Sprintf("未知 hooks 子命令: %s", action), "支持: install | uninstall", "")
 	}
@@ -179,6 +197,58 @@ func uninstallManagedHook(targetPath string, spec hookTargetSpec) (bool, error) 
 		return false, err
 	}
 	return true, nil
+}
+
+// cleanupManagedHookForSetup 供 nervctl setup --uninstall 清理已存在的 NERV 托管 Hook（支持 dry-run，不触碰无托管标记的文件）。
+func cleanupManagedHookForSetup(homeDir, harness string, dryRun bool) (installChange, bool, error) {
+	spec, ok := supportedHookTargets[strings.ToLower(strings.TrimSpace(harness))]
+	if !ok {
+		return installChange{}, false, nil
+	}
+	targetPath := filepath.Join(homeDir, spec.RelPath)
+	orig, exists, perm, err := readExistingFile(targetPath)
+	if err != nil {
+		return installChange{}, false, err
+	}
+	if !exists {
+		return installChange{}, false, nil
+	}
+
+	var restored []byte
+	var removeFile, found bool
+	switch spec.Format {
+	case hookFormatTOML:
+		restored, removeFile, found = stripTOMLManagedBlock(orig, spec.Harness)
+	case hookFormatJSON:
+		restored, removeFile, found, err = stripJSONManagedKey(orig)
+		if err != nil {
+			return installChange{}, false, err
+		}
+	}
+	if !found {
+		return installChange{}, false, nil
+	}
+
+	action := "update"
+	if removeFile {
+		action = "delete"
+	}
+	if !dryRun {
+		cleanupStaleTemps(targetPath)
+		if removeFile {
+			if err := os.Remove(targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return installChange{}, false, err
+			}
+		} else if err := atomicWriteFile(targetPath, restored, perm); err != nil {
+			return installChange{}, false, err
+		}
+	}
+	return installChange{
+		Target: spec.Harness,
+		Kind:   "hook",
+		Action: action,
+		Path:   targetPath,
+	}, true, nil
 }
 
 func readExistingFile(path string) ([]byte, bool, os.FileMode, error) {

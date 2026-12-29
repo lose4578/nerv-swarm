@@ -62,6 +62,50 @@ func TestSubcommandHelpExitsZeroWithoutJSONError(t *testing.T) {
 	}
 }
 
+func TestTopLevelLayeredHelpAndSetupHooksHelp(t *testing.T) {
+	app := newTestApp(nil, false)
+
+	// 1. 顶级 --help 两层结构：核心 6 条 + 分组高级命令 + hooks 明确归类
+	code, out, errOut := runCLI(app, "--help")
+	if code != clitui.ExitOK || errOut != "" {
+		t.Fatalf("nervctl --help 失败: code=%d err=%q", code, errOut)
+	}
+	for _, want := range []string{
+		"核心常用（日常只需这 6 条）",
+		"setup [--dry-run|--uninstall]",
+		"up / down",
+		"status [--oneline]",
+		"doctor",
+		"stop / resume",
+		"协作与高级/脚本命令",
+		"ui / board",
+		"高级/可选 Hook 工具",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("顶级 --help 缺少分层内容 %q:\n%s", want, out)
+		}
+	}
+
+	// 2. setup --help 与 hooks --help 均以退出码 0 输出帮助且无 stderr 报错
+	code, setupHelp, errOut := runCLI(app, "setup", "--help")
+	if code != clitui.ExitOK || errOut != "" {
+		t.Fatalf("setup --help 失败: code=%d err=%q", code, errOut)
+	}
+	for _, flagName := range []string{"--dry-run", "--yes", "-y", "--uninstall", "--target", "--home", "--with-subskills"} {
+		if !strings.Contains(setupHelp, flagName) {
+			t.Fatalf("setup --help 缺少 %s:\n%s", flagName, setupHelp)
+		}
+	}
+
+	code, hooksHelp, errOut := runCLI(app, "hooks", "--help")
+	if code != clitui.ExitOK || errOut != "" {
+		t.Fatalf("hooks --help 失败: code=%d err=%q", code, errOut)
+	}
+	if !strings.Contains(hooksHelp, "高级/可选 Hook 工具") || !strings.Contains(hooksHelp, "nervctl setup") {
+		t.Fatalf("hooks --help 未明确归类或引导至 nervctl setup:\n%s", hooksHelp)
+	}
+}
+
 func TestAgentSpawnForwardsWorkDirPermissionModeAndEffort(t *testing.T) {
 	stub := &daemonOpsStub{}
 	ts := httptest.NewServer(stub.handler())

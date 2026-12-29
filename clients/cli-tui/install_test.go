@@ -21,25 +21,39 @@ func createFakeNervd(t *testing.T, dir string) string {
 	return p
 }
 
-func assertSkillBundleInstalled(t *testing.T, skillsRoot string) {
+func assertEntrySkillInstalled(t *testing.T, path string) {
 	t.Helper()
-	coordPath := filepath.Join(skillsRoot, "nerv", "SKILL.md")
-	coordBytes, err := os.ReadFile(coordPath)
+	b, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("缺少 L2 技能文件 %s: %v", coordPath, err)
+		t.Fatalf("缺少入口技能/命令文件 %s: %v", path, err)
 	}
-	coordStr := string(coordBytes)
-	if !strings.Contains(coordStr, "name: nerv\n") || !strings.Contains(coordStr, "# 你是 NERV Swarm 协调员") {
-		t.Fatalf("L2 技能文件内容异常 %s:\n%s", coordPath, coordStr[:min(200, len(coordStr))])
+	s := string(b)
+	if !strings.Contains(s, "name: nerv\n") || !strings.Contains(s, "# 你是 NERV Swarm 协调员") || !strings.Contains(s, "<!-- nerv:managed -->") {
+		t.Fatalf("入口技能/命令文件内容异常 %s:\n%s", path, s[:min(240, len(s))])
 	}
+}
+
+func assertSubSkillsNotInstalled(t *testing.T, skillsRoot string) {
+	t.Helper()
+	for _, sub := range skills.AllSubSkills() {
+		subPath := filepath.Join(skillsRoot, sub.Name, "SKILL.md")
+		if _, err := os.Stat(subPath); !os.IsNotExist(err) {
+			t.Fatalf("默认精简安装不应写入 L4 子技能文件: %s", subPath)
+		}
+	}
+}
+
+func assertSubSkillsInstalled(t *testing.T, skillsRoot string) {
+	t.Helper()
 	for _, sub := range skills.AllSubSkills() {
 		subPath := filepath.Join(skillsRoot, sub.Name, "SKILL.md")
 		b, err := os.ReadFile(subPath)
 		if err != nil {
 			t.Fatalf("缺少 L4 子技能文件 %s: %v", subPath, err)
 		}
-		if strings.TrimRight(string(b), "\n") != sub.Content {
-			t.Fatalf("L4 子技能 %s 内容与 sdk/go/skills 真源不一致", sub.Name)
+		got := string(b)
+		if !strings.Contains(got, sub.Content) || !strings.Contains(got, "<!-- nerv:managed -->") {
+			t.Fatalf("L4 子技能 %s 内容与 sdk/go/skills 真源或托管标记不一致", sub.Name)
 		}
 	}
 }
@@ -89,11 +103,25 @@ func TestInstallClaudePreserveUninstallAndIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. 首次安装
+	// 1. 首次默认精简安装：仅写 ~/.claude.json + ~/.claude/commands/nerv.md（2 个文件）
 	code, out, errOut := runCLI(app, "install", "claude", "--home", home, "--nervd", nervdPath)
 	if code != clitui.ExitOK {
 		t.Fatalf("install claude 失败 code=%d err=%s", code, errOut)
 	}
+	var firstRep struct {
+		Changes []struct {
+			Kind   string `json:"kind"`
+			Action string `json:"action"`
+			Path   string `json:"path"`
+		} `json:"changes"`
+	}
+	if err := json.Unmarshal([]byte(out), &firstRep); err != nil {
+		t.Fatalf("解析首次 install JSON 失败: %v\n%s", err, out)
+	}
+	if len(firstRep.Changes) != 2 {
+		t.Fatalf("Claude 默认安装应仅触碰 2 个文件（MCP + /nerv 命令），实际 %d: %+v", len(firstRep.Changes), firstRep.Changes)
+	}
+
 	var parsed map[string]any
 	raw, err := os.ReadFile(claudeJSONPath)
 	if err != nil {
@@ -123,13 +151,14 @@ func TestInstallClaudePreserveUninstallAndIdempotent(t *testing.T) {
 		t.Fatalf("文件权限未保留 0600: mode=%v err=%v", info.Mode().Perm(), err)
 	}
 
-	// 确认 /nerv slash command 与 L2/L4 全部 6 张 Skill 已安装
-	if _, err := os.Stat(filepath.Join(home, ".claude", "commands", "nerv.md")); err != nil {
-		t.Fatalf("缺少 ~/.claude/commands/nerv.md: %v", err)
+	// 确认 /nerv slash command 已安装，且不重复落盘 ~/.claude/skills/nerv 与 5 份 L4 子 Skill
+	assertEntrySkillInstalled(t, filepath.Join(home, ".claude", "commands", "nerv.md"))
+	if _, err := os.Stat(filepath.Join(home, ".claude", "skills", "nerv", "SKILL.md")); !os.IsNotExist(err) {
+		t.Fatal("Claude 默认安装不应重复落盘 ~/.claude/skills/nerv/SKILL.md")
 	}
-	assertSkillBundleInstalled(t, filepath.Join(home, ".claude", "skills"))
+	assertSubSkillsNotInstalled(t, filepath.Join(home, ".claude", "skills"))
 
-	// 2. 重复安装必须全部 unchanged 幂等
+	// 2. 重复安装必须全部 unchanged 幂等且仅 2 项
 	code, out, errOut = runCLI(app, "install", "claude", "--home", home, "--nervd", nervdPath)
 	if code != clitui.ExitOK {
 		t.Fatalf("二次 install claude 失败 code=%d err=%s", code, errOut)
@@ -142,13 +171,16 @@ func TestInstallClaudePreserveUninstallAndIdempotent(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &rep); err != nil {
 		t.Fatalf("解析 install JSON 输出失败: %v\n%s", err, out)
 	}
+	if len(rep.Changes) != 2 {
+		t.Fatalf("重复安装变更项应为 2，实际 %+v", rep.Changes)
+	}
 	for _, ch := range rep.Changes {
 		if ch.Action != "unchanged" {
 			t.Fatalf("重复安装应全部 unchanged，实际: %+v", rep.Changes)
 		}
 	}
 
-	// 3. 卸载（无需传 --nervd）精确移除 NERV 条目与 Skill，保留用户配置与自定义 Skill
+	// 3. 卸载（无需传 --nervd）精确移除 NERV 条目与命令，保留用户配置与自定义 Skill
 	t.Setenv("PATH", t.TempDir())
 	code, _, errOut = runCLI(app, "install", "claude", "--uninstall", "--home", home)
 	if code != clitui.ExitOK {
@@ -211,11 +243,23 @@ enabled = true
 		t.Fatal(err)
 	}
 
-	// 1. 安装 codex
-	code, _, errOut := runCLI(app, "install", "codex", "--home", home, "--nervd", nervdPath)
+	// 1. 默认精简安装 codex（仅 config.toml + skills/nerv/SKILL.md，不写 5 份 L4 子 Skill）
+	code, out, errOut := runCLI(app, "install", "codex", "--home", home, "--nervd", nervdPath)
 	if code != clitui.ExitOK {
 		t.Fatalf("install codex 失败 code=%d err=%s", code, errOut)
 	}
+	var rep struct {
+		Changes []struct {
+			Path string `json:"path"`
+		} `json:"changes"`
+	}
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("解析 codex install JSON 失败: %v", err)
+	}
+	if len(rep.Changes) != 2 {
+		t.Fatalf("Codex 默认安装应仅触碰 2 个文件，实际 %d: %+v", len(rep.Changes), rep.Changes)
+	}
+
 	installedBytes, err := os.ReadFile(codexCfgPath)
 	if err != nil {
 		t.Fatal(err)
@@ -242,7 +286,8 @@ enabled = true
 	if len(nervArgs) != 1 || nervArgs[0] != "mcp-stdio" {
 		t.Fatalf("mcp_servers.nerv.args 不符: %+v", nervCfg)
 	}
-	assertSkillBundleInstalled(t, filepath.Join(home, ".codex", "skills"))
+	assertEntrySkillInstalled(t, filepath.Join(home, ".codex", "skills", "nerv", "SKILL.md"))
+	assertSubSkillsNotInstalled(t, filepath.Join(home, ".codex", "skills"))
 
 	// 2. 更新 nervd 路径，确认原地替换不产生重复 [mcp_servers.nerv]
 	nervdPath2 := createFakeNervd(t, t.TempDir())
@@ -289,22 +334,31 @@ func TestInstallAntigravityOpenCodePiAndAll(t *testing.T) {
 		}
 	}
 
-	// 测试 all 一键安装并验证通过 PATH 自动探测 nervd（不传 --nervd）
+	// 测试 all 一键精简安装并验证通过 PATH 自动探测 nervd（不传 --nervd）
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	code, out, errOut := runCLI(app, "install", "all", "--home", home)
 	if code != clitui.ExitOK {
 		t.Fatalf("install all 失败 code=%d err=%s", code, errOut)
 	}
 	var report struct {
-		Target string   `json:"target"`
-		Nervd  string   `json:"nervd"`
-		Notes  []string `json:"notes"`
+		Target  string   `json:"target"`
+		Nervd   string   `json:"nervd"`
+		Notes   []string `json:"notes"`
+		Changes []struct {
+			Target string `json:"target"`
+			Kind   string `json:"kind"`
+			Path   string `json:"path"`
+		} `json:"changes"`
 	}
 	if err := json.Unmarshal([]byte(out), &report); err != nil {
 		t.Fatalf("解析 install all 输出失败: %v\n%s", err, out)
 	}
 	if report.Target != "all" || report.Nervd != nervdPath {
 		t.Fatalf("PATH 自动探测 nervd 不符: got=%q want=%q", report.Nervd, nervdPath)
+	}
+	// 5 家 Agent 默认仅写 10 个核心文件 + 1 个已存在的 Antigravity 旧镜像 = 11 个（较原 37 个大幅骤降）
+	if len(report.Changes) != 11 {
+		t.Fatalf("install all 默认精简安装变更数应为 11，实际 %d: %+v", len(report.Changes), report.Changes)
 	}
 	if len(report.Notes) == 0 || !strings.Contains(strings.Join(report.Notes, "\n"), "Pi") {
 		t.Fatalf("缺少 Pi 配置说明: %+v", report.Notes)
@@ -327,7 +381,8 @@ func TestInstallAntigravityOpenCodePiAndAll(t *testing.T) {
 			t.Fatalf("%s 缺少 nerv 条目: %+v", p, obj["mcpServers"]["nerv"])
 		}
 	}
-	assertSkillBundleInstalled(t, filepath.Join(home, ".gemini", "config", "skills"))
+	assertEntrySkillInstalled(t, filepath.Join(home, ".gemini", "config", "skills", "nerv", "SKILL.md"))
+	assertSubSkillsNotInstalled(t, filepath.Join(home, ".gemini", "config", "skills"))
 
 	// 验证 OpenCode 真实格式: mcp.nerv = {type:"local", command:[nervd,"mcp-stdio"], enabled:true}
 	ocPath := filepath.Join(home, ".config", "opencode", "opencode.json")
@@ -347,14 +402,16 @@ func TestInstallAntigravityOpenCodePiAndAll(t *testing.T) {
 	if ocNerv["type"] != "local" || ocNerv["enabled"] != true || len(ocCmd) != 2 || ocCmd[0] != nervdPath || ocCmd[1] != "mcp-stdio" {
 		t.Fatalf("opencode mcp.nerv 格式不符合原生规范: %+v", ocNerv)
 	}
-	assertSkillBundleInstalled(t, filepath.Join(home, ".config", "opencode", "skills"))
+	assertEntrySkillInstalled(t, filepath.Join(home, ".config", "opencode", "skills", "nerv", "SKILL.md"))
+	assertSubSkillsNotInstalled(t, filepath.Join(home, ".config", "opencode", "skills"))
 
-	// 验证 Pi 技能与 mcp.json
+	// 验证 Pi 入口技能与 mcp.json
 	piMCP := filepath.Join(home, ".pi", "agent", "mcp.json")
 	if _, err := os.Stat(piMCP); err != nil {
 		t.Fatalf("缺少 Pi mcp.json: %v", err)
 	}
-	assertSkillBundleInstalled(t, filepath.Join(home, ".pi", "agent", "skills"))
+	assertEntrySkillInstalled(t, filepath.Join(home, ".pi", "agent", "skills", "nerv", "SKILL.md"))
+	assertSubSkillsNotInstalled(t, filepath.Join(home, ".pi", "agent", "skills"))
 
 	// 验证 all 统一卸载
 	code, _, errOut = runCLI(app, "install", "all", "--uninstall", "--home", home)
@@ -376,6 +433,141 @@ func TestInstallAntigravityOpenCodePiAndAll(t *testing.T) {
 		if _, exists := obj["mcpServers"]["drawio"]; !exists {
 			t.Fatalf("卸载误删 %s 的 drawio", p)
 		}
+	}
+}
+
+func TestInstallCleansLegacySubSkillsProtectsCustomAndSupportsWithSubskills(t *testing.T) {
+	home := t.TempDir()
+	nervdPath := createFakeNervd(t, t.TempDir())
+	app := newTestApp(nil, false)
+
+	codexSkillsRoot := filepath.Join(home, ".codex", "skills")
+	claudeSkillsRoot := filepath.Join(home, ".claude", "skills")
+
+	// 1. 预置旧版未带 <!-- nerv:managed --> 标记的 4 份 NERV L4 残留 + 1 份用户手工覆写的同名目录 nerv-rooms（无 NERV 标记）+ 用户自定义 Skill
+	for _, sub := range skills.AllSubSkills() {
+		p := filepath.Join(codexSkillsRoot, sub.Name, "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		content := sub.Content + "\n"
+		if sub.Name == "nerv-rooms" {
+			// 模拟用户自建的同名 Skill（不含 NERV 标记和防误载门禁签名），绝不可被误删
+			content = "---\nname: nerv-rooms\ndescription: user custom notes\n---\n# My Custom Room Notes\n"
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	userOwnSkill := filepath.Join(codexSkillsRoot, "my-custom", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(userOwnSkill), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(userOwnSkill, []byte("# keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Claude 旧版重复落盘的 ~/.claude/skills/nerv/SKILL.md 与 5 份旧版 L4
+	oldClaudeEntry := filepath.Join(claudeSkillsRoot, "nerv", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(oldClaudeEntry), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldCoord := strings.Replace(skills.CoordinatorSkillMarkdown(), "\nname: nerv-swarm\n", "\nname: nerv\n", 1) + "\n"
+	if err := os.WriteFile(oldClaudeEntry, []byte(oldCoord), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range skills.AllSubSkills() {
+		p := filepath.Join(claudeSkillsRoot, sub.Name, "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(sub.Content+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 2. 运行默认精简安装 codex：应清理 4 份旧 NERV L4，同时 100% 保留用户自建的 nerv-rooms 与 my-custom
+	code, _, errOut := runCLI(app, "install", "codex", "--home", home, "--nervd", nervdPath)
+	if code != clitui.ExitOK {
+		t.Fatalf("install codex 清理旧残留失败 code=%d err=%s", code, errOut)
+	}
+	for _, sub := range skills.AllSubSkills() {
+		p := filepath.Join(codexSkillsRoot, sub.Name, "SKILL.md")
+		if sub.Name == "nerv-rooms" {
+			b, err := os.ReadFile(p)
+			if err != nil || !strings.Contains(string(b), "My Custom Room Notes") {
+				t.Fatalf("误删或篡改了用户自定义同名 Skill %s: err=%v content=%q", p, err, string(b))
+			}
+			continue
+		}
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("默认安装未清理旧版托管 L4 残留: %s", p)
+		}
+		if _, err := os.Stat(filepath.Dir(p)); !os.IsNotExist(err) {
+			t.Fatalf("默认安装未清理空 L4 目录: %s", filepath.Dir(p))
+		}
+	}
+	if _, err := os.Stat(userOwnSkill); err != nil {
+		t.Fatalf("用户自有 Skill 被误删: %v", err)
+	}
+
+	// 3. 运行默认精简安装 claude：应清理旧重复 skills/nerv 与全部 5 份 L4，只留 commands/nerv.md
+	code, _, errOut = runCLI(app, "install", "claude", "--home", home, "--nervd", nervdPath)
+	if code != clitui.ExitOK {
+		t.Fatalf("install claude 清理旧残留失败 code=%d err=%s", code, errOut)
+	}
+	assertEntrySkillInstalled(t, filepath.Join(home, ".claude", "commands", "nerv.md"))
+	assertSkillBundleRemoved(t, claudeSkillsRoot)
+
+	// 4. 显式 --with-subskills 离线导出 5 份 L4 子 Skill，随后 --uninstall 做到零残留
+	homeSub := t.TempDir()
+	code, _, errOut = runCLI(app, "install", "codex", "--with-subskills", "--home", homeSub, "--nervd", nervdPath)
+	if code != clitui.ExitOK {
+		t.Fatalf("install codex --with-subskills 失败 code=%d err=%s", code, errOut)
+	}
+	assertEntrySkillInstalled(t, filepath.Join(homeSub, ".codex", "skills", "nerv", "SKILL.md"))
+	assertSubSkillsInstalled(t, filepath.Join(homeSub, ".codex", "skills"))
+
+	code, _, errOut = runCLI(app, "install", "codex", "--uninstall", "--home", homeSub)
+	if code != clitui.ExitOK {
+		t.Fatalf("uninstall codex（含 subskills）失败 code=%d err=%s", code, errOut)
+	}
+	assertSkillBundleRemoved(t, filepath.Join(homeSub, ".codex", "skills"))
+}
+
+func TestInstallNoArgsDelegatesToSetup(t *testing.T) {
+	home := t.TempDir()
+	binDir := t.TempDir()
+	nervdPath := createFakeNervd(t, binDir)
+	nervctlPath := createFakeNervctl(t, binDir)
+
+	probe := fakeProbe(
+		map[string]string{},
+		map[string]string{"codex": "/usr/bin/codex", "herdr": "/usr/bin/herdr"},
+		home,
+	)
+	app := newTestApp(nil, false)
+	app.TermProbe = &probe
+
+	code, out, errOut := runCLI(app, "install", "--home", home, "--nervd", nervdPath, "--nervctl", nervctlPath)
+	if code != clitui.ExitOK {
+		t.Fatalf("无参 install 委托 setup 失败 code=%d err=%s", code, errOut)
+	}
+	var rep struct {
+		Mode            string   `json:"mode"`
+		TerminalTargets []string `json:"terminal_targets"`
+		AgentTargets    []string `json:"agent_targets"`
+		TouchedFiles    int      `json:"touched_files"`
+	}
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("解析无参 install 输出失败: %v\n%s", err, out)
+	}
+	if rep.Mode != "setup" || len(rep.TerminalTargets) != 1 || rep.TerminalTargets[0] != "herdr" || len(rep.AgentTargets) != 1 || rep.AgentTargets[0] != "codex" || rep.TouchedFiles != 4 {
+		t.Fatalf("无参 install 委托 setup 结果不符: %+v", rep)
+	}
+	// 未安装的 claude 绝不可创建目录
+	if _, err := os.Stat(filepath.Join(home, ".claude")); !os.IsNotExist(err) {
+		t.Fatal("不应为未安装的 claude 创建目录")
 	}
 }
 
@@ -428,10 +620,14 @@ func TestInstallDryRunAndErrorGuards(t *testing.T) {
 		t.Fatalf("损坏 TOML 应返回 ExitPreconditionFailed，实际 code=%d err=%s", code, errOut)
 	}
 
-	// 4. 非法目标与不存在的 --nervd 报错
+	// 4. 非法目标、多余位置参数与不存在的 --nervd 报错
 	code, _, _ = runCLI(app, "install", "unknown-agent", "--home", home, "--nervd", nervdPath)
 	if code != clitui.ExitInvalidArgument {
 		t.Fatalf("未知目标应返回 ExitInvalidArgument，实际 code=%d", code)
+	}
+	code, _, _ = runCLI(app, "install", "claude", "codex", "--home", home, "--nervd", nervdPath)
+	if code != clitui.ExitInvalidArgument {
+		t.Fatalf("多位置参数应返回 ExitInvalidArgument，实际 code=%d", code)
 	}
 	code, _, _ = runCLI(app, "install", "claude", "--home", home, "--nervd", filepath.Join(home, "no-such-nervd"))
 	if code != clitui.ExitPreconditionFailed {
