@@ -145,13 +145,17 @@ type statusView struct {
 func (s statusView) String() string { return s.glyph + " " + s.label }
 
 func agentStatusView(state string) statusView {
-	switch state {
-	case "RUNNING":
+	switch strings.ToUpper(strings.TrimSpace(state)) {
+	case "RUNNING", "WORKING":
 		return statusView{tuiIconRunning, "运行", toneOK}
 	case "WAITING":
 		return statusView{tuiIconWaiting, "待命", toneInfo}
 	case "BLOCKED":
 		return statusView{tuiIconBlocked, "阻塞", toneWarn}
+	case "STOPPED":
+		return statusView{tuiIconIdle, "停止", toneNeutral}
+	case "KILLED":
+		return statusView{tuiIconDead, "终止", toneNeutral}
 	case "DEAD":
 		return statusView{tuiIconDead, "退出", toneNeutral}
 	case "SUSPENDED":

@@ -391,7 +391,7 @@ func (m *BoardTUIModel) defaultPostChannel() string {
 }
 
 func liveAgents(agents []BoardAgentItem) []BoardAgentItem {
-	return slices.DeleteFunc(slices.Clone(agents), func(ag BoardAgentItem) bool { return ag.State == "DEAD" })
+	return slices.DeleteFunc(slices.Clone(agents), func(ag BoardAgentItem) bool { return isAgentInactiveState(ag.State) })
 }
 
 func agentNames(agents []BoardAgentItem) []string {

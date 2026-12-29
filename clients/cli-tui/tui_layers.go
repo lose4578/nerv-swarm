@@ -14,16 +14,19 @@ import (
 type layerKind int
 
 const (
-	layerMap     layerKind = iota // 全局总览图
-	layerForum                    // 广场论坛
-	layerInbox                    // 待审批中心
-	layerPalette                  // 操作菜单
-	layerRoom                     // 会议室对话
-	layerStar                     // 本群协作星图
-	layerDetail                   // 单个对象的沉浸式详情
-	layerExplain                  // 查卡顿原因
-	layerHelp                     // 快捷键帮助
-	layerForm                     // 行动表单、创建向导与二次确认
+	layerMap      layerKind = iota // 全局总览图
+	layerForum                     // 广场论坛 / vNext 项目活记忆
+	layerInbox                     // 待审批中心 / vNext 待人工介入
+	layerPalette                   // 操作菜单
+	layerRoom                      // 会议室对话
+	layerDebate                    // vNext 异构盲评对比大卡
+	layerArtifact                  // vNext Artifact 原文阅读浮层
+	layerDiff                      // vNext Worktree Unified Diff 着色阅读浮层
+	layerStar                      // 本群协作星图
+	layerDetail                    // 单个对象的沉浸式详情
+	layerExplain                   // 查卡顿原因
+	layerHelp                      // 快捷键帮助
+	layerForm                      // 行动表单、创建向导与二次确认
 )
 
 // maxLayers 是悬浮层上限，连同底层工作台共三层（Z=0 / +1 / +2）。
@@ -32,6 +35,7 @@ const maxLayers = 2
 // cardScale 是宽屏下各类大卡占屏幕的宽高百分比；表单按内容定高，不在此列。
 var cardScale = map[layerKind][2]int{
 	layerMap: {90, 86}, layerForum: {88, 84}, layerInbox: {70, 78}, layerPalette: {68, 72}, layerRoom: {86, 82},
+	layerDebate: {88, 84}, layerArtifact: {86, 84}, layerDiff: {90, 86},
 	layerStar: {88, 84}, layerDetail: {80, 82}, layerExplain: {72, 78}, layerHelp: {68, 82},
 }
 
@@ -43,10 +47,12 @@ type overlayLayer struct {
 	follow bool // 会议室停在最新发言，随新消息自动跟随
 	pane   int  // 双栏大卡的焦点：0 左栏，1 右栏
 
-	subject any // 详情、会议室与归因卡正在查看的对象，随快照刷新
-	explain *explainResultMsg
-	form    formState
-	palette paletteState
+	subject  any // 详情、会议室、盲评大卡与归因卡正在查看的对象，随快照刷新
+	explain  *explainResultMsg
+	artifact *artifactViewState
+	diff     *diffViewState
+	form     formState
+	palette  paletteState
 
 	rect     uiRect
 	closeHit uiRect
@@ -258,6 +264,12 @@ func (m *BoardTUIModel) renderLayer(ly *overlayLayer) string {
 		return m.renderInboxCard(ly)
 	case layerRoom:
 		return m.renderRoomCard(ly)
+	case layerDebate:
+		return m.renderVNextDebateCard(ly)
+	case layerArtifact:
+		return m.renderVNextArtifactCard(ly)
+	case layerDiff:
+		return m.renderVNextDiffCard(ly)
 	default:
 		return m.renderReaderLayer(ly)
 	}

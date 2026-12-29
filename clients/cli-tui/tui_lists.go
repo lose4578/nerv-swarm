@@ -86,20 +86,38 @@ func (m *BoardTUIModel) rowState(id listID, index int) rowState {
 func (m *BoardTUIModel) listDocOf(id listID, items []any, w int) (doc *listDoc, header string) {
 	switch id {
 	case tabAgents:
+		if m.isVNext() {
+			return m.vnextAgentsDoc(items, w)
+		}
 		return m.agentsDoc(items, w)
 	case tabBoard:
+		if m.isVNext() {
+			return m.vnextBoardDoc(items, w), ""
+		}
 		return m.boardDoc(items, w), ""
 	case tabInbox:
+		if m.isVNext() {
+			return m.vnextInboxDoc(items, w), ""
+		}
 		return m.inboxDoc(items, w), ""
 	case tabRooms:
+		if m.isVNext() {
+			return m.vnextDebatesDoc(items, w)
+		}
 		return m.roomsDoc(items, w)
 	case listMap:
 		return m.mapDoc(w - 2).indent(), ""
 	case listNodes:
+		if m.isVNext() {
+			return m.vnextNodesDoc(items, w)
+		}
 		return m.nodesDoc(items, w)
 	case listStar:
 		return m.starDoc(w - 2).indent(), ""
 	case listForum:
+		if m.isVNext() {
+			return m.vnextMemoryDoc(items, w), ""
+		}
 		return m.forumDoc(items, w), ""
 	default:
 		return m.swarmCards(items, w, func(i int) rowState { return m.rowState(id, i) }), ""
@@ -344,10 +362,13 @@ type channelChip struct {
 	count int
 }
 
-// channelLabel 返回频道展示名；私信频道 dm.v2.<hex>_<hex> 还原为双方可读名称。
+// channelLabel 返回频道展示名；支持 vNext 明文 dm:<peer> 与旧私信频道 dm.v2.<hex>_<hex>。
 func (m *BoardTUIModel) channelLabel(name string) string {
 	if name == mainChannel {
 		return "#" + mainChannelLabel
+	}
+	if peer, ok := strings.CutPrefix(name, "dm:"); ok && peer != "" {
+		return "私信 @" + m.displayName(peer)
 	}
 	pair, isDM := strings.CutPrefix(name, "dm.v2.")
 	if !isDM {
@@ -362,7 +383,9 @@ func (m *BoardTUIModel) channelLabel(name string) string {
 	return "私信 " + m.displayName(string(a)) + "↔" + m.displayName(string(b))
 }
 
-func isDMChannel(name string) bool { return strings.HasPrefix(name, "dm.") }
+func isDMChannel(name string) bool {
+	return strings.HasPrefix(name, "dm:") || strings.HasPrefix(name, "dm.")
+}
 
 // boardChannels 返回 #全部、#主频道 及消息流中出现过的其他频道，私信排在最后。
 func (m *BoardTUIModel) boardChannels() []channelChip {

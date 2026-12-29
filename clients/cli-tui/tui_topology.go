@@ -224,6 +224,10 @@ func (m *BoardTUIModel) mapDoc(w int) *listDoc {
 
 // node 绘制单个节点卡片：标题与链路、主机与 Harness，以及其上运行的项目。
 func (p *mapPainter) node(n topoNode, boxW int, trunk func(first bool) string) {
+	if p.m.isVNext() {
+		p.vnextNode(n, boxW, trunk)
+		return
+	}
 	t, nd, innerW := p.m.theme, n.node, boxW-2
 	i, state := p.next()
 	border, titleSt := p.m.cardStyles(state)
@@ -236,7 +240,7 @@ func (p *mapPainter) node(n topoNode, boxW int, trunk func(first bool) string) {
 	case nd.Online:
 		link, linkSt = nodeLink(nd), t.strong(toneOK)
 	}
-	agents := len(p.m.agentsWhere(func(ag BoardAgentItem) bool { return ag.NodeID == nd.NodeID && ag.State != "DEAD" }))
+	agents := len(p.m.agentsWhere(func(ag BoardAgentItem) bool { return ag.NodeID == nd.NodeID && !isAgentInactiveState(ag.State) }))
 	meta := []string{fmt.Sprintf("在线成员 %d", agents)}
 	for _, part := range []string{nd.Hostname, strings.Trim(nd.OS+"/"+nd.Arch, "/")} {
 		if part != "" {
@@ -497,6 +501,9 @@ func (m *BoardTUIModel) starDoc(w int) *listDoc {
 
 // memberCard 渲染 5 行高的星图卡片；joint > 0 时在上边框该列绘制接入点。
 func (m *BoardTUIModel) memberCard(subject any, w int, state rowState, joint int) []string {
+	if m.isVNext() {
+		return m.vnextMemberCard(subject, w, state, joint)
+	}
 	t, innerW := m.theme, w-2
 	border, _ := m.cardStyles(state)
 	var st statusView

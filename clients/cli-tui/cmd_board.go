@@ -40,6 +40,15 @@ type BoardSnapshot struct {
 	WebURL     string               `json:"web_url,omitempty"`
 	TCBURL     string               `json:"tcb_url,omitempty"`
 	UpdatedAt  string               `json:"updated_at"`
+
+	// vNext 玻璃观察窗专属观测字段（旧 ConnectRPC 模式留空，零破坏既有 JSON 契约）。
+	VNext          bool                     `json:"vnext,omitempty"`
+	NodeID         string                   `json:"node_id,omitempty"`
+	Debates        []BoardDebate            `json:"debates,omitempty"`
+	ArbiterRecords []BoardArbiterRecord     `json:"arbiter_records,omitempty"`
+	Escalations    []BoardArbiterEscalation `json:"escalations,omitempty"`
+	MemoryEntries  []BoardMemoryEntry       `json:"memory_entries,omitempty"`
+	Head           int64                    `json:"head,omitempty"`
 }
 
 // BoardSummaryCounts 汇总当前集群与活跃群的核心状态计数。
@@ -76,6 +85,12 @@ type BoardNodeItem struct {
 	LocalTrustOnly  bool     `json:"local_trust_only,omitempty"`
 	HeartbeatAt     string   `json:"heartbeat_at,omitempty"` // 最近一次 NodeBeacon 上报时间
 	UpdatedAt       string   `json:"updated_at,omitempty"`   // 节点登记状态最近变更时间
+
+	// vNext 算力池节点扩展字段。
+	Local        bool                     `json:"local,omitempty"`
+	ActiveAgents int                      `json:"active_agents,omitempty"`
+	MaxAgents    int                      `json:"max_agents,omitempty"`
+	HarnessCaps  []BoardHarnessCapability `json:"harness_caps,omitempty"`
 }
 
 // BoardProjectItem 表示看板的一等组织单元「项目」及其名下蜂群的活态汇总。
@@ -90,6 +105,7 @@ type BoardProjectItem struct {
 	ArchivedSwarms int      `json:"archived_swarms"`
 	LiveAgents     int      `json:"live_agents"`
 	PendingCards   uint32   `json:"pending_cards"`
+	MemoryCount    int      `json:"memory_count,omitempty"`
 }
 
 // BoardSwarmItem 表示看板中的单个 Swarm 摘要行。
@@ -109,6 +125,14 @@ type BoardSwarmItem struct {
 	PendingCards  uint32   `json:"pending_cards"`
 	RepoPaths     []string `json:"repo_paths,omitempty"`
 	CWDMatched    bool     `json:"cwd_matched"`
+
+	// vNext 蜂群扩展字段。
+	Status             string `json:"status,omitempty"`
+	WorkDir            string `json:"work_dir,omitempty"`
+	OwnerID            string `json:"owner_id,omitempty"`
+	Head               int64  `json:"head,omitempty"`
+	PendingEscalations int    `json:"pending_escalations,omitempty"`
+	UpdatedAt          string `json:"updated_at,omitempty"`
 }
 
 // BoardAgentItem 表示看板中的单个 Agent 运行态行。
@@ -144,6 +168,20 @@ type BoardAgentItem struct {
 	QuiesceState  string   `json:"quiesce_state,omitempty"`
 	BaseCommit    string   `json:"base_commit,omitempty"`
 	Redacted      bool     `json:"redacted,omitempty"`
+
+	// vNext 成员画像与工作树交付扩展字段。
+	ParentName        string                 `json:"parent_name,omitempty"`
+	Depth             int                    `json:"depth,omitempty"`
+	Workspace         string                 `json:"workspace,omitempty"`
+	WorktreeBranch    string                 `json:"worktree_branch,omitempty"`
+	SessionID         string                 `json:"session_id,omitempty"`
+	ForkFrom          string                 `json:"fork_from,omitempty"`
+	ForkMode          string                 `json:"fork_mode,omitempty"`
+	Brief             string                 `json:"brief,omitempty"`
+	Footprint         *BoardContextFootprint `json:"footprint,omitempty"`
+	WorktreeDiff      *BoardWorktreeDiff     `json:"worktree_diff,omitempty"`
+	WorktreeDiffError string                 `json:"worktree_diff_error,omitempty"`
+	LastSeq           int64                  `json:"last_seq,omitempty"`
 }
 
 // BoardMessageItem 表示当前选中 Swarm 的最新 #seq 协作消息。
@@ -160,6 +198,12 @@ type BoardMessageItem struct {
 	RefURIs   []string `json:"ref_uris,omitempty"`
 	Round     uint32   `json:"round,omitempty"`
 	CreatedAt string   `json:"created_at,omitempty"`
+
+	// vNext 消息扩展字段（超 4KB 溢出归档、活记忆沉淀等）。
+	Summary    string   `json:"summary,omitempty"`
+	SpilledURI string   `json:"spilled_uri,omitempty"`
+	Links      []string `json:"links,omitempty"`
+	MemoryNote string   `json:"memory_note,omitempty"`
 }
 
 // BoardForumPostItem 表示公共广场论坛的单个帖子。
@@ -274,6 +318,9 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 		hostRaw     string
 		watch       bool
 		intervalRaw string
+		vnextFlag   bool
+		vnextAddr   string
+		vnextToken  string
 	)
 	fs.StringVar(&swarmID, "swarm", strings.TrimSpace(os.Getenv("NERV_BOARD_SWARM")), "默认选中的 Swarm ID")
 	fs.StringVar(&cwd, "cwd", strings.TrimSpace(os.Getenv("NERV_BOARD_CWD")), "工作目录（用于按项目路径置顶匹配 Swarm 与面板启动目录）")
@@ -285,6 +332,9 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 	fs.StringVar(&hostRaw, "host", string(TermHostAuto), "终端宿主覆写: auto|herdr|hc|tmux|plain")
 	fs.BoolVar(&watch, "watch", false, "持续刷新并流式输出 NDJSON 快照（与 --json 或管道联用）")
 	fs.StringVar(&intervalRaw, "interval", firstNonEmpty(os.Getenv("NERV_BOARD_INTERVAL"), "2s"), "自动刷新周期（如 2s、500ms）")
+	fs.BoolVar(&vnextFlag, "vnext", envBoolTruthy(os.Getenv("NERV_VNEXT")), "启用 vNext 玻璃观察窗模式（对接 nerv-next HTTP/JSON + SSE API）")
+	fs.StringVar(&vnextAddr, "vnext-addr", strings.TrimSpace(os.Getenv("NERV_VNEXT_ADDR")), "指定 nerv-next HTTP 服务地址（留空自动探测 ~/.nerv-next/serve.addr 或 http://127.0.0.1:7620）")
+	fs.StringVar(&vnextToken, "vnext-token", firstNonEmpty(strings.TrimSpace(os.Getenv("NERV_VNEXT_TOKEN")), strings.TrimSpace(os.Getenv("NERV_NEXT_TOKEN"))), "可选 nerv-next Bearer 访问令牌")
 
 	pos, err := parseFlagsInterleaved(fs, normArgs)
 	if err != nil {
@@ -387,7 +437,7 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 
 	// 1. 布局拉起模式：交由一等终端宿主引擎打开面板，子进程不携带布局参数防止二次套娃
 	if launchMode != BoardLaunchForeground {
-		fwdArgs, fwdEnv := buildBoardForwardParams(*g, swarmID, cwd, cwdExplicit, intervalRaw)
+		fwdArgs, fwdEnv := buildBoardForwardParams(*g, swarmID, cwd, cwdExplicit, intervalRaw, vnextFlag, vnextAddr, vnextToken)
 		res, launchErr := LaunchBoardInHost(ctx, BoardLaunchOptions{
 			Host:            hostInfo,
 			Mode:            launchMode,
@@ -428,9 +478,26 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 	sigCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
 
-	clients, err := a.clients(*g)
-	if err != nil {
-		return err
+	// 解析是否进入 vNext 玻璃观察窗模式：显式 --vnext / --vnext-addr，或未显式指定旧 --endpoint 时自动发现活跃的 ~/.nerv-next/serve.addr。
+	useVNext, resolvedVNextAddr := resolveBoardVNextTarget(sigCtx, *g, vnextFlag, vnextAddr)
+
+	var (
+		clients      *Clients
+		vnextBackend *VNextBackend
+		activeTarget = g.Endpoint
+	)
+	if useVNext {
+		vnextBackend = NewVNextBackend(VNextBackendConfig{
+			BaseURL: resolvedVNextAddr,
+			Token:   strings.TrimSpace(vnextToken),
+			NowFn:   a.nowTime,
+		})
+		activeTarget = vnextBackend.BaseURL()
+	} else {
+		clients, err = a.clients(*g)
+		if err != nil {
+			return err
+		}
 	}
 
 	swarmID = strings.TrimSpace(swarmID)
@@ -456,7 +523,15 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 	}
 
 	fetchFn := func(fCtx context.Context, activeSwarm string) (BoardSnapshot, error) {
-		snap, fErr := a.fetchBoardSnapshot(fCtx, clients, *g, activeSwarm, cwd)
+		var (
+			snap BoardSnapshot
+			fErr error
+		)
+		if vnextBackend != nil {
+			snap, fErr = vnextBackend.FetchSnapshot(fCtx, activeSwarm, cwd)
+		} else {
+			snap, fErr = a.fetchBoardSnapshot(fCtx, clients, *g, activeSwarm, cwd)
+		}
 		if fErr == nil {
 			setLatestSnap(snap)
 		}
@@ -468,11 +543,11 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 		if !watch {
 			snap, fetchErr := fetchFn(sigCtx, swarmID)
 			if fetchErr != nil {
-				return ErrorFromRPC(fetchErr, g.Endpoint)
+				return ErrorFromRPC(fetchErr, activeTarget)
 			}
 			return WriteJSON(a.IO.Out, snap)
 		}
-		return a.runBoardJSONWatch(sigCtx, fetchFn, swarmID, interval, g.Endpoint)
+		return a.runBoardJSONWatch(sigCtx, fetchFn, swarmID, interval, activeTarget)
 	}
 
 	// 4. 交互式全屏纯 Go TUI（默认前景模式，支持在 herdr overlay/popup / tmux popup / 分屏内直接渲染）
@@ -597,10 +672,16 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 		}
 	}
 
+	var backend BoardBackend
+	if vnextBackend != nil {
+		backend = vnextBackend
+	}
 	return RunBoardTUI(tuiCtx, BoardTUIConfig{
 		IO:               a.IO,
 		Host:             hostInfo,
 		Clients:          clients,
+		Backend:          backend,
+		VNextMode:        useVNext,
 		Global:           *g,
 		InitialSwarm:     swarmID,
 		Cwd:              cwd,
@@ -692,7 +773,7 @@ func normalizeBoardSplitFlag(args []string) []string {
 	return out
 }
 
-func buildBoardForwardParams(g GlobalConfig, swarmID, cwd string, cwdExplicit bool, intervalRaw string) ([]string, map[string]string) {
+func buildBoardForwardParams(g GlobalConfig, swarmID, cwd string, cwdExplicit bool, intervalRaw string, vnextFlag bool, vnextAddr, vnextToken string) ([]string, map[string]string) {
 	var args []string
 	env := make(map[string]string)
 
@@ -720,6 +801,17 @@ func buildBoardForwardParams(g GlobalConfig, swarmID, cwd string, cwdExplicit bo
 		// 令牌优先经环境变量传递，不暴露在命令行参数中
 		env["NERV_TOKEN"] = g.Token
 	}
+	if vnextFlag {
+		args = append(args, "--vnext")
+		env["NERV_VNEXT"] = "1"
+	}
+	if addr := strings.TrimSpace(vnextAddr); addr != "" {
+		args = append(args, "--vnext-addr", addr)
+		env["NERV_VNEXT_ADDR"] = addr
+	}
+	if tok := strings.TrimSpace(vnextToken); tok != "" {
+		env["NERV_VNEXT_TOKEN"] = tok
+	}
 	if swarmID != "" {
 		args = append(args, "--swarm", swarmID)
 		env["NERV_BOARD_SWARM"] = swarmID
@@ -733,6 +825,38 @@ func buildBoardForwardParams(g GlobalConfig, swarmID, cwd string, cwdExplicit bo
 		env["NERV_BOARD_INTERVAL"] = intervalRaw
 	}
 	return args, env
+}
+
+func envBoolTruthy(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// resolveBoardVNextTarget 决策本次 `nervctl board` 是否进入 vNext 玻璃观察窗模式并确定服务地址：
+// 1. 显式 --vnext 或 --vnext-addr：进入 vNext（优先 --vnext-addr → ~/.nerv-next/serve.addr → http://127.0.0.1:7620）；
+// 2. 未显式 --endpoint 时自动探测 ~/.nerv-next/serve.addr，若 /healthz 返回 ok:true 则无缝切入 vNext；
+// 3. 否则 100% 保持原仓旧 nervd ConnectRPC 模式。
+func resolveBoardVNextTarget(ctx context.Context, g GlobalConfig, vnextFlag bool, vnextAddr string) (bool, string) {
+	explicitAddr := NormalizeVNextBaseURL(vnextAddr)
+	if vnextFlag || explicitAddr != "" {
+		if explicitAddr != "" {
+			return true, explicitAddr
+		}
+		if discovered, ok := DiscoverVNextAddr(g.HomeDir); ok {
+			return true, discovered
+		}
+		return true, defaultVNextBaseURL
+	}
+	if !g.endpointExplicit {
+		if discovered, ok := DiscoverVNextAddr(g.HomeDir); ok && ProbeVNextHealthz(ctx, discovered) == nil {
+			return true, discovered
+		}
+	}
+	return false, ""
 }
 
 func (a *App) nowTime() time.Time {
@@ -1254,9 +1378,15 @@ func (a *App) fetchBoardSnapshot(
 	return snap, nil
 }
 
-// swarmEnded 判定蜂群是否为「已结束」的历史群：曾拉起过成员，但已无任何活跃成员与待签卡。
-// 从未拉起过成员的新空群不算结束；agents 供未携带 DeadAgents 计数的快照按成员运行态判定。
+// swarmEnded 判定蜂群是否为「已结束」的历史群：
+// vNext 模式下以权威 Status("stopped"|"active") 为准；旧模式下曾拉起过成员但已无任何活跃成员与待签卡即为已结束。
 func swarmEnded(sw BoardSwarmItem, agents []BoardAgentItem) bool {
+	if strings.EqualFold(sw.Status, "stopped") {
+		return true
+	}
+	if strings.EqualFold(sw.Status, "active") {
+		return false
+	}
 	if sw.WorkingAgents+sw.WaitingAgents+sw.BlockedAgents+sw.PendingCards > 0 {
 		return false
 	}
@@ -1268,7 +1398,7 @@ func swarmEnded(sw BoardSwarmItem, agents []BoardAgentItem) bool {
 		if ag.SwarmID != sw.SwarmID {
 			continue
 		}
-		if ag.State != "DEAD" {
+		if !isAgentInactiveState(ag.State) {
 			return false
 		}
 		dead++

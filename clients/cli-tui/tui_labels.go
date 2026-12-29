@@ -17,7 +17,7 @@ func labelOf(table map[string]string, raw string) string {
 }
 
 var roleLabels = map[string]string{
-	"coordinator": "协调者", "worker": "执行者", "verifier": "验证者", "monitor": "监控者",
+	"coordinator": "协调者", "worker": "执行者", "verifier": "验证者", "monitor": "监控者", "arbiter": "裁判",
 }
 
 var intentLabels = map[string]string{

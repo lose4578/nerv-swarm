@@ -92,18 +92,35 @@ func (m *BoardTUIModel) renderTopBar(w int) string {
 		long, host bool
 		clock      string
 	}
+	vnext := m.isVNext()
+	pending := s.PendingCards
+	if vnext {
+		pending = uint32(m.vnextPendingEscalationCount())
+	}
 	for _, v := range []variant{{true, true, clock}, {true, false, clock}, {false, true, clock}, {false, true, clock[:len("15:04")]}, {false, false, clock[:len("15:04")]}, {false, false, ""}} {
 		pills := []topPill{{key: "M", text: "[M 总览]"}, {key: "F", text: "[F 论坛]"}}
+		if vnext {
+			pills[1].text = "[F 活记忆]"
+		}
 		if v.long {
-			pills[0].text, pills[1].text = "[M 全局总览]", "[F 广场论坛]"
+			pills[0].text = "[M 全局总览]"
+			if vnext {
+				pills[1].text = "[F 项目活记忆]"
+			} else {
+				pills[1].text = "[F 广场论坛]"
+			}
 			if s.NodesTotal > 0 {
 				pills[0].text = fmt.Sprintf("[M 全局总览 · 节点 %d/%d]", s.NodesOnline, s.NodesTotal)
 			}
 		}
-		if s.PendingCards > 0 {
-			text := fmt.Sprintf("[I %s%d]", tuiIconBlocked, s.PendingCards)
+		if pending > 0 {
+			text := fmt.Sprintf("[I %s%d]", tuiIconBlocked, pending)
 			if v.long {
-				text = fmt.Sprintf("[I %s%d 待你确认]", tuiIconBlocked, s.PendingCards)
+				if vnext {
+					text = fmt.Sprintf("[I %s%d 待介入]", tuiIconBlocked, pending)
+				} else {
+					text = fmt.Sprintf("[I %s%d 待你确认]", tuiIconBlocked, pending)
+				}
 			}
 			pills = append(pills, topPill{key: "I", text: text, hot: true})
 		}
@@ -328,12 +345,15 @@ func (m *BoardTUIModel) mainTitle(r uiRect, opts *panelBoxOpts) {
 }
 
 var (
-	tabNames  = [tabCount]string{"成员", "聊天", "审批与任务", "讨论室"}
-	tabShorts = [tabCount]string{"成员", "聊天", "审批", "讨论室"}
+	tabNames       = [tabCount]string{"成员", "聊天", "审批与任务", "讨论室"}
+	tabShorts      = [tabCount]string{"成员", "聊天", "审批", "讨论室"}
+	vnextTabNames  = [tabCount]string{"成员", "聊天", "裁决与交付", "盲评辩论"}
+	vnextTabShorts = [tabCount]string{"成员", "聊天", "裁决", "辩论"}
 )
 
-// renderTabBar 渲染四视图分段导航；空间不足时依次缩短「审批与任务」、收起计数。有待审批时带红色角标。
+// renderTabBar 渲染四视图分段导航；空间不足时依次缩短长页签名、收起计数。有待审批/待介入时带红色角标。
 func (m *BoardTUIModel) renderTabBar(innerW, x, y int) string {
+	vnext := m.isVNext()
 	counts := [tabCount]string{}
 	number := func(tab, n int) {
 		if n > 0 {
@@ -342,23 +362,41 @@ func (m *BoardTUIModel) renderTabBar(innerW, x, y int) string {
 	}
 	number(tabAgents, len(m.swarmAgents()))
 	number(tabBoard, len(m.swarmMessages()))
-	if m.swarmDataReady() {
-		number(tabRooms, len(m.Snapshot.Rooms))
+	var hotInbox int
+	if vnext {
+		if m.swarmDataReady() {
+			number(tabRooms, len(m.Snapshot.Debates))
+		}
+		hotInbox = len(m.vnextUnresolvedEscalations())
+		if hotInbox > 0 {
+			counts[tabInbox] = fmt.Sprintf(" %s%d", tuiIconBlocked, hotInbox)
+		} else if total := len(m.vnextDeliveries()) + len(m.Snapshot.ArbiterRecords); total > 0 && m.swarmDataReady() {
+			number(tabInbox, total)
+		}
+	} else {
+		if m.swarmDataReady() {
+			number(tabRooms, len(m.Snapshot.Rooms))
+		}
+		hotInbox = len(m.Snapshot.InboxCards)
+		if hotInbox > 0 {
+			counts[tabInbox] = fmt.Sprintf(" %s%d", tuiIconBlocked, hotInbox)
+		}
 	}
-	cards := len(m.Snapshot.InboxCards)
-	if cards > 0 {
-		counts[tabInbox] = fmt.Sprintf(" %s%d", tuiIconBlocked, cards)
+
+	fullNames, shortNames := tabNames, tabShorts
+	if vnext {
+		fullNames, shortNames = vnextTabNames, vnextTabShorts
 	}
 
 	var labels [tabCount]string
 	for _, v := range []struct {
 		names   [tabCount]string
 		counted bool
-	}{{tabNames, true}, {tabShorts, true}, {tabShorts, false}} {
+	}{{fullNames, true}, {shortNames, true}, {shortNames, false}} {
 		total := 1
 		for i, name := range v.names {
 			labels[i] = fmt.Sprintf(" %d %s", i+1, name)
-			if v.counted || i == tabInbox {
+			if v.counted || (i == tabInbox && hotInbox > 0) {
 				labels[i] += counts[i]
 			}
 			labels[i] += " "
@@ -373,11 +411,11 @@ func (m *BoardTUIModel) renderTabBar(innerW, x, y int) string {
 	for i, label := range labels {
 		st := m.theme.muted
 		switch {
-		case i == m.ActiveTab && i == tabInbox && cards > 0:
+		case i == m.ActiveTab && i == tabInbox && hotInbox > 0:
 			st = m.theme.tones[toneDanger].solid
 		case i == m.ActiveTab:
 			st = m.theme.tones[toneAccent].solid
-		case i == tabInbox && cards > 0:
+		case i == tabInbox && hotInbox > 0:
 			st = m.theme.strong(toneDanger)
 		}
 		line += st.Render(label)
@@ -451,21 +489,46 @@ func (m *BoardTUIModel) emptyList(id listID, w, h int) []string {
 	}
 	switch id {
 	case tabAgents:
+		if m.isVNext() {
+			return m.guideCard(w, h, "这个蜂群还没有运行中成员", "按 m 向主控发送任务指令", "或按 Space 打开操作菜单")
+		}
 		return m.guideCard(w, h, "这个蜂群还没有成员", "按 n 添加 AI 成员", "或按 Space 打开操作菜单")
 	case tabBoard:
 		if m.boardChannel != "" {
 			return m.guideCard(w, h, m.channelLabel(m.boardChannel)+" 还没有消息", "按 m 发一条消息", "或按 , 和 . 切换到别的频道")
 		}
+		if m.isVNext() {
+			return m.guideCard(w, h, "这个蜂群还没有聊天消息", "按 m 打开主对话给 @coordinator 下达目标", "超 4KB 长文会自动溢出，按 v 展开原文")
+		}
 		return m.guideCard(w, h, "这个蜂群还没有聊天消息", "按 m 发一条消息", "正文里写 @成员名 可以直接叫醒对方")
 	case tabInbox:
+		if m.isVNext() {
+			return m.guideCard(w, h, "当前没有待介入升级、交付分支或裁决记录", "蜂群处于自治运行中，产生交付或裁决时会自动展示", "需要你拍板的升级项会以红框置顶")
+		}
 		return m.guideCard(w, h, "没有待审批的事项，也没有任务", "按 n 新建任务，交给成员去做", "需要你确认或回答的事会出现在这里")
 	case tabRooms:
+		if m.isVNext() {
+			return m.guideCard(w, h, "这个蜂群还没有异构盲评或辩论记录", "盲评由主控按需异步发起，完成后自动在此呈现", "按 Enter 可查看异构模型独立立场对比大卡")
+		}
 		return m.guideCard(w, h, "这个项目还没有讨论室", "按 n 新建讨论室，让多个成员一起讨论", "想要互不影响的独立意见，可以选盲评")
 	case listMap, listNodes:
+		if m.isVNext() {
+			return m.guideCard(w, h, "还没有发现算力节点或蜂群", "先运行 nerv-next serve 启动本机服务", "按 N 可直接发起新蜂群")
+		}
 		return m.guideCard(w, h, "还没有登记任何节点或蜂群", "在终端运行 nervctl up 启动本机节点", "启动后会自动出现在这里")
 	case listForum:
 		return m.emptyForum(w, h)
 	default:
+		if m.isVNext() {
+			row, ok := m.currentRow()
+			if !ok {
+				return m.guideCard(w, h, "还没有任何蜂群", "按 N 指定工作目录发起第一个蜂群", "同目录蜂群会自动聚合为同一项目并共享活记忆")
+			}
+			if row.project.ArchivedSwarms > 0 {
+				return m.guideCard(w, h, "这个项目没有正在进行的蜂群", "按 N 发起新蜂群，按 F 查阅项目活记忆", "已停止的历史蜂群收在左栏「已结束」分组里")
+			}
+			return m.guideCard(w, h, "这个项目还没有活跃蜂群", "按 N 发起新蜂群", "按 F 查看该项目沉淀的活记忆")
+		}
 		row, ok := m.currentRow()
 		switch {
 		case !ok:
@@ -479,6 +542,16 @@ func (m *BoardTUIModel) emptyList(id listID, w, h int) []string {
 }
 
 func (m *BoardTUIModel) emptyForum(w, h int) []string {
+	if m.isVNext() {
+		switch {
+		case m.forum.loading:
+			return m.emptyState(w, h, "正在执行项目活记忆 FTS5 检索…")
+		case m.forum.query != "":
+			return m.emptyState(w, h, "项目活记忆里没有找到相关内容", "按 / 换个关键词，留空则恢复全部活记忆")
+		default:
+			return m.guideCard(w, h, "当前项目还没有沉淀活记忆", "蜂群成员结案时通过 memory_note 会自动沉淀到此", "支持按 / 进行中文 CJK FTS5 全文检索")
+		}
+	}
 	switch {
 	case m.forum.loading:
 		return m.emptyState(w, h, "正在检索论坛…")

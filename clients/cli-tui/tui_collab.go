@@ -58,6 +58,9 @@ type detailLoadedMsg struct {
 
 // syncDetail 在每次状态变更后对齐异步详情：对象变化时防抖拉取，同一对象按最短间隔刷新。
 func (m *BoardTUIModel) syncDetail() tea.Cmd {
+	if m.isVNext() {
+		return nil
+	}
 	key := ""
 	if m.cfg.Clients != nil {
 		switch s := m.visibleSubject().(type) {

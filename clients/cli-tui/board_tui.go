@@ -15,6 +15,8 @@ type BoardTUIConfig struct {
 	IO           IOStreams
 	Host         TermHostInfo
 	Clients      *Clients
+	Backend      BoardBackend // 可选：非 nil 时优先走抽象后端（如 vNext HTTP/JSON + SSE 观察窗）
+	VNextMode    bool         // 可选：纯离线渲染或单测时显式启用 vNext 语义
 	Global       GlobalConfig
 	InitialSwarm string
 	Cwd          string
@@ -41,6 +43,14 @@ func RunBoardTUI(ctx context.Context, cfg BoardTUIConfig) error {
 	}
 	if cfg.Interval <= 0 {
 		cfg.Interval = 2 * time.Second
+	}
+
+	if cfg.FetchFn == nil && cfg.Backend != nil {
+		backend := cfg.Backend
+		cwd := cfg.Cwd
+		cfg.FetchFn = func(fCtx context.Context, activeSwarm string) (BoardSnapshot, error) {
+			return backend.FetchSnapshot(fCtx, activeSwarm, cwd)
+		}
 	}
 
 	model := NewBoardTUIModelWithConfig(ctx, cfg)
@@ -76,10 +86,17 @@ func RunBoardTUI(ctx context.Context, cfg BoardTUIConfig) error {
 
 	prog := tea.NewProgram(model, opts...)
 
-	// 启动实时事件流管理器（WatchMeshSummary + 当前 Swarm TailScope）
-	var streamMgr *tuiStreamManager
-	if cfg.Clients != nil && cfg.Clients.Stream != nil {
-		streamMgr = newTUIStreamManager(ctx, cfg.Clients, cfg.Global.ClientID, func(msg any) {
+	// 启动实时事件流管理器（优先走抽象 BoardBackend 双路 SSE，否则走旧 ConnectRPC WatchMeshSummary + TailScope）
+	if cfg.Backend != nil {
+		if stream := cfg.Backend.StartStream(ctx, func(msg any) { prog.Send(msg) }); stream != nil {
+			model.onSwarmChanged = func(swarmID, _ string) {
+				stream.SwitchTarget(swarmID)
+			}
+			stream.Start(model.SelectedSwarm)
+			defer stream.Close()
+		}
+	} else if cfg.Clients != nil && cfg.Clients.Stream != nil {
+		streamMgr := newTUIStreamManager(ctx, cfg.Clients, cfg.Global.ClientID, func(msg any) {
 			prog.Send(msg)
 		})
 		model.onSwarmChanged = func(_ string, scopeRef string) {
