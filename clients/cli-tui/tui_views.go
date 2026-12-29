@@ -175,30 +175,41 @@ type keyAction struct {
 func act(key, label string) keyAction { return keyAction{key: key, hint: key, label: label} }
 
 func (m *BoardTUIModel) footerActions() []keyAction {
+	tabSwitch := keyAction{key: "tab", hint: "Tab", label: "切大块"}
 	move := keyAction{hint: "↑↓", label: "选择"}
 	enter := keyAction{key: "enter", hint: "Enter", label: "详情"}
-	common := []keyAction{act("/", "筛选"), {key: "tab", hint: "Tab", label: "切栏"}, {hint: "1-6", label: "视图"}, act("w", "网页")}
+	common := []keyAction{act("/", "筛选"), {hint: "1-6", label: "视图"}, act("w", "网页")}
+
+	if m.focus == paneDetail {
+		return []keyAction{tabSwitch, {hint: "↑↓", label: "滚动"}, enter, {hint: "1-6", label: "视图"}, act("w", "网页")}
+	}
 	if m.focus == paneSidebar {
-		return append([]keyAction{move, enter, act("m", "发消息"), act("n", "拉起"), act("X", "急停"), act("U", "解锁")}, common...)
+		nav := []keyAction{tabSwitch, move, {key: "right", hint: "←→", label: "Swarms/Nodes"}}
+		return append(append(nav, enter, act("m", "发消息"), act("n", "拉起"), act("X", "急停"), act("U", "解锁")), common...)
+	}
+
+	nav := []keyAction{move, {key: "right", hint: "←→", label: "切视图"}}
+	if m.tier() != layoutNarrow {
+		nav = append([]keyAction{tabSwitch}, nav...)
 	}
 	switch m.ActiveTab {
 	case tabAgents:
-		items := []keyAction{move, act("n", "拉起"), act("s", "引导"), act("c", "取消轮"), act("x", "终止"), act("R", "重拉"), act("e", "归因")}
+		items := append(nav, act("n", "拉起"), act("s", "引导"), act("c", "取消轮"), act("x", "终止"), act("R", "重拉"), act("e", "归因"))
 		if m.cfg.OnFocusAgentPane != nil {
 			items = append(items, act("f", "聚焦"))
 		}
 		return append(append(items, enter), common...)
 	case tabBoard:
-		return append([]keyAction{move, act("m", "发消息"), {hint: ",/.", label: "频道"}, enter}, common...)
+		return append(append(nav, act("m", "发消息"), keyAction{hint: ",/.", label: "频道"}, enter), common...)
 	case tabInbox:
-		return append([]keyAction{move, act("a", "批准"), act("d", "拒绝"), act("o", "TCB 验签"), enter}, common...)
+		return append(append(nav, act("a", "批准"), act("d", "拒绝"), act("o", "TCB 验签"), enter), common...)
 	case tabTopology:
-		return append([]keyAction{move, act("t", "切换模式"), enter, act("e", "归因")}, common...)
+		return append(append(nav, act("t", "切换模式"), enter, act("e", "归因")), common...)
 	case tabRooms:
-		return append([]keyAction{move, enter, act("m", "发言"), act("n", "新建"), act("p", "毕业到论坛")}, common...)
+		return append(append(nav, enter, act("m", "发言"), act("n", "新建"), act("p", "毕业到论坛")), common...)
 	default:
 		common[0].label = "全文检索"
-		return append([]keyAction{move, enter, act("n", "发帖")}, common...)
+		return append(append(nav, enter, act("n", "发帖")), common...)
 	}
 }
 

@@ -133,13 +133,14 @@ type BoardTUIModel struct {
 	width  int
 	height int
 
-	focus         focusPane
-	sidebarCursor int
-	sidebarScroll scrollState
-	mainCursor    [tabCount]int
-	mainScroll    [tabCount]scrollState
-	detailScroll  int
-	boardFollow   bool // 消息流光标停在最新一条时随新消息自动跟随
+	focus             focusPane
+	sidebarCursor     int
+	sidebarNodeCursor int
+	sidebarScroll     scrollState
+	mainCursor        [tabCount]int
+	mainScroll        [tabCount]scrollState
+	detailScroll      int
+	boardFollow       bool // 消息流光标停在最新一条时随新消息自动跟随
 
 	filterActive bool
 	filters      [tabCount]string
@@ -314,6 +315,10 @@ func (m *BoardTUIModel) syncSwarmCursor() {
 
 func (m *BoardTUIModel) clampCursors() {
 	m.sidebarCursor = clampInt(m.sidebarCursor, 0, len(m.sidebarItems())-1)
+	if swarmsN := len(m.Snapshot.Swarms); m.sidebarCursor >= swarmsN && len(m.Snapshot.Nodes) > 0 {
+		m.sidebarNodeCursor = m.sidebarCursor - swarmsN
+	}
+	m.sidebarNodeCursor = clampInt(m.sidebarNodeCursor, 0, len(m.Snapshot.Nodes)-1)
 	for tab := range m.mainCursor {
 		m.mainCursor[tab] = clampInt(m.mainCursor[tab], 0, len(m.mainItems(tab))-1)
 	}
@@ -611,10 +616,14 @@ func (m *BoardTUIModel) handleKey(ks string) tea.Cmd {
 		m.openHelpModal()
 	case "1", "2", "3", "4", "5", "6":
 		m.setTab(int(ks[0] - '1'))
-	case "tab", "l", "right":
+	case "tab":
 		m.cycleFocus(1)
-	case "shift+tab", "h", "left":
+	case "shift+tab":
 		m.cycleFocus(-1)
+	case "l", "right":
+		return m.switchInnerTab(1)
+	case "h", "left":
+		return m.switchInnerTab(-1)
 	case "]", "[":
 		if len(m.Snapshot.Swarms) > 1 {
 			if ks == "]" {
@@ -709,11 +718,13 @@ func (m *BoardTUIModel) openAgentAction(key string, ag BoardAgentItem) tea.Cmd {
 	}
 }
 
+// cycleFocus 仅负责在当前布局可见的大块（焦点区域）之间循环切换。
 func (m *BoardTUIModel) cycleFocus(delta int) {
 	switch m.tier() {
 	case layoutNarrow:
-		// 窄屏只有单栏，Tab 直接切主视图
-		m.setTab((m.ActiveTab + delta + tabCount) % tabCount)
+		// 窄屏只有主工作区单一大块，Tab 保持在 paneMain，不越权切子标签
+		m.focus = paneMain
+		return
 	case layoutMedium:
 		if m.focus == paneSidebar {
 			m.focus = paneMain
@@ -724,6 +735,31 @@ func (m *BoardTUIModel) cycleFocus(delta int) {
 		m.focus = focusPane((int(m.focus) + delta + 3) % 3)
 	}
 	m.detailScroll = 0
+}
+
+// switchInnerTab 处理 ←/→/h/l：只在大块内部切换子标签或分区，严禁跨大块跳焦点。
+func (m *BoardTUIModel) switchInnerTab(delta int) tea.Cmd {
+	switch m.focus {
+	case paneMain:
+		m.setTab((m.ActiveTab + delta + tabCount) % tabCount)
+	case paneSidebar:
+		return m.switchSidebarSection()
+	case paneDetail:
+		// 右栏详情无内部子标签，保持焦点留在 paneDetail
+	}
+	return nil
+}
+
+// switchSidebarSection 在左栏内部的 Swarms 分区与 Nodes 分区之间快速切换（切至记忆条或首条）。
+func (m *BoardTUIModel) switchSidebarSection() tea.Cmd {
+	swarmsN, nodesN := len(m.Snapshot.Swarms), len(m.Snapshot.Nodes)
+	if swarmsN == 0 || nodesN == 0 {
+		return nil
+	}
+	if m.sidebarCursor < swarmsN {
+		return m.setSidebarCursor(swarmsN + clampInt(m.sidebarNodeCursor, 0, nodesN-1))
+	}
+	return m.setSidebarCursor(clampInt(m.SwarmCursor, 0, swarmsN-1))
 }
 
 func (m *BoardTUIModel) moveCursor(delta int) tea.Cmd {
@@ -747,7 +783,7 @@ func (m *BoardTUIModel) setMainCursor(idx int) {
 	}
 }
 
-// setSidebarCursor 移动左栏光标：落在 Swarm 上立即切群，落在 Node 上只联动右栏情报卡。
+// setSidebarCursor 移动左栏光标：落在 Swarm 上切群，落在 Node 上记录节点记忆位并联动右栏情报卡。
 func (m *BoardTUIModel) setSidebarCursor(idx int) tea.Cmd {
 	entries := m.sidebarItems()
 	if len(entries) == 0 {
@@ -760,7 +796,14 @@ func (m *BoardTUIModel) setSidebarCursor(idx int) tea.Cmd {
 	m.sidebarCursor = idx
 	m.detailScroll = 0
 	if sw, ok := entries[idx].(BoardSwarmItem); ok {
-		return m.switchSwarm(sw.SwarmID)
+		m.SwarmCursor = idx
+		if sw.SwarmID != m.SelectedSwarm {
+			return m.switchSwarm(sw.SwarmID)
+		}
+		return nil
+	}
+	if swarmsN := len(m.Snapshot.Swarms); idx >= swarmsN {
+		m.sidebarNodeCursor = idx - swarmsN
 	}
 	return nil
 }

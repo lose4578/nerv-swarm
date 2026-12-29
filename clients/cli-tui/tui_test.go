@@ -1740,3 +1740,270 @@ func TestTUIBrowserURLsPerView(t *testing.T) {
 		t.Fatalf("高敏卡严禁调用 DecideCard: %+v", rig.stub.decidedReqs)
 	}
 }
+
+// TestTUIKeymapZoneTabAndInnerArrows 验证 Tab/Shift+Tab 专职切大块、←/→/h/l 仅在大块内切子标签、↑/↓/j/k 大块内移动滚动及三档底栏/帮助零溢出。
+func TestTUIKeymapZoneTabAndInnerArrows(t *testing.T) {
+	newModel := func(snap clitui.BoardSnapshot, w, h int) *clitui.BoardTUIModel {
+		m := clitui.NewBoardTUIModel(clitui.TermHostInfo{Kind: clitui.TermHostHerdr}, "sw-alpha")
+		m.ApplySnapshot(snap, nil)
+		_, _ = m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+		return m
+	}
+
+	// 1. 宽屏（150x40）：Tab 正向循环 paneMain → paneDetail → paneSidebar → paneMain，Shift+Tab 反向
+	t.Run("wide_tab_and_inner_navigation", func(t *testing.T) {
+		m := newModel(sampleSixViewSnapshot(), 150, 40)
+		frame := m.Render(150, 40)
+		assertFrame(t, "宽屏初始主栏", frame, 150, 40)
+		assertContains(t, "宽屏初始主栏底栏", frame, "Tab 切大块", "↑↓ 选择", "←→ 切视图", "Agent 详情")
+
+		// paneMain 内 ←/→/h/l 在 6 个子标签间循环，且始终保持在 paneMain
+		for want := 1; want <= 6; want++ {
+			if want%2 == 1 {
+				sendSpecialKey(m, tea.KeyRight, 0)
+			} else {
+				sendKey(m, 'l')
+			}
+			if m.ActiveTab != want%6 {
+				t.Fatalf("主栏正向切子标签期望 %d，实际 %d", want%6, m.ActiveTab)
+			}
+			f := m.Render(150, 40)
+			assertFrame(t, fmt.Sprintf("宽屏主栏 tab=%d", m.ActiveTab), f, 150, 40)
+			assertContains(t, "主栏右切保持焦点", f, "←→ 切视图")
+		}
+		for _, want := range []int{5, 4, 3, 2, 1, 0} {
+			if want%2 == 1 {
+				sendSpecialKey(m, tea.KeyLeft, 0)
+			} else {
+				sendKey(m, 'h')
+			}
+			if m.ActiveTab != want {
+				t.Fatalf("主栏反向切子标签期望 %d，实际 %d", want, m.ActiveTab)
+			}
+		}
+
+		// paneMain 内 ↑/↓/j/k 切换主列表条目
+		sendSpecialKey(m, tea.KeyDown, 0)
+		assertContains(t, "主栏向下选条目", m.Render(150, 40), "ag-a2", "builder")
+		sendSpecialKey(m, tea.KeyUp, 0)
+		assertContains(t, "主栏向上选条目", m.Render(150, 40), "ag-a1", "coordinator")
+
+		// Tab -> paneDetail：右栏按 ←/→/h/l 严禁跳出右栏，↑/↓/j/k 在右栏内部滚动
+		sendSpecialKey(m, tea.KeyTab, 0)
+		detailFrame := m.Render(150, 22) // 较矮高度确保右栏 Agent 详情可滚动
+		assertFrame(t, "宽屏右详情栏", detailFrame, 150, 22)
+		assertContains(t, "右栏底栏提示", detailFrame, "Tab 切大块", "↑↓ 滚动")
+		assertNotContains(t, "右栏不展示切视图", detailFrame, "←→ 切视图", "←→ Swarms/Nodes")
+
+		prevTab, prevSwarm := m.ActiveTab, m.SelectedSwarm
+		for _, op := range []func(){
+			func() { sendSpecialKey(m, tea.KeyLeft, 0) },
+			func() { sendSpecialKey(m, tea.KeyRight, 0) },
+			func() { sendKey(m, 'h') },
+			func() { sendKey(m, 'l') },
+		} {
+			op()
+			if m.ActiveTab != prevTab || m.SelectedSwarm != prevSwarm {
+				t.Fatalf("右详情栏按左右键不得切主视图或切群: tab=%d swarm=%q", m.ActiveTab, m.SelectedSwarm)
+			}
+			assertContains(t, "右栏左右键保持焦点", m.Render(150, 22), "↑↓ 滚动")
+		}
+
+		beforeRight := cutColumns(strings.Split(m.Render(150, 22), "\n"), 108, 150)
+		assertContains(t, "右栏滚动前显示顶部待签提示", beforeRight, "ASK-2026")
+		sendSpecialKey(m, tea.KeyDown, 0)
+		sendKey(m, 'j')
+		scrolledFrame := m.Render(150, 22)
+		afterScrollDown := cutColumns(strings.Split(scrolledFrame, "\n"), 108, 150)
+		if beforeRight == afterScrollDown {
+			t.Fatalf("右详情栏按 ↓/j 应滚动详情内容:\n%s", afterScrollDown)
+		}
+		assertNotContains(t, "右栏下滚后首部待签提示滚出视口", afterScrollDown, "ASK-2026")
+		assertContains(t, "右栏滚动不移动主列表光标", scrolledFrame, "▌● RUN coordinator", "1/2")
+		sendSpecialKey(m, tea.KeyUp, 0)
+		sendKey(m, 'k')
+		afterScrollUp := cutColumns(strings.Split(m.Render(150, 22), "\n"), 108, 150)
+		if beforeRight != afterScrollUp {
+			t.Fatalf("右详情栏按 ↑/k 应滚回顶部")
+		}
+
+		// Tab -> paneSidebar：左栏按 ←/→/h/l 在 Swarms 与 Nodes 分区间切换且保持在 paneSidebar
+		sendSpecialKey(m, tea.KeyTab, 0)
+		sideFrame := m.Render(150, 40)
+		assertFrame(t, "宽屏左栏", sideFrame, 150, 40)
+		assertContains(t, "左栏初始显示 Swarm 详情与底栏", sideFrame, "Tab 切大块", "↑↓ 选择", "←→ Swarms/Nodes", "Swarm 详情")
+
+		// 右键切到 Nodes 首条（node-local），不改 ActiveTab、不切 Swarm、焦点仍在左栏
+		sendSpecialKey(m, tea.KeyRight, 0)
+		nodeFrame := m.Render(150, 40)
+		assertContains(t, "左栏右切至 Nodes 首条", nodeFrame, "节点详情", "node-local", "ONLINE", "←→ Swarms/Nodes")
+		if m.ActiveTab != 0 || m.SelectedSwarm != "sw-alpha" {
+			t.Fatalf("左栏切至 Nodes 不得改动主视图或当前 Swarm: tab=%d swarm=%q", m.ActiveTab, m.SelectedSwarm)
+		}
+		// 左栏内 ↓ 移到第二个 Node（node-gpu），记下记忆条
+		sendSpecialKey(m, tea.KeyDown, 0)
+		assertContains(t, "左栏向下移到第二个节点", m.Render(150, 40), "节点详情", "node-gpu", "OFFLINE")
+		// 左键切回 Swarms（回到当前记忆 Swarm sw-alpha），焦点仍在左栏
+		sendSpecialKey(m, tea.KeyLeft, 0)
+		assertContains(t, "左栏左切回 Swarms", m.Render(150, 40), "Swarm 详情", "Alpha 核心重构", "←→ Swarms/Nodes")
+		// 在 Swarms 内 ↓ 切至 sw-beta，再按 l 应回到记忆节点 node-gpu 且保持 sw-beta 不变
+		sendSpecialKey(m, tea.KeyDown, 0)
+		if m.SelectedSwarm != "sw-beta" {
+			t.Fatalf("左栏在 Swarms 内向下应切至 sw-beta，实际 %q", m.SelectedSwarm)
+		}
+		sendKey(m, 'l')
+		assertContains(t, "左栏按 l 切回记忆节点", m.Render(150, 40), "节点详情", "node-gpu", "OFFLINE", "←→ Swarms/Nodes")
+		if m.SelectedSwarm != "sw-beta" {
+			t.Fatalf("左栏切回 Nodes 不得改动已选 Swarm，实际 %q", m.SelectedSwarm)
+		}
+		sendKey(m, 'h')
+		assertContains(t, "左栏按 h 切回已选 Swarm", m.Render(150, 40), "Swarm 详情", "Beta 联调", "←→ Swarms/Nodes")
+
+		// Tab -> 回到 paneMain；Shift+Tab 反向回到 paneSidebar → paneDetail → paneMain
+		sendSpecialKey(m, tea.KeyTab, 0)
+		assertContains(t, "Tab 回到主栏", m.Render(150, 40), "←→ 切视图")
+		sendSpecialKey(m, tea.KeyTab, tea.ModShift)
+		assertContains(t, "Shift+Tab 反向至左栏", m.Render(150, 40), "←→ Swarms/Nodes")
+		sendSpecialKey(m, tea.KeyTab, tea.ModShift)
+		assertContains(t, "Shift+Tab 反向至右栏", m.Render(150, 40), "↑↓ 滚动")
+		sendSpecialKey(m, tea.KeyTab, tea.ModShift)
+		assertContains(t, "Shift+Tab 反向回主栏", m.Render(150, 40), "←→ 切视图")
+	})
+
+	// 2. 中屏（100x32）：Tab/Shift+Tab 仅在 paneSidebar ⇄ paneMain 间切换，不进入 paneDetail
+	t.Run("medium_two_pane_cycle", func(t *testing.T) {
+		m := newModel(sampleSixViewSnapshot(), 100, 32)
+		frame := m.Render(100, 32)
+		assertFrame(t, "中屏主栏", frame, 100, 32)
+		assertContains(t, "中屏主栏底栏", frame, "Tab 切大块", "↑↓ 选择", "←→ 切视图")
+
+		sendSpecialKey(m, tea.KeyRight, 0)
+		if m.ActiveTab != 1 {
+			t.Fatalf("中屏主栏按 → 应切至 Board(1)，实际 %d", m.ActiveTab)
+		}
+		assertContains(t, "中屏主栏按 → 不跳大块", m.Render(100, 32), "←→ 切视图")
+
+		sendSpecialKey(m, tea.KeyTab, 0)
+		side := m.Render(100, 32)
+		assertFrame(t, "中屏左栏", side, 100, 32)
+		assertContains(t, "中屏 Tab 切左栏", side, "Tab 切大块", "←→ Swarms/Nodes", "Swarm 详情")
+
+		sendSpecialKey(m, tea.KeyRight, 0)
+		assertContains(t, "中屏左栏 → 切 Nodes", m.Render(100, 32), "节点详情", "←→ Swarms/Nodes")
+		if m.ActiveTab != 1 {
+			t.Fatalf("中屏左栏按 → 不得改变 ActiveTab，实际 %d", m.ActiveTab)
+		}
+
+		sendSpecialKey(m, tea.KeyTab, 0)
+		assertContains(t, "中屏再按 Tab 回到主栏", m.Render(100, 32), "←→ 切视图")
+		sendSpecialKey(m, tea.KeyTab, tea.ModShift)
+		assertContains(t, "中屏 Shift+Tab 切左栏", m.Render(100, 32), "←→ Swarms/Nodes")
+		sendSpecialKey(m, tea.KeyTab, tea.ModShift)
+		assertContains(t, "中屏 Shift+Tab 回主栏", m.Render(100, 32), "←→ 切视图")
+	})
+
+	// 3. 窄屏（58x30）：单一大块 paneMain，Tab/Shift+Tab 保持在 paneMain 且不越权切子标签；←/→/h/l 负责切子标签
+	t.Run("narrow_single_pane_tab_stays_arrows_switch_tabs", func(t *testing.T) {
+		m := newModel(sampleSixViewSnapshot(), 58, 30)
+		frame := m.Render(58, 30)
+		assertFrame(t, "窄屏主栏", frame, 58, 30)
+		assertContains(t, "窄屏底栏", frame, "↑↓ 选择", "←→ 切视图")
+		assertNotContains(t, "窄屏不展示 Tab 切大块", frame, "Tab 切大块")
+
+		sendSpecialKey(m, tea.KeyTab, 0)
+		sendSpecialKey(m, tea.KeyTab, tea.ModShift)
+		if m.ActiveTab != 0 {
+			t.Fatalf("窄屏按 Tab/Shift+Tab 不得越权切换子标签，实际 ActiveTab=%d", m.ActiveTab)
+		}
+
+		sendSpecialKey(m, tea.KeyRight, 0)
+		if m.ActiveTab != 1 {
+			t.Fatalf("窄屏按 → 应切至 Board(1)，实际 %d", m.ActiveTab)
+		}
+		sendKey(m, 'h')
+		sendKey(m, 'h')
+		if m.ActiveTab != 5 {
+			t.Fatalf("窄屏按两次 h 应循环至 Forum(5)，实际 %d", m.ActiveTab)
+		}
+		assertFrame(t, "窄屏 Forum 视图", m.Render(58, 30), 58, 30)
+	})
+
+	// 4. 左栏空分区稳态保护：仅 Swarms 或仅 Nodes 时按 ←/→/h/l 稳态保留且不跳出左栏
+	t.Run("sidebar_empty_section_steady", func(t *testing.T) {
+		onlySwarms := sampleSixViewSnapshot()
+		onlySwarms.Nodes = nil
+		m1 := newModel(onlySwarms, 150, 40)
+		sendSpecialKey(m1, tea.KeyTab, tea.ModShift) // 进左栏
+		for _, fn := range []func(){
+			func() { sendSpecialKey(m1, tea.KeyRight, 0) },
+			func() { sendSpecialKey(m1, tea.KeyLeft, 0) },
+			func() { sendKey(m1, 'l') },
+			func() { sendKey(m1, 'h') },
+		} {
+			fn()
+			assertContains(t, "仅 Swarms 时左栏稳态", m1.Render(150, 40), "Swarm 详情", "←→ Swarms/Nodes")
+			if m1.ActiveTab != 0 {
+				t.Fatalf("左栏按左右键不得修改 ActiveTab")
+			}
+		}
+
+		onlyNodes := sampleSixViewSnapshot()
+		onlyNodes.Swarms = nil
+		m2 := newModel(onlyNodes, 150, 40)
+		sendSpecialKey(m2, tea.KeyTab, tea.ModShift) // 进左栏
+		sendSpecialKey(m2, tea.KeyRight, 0)
+		sendSpecialKey(m2, tea.KeyLeft, 0)
+		assertContains(t, "仅 Nodes 时左栏稳态", m2.Render(150, 40), "节点详情", "←→ Swarms/Nodes")
+	})
+
+	// 5. ←/→ 切至 Rooms / Agents 时按需触发异步详情加载（与 1-6 一致）
+	t.Run("arrows_trigger_async_detail_load_for_rooms_and_agents", func(t *testing.T) {
+		snap := sampleSixViewSnapshot()
+		rig := newTUIRig(t, &snap)
+		m, stub := rig.model, rig.stub
+
+		// 切到 Topology(4)，再按 → 进入 Rooms(5)，应触发 ReadMessages 拉取会议室状态
+		sendKey(m, '4')
+		settleUntil(t, m, sendSpecialKey(m, tea.KeyRight, 0), "右键进 Rooms 加载详情", frameHas(m, "立场正文在揭晓前保持密封"))
+		if m.ActiveTab != 4 {
+			t.Fatalf("从 Topology 按 → 应进入 Rooms(4)，实际 %d", m.ActiveTab)
+		}
+		stub.mu.Lock()
+		roomsLoaded := slices.Contains(stub.roomReads, "room://hub-local/rm-tui/1")
+		stub.mu.Unlock()
+		if !roomsLoaded {
+			t.Fatalf("按 → 进入 Rooms 应触发 ReadMessages 按需加载，实际 %v", stub.roomReads)
+		}
+
+		// 再按两次 → 经 Forum(6) 循环回 Agents(1)，应触发 ListAgentActivity 加载活动
+		sendSpecialKey(m, tea.KeyRight, 0)
+		settleUntil(t, m, sendSpecialKey(m, tea.KeyRight, 0), "右键回 Agents 加载活动", frameHas(m, "活动来自 ag-a1"))
+		if m.ActiveTab != 0 {
+			t.Fatalf("从 Forum 按 → 应循环回 Agents(0)，实际 %d", m.ActiveTab)
+		}
+	})
+
+	// 6. ? 帮助浮层与三档宽度零溢出、Modal 专用键位保留
+	t.Run("help_modal_and_modal_keys_preserved", func(t *testing.T) {
+		for _, dim := range [][2]int{{58, 30}, {100, 32}, {150, 40}} {
+			w, h := dim[0], dim[1]
+			m := newModel(sampleSixViewSnapshot(), w, h)
+			sendKey(m, '?')
+			helpFrame := m.Render(w, h)
+			assertFrame(t, fmt.Sprintf("帮助浮层 %dx%d", w, h), helpFrame, w, h)
+			assertContains(t, "帮助浮层新键位说明", helpFrame, "Tab Shift+Tab", "↑ ↓ j k", "← → h l", "Swarms/Nodes")
+		}
+
+		// 审批 Modal 内 Tab / ← / → 仍切换批准/拒绝选项，不影响底层 ActiveTab
+		m := newModel(sampleSixViewSnapshot(), 150, 40)
+		sendKey(m, '3')
+		sendKey(m, 'a')
+		sendSpecialKey(m, tea.KeyRight, 0)
+		assertContains(t, "审批 Modal 右键切拒绝", m.Render(150, 40), "✕ 拒绝")
+		sendSpecialKey(m, tea.KeyTab, 0)
+		assertContains(t, "审批 Modal Tab 切回批准", m.Render(150, 40), "✓ 批准")
+		if m.ActiveTab != 2 {
+			t.Fatalf("审批 Modal 内按 Tab/→ 不应改动底层 ActiveTab，实际 %d", m.ActiveTab)
+		}
+	})
+}

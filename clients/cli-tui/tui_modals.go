@@ -910,10 +910,11 @@ func (m *BoardTUIModel) helpBody(d *docBuilder) {
 		keys  [][2]string
 	}{
 		{"导航", [][2]string{
-			{"1 – 6", "Agents / Board / Inbox / Topology / Rooms / Forum"},
-			{"j k ↑ ↓", "移动光标；详情栏内滚动"},
+			{"Tab Shift+Tab", "切换大块焦点（左栏 / 主工作区 / 右详情栏）"},
+			{"↑ ↓ j k", "大块内上下切换条目；右详情栏内滚动"},
+			{"← → h l", "大块内切子标签（左栏切 Swarms/Nodes，中栏切 1–6 视图）"},
+			{"1 – 6", "直达 Agents / Board / Inbox / Topology / Rooms / Forum"},
 			{"g G PgUp PgDn", "跳到首尾 / 翻页"},
-			{"Tab h l", "切换左栏、主列表、详情栏"},
 			{"[ ]", "上一个 / 下一个 Swarm"},
 			{"Enter", "展开完整详情或进入审批"},
 			{"/", "实时筛选；论坛中按 Enter 做全文检索"},
