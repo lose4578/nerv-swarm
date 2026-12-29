@@ -6,15 +6,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
 
 	"github.com/nerv-project/nerv/vnext/core"
 	"github.com/nerv-project/nerv/vnext/worktree"
 )
 
 // WorktreeAdapter 将 *worktree.Manager 适配为 core.WorktreeManager，
-// 并将 worktree 哨兵错误准确映射至 core 哨兵错误。
+// 并将 worktree 哨兵错误准确映射至 core 哨兵错误，同时记录已创建工作树基线元数据供 Arbiter 追踪。
 type WorktreeAdapter struct {
-	mgr *worktree.Manager
+	mgr     *worktree.Manager
+	mu      sync.RWMutex
+	tracked map[string]core.WorktreeInfo
 }
 
 var _ core.WorktreeManager = (*WorktreeAdapter)(nil)
@@ -24,7 +29,22 @@ func NewWorktreeAdapter(mgr *worktree.Manager) *WorktreeAdapter {
 	if mgr == nil {
 		mgr = worktree.NewManager("")
 	}
-	return &WorktreeAdapter{mgr: mgr}
+	return &WorktreeAdapter{
+		mgr:     mgr,
+		tracked: make(map[string]core.WorktreeInfo),
+	}
+}
+
+// Lookup 查询由本适配器创建的工作树分支与基线提交元数据。
+func (a *WorktreeAdapter) Lookup(worktreeDir string) (core.WorktreeInfo, bool) {
+	dir := strings.TrimSpace(worktreeDir)
+	if dir == "" {
+		return core.WorktreeInfo{}, false
+	}
+	a.mu.RLock()
+	info, ok := a.tracked[filepath.Clean(dir)]
+	a.mu.RUnlock()
+	return info, ok
 }
 
 // IsGitRepo 报告目标目录是否位于有效 Git 工作树内。
@@ -38,7 +58,9 @@ func (a *WorktreeAdapter) Create(ctx context.Context, repoDir, swarmID, agentNam
 	if err != nil {
 		return core.WorktreeInfo{}, mapWorktreeErr(err)
 	}
-	return toCoreWorktreeInfo(info), nil
+	out := toCoreWorktreeInfo(info)
+	a.recordTracked(out)
+	return out, nil
 }
 
 // BranchFrom 从指定提交引用创建隔离分支与工作树。
@@ -47,7 +69,9 @@ func (a *WorktreeAdapter) BranchFrom(ctx context.Context, repoDir, baseRef, swar
 	if err != nil {
 		return core.WorktreeInfo{}, mapWorktreeErr(err)
 	}
-	return toCoreWorktreeInfo(info), nil
+	out := toCoreWorktreeInfo(info)
+	a.recordTracked(out)
+	return out, nil
 }
 
 // DiffStat 统计指定工作树相对 HEAD 的差异摘要。
@@ -79,7 +103,23 @@ func (a *WorktreeAdapter) SnapshotDirty(ctx context.Context, worktreeDir, agentN
 
 // Cleanup 安全回收隔离工作树；非 force 模式下遇到脏工作树保留现场并返回 core.ErrDirtyWorktree。
 func (a *WorktreeAdapter) Cleanup(ctx context.Context, repoDir, worktreeDir, branch string, force bool) error {
-	return mapWorktreeErr(a.mgr.Cleanup(ctx, repoDir, worktreeDir, branch, force))
+	if err := mapWorktreeErr(a.mgr.Cleanup(ctx, repoDir, worktreeDir, branch, force)); err != nil {
+		return err
+	}
+	if dir := strings.TrimSpace(worktreeDir); dir != "" {
+		a.mu.Lock()
+		delete(a.tracked, filepath.Clean(dir))
+		a.mu.Unlock()
+	}
+	return nil
+}
+
+func (a *WorktreeAdapter) recordTracked(info core.WorktreeInfo) {
+	if dir := strings.TrimSpace(info.Dir); dir != "" {
+		a.mu.Lock()
+		a.tracked[filepath.Clean(dir)] = info
+		a.mu.Unlock()
+	}
 }
 
 func toCoreWorktreeInfo(info worktree.Info) core.WorktreeInfo {

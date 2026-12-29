@@ -55,9 +55,9 @@ func (t *footprintTracker) reset(swarmID, agentName, agentID string) {
 	t.mu.Unlock()
 }
 
-func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, agentID, workDir string, ev core.RunnerEvent) {
+func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, agentID, workDir string, ev core.RunnerEvent) *core.WorktreeDiff {
 	if strings.TrimSpace(swarmID) == "" || strings.TrimSpace(agentName) == "" {
-		return
+		return nil
 	}
 	observed := ev.ObservedAt
 	if observed.IsZero() {
@@ -66,10 +66,13 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 		observed = observed.UTC()
 	}
 
+	var diffSnap *core.WorktreeDiff
 	var diffFiles []string
 	if ev.Kind == core.RunnerEventTurnDone && t.worktree != nil && isLinkedWorktree(workDir) {
 		diffCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		if diff, err := t.worktree.DiffStat(diffCtx, workDir); err == nil {
+			d := diff
+			diffSnap = &d
 			diffFiles = diff.ChangedFiles
 		}
 		cancel()
@@ -84,7 +87,7 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 	}
 	if ent.agentID != agentID {
 		t.mu.Unlock()
-		return
+		return diffSnap
 	}
 
 	changed := false
@@ -123,14 +126,14 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 		changed = true
 
 	case core.RunnerEventCompacted:
-		if ev.CompactCount != nil {
+		if ev.CompactCount != nil && *ev.CompactCount >= 0 {
 			v := *ev.CompactCount
 			ent.fp.CompactCount = &v
 			changed = true
 		}
 
 	case core.RunnerEventUsage:
-		if ev.FillRatio != nil {
+		if ev.FillRatio != nil && *ev.FillRatio >= 0 && *ev.FillRatio <= 1 {
 			v := *ev.FillRatio
 			ent.fp.FillRatio = &v
 			changed = true
@@ -143,9 +146,10 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 	t.mu.Unlock()
 
 	if !changed || ctx.Err() != nil {
-		return
+		return diffSnap
 	}
 	t.persist(ctx, swarmID, agentName, agentID)
+	return diffSnap
 }
 
 func (t *footprintTracker) persist(ctx context.Context, swarmID, agentName, agentID string) {
@@ -176,14 +180,46 @@ func (t *footprintTracker) overlayLocked(agent *core.AgentInfo) {
 
 type footprintStore struct {
 	core.Store
-	tracker *footprintTracker
+	tracker          *footprintTracker
+	onSwarmSaved     func(core.SwarmInfo)
+	onAgentSaved     func(core.AgentInfo)
+	onMessageDone    func(core.Message)
+	resolveAgentNode func(agentID string) (string, bool)
+}
+
+func (s *footprintStore) SaveSwarm(ctx context.Context, swarm core.SwarmInfo) error {
+	if err := s.Store.SaveSwarm(ctx, swarm); err != nil {
+		return err
+	}
+	if s.onSwarmSaved != nil {
+		s.onSwarmSaved(swarm)
+	}
+	return nil
+}
+
+func (s *footprintStore) AppendMessage(ctx context.Context, msg core.Message) (core.Message, error) {
+	saved, err := s.Store.AppendMessage(ctx, msg)
+	if err != nil {
+		return core.Message{}, err
+	}
+	if saved.Done && s.onMessageDone != nil {
+		s.onMessageDone(saved)
+	}
+	return saved, nil
 }
 
 func (s *footprintStore) SaveAgent(ctx context.Context, agent core.AgentInfo) error {
 	s.tracker.persistMu.Lock()
 	defer s.tracker.persistMu.Unlock()
 	s.tracker.overlayLocked(&agent)
-	return s.Store.SaveAgent(ctx, agent)
+	s.overlayNode(&agent)
+	if err := s.Store.SaveAgent(ctx, agent); err != nil {
+		return err
+	}
+	if s.onAgentSaved != nil {
+		s.onAgentSaved(agent)
+	}
+	return nil
 }
 
 func (s *footprintStore) GetAgent(ctx context.Context, swarmID, name string) (core.AgentInfo, error) {
@@ -192,6 +228,7 @@ func (s *footprintStore) GetAgent(ctx context.Context, swarmID, name string) (co
 		return core.AgentInfo{}, err
 	}
 	s.tracker.overlayLocked(&agent)
+	s.overlayNode(&agent)
 	return agent, nil
 }
 
@@ -202,8 +239,18 @@ func (s *footprintStore) ListAgents(ctx context.Context, swarmID string) ([]core
 	}
 	for i := range agents {
 		s.tracker.overlayLocked(&agents[i])
+		s.overlayNode(&agents[i])
 	}
 	return agents, nil
+}
+
+func (s *footprintStore) overlayNode(agent *core.AgentInfo) {
+	if s.resolveAgentNode == nil || strings.TrimSpace(agent.ID) == "" {
+		return
+	}
+	if nodeID, ok := s.resolveAgentNode(agent.ID); ok && nodeID != "" {
+		agent.NodeID = nodeID
+	}
 }
 
 func mergeFootprint(base, sideband *core.ContextFootprint) core.ContextFootprint {

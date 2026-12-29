@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -16,15 +17,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nerv-project/nerv/vnext/api"
+	"github.com/nerv-project/nerv/vnext/arbiter"
 	"github.com/nerv-project/nerv/vnext/core"
 	"github.com/nerv-project/nerv/vnext/driverbridge"
 	"github.com/nerv-project/nerv/vnext/mcp"
 	"github.com/nerv-project/nerv/vnext/storage"
+	"github.com/nerv-project/nerv/vnext/transport"
 	"github.com/nerv-project/nerv/vnext/worktree"
 )
 
 // Version 为 NERV vNext 单二进制与 Headless 运行时版本号。
 const Version = "v0.1.0-vnext"
+
+const defaultArbiterEvalInterval = 30 * time.Second
 
 // Config 定义 Runtime 组合根初始化配置。
 type Config struct {
@@ -50,6 +56,26 @@ type Config struct {
 	VerdictHandler     mcp.VerdictHandler
 	PoolProvider       mcp.PoolProvider
 	DriverConfig       driverbridge.Config
+
+	// Cut 3：Fresh Arbiter 动态裁决装配选项。
+	ArbiterConfig       arbiter.Config
+	ArbiterExecutor     arbiter.ArbiterExecutor
+	ArbiterEvalInterval time.Duration
+
+	// Cut 4：纯 Headless 玻璃观察窗 API 与可插拔 Auth 配置。
+	AuthToken       string
+	CORSAllowOrigin string
+
+	// Cut 4：单机默认零开销或嵌入式 NATS/LeafNode 透明多机池配置。
+	PoolMode             string // "" / "local"（默认零 NATS 开销）| "hub" | "leaf"
+	LeafListenAddr       string
+	HubURL               string
+	PoolToken            string
+	AdvertiseHTTPAddr    string
+	PoolClientListenAddr string
+	PoolMaxAgents        int
+	PoolAnnounceInterval time.Duration
+	PoolNodeTTL          time.Duration
 }
 
 // SwarmStatusView 描述只读 /status 响应中单个蜂群的实时视图。
@@ -81,29 +107,42 @@ func DefaultDataDir() (string, error) {
 	return filepath.Join(home, ".nerv-next"), nil
 }
 
-// Runtime 是 NERV vNext 纯 Headless 单机运行时的极薄组合根。
+// Runtime 是 NERV vNext 纯 Headless 运行时的极薄组合根，统一装配存储、事件总线、
+// 工作树隔离、异构驱动桥、透明单机/多机资源池、Fresh Arbiter、MCP 内核与观测 API。
 type Runtime struct {
-	dataDir    string
-	workDir    string
-	nodeID     string
-	ownerID    string
-	listenAddr string
-	baseURL    string
-	startedAt  time.Time
+	dataDir        string
+	workDir        string
+	nodeID         string
+	ownerID        string
+	listenAddr     string
+	baseURL        string
+	authToken      string
+	defaultModel   string
+	defaultEffort  string
+	spillThreshold int
+	startedAt      time.Time
 
-	rawStore    *storage.SQLiteStore
-	store       core.Store
-	bus         *core.MemoryBus
-	worktree    core.WorktreeManager
-	rawRunner   core.Runner
-	ownedBridge *driverbridge.BridgeRunner
-	runner      *observingRunner
-	auth        core.Authenticator
-	authz       core.Authorizer
-	engine      *mcp.Engine
-	handler     http.Handler
-	httpServer  *http.Server
-	httpWG      sync.WaitGroup
+	rawStore     *storage.SQLiteStore
+	store        core.Store
+	bus          *core.MemoryBus
+	wtAdapter    *WorktreeAdapter
+	worktree     core.WorktreeManager
+	rawRunner    core.Runner
+	poolRunner   core.Runner
+	ownedBridge  *driverbridge.BridgeRunner
+	runner       *observingRunner
+	pool         transport.Pool
+	localPool    *transport.LocalPool
+	meshPool     *transport.MeshPool
+	poolProvider mcp.PoolProvider
+	auth         core.Authenticator
+	authz        core.Authorizer
+	arbiter      *arbiter.Engine
+	engine       *mcp.Engine
+	apiServer    *api.Server
+	handler      http.Handler
+	httpServer   *http.Server
+	httpWG       sync.WaitGroup
 
 	tracker *footprintTracker
 
@@ -115,11 +154,19 @@ type Runtime struct {
 	closeErr  error
 }
 
-// New 装配 SQLiteStore、MemoryBus、WorktreeAdapter、Runner、MCP Engine 与 Headless HTTP 服务。
+// New 装配 SQLiteStore、MemoryBus、WorktreeAdapter、TransportPool、Arbiter、MCP Engine 与 Headless HTTP/API 服务。
 func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if cfg.ArbiterEvalInterval < 0 {
+		return nil, fmt.Errorf("%w: ArbiterEvalInterval 不能为负数 (%s)", core.ErrInvalidArgument, cfg.ArbiterEvalInterval)
+	}
+	evalInterval := cfg.ArbiterEvalInterval
+	if evalInterval == 0 {
+		evalInterval = defaultArbiterEvalInterval
+	}
+
 	dataDir, err := resolveDataDir(cfg.DataDir)
 	if err != nil {
 		return nil, err
@@ -137,13 +184,10 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	if ownerID == "" {
 		ownerID = core.DefaultOwnerID
 	}
-	auth := cfg.Auth
-	if auth == nil {
-		auth = core.NoopAuth{DefaultOwnerID: ownerID}
-	}
-	authz := cfg.Authorizer
-	if authz == nil {
-		authz = core.NoopAuth{DefaultOwnerID: ownerID}
+
+	auth, authz, artifactAuth, artifactAuthz, artifactClientToken, err := resolveAuthComponents(cfg, ownerID)
+	if err != nil {
+		return nil, err
 	}
 
 	rawStore, err := storage.OpenSQLiteStore(ctx, dataDir)
@@ -209,36 +253,134 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	baseURL := "http://" + normalizeConnectAddr(actualAddr)
 
 	watchCtx, watchCancel := context.WithCancel(context.Background())
+	cleanupWatch := true
+	defer func() {
+		if cleanupWatch {
+			watchCancel()
+		}
+	}()
+
 	tracker := newFootprintTracker(rawStore, wtAdapter)
 	rt := &Runtime{
-		dataDir:     dataDir,
-		workDir:     workDir,
-		nodeID:      nodeID,
-		ownerID:     ownerID,
-		listenAddr:  actualAddr,
-		baseURL:     baseURL,
-		startedAt:   time.Now().UTC(),
-		rawStore:    rawStore,
-		store:       &footprintStore{Store: rawStore, tracker: tracker},
-		bus:         bus,
-		worktree:    wtAdapter,
-		rawRunner:   rawRunner,
-		ownedBridge: ownedBridge,
-		auth:        auth,
-		authz:       authz,
-		tracker:     tracker,
-		watchCtx:    watchCtx,
-		watchCancel: watchCancel,
+		dataDir:        dataDir,
+		workDir:        workDir,
+		nodeID:         nodeID,
+		ownerID:        ownerID,
+		listenAddr:     actualAddr,
+		baseURL:        baseURL,
+		authToken:      strings.TrimSpace(cfg.AuthToken),
+		defaultModel:   strings.TrimSpace(cfg.DefaultModel),
+		defaultEffort:  strings.TrimSpace(cfg.DefaultEffort),
+		spillThreshold: cfg.SpillThreshold,
+		startedAt:      time.Now().UTC(),
+		rawStore:       rawStore,
+		bus:            bus,
+		wtAdapter:      wtAdapter,
+		worktree:       wtAdapter,
+		rawRunner:      rawRunner,
+		ownedBridge:    ownedBridge,
+		poolProvider:   cfg.PoolProvider,
+		auth:           auth,
+		authz:          authz,
+		tracker:        tracker,
+		watchCtx:       watchCtx,
+		watchCancel:    watchCancel,
 	}
+
+	pool, localPool, meshPool, err := buildTransportPool(
+		cfg, nodeID, baseURL, artifactClientToken, rawRunner, rawStore,
+		func() int {
+			if rt.runner == nil {
+				return 0
+			}
+			return rt.runner.activeCount()
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	rt.pool = pool
+	rt.localPool = localPool
+	rt.meshPool = meshPool
+	rt.poolRunner = pool.Runner()
+
+	var resolveAgentNode func(string) (string, bool)
+	if meshPool != nil {
+		resolveAgentNode = meshPool.PooledRunner().NodeOf
+	}
+	rt.store = &footprintStore{
+		Store:            pool.Store(),
+		tracker:          tracker,
+		resolveAgentNode: resolveAgentNode,
+		onSwarmSaved: func(sw core.SwarmInfo) {
+			if rt.arbiter != nil && strings.TrimSpace(sw.Title) != "" {
+				rt.arbiter.SetSwarmGoal(sw.ID, sw.Title)
+			}
+		},
+		onAgentSaved: func(ag core.AgentInfo) {
+			if rt.arbiter != nil && (ag.State == core.AgentStateKilled || ag.State == core.AgentStateStopped) {
+				rt.arbiter.UntrackAgent(ag.SwarmID, ag.Name)
+			}
+		},
+		onMessageDone: func(msg core.Message) {
+			if rt.arbiter == nil {
+				return
+			}
+			rt.arbiter.RecordProgress(msg.SwarmID, msg.SenderName, arbiter.ProgressReport{
+				Kind:        "post_done",
+				ArtifactURI: firstArtifactURI(msg.SpilledURI, msg.Refs),
+				ObservedAt:  msg.CreatedAt,
+			})
+		},
+	}
+
 	rt.runner = &observingRunner{
-		Runner:   rawRunner,
+		Runner:   rt.poolRunner,
 		rt:       rt,
 		sessions: make(map[string]trackedSession),
+	}
+
+	arbCfg := cfg.ArbiterConfig
+	if arbCfg.Store == nil {
+		arbCfg.Store = rt.store
+	}
+	if arbCfg.Runner == nil {
+		arbCfg.Runner = rt.runner
+	}
+	if arbCfg.Bus == nil {
+		arbCfg.Bus = bus
+	}
+	if arbCfg.Worktree == nil {
+		arbCfg.Worktree = wtAdapter
+	}
+	if strings.TrimSpace(arbCfg.MCPBaseURL) == "" {
+		arbCfg.MCPBaseURL = baseURL
+	}
+	if arbCfg.Executor == nil {
+		arbCfg.Executor = cfg.ArbiterExecutor
+	}
+	arbEngine, err := arbiter.NewEngine(arbCfg)
+	if err != nil {
+		return nil, fmt.Errorf("初始化 Fresh Arbiter 引擎失败: %w", err)
+	}
+	rt.arbiter = arbEngine
+	if existingSwarms, listErr := rawStore.ListSwarms(ctx); listErr == nil {
+		for _, sw := range existingSwarms {
+			if strings.TrimSpace(sw.Title) != "" {
+				arbEngine.SetSwarmGoal(sw.ID, sw.Title)
+			}
+		}
 	}
 
 	debateRunner := cfg.DebateRunner
 	if debateRunner == nil {
 		debateRunner = rt.defaultDebateRunner
+	}
+	verdictHandler := cfg.VerdictHandler
+	if verdictHandler == nil {
+		verdictHandler = func(vctx context.Context, call mcp.CallContext, verdict core.ArbiterVerdict) error {
+			return rt.arbiter.ReceiveVerdict(vctx, call.SwarmID, call.AgentName, verdict)
+		}
 	}
 
 	eng, err := mcp.NewEngine(mcp.Config{
@@ -249,8 +391,8 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		Authenticator:      auth,
 		Authorizer:         authz,
 		DebateRunner:       debateRunner,
-		VerdictHandler:     cfg.VerdictHandler,
-		PoolProvider:       cfg.PoolProvider,
+		VerdictHandler:     verdictHandler,
+		PoolProvider:       rt.PoolNodes,
 		MCPBaseURL:         baseURL,
 		LocalNodeID:        nodeID,
 		DefaultHarness:     cfg.DefaultHarness,
@@ -263,11 +405,31 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		DebateRoundTimeout: cfg.DebateRoundTimeout,
 	})
 	if err != nil {
-		watchCancel()
 		return nil, fmt.Errorf("初始化 MCP 内核失败: %w", err)
 	}
 	rt.engine = eng
-	rt.handler = rt.buildHTTPHandler()
+
+	apiSrv, err := api.NewServer(api.Deps{
+		Store:           rt.store,
+		Bus:             bus,
+		Auth:            auth,
+		Authorizer:      authz,
+		SwarmController: &runtimeSwarmController{rt: rt},
+		WorktreeDiff:    wtAdapter,
+		Pool:            api.PoolReaderFunc(rt.PoolNodes),
+		Arbiter:         api.ArbiterReaderFunc(rt.listArbiterRecords),
+		Version:         Version,
+		NodeID:          nodeID,
+		DefaultWorkDir:  workDir,
+		CORSAllowOrigin: cfg.CORSAllowOrigin,
+	})
+	if err != nil {
+		_ = eng.Close()
+		return nil, fmt.Errorf("初始化观测 API 服务失败: %w", err)
+	}
+	rt.apiServer = apiSrv
+
+	rt.handler = rt.buildHTTPHandler(artifactAuth, artifactAuthz)
 	rt.httpServer = &http.Server{
 		Handler:           rt.handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -276,6 +438,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	cleanupStore = false
 	cleanupBridge = false
 	cleanupListener = false
+	cleanupWatch = false
 
 	rt.httpWG.Add(1)
 	go func() {
@@ -283,6 +446,16 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = rt.httpServer.Serve(ln)
 	}()
 
+	if rt.meshPool != nil {
+		if err := rt.meshPool.Start(ctx); err != nil {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = rt.Close(closeCtx)
+			cancel()
+			return nil, fmt.Errorf("启动多机 MeshPool(%s) 失败: %w", rt.meshPool.Mode(), err)
+		}
+	}
+
+	rt.startArbiterLoop(evalInterval)
 	return rt, nil
 }
 
@@ -292,13 +465,52 @@ func (r *Runtime) BaseURL() string { return r.baseURL }
 // ListenAddr 返回实际绑定的 TCP 地址。
 func (r *Runtime) ListenAddr() string { return r.listenAddr }
 
-// Handler 返回挂载 /mcp/{worker,coordinator,arbiter}、/healthz 与 /status 的 HTTP 处理器。
+// Handler 返回挂载 /mcp/{worker,coordinator,arbiter}、/v1/* API、/healthz 与 /status 的 HTTP 处理器。
 func (r *Runtime) Handler() http.Handler { return r.handler }
 
 // Engine 返回共享 MCP 执行内核。
 func (r *Runtime) Engine() *mcp.Engine { return r.engine }
 
-// Store 返回带旁路足迹融合视图的存储接口。
+// Arbiter 返回装配好的 Fresh Arbiter 动态裁决引擎。
+func (r *Runtime) Arbiter() *arbiter.Engine { return r.arbiter }
+
+// APIServer 返回装配好的纯 Headless 玻璃观察窗 HTTP/SSE API 实例。
+func (r *Runtime) APIServer() *api.Server { return r.apiServer }
+
+// Pool 返回底层单机 LocalPool 或多机 MeshPool 门面。
+func (r *Runtime) Pool() transport.Pool { return r.pool }
+
+// LeafURL 返回 Hub 模式下的 LeafNode 接入地址（非 hub 模式返回空字符串）。
+func (r *Runtime) LeafURL() string {
+	if r.meshPool == nil {
+		return ""
+	}
+	return r.meshPool.LeafURL()
+}
+
+// LeafListenAddr 返回 Hub 模式下实际绑定的 LeafNode host:port 地址（非 hub 模式返回空字符串）。
+func (r *Runtime) LeafListenAddr() string {
+	if r.meshPool == nil {
+		return ""
+	}
+	return r.meshPool.LeafListenAddr()
+}
+
+// PoolNodes 返回单机或全集群在线节点快照，供 MCP agent(pool) 与 /v1/status 共享消费。
+func (r *Runtime) PoolNodes(ctx context.Context) ([]core.PoolNode, error) {
+	if r.poolProvider != nil {
+		return r.poolProvider(ctx)
+	}
+	if r.meshPool != nil {
+		return r.meshPool.PoolNodes(ctx)
+	}
+	if r.localPool != nil {
+		return r.localPool.PoolNodes(ctx)
+	}
+	return []core.PoolNode{}, nil
+}
+
+// Store 返回带旁路足迹融合与可选跨机透明拉取的存储接口。
 func (r *Runtime) Store() core.Store { return r.store }
 
 // Bus 返回零轮询事件总线。
@@ -309,7 +521,10 @@ func (r *Runtime) Runner() core.Runner { return r.runner }
 
 // ServeStdio 启动外部单对话宿主的 Stdio JSON-RPC 2.0 入口。
 func (r *Runtime) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
-	actor, err := r.auth.Authenticate(ctx, core.AuthMetadata{ActorHint: "coordinator"})
+	actor, err := r.auth.Authenticate(ctx, core.AuthMetadata{
+		Token:     r.authToken,
+		ActorHint: "coordinator",
+	})
 	if err != nil {
 		return fmt.Errorf("Stdio 身份认证失败: %w", err)
 	}
@@ -321,7 +536,7 @@ func (r *Runtime) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) e
 	})
 }
 
-// Close 幂等且优雅地关闭 HTTP、停止后台辩论与旁路观测、终止全部活跃会话并关闭 SQLite。
+// Close 幂等且优雅地关闭活跃 SSE 流、HTTP 服务、Arbiter 周期循环、后台辩论、活跃会话、MeshPool 与 SQLite。
 func (r *Runtime) Close(ctx context.Context) error {
 	r.closeOnce.Do(func() {
 		if ctx == nil {
@@ -330,6 +545,12 @@ func (r *Runtime) Close(ctx context.Context) error {
 			defer cancel()
 		}
 		var errs []error
+
+		// 先关闭 SSE 长连接与取消后台监测/Arbiter 循环，避免 HTTP Shutdown 阻塞。
+		if r.apiServer != nil {
+			r.apiServer.Close()
+		}
+		r.watchCancel()
 
 		if r.httpServer != nil {
 			if err := r.httpServer.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -343,12 +564,19 @@ func (r *Runtime) Close(ctx context.Context) error {
 			}
 		}
 
-		// 先取消旁路事件监听并等待退出，避免关停期间继续写 SQLite 或残留订阅协程。
-		r.watchCancel()
+		// 等待全部旁路事件监听、EvaluateDue 与在途 HandleAlert 退出，避免继续写 SQLite。
 		r.watchWG.Wait()
 
-		if err := r.runner.killAll(ctx); err != nil {
-			errs = append(errs, err)
+		// 在关闭 MeshPool 之前终止残留会话，确保远端 kill RPC 可正常送达。
+		if r.runner != nil {
+			if err := r.runner.killAll(ctx); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if r.pool != nil {
+			if err := r.pool.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("关闭资源池失败: %w", err))
+			}
 		}
 		if r.ownedBridge != nil {
 			if err := r.ownedBridge.Close(ctx); err != nil {
@@ -365,28 +593,56 @@ func (r *Runtime) Close(ctx context.Context) error {
 	return r.closeErr
 }
 
-func (r *Runtime) buildHTTPHandler() http.Handler {
+func (r *Runtime) startArbiterLoop(interval time.Duration) {
+	if r.arbiter == nil || interval <= 0 {
+		return
+	}
+	r.watchWG.Add(1)
+	go func() {
+		defer r.watchWG.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.watchCtx.Done():
+				return
+			case <-ticker.C:
+				_, _ = r.arbiter.EvaluateDue(r.watchCtx)
+			}
+		}
+	}()
+}
+
+func (r *Runtime) dispatchArbiterAlert(alert arbiter.Alert) {
+	if r.arbiter == nil || r.watchCtx.Err() != nil {
+		return
+	}
+	r.watchWG.Add(1)
+	go func() {
+		defer r.watchWG.Done()
+		_, _ = r.arbiter.HandleAlert(r.watchCtx, alert)
+	}()
+}
+
+func (r *Runtime) listArbiterRecords(_ context.Context, swarmID string) ([]api.ArbiterRecord, error) {
+	if r.arbiter == nil {
+		return []api.ArbiterRecord{}, nil
+	}
+	return mapArbiterRecords(r.arbiter.Records(swarmID)), nil
+}
+
+func (r *Runtime) buildHTTPHandler(artifactAuth core.Authenticator, artifactAuthz core.Authorizer) http.Handler {
 	mux := http.NewServeMux()
 	mcpHandler := mcp.NewHTTPHandler(r.engine)
 	mux.Handle(mcp.PathWorker, mcpHandler)
 	mux.Handle(mcp.PathCoordinator, mcpHandler)
 	mux.Handle(mcp.PathArbiter, mcpHandler)
-	mux.HandleFunc("/healthz", r.handleHealthz)
 	mux.HandleFunc("/status", r.handleStatus)
-	return mux
-}
-
-func (r *Runtime) handleHealthz(w http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodGet && req.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		http.Error(w, "仅支持 GET/HEAD 请求", http.StatusMethodNotAllowed)
-		return
+	if r.meshPool != nil {
+		mux.Handle(transport.ArtifactHTTPPathPrefix, r.meshPool.ArtifactHandler(artifactAuth, artifactAuthz))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"node_id": r.nodeID,
-		"version": Version,
-	})
+	mux.Handle("/", r.apiServer)
+	return mux
 }
 
 func (r *Runtime) handleStatus(w http.ResponseWriter, req *http.Request) {
@@ -457,10 +713,14 @@ func (r *Runtime) handleStatus(w http.ResponseWriter, req *http.Request) {
 	})
 }
 
-// defaultDebateRunner 基于底层 Runner 为单个参评者启动临时只读孤立会话（无 MCP 入口、盲评互不可见），
+// defaultDebateRunner 基于底层池化 Runner 为单个参评者启动临时只读孤立会话（无 MCP 入口、盲评互不可见），
 // 收集其本轮立场并确保无论成功/失败/超时均立即回收子进程。
 func (r *Runtime) defaultDebateRunner(ctx context.Context, req mcp.DebateParticipantRequest) (mcp.DebateParticipantResult, error) {
-	if r.rawRunner == nil {
+	runner := r.poolRunner
+	if runner == nil {
+		runner = r.rawRunner
+	}
+	if runner == nil {
 		return mcp.DebateParticipantResult{}, fmt.Errorf("%w: 未配置 Runner，无法执行异步盲评", core.ErrUnsupported)
 	}
 	workDir := r.workDir
@@ -474,7 +734,7 @@ func (r *Runtime) defaultDebateRunner(ctx context.Context, req mcp.DebatePartici
 
 	prompt := buildDebatePrompt(req)
 	agentID := fmt.Sprintf("debp-%s-r%d-%s-%s", req.DebateID, req.Round, req.Participant.Name, shortHex())
-	handle, err := r.rawRunner.Spawn(ctx, core.SpawnRequest{
+	handle, err := runner.Spawn(ctx, core.SpawnRequest{
 		SwarmID:      req.SwarmID,
 		AgentID:      agentID,
 		AgentName:    req.Participant.Name,
@@ -493,17 +753,17 @@ func (r *Runtime) defaultDebateRunner(ctx context.Context, req mcp.DebatePartici
 	defer func() {
 		killCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = r.rawRunner.Kill(killCtx, handle)
+		_ = runner.Kill(killCtx, handle)
 	}()
 
 	evCtx, evCancel := context.WithCancel(ctx)
 	defer evCancel()
-	evCh, err := r.rawRunner.Events(evCtx, handle)
+	evCh, err := runner.Events(evCtx, handle)
 	if err != nil {
 		return mcp.DebateParticipantResult{}, fmt.Errorf("订阅盲评审员 %s 事件失败: %w", req.Participant.Name, err)
 	}
 
-	turnID, err := r.rawRunner.SendTurn(ctx, handle, core.TurnRequest{Prompt: prompt})
+	turnID, err := runner.SendTurn(ctx, handle, core.TurnRequest{Prompt: prompt})
 	if err != nil {
 		return mcp.DebateParticipantResult{}, fmt.Errorf("下发盲评审题至 %s 失败: %w", req.Participant.Name, err)
 	}
@@ -513,7 +773,7 @@ func (r *Runtime) defaultDebateRunner(ctx context.Context, req mcp.DebatePartici
 		select {
 		case <-ctx.Done():
 			cancelCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = r.rawRunner.CancelTurn(cancelCtx, handle, turnID)
+			_ = runner.CancelTurn(cancelCtx, handle, turnID)
 			cancel()
 			return mcp.DebateParticipantResult{}, ctx.Err()
 		case ev, ok := <-evCh:
@@ -561,10 +821,16 @@ func (r *Runtime) defaultDebateRunner(ctx context.Context, req mcp.DebatePartici
 }
 
 func (r *Runtime) firstAvailableHarness(ctx context.Context) string {
-	if caps, err := r.rawRunner.Harnesses(ctx); err == nil {
-		for _, c := range caps {
-			if c.Available && c.Name != "" {
-				return c.Name
+	runner := r.poolRunner
+	if runner == nil {
+		runner = r.rawRunner
+	}
+	if runner != nil {
+		if caps, err := runner.Harnesses(ctx); err == nil {
+			for _, c := range caps {
+				if c.Available && c.Name != "" {
+					return c.Name
+				}
 			}
 		}
 	}
@@ -588,6 +854,9 @@ func buildDebatePrompt(req mcp.DebateParticipantRequest) string {
 
 type trackedSession struct {
 	handle      core.SessionHandle
+	swarmID     string
+	agentName   string
+	role        core.AgentRole
 	watchCancel context.CancelFunc
 }
 
@@ -599,15 +868,28 @@ type observingRunner struct {
 }
 
 func (o *observingRunner) Spawn(ctx context.Context, req core.SpawnRequest) (core.SessionHandle, error) {
+	req = o.attachAuthTokenEnv(req)
 	handle, err := o.Runner.Spawn(ctx, req)
 	if err != nil {
 		return core.SessionHandle{}, err
+	}
+	if req.Role == core.AgentRoleArbiter {
+		o.mu.Lock()
+		o.sessions[handle.AgentID] = trackedSession{
+			handle:    handle,
+			swarmID:   req.SwarmID,
+			agentName: req.AgentName,
+			role:      req.Role,
+		}
+		o.mu.Unlock()
+		return handle, nil
 	}
 	o.startWatching(req, handle)
 	return handle, nil
 }
 
 func (o *observingRunner) Fork(ctx context.Context, req core.ForkRequest) (core.SessionHandle, error) {
+	req.Spawn = o.attachAuthTokenEnv(req.Spawn)
 	handle, err := o.Runner.Fork(ctx, req)
 	if err != nil {
 		return core.SessionHandle{}, err
@@ -622,11 +904,25 @@ func (o *observingRunner) Kill(ctx context.Context, handle core.SessionHandle) e
 	delete(o.sessions, handle.AgentID)
 	o.mu.Unlock()
 
+	if ok && ts.role != core.AgentRoleArbiter && o.rt.arbiter != nil {
+		o.rt.arbiter.UntrackAgent(ts.swarmID, ts.agentName)
+	}
+
 	err := o.Runner.Kill(ctx, handle)
 	if ok && ts.watchCancel != nil {
 		ts.watchCancel()
 	}
 	return err
+}
+
+func (o *observingRunner) sessionForAgent(agentID string) (core.SessionHandle, bool) {
+	o.mu.Lock()
+	ts, ok := o.sessions[agentID]
+	o.mu.Unlock()
+	if !ok {
+		return core.SessionHandle{}, false
+	}
+	return ts.handle, true
 }
 
 func (o *observingRunner) activeCount() int {
@@ -646,14 +942,51 @@ func (o *observingRunner) killAll(ctx context.Context) error {
 
 	var errs []error
 	for _, ts := range list {
+		if ts.role != core.AgentRoleArbiter && o.rt.arbiter != nil {
+			o.rt.arbiter.UntrackAgent(ts.swarmID, ts.agentName)
+		}
 		if ts.watchCancel != nil {
 			ts.watchCancel()
+		}
+		if o.rt.meshPool != nil {
+			if ownerNode, ok := o.rt.meshPool.PooledRunner().NodeOf(ts.handle.AgentID); ok && ownerNode != o.rt.nodeID && !o.rt.isPoolNodeOnline(ownerNode) {
+				continue
+			}
 		}
 		if err := o.Runner.Kill(ctx, ts.handle); err != nil && !errors.Is(err, core.ErrNotFound) {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (r *Runtime) isPoolNodeOnline(nodeID string) bool {
+	if r.meshPool == nil {
+		return nodeID == r.nodeID
+	}
+	for _, n := range r.meshPool.ListNodes() {
+		if n.NodeID == nodeID {
+			return n.Online
+		}
+	}
+	return false
+}
+
+func (o *observingRunner) attachAuthTokenEnv(req core.SpawnRequest) core.SpawnRequest {
+	if o.rt.authToken == "" {
+		return req
+	}
+	if req.Env != nil && strings.TrimSpace(req.Env["NERV_TOKEN"]) != "" {
+		return req
+	}
+	cp := req
+	if len(req.Env) > 0 {
+		cp.Env = maps.Clone(req.Env)
+	} else {
+		cp.Env = make(map[string]string, 1)
+	}
+	cp.Env["NERV_TOKEN"] = o.rt.authToken
+	return cp
 }
 
 func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.SessionHandle) {
@@ -663,32 +996,58 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 	}
 	o.rt.tracker.reset(req.SwarmID, req.AgentName, agentID)
 
+	// 同步登记受管 Worker 到 Fresh Arbiter（换血派生由 arbiter.Engine 自行保留 SliceID 登记，避免覆写切片标识）。
+	if o.rt.arbiter != nil &&
+		req.Role != core.AgentRoleArbiter &&
+		req.Role != core.AgentRoleCoordinator &&
+		!isArbiterReplacementPrompt(req.InitialPrompt) {
+		wtInfo, _ := o.rt.wtAdapter.Lookup(req.WorkDir)
+		o.rt.arbiter.TrackAgent(arbiter.AgentMeta{
+			SwarmID:        req.SwarmID,
+			SliceID:        strings.ToLower(strings.TrimSpace(req.AgentName)),
+			AgentID:        agentID,
+			AgentName:      req.AgentName,
+			Role:           req.Role,
+			Harness:        req.Harness,
+			WorkDir:        req.WorkDir,
+			WorktreeBranch: wtInfo.Branch,
+			BaseCommit:     wtInfo.BaseCommit,
+			OriginalBrief:  extractBriefFromInitialPrompt(req.InitialPrompt),
+			StartedAt:      time.Now().UTC(),
+		}, &handle)
+	}
+
 	sessCtx, sessCancel := context.WithCancel(o.rt.watchCtx)
 	evCh, err := o.Runner.Events(sessCtx, handle)
 	if err != nil {
 		sessCancel()
 		o.mu.Lock()
-		o.sessions[handle.AgentID] = trackedSession{handle: handle}
+		o.sessions[handle.AgentID] = trackedSession{
+			handle:    handle,
+			swarmID:   req.SwarmID,
+			agentName: req.AgentName,
+			role:      req.Role,
+		}
 		o.mu.Unlock()
 		return
 	}
 
 	o.mu.Lock()
-	o.sessions[handle.AgentID] = trackedSession{handle: handle, watchCancel: sessCancel}
+	o.sessions[handle.AgentID] = trackedSession{
+		handle:      handle,
+		swarmID:     req.SwarmID,
+		agentName:   req.AgentName,
+		role:        req.Role,
+		watchCancel: sessCancel,
+	}
 	o.mu.Unlock()
 
 	o.rt.watchWG.Add(1)
 	go func() {
 		defer o.rt.watchWG.Done()
 		defer sessCancel()
-		defer func() {
-			o.mu.Lock()
-			if cur, ok := o.sessions[handle.AgentID]; ok && cur.handle.SessionID == handle.SessionID {
-				delete(o.sessions, handle.AgentID)
-			}
-			o.mu.Unlock()
-		}()
 
+		var lastDiffSig string
 		for {
 			select {
 			case <-sessCtx.Done():
@@ -697,8 +1056,35 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 				if !ok {
 					return
 				}
-				o.rt.tracker.applyEvent(sessCtx, req.SwarmID, req.AgentName, agentID, req.WorkDir, ev)
+				diff := o.rt.tracker.applyEvent(sessCtx, req.SwarmID, req.AgentName, agentID, req.WorkDir, ev)
+
+				if o.rt.arbiter != nil && req.Role != core.AgentRoleArbiter && req.Role != core.AgentRoleCoordinator {
+					if alert, triggered := o.rt.arbiter.Monitor().Observe(req.SwarmID, req.AgentName, ev); triggered {
+						o.rt.dispatchArbiterAlert(*alert)
+					}
+					if ev.Kind == core.RunnerEventTurnDone && diff != nil {
+						sig := diffSignature(*diff)
+						if sig != lastDiffSig {
+							lastDiffSig = sig
+							if diffAlert, diffTriggered := o.rt.arbiter.Monitor().RecordDiffStat(req.SwarmID, req.AgentName, *diff); diffTriggered {
+								o.rt.dispatchArbiterAlert(*diffAlert)
+							} else if diff.Dirty && (diff.Insertions > 0 || diff.Deletions > 0 || len(diff.ChangedFiles) > 0) {
+								o.rt.arbiter.RecordProgress(req.SwarmID, req.AgentName, arbiter.ProgressReport{
+									Kind:         "worktree_diff",
+									TouchedPaths: diff.ChangedFiles,
+									ObservedAt:   ev.ObservedAt,
+								})
+							}
+						}
+					}
+				}
+
 				if ev.Kind == core.RunnerEventExited {
+					o.mu.Lock()
+					if cur, ok := o.sessions[handle.AgentID]; ok && cur.handle.SessionID == handle.SessionID {
+						delete(o.sessions, handle.AgentID)
+					}
+					o.mu.Unlock()
 					return
 				}
 			}
