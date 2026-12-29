@@ -1,0 +1,308 @@
+package transport
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/nerv-project/nerv/vnext/core"
+)
+
+type staticTokenAuth struct {
+	expectedToken string
+}
+
+func (a staticTokenAuth) Authenticate(_ context.Context, meta core.AuthMetadata) (core.Actor, error) {
+	if meta.Token != a.expectedToken {
+		return core.Actor{}, fmt.Errorf("%w: 令牌不匹配", core.ErrUnauthenticated)
+	}
+	name := meta.ActorHint
+	if name == "" {
+		name = "peer"
+	}
+	return core.Actor{ID: name, Kind: core.ActorKindAgent, OwnerID: "team", Name: name}, nil
+}
+
+type denyAllAuthz struct{}
+
+func (denyAllAuthz) Authorize(_ context.Context, _ core.Actor, _, _ string) error {
+	return fmt.Errorf("%w: 禁止读取对象", core.ErrUnauthorized)
+}
+
+func TestLocalPoolZeroOverhead(t *testing.T) {
+	store := newTestMemStore()
+	runner := newTestMockRunner([]core.HarnessCapability{
+		{Name: "claude", Available: true, NativeFork: true, Models: []string{"claude-opus-4-6"}},
+	}, nil)
+
+	if _, err := NewLocalPool(LocalConfig{Store: store}); !errors.Is(err, core.ErrInvalidArgument) {
+		t.Fatalf("缺少 Runner 应返回 ErrInvalidArgument，实际: %v", err)
+	}
+	if _, err := NewLocalPool(LocalConfig{Runner: runner}); !errors.Is(err, core.ErrInvalidArgument) {
+		t.Fatalf("缺少 Store 应返回 ErrInvalidArgument，实际: %v", err)
+	}
+	if _, err := NewLocalPool(LocalConfig{Runner: runner, Store: store, MaxAgents: -1}); !errors.Is(err, core.ErrInvalidArgument) {
+		t.Fatalf("负数 MaxAgents 应返回 ErrInvalidArgument，实际: %v", err)
+	}
+
+	active := 2
+	pool, err := NewLocalPool(LocalConfig{
+		NodeID:       "workstation-1",
+		Name:         "本机工作站",
+		Runner:       runner,
+		Store:        store,
+		MaxAgents:    8,
+		ActiveAgents: func() int { return active },
+	})
+	if err != nil {
+		t.Fatalf("创建 LocalPool 失败: %v", err)
+	}
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Fatalf("关闭 LocalPool 不应报错: %v", err)
+		}
+	}()
+
+	if pool.NodeID() != "workstation-1" {
+		t.Fatalf("期望 NodeID=workstation-1，实际: %q", pool.NodeID())
+	}
+	if pool.Runner() != runner {
+		t.Fatalf("LocalPool.Runner 应零包装直接返回底层 Runner")
+	}
+	if pool.Store() != store {
+		t.Fatalf("LocalPool.Store 应零包装直接返回底层 Store")
+	}
+
+	nodes := pool.ListNodes()
+	if len(nodes) != 1 {
+		t.Fatalf("单机模式应仅返回 1 个本机节点，实际: %d", len(nodes))
+	}
+	n := nodes[0]
+	if !n.Local || !n.Online {
+		t.Fatalf("本机节点必须标记 Local=true 且 Online=true，实际: %+v", n)
+	}
+	if n.OS != runtime.GOOS || n.Arch != runtime.GOARCH {
+		t.Fatalf("本机节点 OS/Arch 异常: got %s/%s, want %s/%s", n.OS, n.Arch, runtime.GOOS, runtime.GOARCH)
+	}
+	if n.ActiveAgents != 2 || n.MaxAgents != 8 {
+		t.Fatalf("本机节点负载与上限异常: active=%d max=%d", n.ActiveAgents, n.MaxAgents)
+	}
+	if len(n.Harnesses) != 1 || n.Harnesses[0].Name != "claude" {
+		t.Fatalf("本机节点 Harness 异常: %+v", n.Harnesses)
+	}
+
+	// 验证 PoolNodes 对底层 runner.Harnesses 报错不吞错。
+	runner.mu.Lock()
+	runner.harnessesErr = errors.New("probe boom")
+	runner.mu.Unlock()
+	if _, err := pool.PoolNodes(context.Background()); err == nil {
+		t.Fatalf("底层 Harnesses 失败时 PoolNodes 应直接报错")
+	}
+}
+
+func TestArtifactHandlerAndPeerClient(t *testing.T) {
+	ctx := context.Background()
+	remoteStore := newTestMemStore()
+
+	payload := []byte("跨机对象测试正文：NERV vNext Inline & Spill 内容寻址验证")
+	stored, err := remoteStore.PutArtifact(ctx, core.Artifact{
+		SwarmID:     "sw-1",
+		OwnerID:     "local",
+		ContentType: "text/plain; charset=utf-8",
+		Filename:    "output.log",
+		Data:        payload,
+	})
+	if err != nil {
+		t.Fatalf("写入远端测试对象失败: %v", err)
+	}
+
+	// 1. 默认 NoopAuth 直通与路径/方法强校验。
+	srv := startTestArtifactServer(t, remoteStore, nil, nil)
+
+	// 拒绝非 GET 方法
+	reqPost, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+ArtifactHTTPPathPrefix+stored.SHA256, nil)
+	respPost, err := http.DefaultClient.Do(reqPost)
+	if err != nil {
+		t.Fatalf("发送 POST 请求失败: %v", err)
+	}
+	respPost.Body.Close()
+	if respPost.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST 应返回 405，实际: %d", respPost.StatusCode)
+	}
+
+	// 拒绝非法摘要与额外路径段
+	for _, bad := range []string{"not-a-sha", stored.SHA256 + "/extra", strings.Repeat("z", 64)} {
+		resp, err := http.Get(srv.URL + ArtifactHTTPPathPrefix + bad)
+		if err != nil {
+			t.Fatalf("请求非法路径 %q 失败: %v", bad, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("非法摘要 %q 应返回 400，实际: %d", bad, resp.StatusCode)
+		}
+	}
+
+	// 正常通过 PeerArtifactClient 拉取（支持 artifact:// URI 与裸 SHA）
+	client, err := NewPeerArtifactClient(PeerArtifactClientConfig{})
+	if err != nil {
+		t.Fatalf("创建 PeerArtifactClient 失败: %v", err)
+	}
+	got, err := client.Fetch(ctx, srv.URL, stored.URI)
+	if err != nil {
+		t.Fatalf("跨机拉取对象失败: %v", err)
+	}
+	if !bytes.Equal(got.Data, payload) {
+		t.Fatalf("拉取内容不一致: got %q, want %q", got.Data, payload)
+	}
+	if got.SHA256 != stored.SHA256 || got.URI != stored.URI || got.Filename != "output.log" || got.SwarmID != "sw-1" {
+		t.Fatalf("拉取对象元数据不一致: %+v", got)
+	}
+
+	// 不存在的对象应映射为 core.ErrNotFound
+	missingSHA := strings.Repeat("a", 64)
+	if _, err := client.Fetch(ctx, srv.URL, missingSHA); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("缺失对象应返回 core.ErrNotFound，实际: %v", err)
+	}
+
+	// 2. 可插拔认证（401）与鉴权（403）
+	authSrv := startTestArtifactServer(t, remoteStore, staticTokenAuth{expectedToken: "secret-tok"}, nil)
+	unauthClient, _ := NewPeerArtifactClient(PeerArtifactClientConfig{Token: "bad-tok"})
+	if _, err := unauthClient.Fetch(ctx, authSrv.URL, stored.SHA256); !errors.Is(err, core.ErrUnauthenticated) {
+		t.Fatalf("错误令牌应返回 core.ErrUnauthenticated，实际: %v", err)
+	}
+	okAuthClient, _ := NewPeerArtifactClient(PeerArtifactClientConfig{Token: "secret-tok", ActorHint: "node-hub"})
+	if _, err := okAuthClient.Fetch(ctx, authSrv.URL, stored.SHA256); err != nil {
+		t.Fatalf("合法令牌应拉取成功，实际失败: %v", err)
+	}
+
+	denySrv := startTestArtifactServer(t, remoteStore, staticTokenAuth{expectedToken: "secret-tok"}, denyAllAuthz{})
+	if _, err := okAuthClient.Fetch(ctx, denySrv.URL, stored.SHA256); !errors.Is(err, core.ErrUnauthorized) {
+		t.Fatalf("Authorizer 拒绝时应返回 core.ErrUnauthorized，实际: %v", err)
+	}
+
+	// 3. 有界读取上限校验（防超限 OOM）
+	tinyClient, err := NewPeerArtifactClient(PeerArtifactClientConfig{MaxBytes: 16})
+	if err != nil {
+		t.Fatalf("构造受限大小客户端失败: %v", err)
+	}
+	if _, err := tinyClient.Fetch(ctx, srv.URL, stored.SHA256); !errors.Is(err, ErrArtifactTooLarge) {
+		t.Fatalf("超限对象应返回 ErrArtifactTooLarge，实际: %v", err)
+	}
+
+	// 4. 远端篡改字节时强制重算 SHA-256 硬报错
+	tamperSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write([]byte("已被恶意篡改的载荷"))
+	}))
+	defer tamperSrv.Close()
+	if _, err := client.Fetch(ctx, tamperSrv.URL, stored.SHA256); !errors.Is(err, ErrArtifactCorrupted) {
+		t.Fatalf("篡改载荷应返回 ErrArtifactCorrupted，实际: %v", err)
+	}
+
+	// 5. 远端流式响应（无 Content-Length）超限时有界拦截
+	streamBigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		for range 8 {
+			_, _ = w.Write([]byte("0123456789"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer streamBigSrv.Close()
+	if _, err := tinyClient.Fetch(ctx, streamBigSrv.URL, stored.SHA256); !errors.Is(err, ErrArtifactTooLarge) {
+		t.Fatalf("无 Content-Length 的超限流应返回 ErrArtifactTooLarge，实际: %v", err)
+	}
+
+	// 6. 远端响应在发送完整 Content-Length 前意外断连截断时应报 ErrArtifactCorrupted
+	truncSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("partial"))
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, herr := hj.Hijack(); herr == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer truncSrv.Close()
+	if _, err := client.Fetch(ctx, truncSrv.URL, stored.SHA256); !errors.Is(err, ErrArtifactCorrupted) {
+		t.Fatalf("响应截断应返回 ErrArtifactCorrupted，实际: %v", err)
+	}
+}
+
+func TestTransparentStoreLocalCacheAndPeerFallbackAndTamper(t *testing.T) {
+	ctx := context.Background()
+	localStore := newTestMemStore()
+	peerEmptyStore := newTestMemStore()
+	peerRealStore := newTestMemStore()
+
+	content := []byte("分布式大段工具日志溢出内容 - transparent store test")
+	saved, err := peerRealStore.PutArtifact(ctx, core.Artifact{
+		SwarmID:     "sw-x",
+		ContentType: "text/plain",
+		Data:        content,
+	})
+	if err != nil {
+		t.Fatalf("远端写入对象失败: %v", err)
+	}
+
+	srvEmpty := startTestArtifactServer(t, peerEmptyStore, nil, nil)
+	srvReal := startTestArtifactServer(t, peerRealStore, nil, nil)
+
+	peers := []string{srvEmpty.URL, srvReal.URL}
+	ts, err := NewTransparentStore(localStore, func() []string { return peers }, nil)
+	if err != nil {
+		t.Fatalf("创建 TransparentStore 失败: %v", err)
+	}
+	defer func() { _ = ts.Close() }()
+
+	// 首次读取：本机未命中 -> 并发拉取 -> 命中 srvReal -> 自动缓存至本机
+	got, err := ts.GetArtifact(ctx, saved.URI)
+	if err != nil {
+		t.Fatalf("TransparentStore 跨机拉取失败: %v", err)
+	}
+	if !bytes.Equal(got.Data, content) {
+		t.Fatalf("跨机拉取内容不匹配: got %q, want %q", got.Data, content)
+	}
+	if localStore.putCount.Load() != 1 {
+		t.Fatalf("跨机拉取成功后应写入本机缓存 1 次，实际: %d", localStore.putCount.Load())
+	}
+
+	// 关闭远端服务后再次读取：必须 100% 命中本机缓存秒返
+	srvReal.Close()
+	srvEmpty.Close()
+	gotCached, err := ts.GetArtifact(ctx, saved.URI)
+	if err != nil {
+		t.Fatalf("本机缓存二次命中失败: %v", err)
+	}
+	if !bytes.Equal(gotCached.Data, content) {
+		t.Fatalf("缓存读取内容不匹配")
+	}
+
+	// 远端篡改内容时必须硬报错且绝不写入本地缓存
+	badPayload := []byte("original-content-that-gets-tampered")
+	sum := sha256.Sum256(badPayload)
+	wantSHA := hex.EncodeToString(sum[:])
+
+	tamperSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("tampered-bytes"))
+	}))
+	defer tamperSrv.Close()
+	peers = []string{tamperSrv.URL}
+
+	if _, err := ts.GetArtifact(ctx, core.ArtifactURI(wantSHA)); !errors.Is(err, ErrArtifactCorrupted) {
+		t.Fatalf("远端篡改对象时应返回 ErrArtifactCorrupted，实际: %v", err)
+	}
+	if _, err := localStore.GetArtifact(ctx, wantSHA); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("被篡改的对象严禁落盘至本地缓存，实际本机查询结果: %v", err)
+	}
+}
