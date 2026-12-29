@@ -28,6 +28,8 @@ const (
 	DefaultDebateRoundTimeout = 120 * time.Second
 	// MaxAgentDepth 为 Worker 派生 Helper 的最大递归深度（Coordinator=0, Worker=1, Helper=2）。
 	MaxAgentDepth = 2
+	// DefaultMaxAttachFileBytes 为 attach_paths 单文件默认最大字节上限（16 MiB，防大文件读取 OOM）。
+	DefaultMaxAttachFileBytes int64 = 16 * 1024 * 1024
 )
 
 // DebateParticipantRequest 描述异步盲评/辩论中下发给单名只读参评者的输入。
@@ -77,6 +79,7 @@ type Config struct {
 	DefaultWorkDir     string
 	TempDir            string // 可选覆盖受限 attach_paths 临时目录（空则用 os.TempDir()）
 	SpillThreshold     int
+	MaxAttachBytes     int64 // 可选单附件字节上限（0 使用 DefaultMaxAttachFileBytes）
 	WaitTimeout        time.Duration
 	DebateRoundTimeout time.Duration
 	Now                func() time.Time
@@ -111,6 +114,7 @@ type Engine struct {
 	defaultWorkDir     string
 	tempDir            string
 	spillThreshold     int
+	maxAttachBytes     int64
 	waitTimeout        time.Duration
 	debateRoundTimeout time.Duration
 	now                func() time.Time
@@ -155,6 +159,13 @@ func NewEngine(cfg Config) (*Engine, error) {
 	if spillThreshold == 0 {
 		spillThreshold = core.DefaultSpillThresholdBytes
 	}
+	maxAttachBytes := cfg.MaxAttachBytes
+	if maxAttachBytes < 0 {
+		return nil, fmt.Errorf("%w: MaxAttachBytes 不能为负数 (%d)", core.ErrInvalidArgument, maxAttachBytes)
+	}
+	if maxAttachBytes == 0 {
+		maxAttachBytes = DefaultMaxAttachFileBytes
+	}
 	waitTimeout := cfg.WaitTimeout
 	if waitTimeout < 0 {
 		return nil, fmt.Errorf("%w: WaitTimeout 不能为负数", core.ErrInvalidArgument)
@@ -193,6 +204,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 		defaultWorkDir:     strings.TrimSpace(cfg.DefaultWorkDir),
 		tempDir:            strings.TrimSpace(cfg.TempDir),
 		spillThreshold:     spillThreshold,
+		maxAttachBytes:     maxAttachBytes,
 		waitTimeout:        waitTimeout,
 		debateRoundTimeout: debateTimeout,
 		now:                nowFn,

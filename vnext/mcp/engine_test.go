@@ -1215,3 +1215,197 @@ func TestChannelsDMsAndNervAttachLifecycle(t *testing.T) {
 		t.Fatalf("nerv(status) 应列出 1 个蜂群，实际 %v", stRaw)
 	}
 }
+
+type failingArtifactStore struct {
+	*memStore
+	putErr error
+}
+
+func (s *failingArtifactStore) PutArtifact(_ context.Context, _ core.Artifact) (core.Artifact, error) {
+	return core.Artifact{}, s.putErr
+}
+
+type singleTurnCheckRunner struct {
+	*fakeRunner
+	mu       sync.Mutex
+	sentTurn map[string]int
+	eventChs map[string]chan core.RunnerEvent
+}
+
+func newSingleTurnCheckRunner() *singleTurnCheckRunner {
+	return &singleTurnCheckRunner{
+		fakeRunner: newFakeRunner(),
+		sentTurn:   make(map[string]int),
+		eventChs:   make(map[string]chan core.RunnerEvent),
+	}
+}
+
+func (r *singleTurnCheckRunner) Spawn(ctx context.Context, req core.SpawnRequest) (core.SessionHandle, error) {
+	h, err := r.fakeRunner.Spawn(ctx, req)
+	if err != nil {
+		return h, err
+	}
+	r.mu.Lock()
+	r.eventChs[h.AgentID] = make(chan core.RunnerEvent, 4)
+	r.mu.Unlock()
+	return h, nil
+}
+
+func (r *singleTurnCheckRunner) Events(_ context.Context, handle core.SessionHandle) (<-chan core.RunnerEvent, error) {
+	r.mu.Lock()
+	ch := r.eventChs[handle.AgentID]
+	r.mu.Unlock()
+	return ch, nil
+}
+
+func (r *singleTurnCheckRunner) SendTurn(_ context.Context, handle core.SessionHandle, _ core.TurnRequest) (string, error) {
+	r.mu.Lock()
+	r.sentTurn[handle.AgentID]++
+	ch := r.eventChs[handle.AgentID]
+	r.mu.Unlock()
+	ch <- core.RunnerEvent{Kind: core.RunnerEventOutputDelta, TurnID: "turn-once", Text: "stance-" + handle.Harness}
+	ch <- core.RunnerEvent{Kind: core.RunnerEventTurnDone, TurnID: "turn-once"}
+	return "turn-once", nil
+}
+
+// TestAttachSizeLimitDebateSingleTurnAndPutArtifactError 验证附件大小硬上限、
+// runDebateViaCoreRunner 单回合不重复提交以及 PutArtifact 失败显式上抛绝不吞错。
+func TestAttachSizeLimitDebateSingleTurnAndPutArtifactError(t *testing.T) {
+	t.Run("attach_paths 超出单文件上限直接拒绝", func(t *testing.T) {
+		workDir := t.TempDir()
+		bigFile := filepath.Join(workDir, "oversize.bin")
+		if err := os.WriteFile(bigFile, []byte(strings.Repeat("a", 256)), 0o600); err != nil {
+			t.Fatalf("写入超限测试文件失败: %v", err)
+		}
+		eng, err := mcp.NewEngine(mcp.Config{
+			Store:          newMemStore(),
+			Runner:         newFakeRunner(),
+			DefaultWorkDir: workDir,
+			MaxAttachBytes: 128,
+		})
+		if err != nil {
+			t.Fatalf("创建 Engine 失败: %v", err)
+		}
+		defer eng.Close()
+
+		startRes, err := eng.InvokeTool(context.Background(), mcp.CallContext{Role: mcp.RolePreSwarm, WorkDir: workDir}, "nerv", json.RawMessage(`{"action":"start"}`))
+		if err != nil {
+			t.Fatalf("启动蜂群失败: %v", err)
+		}
+		swarmID := startRes.(map[string]any)["swarm_id"].(string)
+
+		_, err = eng.InvokeTool(context.Background(), mcp.CallContext{
+			SwarmID: swarmID, AgentName: "w1", Role: mcp.RoleWorker, WorkDir: workDir,
+		}, "post", json.RawMessage(`{"text":"尝试挂载超大文件","attach_paths":["oversize.bin"]}`))
+		if !errors.Is(err, core.ErrInvalidArgument) || !strings.Contains(err.Error(), "超过上限") {
+			t.Fatalf("超限附件必须返回 ErrInvalidArgument，实际: %v", err)
+		}
+	})
+
+	t.Run("runDebateViaCoreRunner 不在 Spawn 填 InitialPrompt 仅提交单回合", func(t *testing.T) {
+		workDir := t.TempDir()
+		runner := newSingleTurnCheckRunner()
+		store := newMemStore()
+		eng, err := mcp.NewEngine(mcp.Config{
+			Store:          store,
+			Runner:         runner,
+			DefaultWorkDir: workDir,
+			WaitTimeout:    2 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("创建 Engine 失败: %v", err)
+		}
+		defer eng.Close()
+
+		startRes, err := eng.InvokeTool(context.Background(), mcp.CallContext{Role: mcp.RolePreSwarm, WorkDir: workDir}, "nerv", json.RawMessage(`{"action":"start"}`))
+		if err != nil {
+			t.Fatalf("启动蜂群失败: %v", err)
+		}
+		swarmID := startRes.(map[string]any)["swarm_id"].(string)
+
+		debRaw, err := eng.InvokeTool(context.Background(), mcp.CallContext{
+			SwarmID: swarmID, AgentName: "coordinator", Role: mcp.RoleCoordinator,
+		}, "debate", json.RawMessage(`{"topic":"单回合核验","participants":["claude","codex"]}`))
+		if err != nil {
+			t.Fatalf("发起 debate 失败: %v", err)
+		}
+		debateID := debRaw.(map[string]any)["debate_id"].(string)
+
+		waitRaw, err := eng.InvokeTool(context.Background(), mcp.CallContext{
+			SwarmID: swarmID, AgentName: "coordinator", Role: mcp.RoleCoordinator,
+		}, "wait", json.RawMessage(`{"since":0}`))
+		if err != nil || waitRaw.(map[string]any)["status"] != "events" {
+			t.Fatalf("等待辩论齐揭唤醒失败: res=%v err=%v", waitRaw, err)
+		}
+
+		deb, err := store.GetDebate(context.Background(), debateID)
+		if err != nil || deb.Status != core.DebateStatusDone {
+			t.Fatalf("期望辩论状态 done，实际: deb=%+v err=%v", deb, err)
+		}
+		runner.fakeRunner.mu.Lock()
+		for _, sp := range runner.fakeRunner.spawned {
+			if sp.InitialPrompt != "" {
+				t.Fatalf("runDebateViaCoreRunner 不应在 Spawn 重复填 InitialPrompt，收到: %q", sp.InitialPrompt)
+			}
+		}
+		runner.fakeRunner.mu.Unlock()
+		runner.mu.Lock()
+		for id, cnt := range runner.sentTurn {
+			if cnt != 1 {
+				t.Fatalf("参评者 %s 应仅提交 1 个回合，实际 %d", id, cnt)
+			}
+		}
+		runner.mu.Unlock()
+	})
+
+	t.Run("debate 写入对象柜失败时标记 failed 且绝不吞错或伪造 artifact URI", func(t *testing.T) {
+		workDir := t.TempDir()
+		store := &failingArtifactStore{memStore: newMemStore(), putErr: errors.New("模拟磁盘已满")}
+		eng, err := mcp.NewEngine(mcp.Config{
+			Store:          store,
+			Runner:         newFakeRunner(),
+			DefaultWorkDir: workDir,
+			WaitTimeout:    2 * time.Second,
+			DebateRunner: func(_ context.Context, req mcp.DebateParticipantRequest) (mcp.DebateParticipantResult, error) {
+				return mcp.DebateParticipantResult{Position: "立场-" + req.Participant.Name}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("创建 Engine 失败: %v", err)
+		}
+		defer eng.Close()
+
+		startRes, err := eng.InvokeTool(context.Background(), mcp.CallContext{Role: mcp.RolePreSwarm, WorkDir: workDir}, "nerv", json.RawMessage(`{"action":"start"}`))
+		if err != nil {
+			t.Fatalf("启动蜂群失败: %v", err)
+		}
+		swarmID := startRes.(map[string]any)["swarm_id"].(string)
+
+		debRaw, err := eng.InvokeTool(context.Background(), mcp.CallContext{
+			SwarmID: swarmID, AgentName: "coordinator", Role: mcp.RoleCoordinator,
+		}, "debate", json.RawMessage(`{"topic":"写盘失败校验","participants":["claude","codex"]}`))
+		if err != nil {
+			t.Fatalf("发起 debate 失败: %v", err)
+		}
+		debateID := debRaw.(map[string]any)["debate_id"].(string)
+
+		waitRaw, err := eng.InvokeTool(context.Background(), mcp.CallContext{
+			SwarmID: swarmID, AgentName: "coordinator", Role: mcp.RoleCoordinator,
+		}, "wait", json.RawMessage(`{"since":0}`))
+		if err != nil || waitRaw.(map[string]any)["status"] != "events" {
+			t.Fatalf("写盘失败后仍应唤醒 coordinator 汇报失败: res=%v err=%v", waitRaw, err)
+		}
+
+		deb, err := store.GetDebate(context.Background(), debateID)
+		if err != nil {
+			t.Fatalf("查询辩论失败: %v", err)
+		}
+		if deb.Status != core.DebateStatusFailed || deb.ResultURI != "" || !strings.Contains(deb.Summary, "模拟磁盘已满") {
+			t.Fatalf("PutArtifact 失败必须标记 failed、清空 ResultURI 并暴露根因，实际: %+v", deb)
+		}
+		msgs := waitRaw.(map[string]any)["messages"].([]core.Message)
+		if len(msgs) != 1 || len(msgs[0].Refs) != 0 || !strings.Contains(msgs[0].Text, fmt.Sprintf("[debate:%s failed]", debateID)) {
+			t.Fatalf("失败通知消息不应伪造 artifact 引用，实际: %+v", msgs)
+		}
+	})
+}

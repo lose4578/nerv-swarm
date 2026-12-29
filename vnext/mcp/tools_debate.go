@@ -238,25 +238,30 @@ func (e *Engine) runDebateAsync(debate core.Debate, workDir string) {
 		Data:        []byte(transcript),
 		CreatedAt:   now,
 	})
-	resultURI := core.ArtifactURI(shaHex)
-	if putErr == nil && art.URI != "" {
-		resultURI = art.URI
-	}
 
-	for i := range debate.Participants {
-		debate.Participants[i].ArtifactURI = resultURI
-	}
-
-	switch {
-	case submittedCount > 0:
-		debate.Status = core.DebateStatusDone
-	case timeoutCount == len(lastRound):
-		debate.Status = core.DebateStatusTimedOut
-	default:
+	resultURI := ""
+	if putErr != nil {
 		debate.Status = core.DebateStatusFailed
+		debate.Summary = fmt.Sprintf("主题「%s」齐揭产物写入对象柜失败: %v", firstLine(debate.Topic, 60), putErr)
+	} else {
+		resultURI = art.URI
+		if resultURI == "" {
+			resultURI = core.ArtifactURI(shaHex)
+		}
+		for i := range debate.Participants {
+			debate.Participants[i].ArtifactURI = resultURI
+		}
+		switch {
+		case submittedCount > 0:
+			debate.Status = core.DebateStatusDone
+		case timeoutCount == len(lastRound):
+			debate.Status = core.DebateStatusTimedOut
+		default:
+			debate.Status = core.DebateStatusFailed
+		}
+		debate.Summary = buildDebateSummary(debate, submittedCount, timeoutCount)
 	}
 
-	debate.Summary = buildDebateSummary(debate, submittedCount, timeoutCount)
 	debate.ResultURI = resultURI
 	debate.UpdatedAt = now
 	debate.CompletedAt = &now
@@ -271,8 +276,13 @@ func (e *Engine) runDebateAsync(debate core.Debate, workDir string) {
 		PublishedAt: now,
 	})
 
-	// 在主群板自动发系统汇总帖并唤醒 @coordinator。
-	boardText := fmt.Sprintf("@coordinator [debate:%s %s] %s\n完整立场: %s", debate.ID, debate.Status, debate.Summary, resultURI)
+	// 在主群板自动发系统汇总帖并唤醒 @coordinator；若产物落盘失败则显式暴露错误且不附无效 artifact:// 引用。
+	boardText := fmt.Sprintf("@coordinator [debate:%s %s] %s", debate.ID, debate.Status, debate.Summary)
+	var refs []string
+	if resultURI != "" {
+		boardText += "\n完整立场: " + resultURI
+		refs = []string{resultURI}
+	}
 	savedMsg, err := e.store.AppendMessage(e.bgCtx, core.Message{
 		SwarmID:    debate.SwarmID,
 		SenderName: "system",
@@ -280,8 +290,8 @@ func (e *Engine) runDebateAsync(debate core.Debate, workDir string) {
 		OwnerID:    debate.OwnerID,
 		Mentions:   []string{"coordinator"},
 		Text:       boardText,
-		Refs:       []string{resultURI},
-		Links:      []string{resultURI},
+		Refs:       refs,
+		Links:      refs,
 		CreatedAt:  now,
 	})
 	if err == nil {
@@ -388,16 +398,15 @@ func (e *Engine) runDebateViaCoreRunner(ctx context.Context, workDir string, req
 	}
 
 	handle, err := e.runner.Spawn(ctx, core.SpawnRequest{
-		SwarmID:       req.SwarmID,
-		AgentID:       newRandomID("debp"),
-		AgentName:     req.Participant.Name,
-		Role:          core.AgentRoleVerifier,
-		Harness:       req.Participant.Harness,
-		Model:         req.Participant.Model,
-		Effort:        req.Participant.Effort,
-		WorkDir:       workDir,
-		InitialPrompt: prompt,
-		ReadOnly:      true,
+		SwarmID:   req.SwarmID,
+		AgentID:   newRandomID("debp"),
+		AgentName: req.Participant.Name,
+		Role:      core.AgentRoleVerifier,
+		Harness:   req.Participant.Harness,
+		Model:     req.Participant.Model,
+		Effort:    req.Participant.Effort,
+		WorkDir:   workDir,
+		ReadOnly:  true,
 	})
 	if err != nil {
 		return DebateParticipantResult{}, err
@@ -410,7 +419,8 @@ func (e *Engine) runDebateViaCoreRunner(ctx context.Context, workDir string, req
 	if err != nil {
 		return DebateParticipantResult{}, err
 	}
-	if _, err := e.runner.SendTurn(ctx, handle, core.TurnRequest{Prompt: prompt}); err != nil {
+	turnID, err := e.runner.SendTurn(ctx, handle, core.TurnRequest{Prompt: prompt})
+	if err != nil {
 		return DebateParticipantResult{}, err
 	}
 
@@ -421,11 +431,18 @@ func (e *Engine) runDebateViaCoreRunner(ctx context.Context, workDir string, req
 			return DebateParticipantResult{}, ctx.Err()
 		case ev, ok := <-evCh:
 			if !ok {
+				pos := strings.TrimSpace(out.String())
+				if pos == "" {
+					return DebateParticipantResult{}, fmt.Errorf("参评者 %s 事件流提前关闭且无立场输出", req.Participant.Name)
+				}
 				return DebateParticipantResult{
-					Position: strings.TrimSpace(out.String()),
+					Position: pos,
 					Harness:  req.Participant.Harness,
 					Model:    req.Participant.Model,
 				}, nil
+			}
+			if ev.TurnID != "" && turnID != "" && ev.TurnID != turnID {
+				continue
 			}
 			switch ev.Kind {
 			case core.RunnerEventOutputDelta:
@@ -441,6 +458,16 @@ func (e *Engine) runDebateViaCoreRunner(ctx context.Context, workDir string, req
 				}, nil
 			case core.RunnerEventTurnFailed:
 				return DebateParticipantResult{}, fmt.Errorf("参评者 %s 回合失败: %s", req.Participant.Name, ev.Error)
+			case core.RunnerEventExited:
+				pos := strings.TrimSpace(out.String())
+				if pos != "" {
+					return DebateParticipantResult{
+						Position: pos,
+						Harness:  req.Participant.Harness,
+						Model:    req.Participant.Model,
+					}, nil
+				}
+				return DebateParticipantResult{}, fmt.Errorf("参评者 %s 意外退出: %s", req.Participant.Name, ev.Error)
 			}
 		}
 	}

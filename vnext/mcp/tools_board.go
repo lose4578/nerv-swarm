@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -280,10 +281,29 @@ func (e *Engine) attachFileToArtifact(ctx context.Context, swarmID, ownerID, wor
 	if info.IsDir() {
 		return core.Artifact{}, fmt.Errorf("%w: attach_paths 不支持目录 %q", core.ErrInvalidArgument, rawPath)
 	}
+	if !info.Mode().IsRegular() {
+		return core.Artifact{}, fmt.Errorf("%w: attach_paths 仅支持普通文件 %q", core.ErrInvalidArgument, rawPath)
+	}
+	maxBytes := e.maxAttachBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxAttachFileBytes
+	}
+	if info.Size() > maxBytes {
+		return core.Artifact{}, fmt.Errorf("%w: 附件 %q 大小 %d 字节超过上限 %d 字节", core.ErrInvalidArgument, rawPath, info.Size(), maxBytes)
+	}
 
-	data, err := os.ReadFile(realPath)
+	f, err := os.Open(realPath)
+	if err != nil {
+		return core.Artifact{}, fmt.Errorf("打开附件文件 %q 失败: %w", rawPath, err)
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return core.Artifact{}, fmt.Errorf("读取附件文件 %q 失败: %w", rawPath, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return core.Artifact{}, fmt.Errorf("%w: 附件 %q 实际大小超过上限 %d 字节", core.ErrInvalidArgument, rawPath, maxBytes)
 	}
 	sum := sha256.Sum256(data)
 	shaHex := hex.EncodeToString(sum[:])
