@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/nerv-project/nerv/internal/drivers/acp"
@@ -60,14 +64,19 @@ func SupportsNativeFork(harness string) bool {
 
 // Config 定义 BridgeRunner 初始化配置（仅含纯标准库字段，不暴露任何旧 SPI 或 protobuf 类型）。
 type Config struct {
-	StateDir     string            // 驱动状态与 nerv-holder UDS 根目录（为空时默认系统临时目录子目录）
-	OwnerID      string            // 归属 OwnerID（为空时默认 core.DefaultOwnerID）
-	NodeID       string            // 本机节点标识（为空时默认 "local-node"）
-	HolderBinary string            // 可选 nerv-holder 二进制路径（为空时自动按环境变量与当前进程解析）
-	SDKBinary    string            // 可选 sdk 驱动默认 Worker 二进制路径
-	SDKArgs      []string          // 可选 sdk 驱动默认 Worker 启动参数
-	ProbeModels  bool              // 是否在 Harnesses() 中同步探测可用模型列表（默认 false）
-	ExtraEnv     map[string]string // 可选全局附加环境变量（单次 SpawnRequest.Env 同名键优先）
+	StateDir     string                    // 驱动状态与 nerv-holder UDS 根目录（为空时默认系统临时目录子目录）
+	OwnerID      string                    // 归属 OwnerID（为空时默认 core.DefaultOwnerID）
+	NodeID       string                    // 本机节点标识（为空时默认 "local-node"）
+	HolderBinary string                    // 可选 nerv-holder 二进制路径（为空时自动按环境变量与当前进程解析）
+	SDKBinary    string                    // 可选 sdk 驱动默认 Worker 二进制路径
+	SDKArgs      []string                  // 可选 sdk 驱动默认 Worker 启动参数
+	ProbeModels  bool                      // 是否在 Harnesses() 中同步探测可用模型列表（默认 false）
+	ExtraEnv     map[string]string         // 可选全局附加环境变量（单次 SpawnRequest.Env 同名键优先）
+	HarnessEnv   map[string]HarnessEnvSpec // 可选按 Harness 隔离的环境变量与代理覆写规则
+}
+
+type nativeSessionIDProvider interface {
+	NativeSessionID(instanceID string) string
 }
 
 type managedSession struct {
@@ -75,14 +84,60 @@ type managedSession struct {
 	harness   string
 	driver    spi.HarnessDriver
 	spiHandle spi.Handle
-	sessionID string
+	readOnly  bool
+	forkMode  core.ForkMode
 
 	mu                  sync.Mutex
+	sessionID           string
 	pendingSystemPrompt string
 	lastTurnID          string
+	handledPerms        map[string]struct{}
+
+	exited   atomic.Bool
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
 
 	killOnce sync.Once
 	killedCh chan struct{}
+}
+
+func (s *managedSession) getSessionID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessionID
+}
+
+func (s *managedSession) setSessionID(id string) {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return
+	}
+	s.mu.Lock()
+	s.sessionID = trimmed
+	s.mu.Unlock()
+}
+
+func (s *managedSession) needsSessionIDSync() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessionID == "" || s.sessionID == s.spiHandle.InstanceID
+}
+
+func (s *managedSession) tryClaimPermission(reqKey *nervv1.RequestKey) bool {
+	if reqKey == nil {
+		return false
+	}
+	key := fmt.Sprintf("%s#%d", reqKey.GetNativeRequestId(), reqKey.GetRequestGeneration())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.handledPerms == nil {
+		s.handledPerms = make(map[string]struct{})
+	}
+	if _, exists := s.handledPerms[key]; exists {
+		return false
+	}
+	s.handledPerms[key] = struct{}{}
+	return true
 }
 
 func (s *managedSession) takeSystemPrompt() string {
@@ -108,15 +163,22 @@ func (s *managedSession) getLastTurnID() string {
 func (s *managedSession) markKilled() {
 	s.killOnce.Do(func() {
 		close(s.killedCh)
+		if s.bgCancel != nil {
+			s.bgCancel()
+		}
 	})
 }
 
 // BridgeRunner 零修改封装现仓 8 套异构 HarnessDriver，对外完整实现 vnext/core.Runner。
 type BridgeRunner struct {
-	ownerID     string
-	nodeID      string
-	probeModels bool
-	extraEnv    map[string]string
+	ownerID          string
+	nodeID           string
+	probeModels      bool
+	sdkBinary        string
+	holderBinary     string
+	extraEnv         map[string]string
+	harnessEnv       map[string]HarnessEnvSpec
+	codexRlimitCheck func() error
 
 	registry  spi.DriverRegistry
 	bootNonce int64
@@ -179,6 +241,7 @@ func NewBridgeRunner(cfg Config) (*BridgeRunner, error) {
 
 	cfg.OwnerID = ownerID
 	cfg.NodeID = nodeID
+	cfg.HolderBinary = holderBin
 	return newBridgeRunnerWithRegistry(cfg, reg), nil
 }
 
@@ -197,15 +260,19 @@ func newBridgeRunnerWithRegistry(cfg Config, reg spi.DriverRegistry) *BridgeRunn
 		envCopy = maps.Clone(cfg.ExtraEnv)
 	}
 	return &BridgeRunner{
-		ownerID:     ownerID,
-		nodeID:      nodeID,
-		probeModels: cfg.ProbeModels,
-		extraEnv:    envCopy,
-		registry:    reg,
-		bootNonce:   time.Now().UnixNano(),
-		sessions:    make(map[string]*managedSession),
-		spawning:    make(map[string]struct{}),
-		runEpochs:   make(map[string]uint64),
+		ownerID:          ownerID,
+		nodeID:           nodeID,
+		probeModels:      cfg.ProbeModels,
+		sdkBinary:        strings.TrimSpace(cfg.SDKBinary),
+		holderBinary:     strings.TrimSpace(cfg.HolderBinary),
+		extraEnv:         envCopy,
+		harnessEnv:       cloneHarnessEnvMap(cfg.HarnessEnv),
+		codexRlimitCheck: codex.CheckAddressSpaceLimit,
+		registry:         reg,
+		bootNonce:        time.Now().UnixNano(),
+		sessions:         make(map[string]*managedSession),
+		spawning:         make(map[string]struct{}),
+		runEpochs:        make(map[string]uint64),
 	}
 }
 
@@ -284,6 +351,14 @@ func (b *BridgeRunner) Fork(ctx context.Context, req core.ForkRequest) (core.Ses
 	}
 
 	sourceSessionID := strings.TrimSpace(req.Source.SessionID)
+	if srcAgentID := strings.TrimSpace(req.Source.AgentID); srcAgentID != "" {
+		if srcSess, err := b.lookupSession(srcAgentID); err == nil {
+			if latest := b.syncSessionID(srcSess); latest != "" &&
+				(sourceSessionID == "" || sourceSessionID == srcAgentID || sourceSessionID == srcSess.spiHandle.InstanceID || latest != srcSess.spiHandle.InstanceID) {
+				sourceSessionID = latest
+			}
+		}
+	}
 	canNativeFork := sourceHarness != "" &&
 		sourceHarness == targetHarness &&
 		b.SupportsNativeFork(targetHarness) &&
@@ -368,7 +443,24 @@ func (b *BridgeRunner) CancelTurn(ctx context.Context, handle core.SessionHandle
 	return opResultError("CancelTurn", opRes, err)
 }
 
+// SessionHandle 返回指定受管会话当前的最新句柄（包含首回合 system/init 到达后刷新的真实 SessionID）。
+func (b *BridgeRunner) SessionHandle(agentID string) (core.SessionHandle, error) {
+	sess, err := b.lookupSession(agentID)
+	if err != nil {
+		return core.SessionHandle{}, err
+	}
+	sid := b.syncSessionID(sess)
+	return core.SessionHandle{
+		AgentID:   sess.agentID,
+		Harness:   sess.harness,
+		SessionID: sid,
+		ForkMode:  sess.forkMode,
+		HolderUDS: sess.spiHandle.HolderUDS,
+	}, nil
+}
+
 // Kill 终止受管会话及其底层受管进程树，并通知所有事件订阅方退出。
+// 当底层进程已退出或 holder 控制连接已 EOF 关闭时，干净摘除会话并视为已终止，不再返回伪失败。
 func (b *BridgeRunner) Kill(ctx context.Context, handle core.SessionHandle) error {
 	sess, err := b.lookupSession(handle.AgentID)
 	if err != nil {
@@ -377,15 +469,11 @@ func (b *BridgeRunner) Kill(ctx context.Context, handle core.SessionHandle) erro
 	opKey := b.newOpKey("kill", sess.agentID)
 	opRes, closeErr := sess.driver.Close(ctx, sess.spiHandle, opKey, spi.CloseTerminateOwned)
 	err = opResultError("Kill", opRes, closeErr)
-	if err != nil && !errors.Is(err, core.ErrNotFound) {
+	if err != nil && !isSessionAlreadyExitedError(sess, opRes, err) {
 		return err
 	}
 
-	b.mu.Lock()
-	if cur, ok := b.sessions[sess.agentID]; ok && cur == sess {
-		delete(b.sessions, sess.agentID)
-	}
-	b.mu.Unlock()
+	b.removeSession(sess)
 	sess.markKilled()
 	return nil
 }
@@ -427,6 +515,14 @@ func (b *BridgeRunner) Events(ctx context.Context, handle core.SessionHandle) (<
 				if !ok {
 					return
 				}
+				if fact.Kind == spi.FactNativeRequestPending {
+					b.dispatchHeadlessPermission(sess, fact.PendingRequest)
+				}
+				if fact.Kind == spi.FactTurnOpened || fact.Kind == spi.FactTurnClosed || fact.Kind == spi.FactSurfaceChunk {
+					if sess.needsSessionIDSync() {
+						b.syncSessionID(sess)
+					}
+				}
 				ev, emit := translateDriverFact(sess.agentID, sess.harness, fact)
 				if emit {
 					select {
@@ -436,6 +532,7 @@ func (b *BridgeRunner) Events(ctx context.Context, handle core.SessionHandle) (<
 					}
 				}
 				if fact.Kind == spi.FactProcExited {
+					b.markSessionExited(sess)
 					return
 				}
 			case <-sess.killedCh:
@@ -460,6 +557,7 @@ func (b *BridgeRunner) Events(ctx context.Context, handle core.SessionHandle) (<
 							}
 						}
 						if fact.Kind == spi.FactProcExited {
+							b.markSessionExited(sess)
 							return
 						}
 					case <-drainTimer.C:
@@ -475,9 +573,11 @@ func (b *BridgeRunner) Events(ctx context.Context, handle core.SessionHandle) (<
 }
 
 // Harnesses 并发探测全部已注册异构驱动的可用性与实测能力（按名称字典序返回）。
+// 对 sdk（无 SDKBinary）、codex（宿主 RLIMIT_AS 不达标）与 acp（与可用 antigravity 重复指向同一 agy）做诚实裁剪与去重。
 func (b *BridgeRunner) Harnesses(ctx context.Context) ([]core.HarnessCapability, error) {
 	names := b.registry.List()
 	results := make([]core.HarnessCapability, len(names))
+	drivers := make([]spi.HarnessDriver, len(names))
 	errs := make([]error, len(names))
 
 	var wg sync.WaitGroup
@@ -486,6 +586,7 @@ func (b *BridgeRunner) Harnesses(ctx context.Context) ([]core.HarnessCapability,
 		if !ok {
 			continue
 		}
+		drivers[i] = drv
 		wg.Add(1)
 		go func(idx int, harnessName string, d spi.HarnessDriver) {
 			defer wg.Done()
@@ -495,14 +596,15 @@ func (b *BridgeRunner) Harnesses(ctx context.Context) ([]core.HarnessCapability,
 				return
 			}
 			capItem := capabilityFromEvidence(harnessName, ev)
-			if b.probeModels && capItem.Available {
-				if prober, ok := d.(spi.ModelCatalogProber); ok {
-					if cat, mErr := prober.ProbeModels(ctx); mErr == nil && cat != nil {
-						for _, m := range cat.GetModels() {
-							if id := strings.TrimSpace(m.GetId()); id != "" {
-								capItem.Models = append(capItem.Models, id)
-							}
-						}
+			switch harnessName {
+			case "sdk":
+				if b.sdkBinary == "" {
+					capItem.Available = false
+				}
+			case "codex":
+				if capItem.Available && b.codexRlimitCheck != nil {
+					if err := b.codexRlimitCheck(); err != nil {
+						capItem.Available = false
 					}
 				}
 			}
@@ -516,6 +618,48 @@ func (b *BridgeRunner) Harnesses(ctx context.Context) ([]core.HarnessCapability,
 			return nil, err
 		}
 	}
+
+	// 去重：当 antigravity 已可用且 acp 解析到同一二进制（如 agy）时，
+	// 保留隔离完备的 antigravity 为主驱动，将 acp 标为不可用，防止字典序顶掉真异构驱动并污染 ~/.gemini/。
+	acpIdx, agyIdx := -1, -1
+	for i, c := range results {
+		switch c.Name {
+		case "acp":
+			acpIdx = i
+		case "antigravity":
+			agyIdx = i
+		}
+	}
+	if acpIdx >= 0 && agyIdx >= 0 && results[agyIdx].Available && results[acpIdx].Available &&
+		sameHarnessBinary(results[acpIdx].Binary, results[agyIdx].Binary) {
+		results[acpIdx].Available = false
+	}
+
+	if b.probeModels {
+		var mwg sync.WaitGroup
+		for i := range results {
+			if !results[i].Available || drivers[i] == nil {
+				continue
+			}
+			prober, ok := drivers[i].(spi.ModelCatalogProber)
+			if !ok {
+				continue
+			}
+			mwg.Add(1)
+			go func(idx int, p spi.ModelCatalogProber) {
+				defer mwg.Done()
+				if cat, mErr := p.ProbeModels(ctx); mErr == nil && cat != nil {
+					for _, m := range cat.GetModels() {
+						if id := strings.TrimSpace(m.GetId()); id != "" {
+							results[idx].Models = append(results[idx].Models, id)
+						}
+					}
+				}
+			}(i, prober)
+		}
+		mwg.Wait()
+	}
+
 	return results, nil
 }
 
@@ -527,7 +671,7 @@ func (b *BridgeRunner) Close(ctx context.Context) error {
 		handles = append(handles, core.SessionHandle{
 			AgentID:   sess.agentID,
 			Harness:   sess.harness,
-			SessionID: sess.sessionID,
+			SessionID: sess.getSessionID(),
 			HolderUDS: sess.spiHandle.HolderUDS,
 		})
 	}
@@ -556,13 +700,18 @@ func (b *BridgeRunner) registerAndKickoffSession(
 		sessionID = spiHandle.InstanceID
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	sess := &managedSession{
 		agentID:             agentID,
 		harness:             harness,
 		driver:              drv,
 		spiHandle:           spiHandle,
+		readOnly:            req.ReadOnly,
+		forkMode:            forkMode,
 		sessionID:           sessionID,
 		pendingSystemPrompt: strings.TrimSpace(req.SystemPrompt),
+		bgCtx:               bgCtx,
+		bgCancel:            bgCancel,
 		killedCh:            make(chan struct{}),
 	}
 
@@ -570,10 +719,13 @@ func (b *BridgeRunner) registerAndKickoffSession(
 	b.sessions[agentID] = sess
 	b.mu.Unlock()
 
+	// 先启动单会话后台事实监督器，确保 InitialPrompt 首回合触发的权限请求与异常退出立即可被闭环处理。
+	b.startSessionSupervisor(sess)
+
 	handle := core.SessionHandle{
 		AgentID:   agentID,
 		Harness:   harness,
-		SessionID: sessionID,
+		SessionID: b.syncSessionID(sess),
 		ForkMode:  forkMode,
 		HolderUDS: spiHandle.HolderUDS,
 	}
@@ -584,9 +736,96 @@ func (b *BridgeRunner) registerAndKickoffSession(
 			_ = b.Kill(context.Background(), handle)
 			return core.SessionHandle{}, fmt.Errorf("发送首回合 InitialPrompt 失败: %w", err)
 		}
+		handle.SessionID = b.syncSessionID(sess)
 	}
 
 	return handle, nil
+}
+
+func (b *BridgeRunner) startSessionSupervisor(sess *managedSession) {
+	factStream, err := sess.driver.StreamEvents(sess.bgCtx, sess.spiHandle, 0)
+	if err != nil {
+		return
+	}
+	go func() {
+		defer func() { _ = factStream.Close() }()
+		for {
+			select {
+			case <-sess.killedCh:
+				return
+			case <-sess.bgCtx.Done():
+				return
+			case fact, ok := <-factStream.Events():
+				if !ok {
+					b.markSessionExited(sess)
+					return
+				}
+				switch fact.Kind {
+				case spi.FactNativeRequestPending:
+					b.dispatchHeadlessPermission(sess, fact.PendingRequest)
+				case spi.FactTurnOpened, spi.FactTurnClosed, spi.FactSurfaceChunk:
+					if sess.needsSessionIDSync() {
+						b.syncSessionID(sess)
+					}
+				case spi.FactProcExited:
+					b.markSessionExited(sess)
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (b *BridgeRunner) dispatchHeadlessPermission(sess *managedSession, pending *spi.PendingNativeRequest) {
+	if sess == nil || pending == nil || pending.RequestKey == nil {
+		return
+	}
+	if !sess.tryClaimPermission(pending.RequestKey) {
+		return
+	}
+	reqCopy := *pending
+	go func() {
+		replyCtx, cancel := context.WithTimeout(sess.bgCtx, 10*time.Second)
+		defer cancel()
+		decision := decideHeadlessPermission(sess.readOnly, &reqCopy)
+		opKey := b.newOpKey("perm", sess.agentID)
+		_, _ = sess.driver.ForwardPermissionReply(replyCtx, opKey, reqCopy.RequestKey, decision)
+	}()
+}
+
+func (b *BridgeRunner) syncSessionID(sess *managedSession) string {
+	if sess == nil {
+		return ""
+	}
+	if prov, ok := sess.driver.(nativeSessionIDProvider); ok {
+		if sid := strings.TrimSpace(prov.NativeSessionID(sess.spiHandle.InstanceID)); sid != "" {
+			sess.setSessionID(sid)
+			return sid
+		}
+	}
+	return sess.getSessionID()
+}
+
+func (b *BridgeRunner) removeSession(sess *managedSession) {
+	if sess == nil {
+		return
+	}
+	b.mu.Lock()
+	if cur, ok := b.sessions[sess.agentID]; ok && cur == sess {
+		delete(b.sessions, sess.agentID)
+	}
+	b.mu.Unlock()
+}
+
+func (b *BridgeRunner) markSessionExited(sess *managedSession) {
+	if sess == nil {
+		return
+	}
+	sess.exited.Store(true)
+	b.removeSession(sess)
+	if sess.bgCancel != nil {
+		sess.bgCancel()
+	}
 }
 
 func (b *BridgeRunner) submitTurnLockedFree(ctx context.Context, sess *managedSession, payload string) (string, error) {
@@ -615,26 +854,22 @@ func (b *BridgeRunner) submitTurnLockedFree(ctx context.Context, sess *managedSe
 }
 
 func (b *BridgeRunner) buildSpawnSpec(req core.SpawnRequest, agentID string, runEpoch uint64, extra map[string]string) spi.SpawnSpec {
-	env := make(map[string]string, len(b.extraEnv)+len(req.Env)+len(extra)+4)
-	for k, v := range b.extraEnv {
-		env[k] = v
-	}
+	harness := normalizeHarnessName(req.Harness)
+	metaEnv := make(map[string]string, 4)
 	if strings.TrimSpace(req.SwarmID) != "" {
-		env["NERV_SWARM_ID"] = strings.TrimSpace(req.SwarmID)
+		metaEnv["NERV_SWARM_ID"] = strings.TrimSpace(req.SwarmID)
 	}
-	env["NERV_AGENT_ID"] = agentID
+	metaEnv["NERV_AGENT_ID"] = agentID
 	if strings.TrimSpace(req.AgentName) != "" {
-		env["NERV_AGENT_NAME"] = strings.TrimSpace(req.AgentName)
+		metaEnv["NERV_AGENT_NAME"] = strings.TrimSpace(req.AgentName)
 	}
 	if req.Role != "" {
-		env["NERV_AGENT_ROLE"] = string(req.Role)
+		metaEnv["NERV_AGENT_ROLE"] = string(req.Role)
 	}
-	for k, v := range req.Env {
-		env[k] = v
-	}
-	for k, v := range extra {
-		env[k] = v
-	}
+
+	usesDetachedHolder := harness != "opencode" &&
+		(b.holderBinary != "" || (req.UseHolder && strings.TrimSpace(os.Getenv("NERV_HOLDER_BINARY")) != ""))
+	env := composeSpawnEnv(b.extraEnv, metaEnv, b.harnessEnv[harness], req.Env, extra, usesDetachedHolder)
 
 	permMode := nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE
 	if req.ReadOnly {
@@ -652,6 +887,69 @@ func (b *BridgeRunner) buildSpawnSpec(req core.SpawnRequest, agentID string, run
 		UseHolder:      req.UseHolder,
 		PermissionMode: permMode,
 	}
+}
+
+func sameHarnessBinary(binA, binB string) bool {
+	a := strings.TrimSpace(binA)
+	b := strings.TrimSpace(binB)
+	if a == "" || b == "" {
+		return false
+	}
+	if strings.EqualFold(a, b) {
+		return true
+	}
+	pa := resolveCanonicalBinaryPath(a)
+	pb := resolveCanonicalBinaryPath(b)
+	return pa != "" && pb != "" && pa == pb
+}
+
+func resolveCanonicalBinaryPath(bin string) string {
+	path, err := exec.LookPath(bin)
+	if err != nil {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real
+	}
+	return filepath.Clean(path)
+}
+
+func isSessionAlreadyExitedError(sess *managedSession, opRes *nervv1.OpResult, err error) bool {
+	if sess != nil && sess.exited.Load() {
+		return true
+	}
+	if errors.Is(err, core.ErrNotFound) || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.ESRCH) {
+		return true
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	if opRes != nil {
+		if reason := strings.ToLower(strings.TrimSpace(opRes.GetReason())); reason != "" {
+			msg = msg + " " + reason
+		}
+	}
+	if strings.Contains(msg, "拒绝 sigterm") || strings.Contains(msg, "拒绝 sigkill") {
+		return false
+	}
+	for _, needle := range []string{
+		"holder 客户端连接已关闭",
+		"等待 holder 响应期间连接关闭",
+		"等待 holder 响应期间连接中断",
+		": eof",
+		"broken pipe",
+		"connection reset by peer",
+		"no such process",
+		"process already finished",
+		"不存在或已关闭",
+		"不存在或已退出",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *BridgeRunner) lookupSession(agentID string) (*managedSession, error) {

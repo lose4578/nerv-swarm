@@ -301,6 +301,92 @@ func runMockACPClientServer() {
 						},
 					},
 				})
+			case "USAGE_UPDATE_TURN":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sid,
+						"update": map[string]any{
+							"sessionUpdate": "usage_update",
+							"used":          14396,
+							"size":          1048576,
+						},
+					},
+				})
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sid,
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "usage-ok"},
+						},
+					},
+				})
+				// 即使 result.usage 也带了累计值，也不应覆写 usage_update 的实时上下文占用
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result": map[string]any{
+						"stopReason": "end_turn",
+						"usage": map[string]any{
+							"inputTokens":  99999,
+							"outputTokens": 500,
+						},
+					},
+				})
+			case "RESULT_USAGE_FALLBACK_TURN":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result": map[string]any{
+						"stopReason": "end_turn",
+						"usage": map[string]any{
+							"inputTokens":   8192,
+							"outputTokens":  256,
+							"contextWindow": 1048576,
+						},
+					},
+				})
+			case "FATAL_EXECUTOR_PREFIX":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sid,
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "⚠ failed to construct "},
+						},
+					},
+				})
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sid,
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "executor: plan model not specified; you must specify a valid model"},
+						},
+					},
+				})
+				send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"stopReason": "end_turn"}})
+			case "NORMAL_WARN_DISCUSSION":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sid,
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "分析结论：日志中出现了 ⚠ failed to construct executor: 提示，原因是代理不可达。"},
+						},
+					},
+				})
+				send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"stopReason": "end_turn"}})
 			default:
 				send(map[string]any{
 					"jsonrpc": "2.0",
@@ -1063,4 +1149,171 @@ func TestACPClient_AskModeRequiresManualApprovalForRead(t *testing.T) {
 	if pending, err := eng.ListPending(ctx, h); err != nil || len(pending) != 1 {
 		t.Fatalf("ASK 档位下 kind=read 必须进入 pendingPerms 等待人工审批: pending=%+v err=%v", pending, err)
 	}
+}
+
+// TestACPClient_UsageUpdateAndFatalExecutorPrefix 验证 P2-2 与 P1-2b：
+// 1. 解析 agy 原生 usage_update(used/size) 发射真实 DriverFactUsage（且不被累计 result.usage 覆写）；
+// 2. 无 usage_update 时可回退 result.usage，非法负值/全零绝不发射伪造用量；
+// 3. agy 输出致命错误前缀（如分片到达的 "⚠ failed to construct executor: ..."）即使带 stopReason=end_turn 也必须标记为 CRASHED 失败回合；
+// 4. 正文中段提及该报错字符串的正常分析绝不误判为失败。
+func TestACPClient_UsageUpdateAndFatalExecutorPrefix(t *testing.T) {
+	// 1. 单元测试非法/全零 usage_update 与前缀检测边界
+	sess := &acpSession{
+		handle:        spi.Handle{DriverName: "antigravity", InstanceID: "acp-u-unit", RunEpoch: 1, ConnEpoch: 1},
+		currentTurnID: "acp-turn-u",
+		facts:         shared.NewFactBroadcaster(),
+	}
+	unitStream := sess.subscribe(0)
+	defer unitStream.Close()
+
+	sess.handleSessionUpdate(1, json.RawMessage(`{"update":{"sessionUpdate":"usage_update","used":-1,"size":1048576}}`))
+	sess.handleSessionUpdate(2, json.RawMessage(`{"update":{"sessionUpdate":"usage_update","used":0,"size":1048576}}`))
+	sess.handleSessionUpdate(3, json.RawMessage(`{"update":{"sessionUpdate":"usage_update","used":14396,"size":1048576}}`))
+
+	select {
+	case f := <-unitStream.Events():
+		if f.Kind != spi.DriverFactUsage || f.InputTokens != 14396 || f.ContextWindow != 1048576 || f.TurnID != "acp-turn-u" {
+			t.Fatalf("usage_update 解析结果不符: %+v", f)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待 usage_update DriverFactUsage 超时")
+	}
+
+	if _, isFatal := detectACPFatalOutputPrefix("⚠ Warning: 发现一处潜在空指针"); isFatal {
+		t.Fatal("普通警告文本不应被误判为致命执行器错误")
+	}
+	if msg, isFatal := detectACPFatalOutputPrefix("⚠ failed to construct executor: plan model not specified"); !isFatal || !strings.Contains(msg, "failed to construct executor") {
+		t.Fatalf("应识别 agy 致命执行器错误前缀，实际 isFatal=%v msg=%q", isFatal, msg)
+	}
+
+	// 2. 端到端真实子进程测试：usage_update + result.usage 回退 + 致命前缀失败 + 正常讨论不误杀
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	eng := NewEngine(Config{
+		DriverName:    "antigravity",
+		DefaultBinary: exe,
+		StateRootDir:  t.TempDir(),
+		OwnerID:       "owner-u",
+		NodeID:        "node-u",
+	})
+	h, res, err := eng.Spawn(ctx, testOpKey("acp-u-spawn"), spi.SpawnSpec{
+		InstanceID: "acp-u-e2e",
+		RunEpoch:   1,
+		Binary:     exe,
+		WorkDir:    t.TempDir(),
+		ExtraEnv:   map[string]string{"NERV_MOCK_ACPCLIENT_HELPER": "1"},
+	})
+	if err != nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("Spawn 失败: res=%+v err=%v", res, err)
+	}
+	t.Cleanup(func() {
+		_, _ = eng.Close(context.Background(), h, testOpKey("acp-u-close"), spi.CloseTerminateOwned)
+	})
+
+	stream, err := eng.StreamEvents(ctx, h, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+
+	// 2a. usage_update 优先，忽略同回合累计 result.usage
+	if _, err := eng.SubmitTurn(ctx, h, testOpKey("acp-u-t1"), &nervv1.DeliveryFrame{
+		DeliveryId: "d-u1",
+		Payload:    []byte("USAGE_UPDATE_TURN"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var usageFacts []spi.DriverFact
+	dl := time.After(5 * time.Second)
+turn1Loop:
+	for {
+		select {
+		case f := <-stream.Events():
+			if f.Kind == spi.DriverFactUsage {
+				usageFacts = append(usageFacts, f)
+			}
+			if f.Kind == spi.FactTurnClosed {
+				if f.CloseReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED {
+					t.Fatalf("USAGE_UPDATE_TURN 应正常完成，实际: %+v", f)
+				}
+				break turn1Loop
+			}
+		case <-dl:
+			t.Fatal("等待 USAGE_UPDATE_TURN 结束超时")
+		}
+	}
+	if len(usageFacts) != 1 || usageFacts[0].InputTokens != 14396 || usageFacts[0].ContextWindow != 1048576 {
+		t.Fatalf("usage_update 应仅发射 1 条真实用量 (14396/1048576) 且不被 result.usage 覆写，实际: %+v", usageFacts)
+	}
+
+	// 2b. 无 usage_update 时回退 result.usage
+	if _, err := eng.SubmitTurn(ctx, h, testOpKey("acp-u-t2"), &nervv1.DeliveryFrame{
+		DeliveryId: "d-u2",
+		Payload:    []byte("RESULT_USAGE_FALLBACK_TURN"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var fbUsage *spi.DriverFact
+	dl = time.After(5 * time.Second)
+turn2Loop:
+	for {
+		select {
+		case f := <-stream.Events():
+			if f.Kind == spi.DriverFactUsage {
+				cp := f
+				fbUsage = &cp
+			}
+			if f.Kind == spi.FactTurnClosed {
+				if f.CloseReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED {
+					t.Fatalf("RESULT_USAGE_FALLBACK_TURN 应正常完成，实际: %+v", f)
+				}
+				break turn2Loop
+			}
+		case <-dl:
+			t.Fatal("等待 RESULT_USAGE_FALLBACK_TURN 结束超时")
+		}
+	}
+	if fbUsage == nil || fbUsage.InputTokens != 8192 || fbUsage.OutputTokens != 256 || fbUsage.ContextWindow != 1048576 {
+		t.Fatalf("无 usage_update 时应正确回退 result.usage，实际: %+v", fbUsage)
+	}
+
+	// 2c. 分片吐出 "⚠ failed to construct executor: ..." + stopReason=end_turn -> 必须标记为 CRASHED 失败回合
+	if _, err := eng.SubmitTurn(ctx, h, testOpKey("acp-u-t3"), &nervv1.DeliveryFrame{
+		DeliveryId: "d-u3",
+		Payload:    []byte("FATAL_EXECUTOR_PREFIX"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dl = time.After(5 * time.Second)
+turn3Loop:
+	for {
+		select {
+		case f := <-stream.Events():
+			if f.Kind == spi.FactTurnClosed {
+				if f.CloseReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_CRASHED {
+					t.Fatalf("agy 致命前缀输出不得静默成功，期望 CRASHED，实际: %+v", f)
+				}
+				if !strings.Contains(f.ErrorDetail, "failed to construct executor") {
+					t.Fatalf("致命前缀失败回合缺少错误详情: %+v", f)
+				}
+				break turn3Loop
+			}
+		case <-dl:
+			t.Fatal("等待 FATAL_EXECUTOR_PREFIX 结束超时")
+		}
+	}
+
+	// 2d. 正文中段提及该报错字符串的正常分析必须正常 COMPLETED
+	if _, err := eng.SubmitTurn(ctx, h, testOpKey("acp-u-t4"), &nervv1.DeliveryFrame{
+		DeliveryId: "d-u4",
+		Payload:    []byte("NORMAL_WARN_DISCUSSION"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitTurnCloseAllowPending(t, stream, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED)
 }

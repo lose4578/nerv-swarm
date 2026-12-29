@@ -88,16 +88,21 @@ type claudeSession struct {
 	ctrlMu      sync.Mutex
 	ctrlWaiters map[string]chan controlResponseBody
 
-	stateMu             sync.Mutex
-	activeTurnID        spi.TurnID
-	cancelRequested     bool
-	turnStreamedText    bool
-	turnEmittedText     bool
-	modelName           string
-	compactCount        int
-	modelContextWindows map[string]int64
-	pending             map[string]*pendingPermission
-	facts               *shared.FactBroadcaster
+	stateMu              sync.Mutex
+	activeTurnID         spi.TurnID
+	cancelRequested      bool
+	turnStreamedText     bool
+	turnEmittedText      bool
+	turnLastUsageValid   bool
+	turnLastUsageTurnID  spi.TurnID
+	turnLastInputTokens  int64
+	turnLastOutputTokens int64
+	persistedSessionID   string
+	modelName            string
+	compactCount         int
+	modelContextWindows  map[string]int64
+	pending              map[string]*pendingPermission
+	facts                *shared.FactBroadcaster
 
 	doneCh chan struct{}
 }
@@ -141,12 +146,53 @@ func (s *claudeSession) resolveInit(out initOutcome) {
 	s.initOnce.Do(func() {
 		if out.sessionID != "" {
 			s.stateMu.Lock()
-			s.sessionID = out.sessionID
+			if s.sessionID == "" || s.sessionID == s.instanceID {
+				s.sessionID = out.sessionID
+			}
 			s.stateMu.Unlock()
 		}
 		s.initCh <- out
 		close(s.initCh)
 	})
+}
+
+func (s *claudeSession) updateRealSessionID(sid string) {
+	trimmed := strings.TrimSpace(sid)
+	if trimmed == "" {
+		return
+	}
+	s.stateMu.Lock()
+	s.sessionID = trimmed
+	s.stateMu.Unlock()
+}
+
+func (s *claudeSession) currentSessionIDForPersist() (sid string, needPersist bool) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	sid = s.sessionID
+	if sid != "" && sid != s.instanceID && sid != s.persistedSessionID {
+		s.persistedSessionID = sid
+		needPersist = true
+	}
+	return sid, needPersist
+}
+
+// NativeSessionID 返回指定实例当前已知的真实 Claude 会话 ID（后续 system/init 到达后自动更新为真实 UUID），
+// 并在真实 UUID 变更时同步刷新持久化 reattach 元数据。
+func (d *Driver) NativeSessionID(instanceID string) string {
+	sess := d.getSession(instanceID)
+	if sess == nil {
+		return ""
+	}
+	sid, needPersist := sess.currentSessionIDForPersist()
+	if needPersist {
+		d.saveReattachMeta(sess.instanceID, sess.runEpoch, claudeReattachMeta{
+			SessionID:     sid,
+			MCPConfigPath: sess.mcpConfigPath,
+			HandoffID:     sess.handoffID,
+		})
+	}
+	return sid
 }
 
 func (s *claudeSession) readLoop() {
@@ -205,8 +251,12 @@ func (s *claudeSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFra
 				s.modelName = model
 				s.stateMu.Unlock()
 			}
-			sid := sf.SessionID
-			if sid == "" {
+			sid := strings.TrimSpace(sf.SessionID)
+			if sid != "" {
+				// 即使此前已由 control_response(initialize) 抢先解除 init 等待，
+				// 收到真实 system/init 时仍必须覆盖为真实 UUID session_id。
+				s.updateRealSessionID(sid)
+			} else {
 				sid = s.instanceID
 			}
 			s.resolveInit(initOutcome{sessionID: sid})
@@ -244,6 +294,13 @@ func (s *claudeSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFra
 		s.handleUserToolResults(frame.GetOffset(), raw)
 
 	case "result":
+		if sid := strings.TrimSpace(sf.SessionID); sid != "" {
+			s.stateMu.Lock()
+			if s.sessionID == "" || s.sessionID == s.instanceID {
+				s.sessionID = sid
+			}
+			s.stateMu.Unlock()
+		}
 		errDetail := extractClaudeResultError(sf)
 		// 若尚未收到 system/init 且直接收到错误 result（如 --resume 传非法 session_id），立即解除 init 等待
 		if sf.IsError && sf.Subtype == "error_during_execution" {
@@ -265,10 +322,17 @@ func (s *claudeSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFra
 		turnID := s.activeTurnID
 		wasCancelled := s.cancelRequested
 		emittedAnyText := s.turnStreamedText || s.turnEmittedText
+		lastUsageValid := s.turnLastUsageValid && s.turnLastUsageTurnID == turnID
+		lastInTokens := s.turnLastInputTokens
+		lastOutTokens := s.turnLastOutputTokens
 		s.activeTurnID = ""
 		s.cancelRequested = false
 		s.turnStreamedText = false
 		s.turnEmittedText = false
+		s.turnLastUsageValid = false
+		s.turnLastUsageTurnID = ""
+		s.turnLastInputTokens = 0
+		s.turnLastOutputTokens = 0
 		s.stateMu.Unlock()
 
 		reason := mapClaudeResultSubtype(sf.Subtype, sf.IsError, wasCancelled)
@@ -291,7 +355,7 @@ func (s *claudeSession) handleDownstreamFrame(frame *holderv1.DownstreamEventFra
 			}
 			errDetail = ""
 		}
-		s.handleResultUsage(frame.GetOffset(), turnID, raw)
+		s.handleResultUsage(frame.GetOffset(), turnID, raw, lastUsageValid, lastInTokens, lastOutTokens)
 		s.emitFact(spi.DriverFact{
 			Offset:      s.nextOffset(frame.GetOffset()),
 			Kind:        spi.FactTurnClosed,
@@ -434,8 +498,17 @@ func (s *claudeSession) waitInit(ctx context.Context, key *nervv1.OpKey) (string
 		return out.sessionID, nil
 	case resp, ok := <-ch:
 		if ok && resp.Subtype == "success" {
-			// 若 mock 仅回复 control_response(initialize) 而未额外吐 system/init，也视作就绪
-			s.resolveInit(initOutcome{sessionID: s.instanceID})
+			// 若控制握手响应自带 session_id 则优先采用，否则先以 instanceID 临时占位，
+			// 待首回合真实 system/init 到达后由 updateRealSessionID 自动刷新为真实 UUID。
+			var initResp struct {
+				SessionID string `json:"session_id"`
+			}
+			_ = json.Unmarshal(resp.Response, &initResp)
+			sid := strings.TrimSpace(initResp.SessionID)
+			if sid == "" {
+				sid = s.instanceID
+			}
+			s.resolveInit(initOutcome{sessionID: sid})
 			out := <-s.initCh
 			if out.errMsg != "" {
 				return "", errors.New(out.errMsg)
@@ -772,10 +845,16 @@ func (s *claudeSession) handleAssistantUsage(frameOffset uint64, raw []byte) {
 	if !ok {
 		return
 	}
+	s.stateMu.Lock()
+	s.turnLastUsageValid = true
+	s.turnLastUsageTurnID = turnID
+	s.turnLastInputTokens = inTokens
+	s.turnLastOutputTokens = outTokens
+	s.stateMu.Unlock()
 	s.emitUsageFact(frameOffset, turnID, inTokens, outTokens, contextWindow)
 }
 
-func (s *claudeSession) handleResultUsage(frameOffset uint64, turnID spi.TurnID, raw []byte) {
+func (s *claudeSession) handleResultUsage(frameOffset uint64, turnID spi.TurnID, raw []byte, lastAssistantValid bool, lastAssistantIn, lastAssistantOut int64) {
 	var frame struct {
 		Usage      *claudeTokenUsage                `json:"usage"`
 		ModelUsage map[string]claudeModelUsageEntry `json:"modelUsage"`
@@ -791,11 +870,17 @@ func (s *claudeSession) handleResultUsage(frameOffset uint64, turnID spi.TurnID,
 
 	var inTokens, outTokens int64
 	var ok bool
-	if frame.Usage != nil {
-		inTokens, outTokens, ok = computeClaudeUsageTokens(*frame.Usage)
-	}
-	if !ok && len(frame.ModelUsage) > 0 {
-		inTokens, outTokens, ok = extractClaudeModelUsageTokens(preferredModel, frame.ModelUsage)
+	// result.usage 为整回合多步 API 调用累计计费口径，不能直接代表单次上下文占用；
+	// 优先使用本回合最后一次单请求 assistant.message.usage，仅当本回合无 assistant usage 时回退 result.usage。
+	if lastAssistantValid {
+		inTokens, outTokens, ok = lastAssistantIn, lastAssistantOut, true
+	} else {
+		if frame.Usage != nil {
+			inTokens, outTokens, ok = computeClaudeUsageTokens(*frame.Usage)
+		}
+		if !ok && len(frame.ModelUsage) > 0 {
+			inTokens, outTokens, ok = extractClaudeModelUsageTokens(preferredModel, frame.ModelUsage)
+		}
 	}
 	if !ok {
 		return

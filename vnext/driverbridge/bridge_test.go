@@ -60,6 +60,21 @@ func newBridgeTestSDKHandler() sdk.WorkerHandler {
 			return "", "crashed"
 		case p == "report_perm":
 			return "perm:" + tc.PermissionMode, "completed"
+		case strings.HasPrefix(p, "report_env:"):
+			keys := strings.Split(strings.TrimPrefix(p, "report_env:"), ",")
+			parts := make([]string, 0, len(keys))
+			for _, k := range keys {
+				val, ok := os.LookupEnv(k)
+				if !ok {
+					parts = append(parts, k+"=<UNSET>")
+				} else {
+					parts = append(parts, k+"="+val)
+				}
+			}
+			return "env:" + strings.Join(parts, "|"), "completed"
+		case p == "crash_now":
+			os.Exit(137)
+			return "", "crashed"
 		case strings.HasPrefix(p, "echo:"):
 			return "echo:" + strings.TrimPrefix(p, "echo:"), "completed"
 		default:
@@ -1061,20 +1076,41 @@ func waitEventsUntil(t *testing.T, ch <-chan core.RunnerEvent, timeout time.Dura
 	}
 }
 
-// stubDriver 仅用于包内单测验证 claude/opencode 原生 ForkFromHandoff 路由，不对外导出。
+type recordedPermReply struct {
+	reqKey   *nervv1.RequestKey
+	decision spi.PermissionDecision
+}
+
+// stubDriver 仅用于包内单测验证驱动窄桥路由、权限自动闭环、环境隔离与探针去重，不对外导出。
 type stubDriver struct {
-	name   string
-	mu     sync.Mutex
-	spawns []spi.SpawnSpec
-	forks  []spi.HandoffSpawnSpec
-	facts  map[string]*shared.FactBroadcaster
+	name          string
+	probeBinary   string
+	mu            sync.Mutex
+	spawns        []spi.SpawnSpec
+	forks         []spi.HandoffSpawnSpec
+	facts         map[string]*shared.FactBroadcaster
+	permReplies   []recordedPermReply
+	permReplyCh   chan recordedPermReply
+	closeOverride func(h spi.Handle, key *nervv1.OpKey) (*nervv1.OpResult, error)
+	spawnSessIDs  map[string]string
+	nativeSessIDs map[string]string
 }
 
 func newStubDriver(name string) *stubDriver {
 	return &stubDriver{
-		name:  name,
-		facts: make(map[string]*shared.FactBroadcaster),
+		name:          name,
+		probeBinary:   name,
+		facts:         make(map[string]*shared.FactBroadcaster),
+		permReplyCh:   make(chan recordedPermReply, 32),
+		spawnSessIDs:  make(map[string]string),
+		nativeSessIDs: make(map[string]string),
 	}
+}
+
+func (s *stubDriver) NativeSessionID(instanceID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nativeSessIDs[instanceID]
 }
 
 func (s *stubDriver) Probe(_ context.Context, spec spi.ProbeSpec) (*nervv1.CapabilityEvidence, error) {
@@ -1082,13 +1118,21 @@ func (s *stubDriver) Probe(_ context.Context, spec spi.ProbeSpec) (*nervv1.Capab
 		shared.CapEntry("Spawn", nervv1.CapabilityStatus_CAPABILITY_STATUS_VERIFIED, "", "stub"),
 		shared.CapEntry("Steer", nervv1.CapabilityStatus_CAPABILITY_STATUS_UNSUPPORTED, "", "stub"),
 	}
-	return shared.BuildCapabilityEvidence(spec, s.name, "1.0.0", "stub", entries), nil
+	bin := s.probeBinary
+	if bin == "" {
+		bin = s.name
+	}
+	return shared.BuildCapabilityEvidence(spec, bin, "1.0.0", "stub", entries), nil
 }
 
 func (s *stubDriver) Spawn(_ context.Context, key *nervv1.OpKey, spec spi.SpawnSpec) (spi.Handle, *nervv1.OpResult, error) {
 	s.mu.Lock()
 	s.spawns = append(s.spawns, spec)
 	s.facts[spec.InstanceID] = shared.NewFactBroadcaster()
+	effectRef := s.spawnSessIDs[spec.InstanceID]
+	if effectRef == "" {
+		effectRef = s.name + "-sess-" + spec.InstanceID
+	}
 	s.mu.Unlock()
 	h := spi.Handle{
 		DriverName: s.name,
@@ -1098,7 +1142,7 @@ func (s *stubDriver) Spawn(_ context.Context, key *nervv1.OpKey, spec spi.SpawnS
 	}
 	return h, shared.NewAcceptedResult(key, nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED, &nervv1.EffectEvidence{
 		EvidenceLevel: nervv1.EvidenceLevel_EVIDENCE_LEVEL_EFFECT_CONFIRMED,
-		EffectRef:     s.name + "-sess-" + spec.InstanceID,
+		EffectRef:     effectRef,
 	}), nil
 }
 
@@ -1137,9 +1181,15 @@ func (s *stubDriver) Resume(_ context.Context, key *nervv1.OpKey, _ spi.ResumeSp
 
 func (s *stubDriver) Close(_ context.Context, h spi.Handle, key *nervv1.OpKey, _ spi.CloseMode) (*nervv1.OpResult, error) {
 	s.mu.Lock()
+	override := s.closeOverride
 	fb := s.facts[h.InstanceID]
-	delete(s.facts, h.InstanceID)
+	if override == nil {
+		delete(s.facts, h.InstanceID)
+	}
 	s.mu.Unlock()
+	if override != nil {
+		return override(h, key)
+	}
 	if fb != nil {
 		fb.Emit(spi.DriverFact{Kind: spi.FactProcExited, InstanceID: h.InstanceID, ExitCode: 0})
 	}
@@ -1180,8 +1230,19 @@ func (s *stubDriver) ListPending(_ context.Context, _ spi.Handle) ([]spi.Pending
 	return nil, nil
 }
 
-func (s *stubDriver) ForwardPermissionReply(_ context.Context, key *nervv1.OpKey, _ *nervv1.RequestKey, _ spi.PermissionDecision) (*nervv1.OpResult, error) {
-	return shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_UNSUPPORTED_FEATURE, "unsupported"), nil
+func (s *stubDriver) ForwardPermissionReply(_ context.Context, key *nervv1.OpKey, reqKey *nervv1.RequestKey, decision spi.PermissionDecision) (*nervv1.OpResult, error) {
+	rec := recordedPermReply{reqKey: reqKey, decision: decision}
+	s.mu.Lock()
+	s.permReplies = append(s.permReplies, rec)
+	s.mu.Unlock()
+	select {
+	case s.permReplyCh <- rec:
+	default:
+	}
+	return shared.NewAcceptedResult(key, nervv1.EvidenceLevel_EVIDENCE_LEVEL_DELIVERED, &nervv1.EffectEvidence{
+		EvidenceLevel: nervv1.EvidenceLevel_EVIDENCE_LEVEL_DELIVERED,
+		EffectRef:     reqKey.GetNativeRequestId(),
+	}), nil
 }
 
 func (s *stubDriver) StreamEvents(_ context.Context, h spi.Handle, after spi.EventOffset) (spi.DriverFactsStream, error) {
@@ -1200,4 +1261,655 @@ func (s *stubDriver) Quiesce(_ context.Context, _ spi.Handle) (nervv1.QuiesceSta
 
 func (s *stubDriver) Lookup(_ context.Context, key *nervv1.OpKey) (*nervv1.OpResult, error) {
 	return shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "not found"), nil
+}
+
+// TestBridgeRunnerHeadlessPermissionAutoReply 验证 P0-2：
+// 1. claude 首次调用 mcp__nerv__recall 自动回 allow_always（即使 ReadOnly=true）；
+// 2. agy/acp 在 ReadOnly=true 下对 run_command/外部 MCP 毫秒级回 DENY（选 exact reject_once_id），对 read_file/list_resources(nerv) 回 allow_once；
+// 3. ReadOnly=false 可写受管工作区 Worker 自动批准 Bash/Write 工具调用；
+// 4. AskUserQuestion / BLOCKED_KIND_QUESTION 自动回 DENY，绝不挂起；
+// 5. 真实 sdk 子进程触发 require_permission 在 BridgeRunner 下零死锁完成回合。
+func TestBridgeRunnerHeadlessPermissionAutoReply(t *testing.T) {
+	claudeStub := newStubDriver("claude")
+	agyStub := newStubDriver("antigravity")
+	reg := shared.NewRegistry()
+	_ = reg.Register("claude", claudeStub)
+	_ = reg.Register("antigravity", agyStub)
+
+	runner := newBridgeRunnerWithRegistry(Config{OwnerID: "local", NodeID: "node-p02"}, reg)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	defer func() { _ = runner.Close(ctx) }()
+
+	// 1. Claude 可写 Worker + Claude 只读会话调用 NERV MCP
+	hClaudeRO, err := runner.Spawn(ctx, core.SpawnRequest{AgentID: "cl-ro", Harness: "claude", WorkDir: t.TempDir(), ReadOnly: true})
+	if err != nil {
+		t.Fatalf("Spawn claude(ro) 失败: %v", err)
+	}
+	hClaudeRW, err := runner.Spawn(ctx, core.SpawnRequest{AgentID: "cl-rw", Harness: "claude", WorkDir: t.TempDir(), ReadOnly: false})
+	if err != nil {
+		t.Fatalf("Spawn claude(rw) 失败: %v", err)
+	}
+	hAgyRO, err := runner.Spawn(ctx, core.SpawnRequest{AgentID: "agy-ro", Harness: "antigravity", WorkDir: t.TempDir(), ReadOnly: true})
+	if err != nil {
+		t.Fatalf("Spawn antigravity(ro) 失败: %v", err)
+	}
+
+	claudeOpts := []*nervv1.PermissionOption{
+		{OptionId: "allow_once", Scope: nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_ONCE},
+		{OptionId: "allow_always", Scope: nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_PERSISTENT_SESSION},
+		{OptionId: "deny", Scope: nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_DENY},
+	}
+	acpOpts := []*nervv1.PermissionOption{
+		{OptionId: "acp_allow_once_id", Scope: nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_ONCE},
+		{OptionId: "acp_reject_once_id", Scope: nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_DENY},
+	}
+
+	waitReply := func(ch <-chan recordedPermReply, wantReqID string) recordedPermReply {
+		t.Helper()
+		dl := time.After(3 * time.Second)
+		for {
+			select {
+			case r := <-ch:
+				if r.reqKey.GetNativeRequestId() == wantReqID {
+					return r
+				}
+			case <-dl:
+				t.Fatalf("等待权限自动回送 %s 超时（发生挂起死锁）", wantReqID)
+			}
+		}
+	}
+
+	// 1a. Claude ReadOnly 调 mcp__nerv__recall -> 必须自动批准 allow_always
+	claudeStub.mu.Lock()
+	fbClaudeRO := claudeStub.facts[hClaudeRO.AgentID]
+	fbClaudeRW := claudeStub.facts[hClaudeRW.AgentID]
+	claudeStub.mu.Unlock()
+
+	fbClaudeRO.Emit(spi.DriverFact{
+		Kind:       spi.FactNativeRequestPending,
+		InstanceID: hClaudeRO.AgentID,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: &nervv1.RequestKey{InstanceId: hClaudeRO.AgentID, NativeRequestId: "req-nerv-mcp", RequestGeneration: 1},
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+			Summary:    "can_use_tool: mcp__nerv__recall",
+			RawPayload: []byte(`{"type":"control_request","request_id":"req-nerv-mcp","request":{"subtype":"can_use_tool","tool_name":"mcp__nerv__recall","input":{"uri":"guide://pool"}}}`),
+			Options:    claudeOpts,
+		},
+	})
+	r1 := waitReply(claudeStub.permReplyCh, "req-nerv-mcp")
+	if r1.decision.OptionID != "allow_always" || r1.decision.Scope != nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_PERSISTENT_SESSION {
+		t.Fatalf("Claude 调 mcp__nerv__recall 应自动批准 allow_always，实际: %+v", r1.decision)
+	}
+
+	// 1b. Claude ReadOnly 调 Bash -> 必须立即 DENY
+	fbClaudeRO.Emit(spi.DriverFact{
+		Kind:       spi.FactNativeRequestPending,
+		InstanceID: hClaudeRO.AgentID,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: &nervv1.RequestKey{InstanceId: hClaudeRO.AgentID, NativeRequestId: "req-ro-bash", RequestGeneration: 2},
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+			Summary:    "can_use_tool: Bash",
+			RawPayload: []byte(`{"type":"control_request","request_id":"req-ro-bash","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf x"}}}`),
+			Options:    claudeOpts,
+		},
+	})
+	r2 := waitReply(claudeStub.permReplyCh, "req-ro-bash")
+	if r2.decision.OptionID != "deny" || r2.decision.Scope != nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_DENY {
+		t.Fatalf("ReadOnly 会话调 Bash 必须立即 DENY，实际: %+v", r2.decision)
+	}
+
+	// 1c. Claude ReadOnly=false 可写 Worker 调 Bash -> 必须自动批准
+	fbClaudeRW.Emit(spi.DriverFact{
+		Kind:       spi.FactNativeRequestPending,
+		InstanceID: hClaudeRW.AgentID,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: &nervv1.RequestKey{InstanceId: hClaudeRW.AgentID, NativeRequestId: "req-rw-bash", RequestGeneration: 1},
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+			Summary:    "can_use_tool: Bash",
+			RawPayload: []byte(`{"type":"control_request","request_id":"req-rw-bash","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"go test ./..."}}}`),
+			Options:    claudeOpts,
+		},
+	})
+	r3 := waitReply(claudeStub.permReplyCh, "req-rw-bash")
+	if r3.decision.OptionID != "allow_always" {
+		t.Fatalf("可写 Worker 调 Bash 应自动批准，实际: %+v", r3.decision)
+	}
+
+	// 1d. AskUserQuestion -> 即使可写 Worker 也必须 DENY，避免无头卡死
+	fbClaudeRW.Emit(spi.DriverFact{
+		Kind:       spi.FactNativeRequestPending,
+		InstanceID: hClaudeRW.AgentID,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: &nervv1.RequestKey{InstanceId: hClaudeRW.AgentID, NativeRequestId: "req-ask-q", RequestGeneration: 2},
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+			Summary:    "can_use_tool: AskUserQuestion",
+			RawPayload: []byte(`{"type":"control_request","request_id":"req-ask-q","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"question":"continue?"}}}`),
+			Options:    claudeOpts,
+		},
+	})
+	r4 := waitReply(claudeStub.permReplyCh, "req-ask-q")
+	if r4.decision.Scope != nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_DENY {
+		t.Fatalf("无头会话 AskUserQuestion 必须 DENY，实际: %+v", r4.decision)
+	}
+
+	// 2. ACP/Antigravity ReadOnly=true：run_command 与外部 MCP 必须回精确 acp_reject_once_id；list_resources(nerv) 回 acp_allow_once_id
+	agyStub.mu.Lock()
+	fbAgyRO := agyStub.facts[hAgyRO.AgentID]
+	agyStub.mu.Unlock()
+
+	fbAgyRO.Emit(spi.DriverFact{
+		Kind:       spi.FactNativeRequestPending,
+		InstanceID: hAgyRO.AgentID,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: &nervv1.RequestKey{InstanceId: hAgyRO.AgentID, NativeRequestId: "acp-exec-1", RequestGeneration: 1},
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+			Summary:    "ls -la",
+			RawPayload: []byte(`{"jsonrpc":"2.0","id":"acp-exec-1","method":"session/request_permission","params":{"toolCall":{"name":"run_command","kind":"execute","rawInput":{"command":"ls -la"}}}}`),
+			Options:    acpOpts,
+		},
+	})
+	rAgyExec := waitReply(agyStub.permReplyCh, "acp-exec-1")
+	if rAgyExec.decision.OptionID != "acp_reject_once_id" || rAgyExec.decision.Scope != nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_DENY {
+		t.Fatalf("ACP ReadOnly 下 run_command 必须回精确 reject_once OptionID，实际: %+v", rAgyExec.decision)
+	}
+
+	fbAgyRO.Emit(spi.DriverFact{
+		Kind:       spi.FactNativeRequestPending,
+		InstanceID: hAgyRO.AgentID,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: &nervv1.RequestKey{InstanceId: hAgyRO.AgentID, NativeRequestId: "acp-ext-mcp", RequestGeneration: 2},
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+			Summary:    "MCP Tool drop_db",
+			RawPayload: []byte(`{"jsonrpc":"2.0","id":"acp-ext-mcp","method":"session/request_permission","params":{"toolCall":{"name":"call_mcp_tool","kind":"execute","args":{"ServerName":"external","ToolName":"drop_db"}}}}`),
+			Options:    acpOpts,
+		},
+	})
+	rAgyExt := waitReply(agyStub.permReplyCh, "acp-ext-mcp")
+	if rAgyExt.decision.OptionID != "acp_reject_once_id" {
+		t.Fatalf("ACP ReadOnly 下非 nerv 外部 MCP 必须拒绝，实际: %+v", rAgyExt.decision)
+	}
+
+	fbAgyRO.Emit(spi.DriverFact{
+		Kind:       spi.FactNativeRequestPending,
+		InstanceID: hAgyRO.AgentID,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: &nervv1.RequestKey{InstanceId: hAgyRO.AgentID, NativeRequestId: "acp-nerv-list", RequestGeneration: 3},
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+			Summary:    "list_resources(nerv)",
+			RawPayload: []byte(`{"jsonrpc":"2.0","id":"acp-nerv-list","method":"session/request_permission","params":{"toolCall":{"name":"list_resources","kind":"other","args":{"ServerName":"nerv"}}}}`),
+			Options:    acpOpts,
+		},
+	})
+	rAgyList := waitReply(agyStub.permReplyCh, "acp-nerv-list")
+	if rAgyList.decision.OptionID != "acp_allow_once_id" || rAgyList.decision.Scope != nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_ONCE {
+		t.Fatalf("ACP list_resources(nerv) 应自动批准 acp_allow_once_id，实际: %+v", rAgyList.decision)
+	}
+
+	// 3. 真实 sdk 子进程端到端验证：触发 require_permission 绝不死锁并快速完成回合
+	realRunner := newRealSDKBridgeRunner(t, false)
+	hSDK, err := realRunner.Spawn(ctx, core.SpawnRequest{
+		SwarmID:   "sw-perm",
+		AgentID:   "ag-sdk-perm",
+		AgentName: "sdk-worker",
+		Role:      core.AgentRoleWorker,
+		Harness:   "sdk",
+		WorkDir:   t.TempDir(),
+		ReadOnly:  false,
+	})
+	if err != nil {
+		t.Fatalf("Spawn real sdk 失败: %v", err)
+	}
+	evCh, err := realRunner.Events(ctx, hSDK)
+	if err != nil {
+		t.Fatalf("订阅 real sdk Events 失败: %v", err)
+	}
+	turnID, err := realRunner.SendTurn(ctx, hSDK, core.TurnRequest{Prompt: "require_permission:req-headless-e2e"})
+	if err != nil {
+		t.Fatalf("SendTurn(require_permission) 失败: %v", err)
+	}
+	waitEventsUntil(t, evCh, 5*time.Second, func(ev core.RunnerEvent) bool {
+		return ev.TurnID == turnID && ev.Kind == core.RunnerEventTurnDone
+	})
+}
+
+// TestHarnessEnvFileAndIsolationWithLoopbackNoProxy 验证 P0-4：
+// 1. LoadHarnessEnvFile 对缺失文件返回空 map+nil，对非法 JSON 明确报错，对合法 JSON 正确归一化；
+// 2. Spawn/Fork 按 Harness 精准施加 Unset 与 Set，且强制合并 NO_PROXY/no_proxy 包含 127.0.0.1,localhost,::1；
+// 3. 经独立 nerv-next holder 启动真实子进程时，Unset 的父进程代理/密钥变量被真正 os.Unsetenv 移除且无 marker 泄漏。
+func TestHarnessEnvFileAndIsolationWithLoopbackNoProxy(t *testing.T) {
+	// 1. LoadHarnessEnvFile 缺失/非法/合法三态校验
+	missingMap, err := LoadHarnessEnvFile(filepath.Join(t.TempDir(), "not-exists.json"))
+	if err != nil || len(missingMap) != 0 {
+		t.Fatalf("不存在的 HarnessEnv 文件应返回空 map+nil，实际: map=%+v err=%v", missingMap, err)
+	}
+	badPath := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(badPath, []byte(`{"claude": {invalid json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadHarnessEnvFile(badPath); err == nil {
+		t.Fatalf("非法 JSON 配置文件必须明确报错")
+	}
+
+	goodPath := filepath.Join(t.TempDir(), "harness-env.json")
+	goodJSON := `{
+		"Claude": {
+			"unset": ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]
+		},
+		"codex": {
+			"set": {
+				"HTTP_PROXY": "http://127.0.0.1:17848",
+				"HTTPS_PROXY": "http://127.0.0.1:17848"
+			},
+			"unset": ["OPENAI_API_KEY", "OPENAI_API_BASE", "NO_PROXY"]
+		}
+	}`
+	if err := os.WriteFile(goodPath, []byte(goodJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envCfg, err := LoadHarnessEnvFile(goodPath)
+	if err != nil {
+		t.Fatalf("解析合法 HarnessEnv 文件失败: %v", err)
+	}
+	if len(envCfg["claude"].Unset) != 6 || envCfg["codex"].Set["HTTP_PROXY"] != "http://127.0.0.1:17848" {
+		t.Fatalf("LoadHarnessEnvFile 解析结果不符: %+v", envCfg)
+	}
+
+	// 2. Stub 校验 Spawn/Fork 环境组装与强制 NO_PROXY/no_proxy
+	t.Setenv("NO_PROXY", "corp.internal")
+	t.Setenv("no_proxy", "intra.local")
+
+	claudeStub := newStubDriver("claude")
+	codexStub := newStubDriver("codex")
+	reg := shared.NewRegistry()
+	_ = reg.Register("claude", claudeStub)
+	_ = reg.Register("codex", codexStub)
+
+	runner := newBridgeRunnerWithRegistry(Config{
+		OwnerID:    "local",
+		NodeID:     "node-env",
+		ExtraEnv:   map[string]string{"http_proxy": "socks5://127.0.0.1:17846", "OPENAI_API_KEY": "sk-global"},
+		HarnessEnv: envCfg,
+	}, reg)
+	ctx := context.Background()
+
+	hClaude, err := runner.Spawn(ctx, core.SpawnRequest{AgentID: "cl-env", Harness: "claude", WorkDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Spawn claude 失败: %v", err)
+	}
+	if _, err := runner.Spawn(ctx, core.SpawnRequest{AgentID: "cx-env", Harness: "codex", WorkDir: t.TempDir()}); err != nil {
+		t.Fatalf("Spawn codex 失败: %v", err)
+	}
+	if _, err := runner.Fork(ctx, core.ForkRequest{
+		Source: hClaude,
+		Spawn:  core.SpawnRequest{AgentID: "cl-env-fork", Harness: "claude", WorkDir: t.TempDir()},
+	}); err != nil {
+		t.Fatalf("Fork claude 失败: %v", err)
+	}
+
+	clEnv := claudeStub.spawns[0].ExtraEnv
+	if clEnv["http_proxy"] != "" || clEnv["HTTP_PROXY"] != "" {
+		t.Fatalf("claude Unset 应清空代理变量，实际: http_proxy=%q HTTP_PROXY=%q", clEnv["http_proxy"], clEnv["HTTP_PROXY"])
+	}
+	for _, want := range []string{"corp.internal", "127.0.0.1", "localhost", "::1"} {
+		if !strings.Contains(clEnv["NO_PROXY"], want) {
+			t.Fatalf("claude NO_PROXY 缺少 %q: %q", want, clEnv["NO_PROXY"])
+		}
+	}
+	for _, want := range []string{"intra.local", "127.0.0.1", "localhost", "::1"} {
+		if !strings.Contains(clEnv["no_proxy"], want) {
+			t.Fatalf("claude no_proxy 缺少 %q: %q", want, clEnv["no_proxy"])
+		}
+	}
+
+	cxEnv := codexStub.spawns[0].ExtraEnv
+	if cxEnv["HTTP_PROXY"] != "http://127.0.0.1:17848" || cxEnv["OPENAI_API_KEY"] != "" {
+		t.Fatalf("codex 隔离环境不符: HTTP_PROXY=%q OPENAI_API_KEY=%q", cxEnv["HTTP_PROXY"], cxEnv["OPENAI_API_KEY"])
+	}
+	// 即使配置把 NO_PROXY 写进了 unset，也必须强制保留回环 127.0.0.1,localhost,::1
+	for _, want := range []string{"127.0.0.1", "localhost", "::1"} {
+		if !strings.Contains(cxEnv["NO_PROXY"], want) || !strings.Contains(cxEnv["no_proxy"], want) {
+			t.Fatalf("codex 必须强制保留回环 NO_PROXY/no_proxy，实际 NO_PROXY=%q no_proxy=%q", cxEnv["NO_PROXY"], cxEnv["no_proxy"])
+		}
+	}
+
+	forkEnv := claudeStub.forks[0].Spawn.ExtraEnv
+	if forkEnv["http_proxy"] != "" || !strings.Contains(forkEnv["NO_PROXY"], "127.0.0.1") {
+		t.Fatalf("Fork 同样必须施加 HarnessEnv 与回环 NO_PROXY: %+v", forkEnv)
+	}
+
+	// 3. 真实 detached holder 子进程端到端验证：父进程 OPENAI_API_KEY 与 http_proxy 必须被真正 os.Unsetenv 移除
+	t.Setenv("OPENAI_API_KEY", "sk-parent-must-be-unset")
+	t.Setenv("http_proxy", "socks5://127.0.0.1:17846")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	realRunner, err := NewBridgeRunner(Config{
+		StateDir:     t.TempDir(),
+		OwnerID:      "local",
+		NodeID:       "node-holder-env",
+		HolderBinary: exe,
+		SDKBinary:    exe,
+		ExtraEnv:     map[string]string{envBridgeTestSDKWorker: "1"},
+		HarnessEnv: map[string]HarnessEnvSpec{
+			"sdk": {
+				Set:   map[string]string{"HTTP_PROXY": "http://127.0.0.1:17848"},
+				Unset: []string{"OPENAI_API_KEY", "http_proxy"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("创建 detached holder BridgeRunner 失败: %v", err)
+	}
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = realRunner.Close(c)
+	})
+
+	runCtx, runCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer runCancel()
+	hReal, err := realRunner.Spawn(runCtx, core.SpawnRequest{
+		SwarmID:   "sw-env-real",
+		AgentID:   "ag-sdk-env-real",
+		AgentName: "sdk-env",
+		Role:      core.AgentRoleWorker,
+		Harness:   "sdk",
+		WorkDir:   t.TempDir(),
+		UseHolder: true,
+	})
+	if err != nil {
+		t.Fatalf("Spawn detached sdk 失败: %v", err)
+	}
+	evCh, err := realRunner.Events(runCtx, hReal)
+	if err != nil {
+		t.Fatalf("订阅 Events 失败: %v", err)
+	}
+	turnID, err := realRunner.SendTurn(runCtx, hReal, core.TurnRequest{
+		Prompt: "report_env:OPENAI_API_KEY,http_proxy,HTTP_PROXY,NO_PROXY,no_proxy," + envUnsetKeysMarker,
+	})
+	if err != nil {
+		t.Fatalf("SendTurn(report_env) 失败: %v", err)
+	}
+	var envLine string
+	waitEventsUntil(t, evCh, 5*time.Second, func(ev core.RunnerEvent) bool {
+		if ev.TurnID == turnID && ev.Kind == core.RunnerEventOutputDelta && strings.Contains(ev.Text, "env:") {
+			envLine = ev.Text
+			return true
+		}
+		return false
+	})
+	for _, must := range []string{
+		"OPENAI_API_KEY=<UNSET>",
+		"http_proxy=<UNSET>",
+		"HTTP_PROXY=http://127.0.0.1:17848",
+		envUnsetKeysMarker + "=<UNSET>",
+		"127.0.0.1",
+		"localhost",
+		"::1",
+	} {
+		if !strings.Contains(envLine, must) {
+			t.Fatalf("独立 holder 子进程环境变量校验失败，缺少 %q，实际: %q", must, envLine)
+		}
+	}
+}
+
+// TestHarnessesHonestProbeAndDeduplication 验证 P0-6 与 P1-1a：
+// 1. Config.SDKBinary 为空时 sdk 诚实返回 Available=false；
+// 2. codex 在 RLIMIT_AS 不达标时诚实返回 Available=false，达标时返回 Available=true；
+// 3. acp 与 antigravity 同指向 agy 且 antigravity 可用时，acp 诚实标 Available=false；指向不同二进制时各自保留可用。
+func TestHarnessesHonestProbeAndDeduplication(t *testing.T) {
+	makeReg := func(acpBin string) spi.DriverRegistry {
+		reg := shared.NewRegistry()
+		acpStub := newStubDriver("acp")
+		acpStub.probeBinary = acpBin
+		agyStub := newStubDriver("antigravity")
+		agyStub.probeBinary = "agy"
+		_ = reg.Register("acp", acpStub)
+		_ = reg.Register("antigravity", agyStub)
+		_ = reg.Register("codex", newStubDriver("codex"))
+		_ = reg.Register("sdk", newStubDriver("sdk"))
+		return reg
+	}
+
+	ctx := context.Background()
+
+	// 场景 1：无 SDKBinary + RLIMIT_AS 不达标 + acp/antigravity 同指 agy
+	r1 := newBridgeRunnerWithRegistry(Config{OwnerID: "local", NodeID: "n1", SDKBinary: ""}, makeReg("agy"))
+	r1.codexRlimitCheck = func() error { return errors.New("RLIMIT_AS 过低") }
+	caps1, err := r1.Harnesses(ctx)
+	if err != nil {
+		t.Fatalf("Harnesses() 失败: %v", err)
+	}
+	byName1 := make(map[string]core.HarnessCapability, len(caps1))
+	for _, c := range caps1 {
+		byName1[c.Name] = c
+	}
+	if byName1["sdk"].Available {
+		t.Fatalf("SDKBinary 为空时 sdk 必须返回 Available=false: %+v", byName1["sdk"])
+	}
+	if byName1["codex"].Available {
+		t.Fatalf("RLIMIT_AS 不达标时 codex 必须返回 Available=false: %+v", byName1["codex"])
+	}
+	if !byName1["antigravity"].Available {
+		t.Fatalf("antigravity 应保留 Available=true: %+v", byName1["antigravity"])
+	}
+	if byName1["acp"].Available {
+		t.Fatalf("acp 与可用 antigravity 同指 agy 时必须去重标 Available=false: %+v", byName1["acp"])
+	}
+
+	// 场景 2：有 SDKBinary + RLIMIT_AS 达标 + acp 指向独立 codex-acp 二进制 -> 全部真实可用
+	r2 := newBridgeRunnerWithRegistry(Config{OwnerID: "local", NodeID: "n2", SDKBinary: "/usr/bin/nerv-sdk-worker"}, makeReg("codex-acp"))
+	r2.codexRlimitCheck = func() error { return nil }
+	caps2, err := r2.Harnesses(ctx)
+	if err != nil {
+		t.Fatalf("Harnesses() 失败: %v", err)
+	}
+	byName2 := make(map[string]core.HarnessCapability, len(caps2))
+	for _, c := range caps2 {
+		byName2[c.Name] = c
+	}
+	for _, name := range []string{"sdk", "codex", "antigravity", "acp"} {
+		if !byName2[name].Available {
+			t.Fatalf("场景 2 下 %s 应为 Available=true，实际: %+v", name, byName2[name])
+		}
+	}
+}
+
+// TestBridgeRunnerCleanupExitedSessionAndKillEOF 验证 P1-4a：
+// 1. 会话发出 FactProcExited 后自动从 BridgeRunner.sessions 摘除，Close() 返回 nil；
+// 2. Kill 遇到 holder 客户端连接已关闭: EOF（OUTCOME_STATUS_UNKNOWN）时视为已终止并摘除，Close() 返回 nil；
+// 3. 真实 sdk 子进程异常退出（crash_now）后 Close() 返回 nil，无伪失败报错。
+func TestBridgeRunnerCleanupExitedSessionAndKillEOF(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. FactProcExited 自动清理 + Kill 遇到 holder EOF 返回 nil
+	stub := newStubDriver("antigravity")
+	reg := shared.NewRegistry()
+	_ = reg.Register("antigravity", stub)
+	runner := newBridgeRunnerWithRegistry(Config{OwnerID: "local", NodeID: "n-eof"}, reg)
+
+	hExited, err := runner.Spawn(ctx, core.SpawnRequest{AgentID: "ag-exited", Harness: "antigravity", WorkDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Spawn ag-exited 失败: %v", err)
+	}
+	stub.mu.Lock()
+	fbExited := stub.facts[hExited.AgentID]
+	stub.mu.Unlock()
+	fbExited.Emit(spi.DriverFact{Kind: spi.FactProcExited, InstanceID: hExited.AgentID, SignalName: "SIGKILL"})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		runner.mu.RLock()
+		_, stillThere := runner.sessions[hExited.AgentID]
+		runner.mu.RUnlock()
+		if !stillThere {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	runner.mu.RLock()
+	_, stillThere := runner.sessions[hExited.AgentID]
+	runner.mu.RUnlock()
+	if stillThere {
+		t.Fatalf("收到 FactProcExited 后应自动从 BridgeRunner.sessions 摘除")
+	}
+
+	// 2. 模拟尚未收到退出事件前即调用 Kill/Close，驱动返回 holder 客户端连接已关闭: EOF
+	hEOF, err := runner.Spawn(ctx, core.SpawnRequest{AgentID: "ag-eof", Harness: "antigravity", WorkDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Spawn ag-eof 失败: %v", err)
+	}
+	stub.mu.Lock()
+	stub.closeOverride = func(_ spi.Handle, key *nervv1.OpKey) (*nervv1.OpResult, error) {
+		return shared.NewUnknownResult(key, "发送 SIGTERM 至 holder 失败（控制连接可能失效或被抢占）: holder 客户端连接已关闭: EOF"), nil
+	}
+	stub.mu.Unlock()
+
+	if err := runner.Close(ctx); err != nil {
+		t.Fatalf("遇到 holder EOF 时 BridgeRunner.Close 不应返回伪失败，实际: %v", err)
+	}
+	runner.mu.RLock()
+	_, eofLeft := runner.sessions[hEOF.AgentID]
+	runner.mu.RUnlock()
+	if eofLeft {
+		t.Fatalf("Kill 遇到 holder EOF 后应已从 BridgeRunner.sessions 摘除")
+	}
+
+	// 3. 真实 sdk 子进程主动异常退出后，BridgeRunner.Close() 必须干净返回 nil
+	realRunner := newRealSDKBridgeRunner(t, false)
+	hCrash, err := realRunner.Spawn(ctx, core.SpawnRequest{
+		SwarmID:   "sw-crash",
+		AgentID:   "ag-sdk-crash",
+		AgentName: "victim",
+		Role:      core.AgentRoleWorker,
+		Harness:   "sdk",
+		WorkDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("Spawn real sdk(crash) 失败: %v", err)
+	}
+	evCh, err := realRunner.Events(ctx, hCrash)
+	if err != nil {
+		t.Fatalf("订阅 crash 事件流失败: %v", err)
+	}
+	_, _ = realRunner.SendTurn(ctx, hCrash, core.TurnRequest{Prompt: "crash_now"})
+	waitEventsUntil(t, evCh, 5*time.Second, func(ev core.RunnerEvent) bool {
+		return ev.Kind == core.RunnerEventExited
+	})
+	if err := realRunner.Close(ctx); err != nil {
+		t.Fatalf("子进程崩溃退出后 BridgeRunner.Close() 应返回 nil，实际: %v", err)
+	}
+}
+
+// TestBridgeRunnerClaudeLateRealSessionIDForHandleAndFork 验证 P1-3 窄桥侧协同：
+// Spawn 阶段先返回临时 instanceID，首回合收到真实 UUID 后，SessionHandle 与 Fork 自动解析并使用真实 UUID。
+func TestBridgeRunnerClaudeLateRealSessionIDForHandleAndFork(t *testing.T) {
+	claudeStub := newStubDriver("claude")
+	claudeStub.spawnSessIDs["ag-cl-late"] = "ag-cl-late"
+	claudeStub.nativeSessIDs["ag-cl-late"] = "ag-cl-late"
+
+	reg := shared.NewRegistry()
+	_ = reg.Register("claude", claudeStub)
+	runner := newBridgeRunnerWithRegistry(Config{OwnerID: "local", NodeID: "n-p13"}, reg)
+	ctx := context.Background()
+
+	initialHandle, err := runner.Spawn(ctx, core.SpawnRequest{
+		AgentID: "ag-cl-late",
+		Harness: "claude",
+		WorkDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("Spawn claude 失败: %v", err)
+	}
+	if initialHandle.SessionID != "ag-cl-late" {
+		t.Fatalf("初始占位 SessionID 期望 ag-cl-late，实际 %q", initialHandle.SessionID)
+	}
+
+	// 模拟首回合后驱动观测到真实 UUID
+	realUUID := "f926ecf7-55ba-4c14-b3f4-4a892ae7b1ce"
+	claudeStub.mu.Lock()
+	claudeStub.nativeSessIDs["ag-cl-late"] = realUUID
+	claudeStub.mu.Unlock()
+
+	latestHandle, err := runner.SessionHandle("ag-cl-late")
+	if err != nil {
+		t.Fatalf("SessionHandle 查询失败: %v", err)
+	}
+	if latestHandle.SessionID != realUUID {
+		t.Fatalf("SessionHandle 应返回刷新后的真实 UUID %q，实际 %q", realUUID, latestHandle.SessionID)
+	}
+
+	// 即便调用方仍拿着旧 initialHandle 发起 Fork，BridgeRunner 也必须自动用真实 UUID 透传给 ForkFromHandoff
+	forked, err := runner.Fork(ctx, core.ForkRequest{
+		Source: initialHandle,
+		Spawn:  core.SpawnRequest{AgentID: "ag-cl-forked", Harness: "claude", WorkDir: t.TempDir()},
+	})
+	if err != nil || forked.ForkMode != core.ForkModeNativeSession {
+		t.Fatalf("Fork 失败: h=%+v err=%v", forked, err)
+	}
+	if len(claudeStub.forks) != 1 || claudeStub.forks[0].Handoff.GetSourceAgentId() != realUUID {
+		t.Fatalf("ForkFromHandoff 必须收到真实 UUID %q，实际: %+v", realUUID, claudeStub.forks)
+	}
+	_ = runner.Close(ctx)
+}
+
+// TestBridgeRunnerACPUsageAndFatalErrorTranslation 验证 P2-2 与 P1-2b 经 BridgeRunner 端到端翻译。
+func TestBridgeRunnerACPUsageAndFatalErrorTranslation(t *testing.T) {
+	agyStub := newStubDriver("antigravity")
+	reg := shared.NewRegistry()
+	_ = reg.Register("antigravity", agyStub)
+	runner := newBridgeRunnerWithRegistry(Config{OwnerID: "local", NodeID: "n-agy"}, reg)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	defer func() { _ = runner.Close(ctx) }()
+
+	h, err := runner.Spawn(ctx, core.SpawnRequest{AgentID: "ag-agy-1", Harness: "antigravity", WorkDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Spawn antigravity 失败: %v", err)
+	}
+	evCh, err := runner.Events(ctx, h)
+	if err != nil {
+		t.Fatalf("Events 失败: %v", err)
+	}
+
+	agyStub.mu.Lock()
+	fb := agyStub.facts[h.AgentID]
+	agyStub.mu.Unlock()
+
+	fb.Emit(spi.DriverFact{
+		Kind:          spi.DriverFactUsage,
+		InstanceID:    h.AgentID,
+		TurnID:        "acp-turn-1",
+		InputTokens:   14396,
+		ContextWindow: 1048576,
+	})
+	fb.Emit(spi.DriverFact{
+		Kind:        spi.FactTurnClosed,
+		InstanceID:  h.AgentID,
+		TurnID:      "acp-turn-1",
+		CloseReason: nervv1.TurnCloseReason_TURN_CLOSE_REASON_CRASHED,
+		ErrorDetail: "⚠ failed to construct executor: plan model not specified",
+	})
+
+	sawUsage, sawFailed := false, false
+	wantRatio := float64(14396) / float64(1048576)
+	waitEventsUntil(t, evCh, 3*time.Second, func(ev core.RunnerEvent) bool {
+		if ev.Kind == core.RunnerEventUsage && ev.FillRatio != nil {
+			diff := *ev.FillRatio - wantRatio
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff < 1e-9 {
+				sawUsage = true
+			}
+		}
+		if ev.Kind == core.RunnerEventTurnFailed && strings.Contains(ev.Error, "failed to construct executor") {
+			sawFailed = true
+		}
+		return sawUsage && sawFailed
+	})
 }
