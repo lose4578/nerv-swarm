@@ -90,6 +90,28 @@ func classifyPkgDir(pkgDir string) pkgRole {
 		return pkgRole{Kind: "TESTKIT_CHAOS", DAGBucket: "testkit"}
 	case inDir(pkgDir, "testkit"):
 		return pkgRole{Kind: "TESTKIT_CORE", DAGBucket: "testkit"}
+	case inDir(pkgDir, "vnext/core"):
+		return pkgRole{Kind: "VNEXT_CORE", DAGBucket: "vnext/core"}
+	case inDir(pkgDir, "vnext/worktree"):
+		return pkgRole{Kind: "VNEXT_WORKTREE", DAGBucket: "vnext/worktree"}
+	case inDir(pkgDir, "vnext/skills"):
+		return pkgRole{Kind: "VNEXT_SKILLS", DAGBucket: "vnext/skills"}
+	case inDir(pkgDir, "vnext/driverbridge"):
+		return pkgRole{Kind: "VNEXT_DRIVERBRIDGE", DAGBucket: "vnext/driverbridge"}
+	case inDir(pkgDir, "vnext/storage"):
+		return pkgRole{Kind: "VNEXT_STORAGE", DAGBucket: "vnext/storage"}
+	case inDir(pkgDir, "vnext/transport"):
+		return pkgRole{Kind: "VNEXT_TRANSPORT", DAGBucket: "vnext/transport"}
+	case inDir(pkgDir, "vnext/mcp"):
+		return pkgRole{Kind: "VNEXT_MCP", DAGBucket: "vnext/mcp"}
+	case inDir(pkgDir, "vnext/arbiter"):
+		return pkgRole{Kind: "VNEXT_ARBITER", DAGBucket: "vnext/arbiter"}
+	case inDir(pkgDir, "vnext/api"):
+		return pkgRole{Kind: "VNEXT_API", DAGBucket: "vnext/api"}
+	case inDir(pkgDir, "vnext/app"):
+		return pkgRole{Kind: "VNEXT_APP", DAGBucket: "vnext/app"}
+	case inDir(pkgDir, "cmd/nerv-next"):
+		return pkgRole{Kind: "CMD_NERV_NEXT", DAGBucket: "cmd/nerv-next"}
 	default:
 		return pkgRole{Kind: "UNKNOWN", DAGBucket: "unknown:" + pkgDir}
 	}
@@ -346,6 +368,42 @@ func checkImportRules(relFile, pkgDir string, fromRole pkgRole, imp string, isTe
 		return out
 	}
 
+	// vNext 静态防火墙：vnext/core 强制纯标准库；worktree/skills 同样禁第三方依赖；vnext 全域禁历史重负第三方包
+	if fromRole.Kind == "VNEXT_CORE" {
+		if isExternalImport(imp) {
+			out = append(out, violation{
+				Rule:   "VNEXT_CORE_PURE",
+				File:   relFile,
+				Detail: fmt.Sprintf("vnext/core 仅允许 Go 标准库，禁止导入外部依赖 %s", imp),
+			})
+		}
+		return out
+	}
+	if fromRole.Kind == "VNEXT_WORKTREE" || fromRole.Kind == "VNEXT_SKILLS" {
+		if isExternalImport(imp) {
+			out = append(out, violation{
+				Rule:   "VNEXT_PURE_PKG_BOUNDARY",
+				File:   relFile,
+				Detail: fmt.Sprintf("%s 仅允许 Go 标准库与 vnext/core，禁止导入外部依赖 %s", pkgDir, imp),
+			})
+		}
+		return out
+	}
+	if isVNextRole(fromRole) && isVNextForbiddenThirdParty(imp) {
+		out = append(out, violation{
+			Rule:   "VNEXT_FORBIDDEN_THIRD_PARTY",
+			File:   relFile,
+			Detail: fmt.Sprintf("vNext 包 %s 严禁导入历史重负依赖 %s", pkgDir, imp),
+		})
+	}
+	if isVNextRole(fromRole) && fromRole.Kind != "VNEXT_TRANSPORT" && isNATSImport(imp) {
+		out = append(out, violation{
+			Rule:   "VNEXT_FORBIDDEN_THIRD_PARTY",
+			File:   relFile,
+			Detail: fmt.Sprintf("vNext 仅允许 vnext/transport 桥接 NATS，%s 禁止导入 %s", pkgDir, imp),
+		})
+	}
+
 	// Rule G5：SQLite 驱动仅允许在 localstore、internal/collab/store、cmd/probe、testkit 导入
 	if isSQLiteImport(imp) {
 		allowed := fromRole.Kind == "LOCALSTORE" ||
@@ -402,8 +460,13 @@ func checkImportRules(relFile, pkgDir string, fromRole pkgRole, imp string, isTe
 
 // checkLocalAllowMatrix 执行仓内模块正面许可矩阵，返回 (违规规则名, 是否放行)。
 func checkLocalAllowMatrix(from, to pkgRole, isTest bool) (string, bool) {
-	// 测试文件放行 testkit（具体约束：pkg/nervpb 与 pkg/spi 即使测试也不依赖 testkit）
-	if isTest && isTestkitRole(to) && from.Kind != "M0_NERVPB" && from.Kind != "M0_SPI" && from.Kind != "SDK_GO" {
+	// vNext 单向零污染：原仓任意旧包严禁反向导入 vnext/** 或 cmd/nerv-next
+	if !isVNextRole(from) && isVNextRole(to) {
+		return "VNEXT_ONE_WAY_ISOLATION", false
+	}
+
+	// 测试文件放行 testkit（具体约束：pkg/nervpb、pkg/spi、sdk/go 与 vnext/** 即使测试也不依赖旧 testkit）
+	if isTest && isTestkitRole(to) && from.Kind != "M0_NERVPB" && from.Kind != "M0_SPI" && from.Kind != "SDK_GO" && !isVNextRole(from) {
 		return "", true
 	}
 
@@ -574,6 +637,49 @@ func checkLocalAllowMatrix(from, to pkgRole, isTest bool) (string, bool) {
 		}
 		return "G2_TESTKIT_BOUNDARY", false
 
+	case "VNEXT_CORE":
+		if to.Kind == "VNEXT_CORE" {
+			return "", true
+		}
+		return "VNEXT_CORE_PURE", false
+
+	case "VNEXT_WORKTREE", "VNEXT_SKILLS":
+		if to.Kind == from.Kind || to.Kind == "VNEXT_CORE" {
+			return "", true
+		}
+		return "VNEXT_PURE_PKG_BOUNDARY", false
+
+	case "VNEXT_DRIVERBRIDGE":
+		if to.Kind == "VNEXT_DRIVERBRIDGE" || to.Kind == "VNEXT_CORE" ||
+			isDriverRole(to) || to.Kind == "M0_SPI" || to.Kind == "M0_NERVPB" {
+			return "", true
+		}
+		return "VNEXT_BRIDGE_BOUNDARY", false
+
+	case "VNEXT_STORAGE":
+		if to.Kind == "VNEXT_STORAGE" || to.Kind == "VNEXT_CORE" || to.Kind == "LOCALSTORE" {
+			return "", true
+		}
+		return "VNEXT_BRIDGE_BOUNDARY", false
+
+	case "VNEXT_TRANSPORT":
+		if to.Kind == "VNEXT_TRANSPORT" || to.Kind == "VNEXT_CORE" || to.Kind == "M1_MESH" {
+			return "", true
+		}
+		return "VNEXT_BRIDGE_BOUNDARY", false
+
+	case "VNEXT_MCP", "VNEXT_ARBITER", "VNEXT_API", "VNEXT_APP":
+		if isVNextInnerRole(to) {
+			return "", true
+		}
+		return "VNEXT_NO_LEGACY_IMPORT", false
+
+	case "CMD_NERV_NEXT":
+		if to.Kind == "CMD_NERV_NEXT" || isVNextInnerRole(to) {
+			return "", true
+		}
+		return "VNEXT_CMD_BOUNDARY", false
+
 	default:
 		return "UNCLASSIFIED_PACKAGE", false
 	}
@@ -601,6 +707,55 @@ func isNATSImport(imp string) bool {
 
 func isSQLiteImport(imp string) bool {
 	return strings.Contains(strings.ToLower(imp), "sqlite")
+}
+
+// isExternalImport 依据 Go 模块规范判定导入路径首段是否包含域名点号（精准区分第三方包与标准库内部如 v1.0.0 子路径）。
+func isExternalImport(imp string) bool {
+	first, _, _ := strings.Cut(imp, "/")
+	return strings.Contains(first, ".")
+}
+
+func isVNextInnerRole(r pkgRole) bool {
+	switch r.Kind {
+	case "VNEXT_CORE", "VNEXT_WORKTREE", "VNEXT_SKILLS",
+		"VNEXT_DRIVERBRIDGE", "VNEXT_STORAGE", "VNEXT_TRANSPORT",
+		"VNEXT_MCP", "VNEXT_ARBITER", "VNEXT_API", "VNEXT_APP":
+		return true
+	default:
+		return false
+	}
+}
+
+func isVNextRole(r pkgRole) bool {
+	return isVNextInnerRole(r) || r.Kind == "CMD_NERV_NEXT"
+}
+
+func isVNextForbiddenThirdParty(imp string) bool {
+	return imp == "charm.land" || strings.HasPrefix(imp, "charm.land/") ||
+		imp == "github.com/charmbracelet" || strings.HasPrefix(imp, "github.com/charmbracelet/") ||
+		imp == "connectrpc.com" || strings.HasPrefix(imp, "connectrpc.com/")
+}
+
+func isVNextForbiddenTransitiveDep(dep string) bool {
+	if isVNextForbiddenThirdParty(dep) {
+		return true
+	}
+	for _, prefix := range []string{
+		modulePath + "/internal/policy",
+		modulePath + "/internal/collab",
+		modulePath + "/internal/runtime",
+		modulePath + "/internal/gateway",
+		modulePath + "/internal/app",
+		modulePath + "/clients",
+		modulePath + "/sdk",
+		modulePath + "/testkit",
+		modulePath + "/cmd/probe",
+	} {
+		if dep == prefix || strings.HasPrefix(dep, prefix+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func findCycle(edges map[string]map[string]bool) []string {
@@ -708,8 +863,8 @@ func TestReleaseBinaryTransitiveClosure(t *testing.T) {
 		}
 	}
 
-	// 2. 发行二进制（cmd/nervd、cmd/nervhub、cmd/nervctl）存在源码时，其传递依赖闭包严禁含 testkit 或 cmd/probe
-	for _, binDir := range []string{"cmd/nervd", "cmd/nervhub", "cmd/nervctl"} {
+	// 2. 发行二进制（cmd/nervd、cmd/nervhub、cmd/nervctl、cmd/nerv-next）存在源码时，其传递依赖闭包严禁违规引入
+	for _, binDir := range []string{"cmd/nervd", "cmd/nervhub", "cmd/nervctl", "cmd/nerv-next"} {
 		matches, _ := filepath.Glob(filepath.Join(repoRoot, binDir, "*.go"))
 		if len(matches) == 0 {
 			continue
@@ -722,12 +877,35 @@ func TestReleaseBinaryTransitiveClosure(t *testing.T) {
 		}
 		for _, dep := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 			dep = strings.TrimSpace(dep)
+			if dep == "" {
+				continue
+			}
 			if strings.HasPrefix(dep, modulePath+"/testkit") || strings.HasPrefix(dep, modulePath+"/cmd/probe") {
 				t.Fatalf("发行入口 %s 传递依赖闭包违规引入 %s", binDir, dep)
 			}
 			if binDir == "cmd/nervctl" && (strings.HasPrefix(dep, modulePath+"/internal/") || dep == modulePath+"/pkg/spi" || strings.HasPrefix(dep, modulePath+"/pkg/spi/")) {
 				t.Fatalf("G4 违规：Headless 入口 cmd/nervctl 传递依赖闭包不得引入 %s", dep)
 			}
+			if binDir == "cmd/nerv-next" && isVNextForbiddenTransitiveDep(dep) {
+				t.Fatalf("vNext 违规：发行入口 cmd/nerv-next 传递依赖闭包不得引入 %s", dep)
+			}
+		}
+	}
+
+	// 3. vnext/core 存在源码时，其传递依赖闭包必须保持 100% 纯 Go 标准库（零第三方依赖、零旧包）
+	if coreFiles, _ := filepath.Glob(filepath.Join(repoRoot, "vnext/core", "*.go")); len(coreFiles) > 0 {
+		cmd := exec.Command("go", "list", "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "./vnext/core/...")
+		cmd.Dir = repoRoot
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go list -deps ./vnext/core/... 失败: %v\n%s", err, out)
+		}
+		for _, dep := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			dep = strings.TrimSpace(dep)
+			if dep == "" || dep == modulePath+"/vnext/core" || strings.HasPrefix(dep, modulePath+"/vnext/core/") {
+				continue
+			}
+			t.Fatalf("vNext 违规：vnext/core 传递依赖闭包必须纯标准库，禁止引入 %s", dep)
 		}
 	}
 }
@@ -931,6 +1109,200 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 		}
 		if !foundCycle {
 			t.Fatalf("循环依赖反例未触发 MODULE_DAG_CYCLE，实际: %v", violations)
+		}
+	})
+}
+
+// TestVNextArchGuardRules 校验 vNext 四条防火墙（纯 stdlib 核心、单向零污染、三窄桥白名单、禁旧重负与无环 DAG）。
+func TestVNextArchGuardRules(t *testing.T) {
+	negCases := []struct {
+		name     string
+		relFile  string
+		content  string
+		wantRule string
+	}{
+		{
+			name:     "vnext/core 禁止导入第三方依赖",
+			relFile:  "vnext/core/bad_ext.go",
+			content:  "package core\nimport _ \"github.com/google/uuid\"\n",
+			wantRule: "VNEXT_CORE_PURE",
+		},
+		{
+			name:     "vnext/core 禁止导入旧 pkg/spi",
+			relFile:  "vnext/core/bad_spi.go",
+			content:  "package core\nimport _ \"github.com/nerv-project/nerv/pkg/spi\"\n",
+			wantRule: "VNEXT_CORE_PURE",
+		},
+		{
+			name:     "vnext/worktree 禁止导入旧 pkg/nervpb",
+			relFile:  "vnext/worktree/bad_pb.go",
+			content:  "package worktree\nimport _ \"github.com/nerv-project/nerv/pkg/nervpb/nerv/v1\"\n",
+			wantRule: "VNEXT_PURE_PKG_BOUNDARY",
+		},
+		{
+			name:     "vnext/skills 禁止导入第三方依赖",
+			relFile:  "vnext/skills/bad_ext.go",
+			content:  "package skills\nimport _ \"github.com/BurntSushi/toml\"\n",
+			wantRule: "VNEXT_PURE_PKG_BOUNDARY",
+		},
+		{
+			name:     "单向零污染：原仓 internal/app 严禁反向导入 vnext/core",
+			relFile:  "internal/app/bad_vnext.go",
+			content:  "package app\nimport _ \"github.com/nerv-project/nerv/vnext/core\"\n",
+			wantRule: "VNEXT_ONE_WAY_ISOLATION",
+		},
+		{
+			name:     "单向零污染：原仓 internal/runtime 严禁反向导入 vnext/mcp",
+			relFile:  "internal/runtime/bad_vnext.go",
+			content:  "package runtime\nimport _ \"github.com/nerv-project/nerv/vnext/mcp\"\n",
+			wantRule: "VNEXT_ONE_WAY_ISOLATION",
+		},
+		{
+			name:     "窄桥越界：vnext/driverbridge 禁止导入 localstore",
+			relFile:  "vnext/driverbridge/bad_ls.go",
+			content:  "package driverbridge\nimport _ \"github.com/nerv-project/nerv/internal/platform/localstore\"\n",
+			wantRule: "VNEXT_BRIDGE_BOUNDARY",
+		},
+		{
+			name:     "窄桥越界：vnext/storage 禁止导入 internal/drivers",
+			relFile:  "vnext/storage/bad_drv.go",
+			content:  "package storage\nimport _ \"github.com/nerv-project/nerv/internal/drivers/codex\"\n",
+			wantRule: "VNEXT_BRIDGE_BOUNDARY",
+		},
+		{
+			name:     "窄桥越界：vnext/transport 禁止导入 internal/policy",
+			relFile:  "vnext/transport/bad_pol.go",
+			content:  "package transport\nimport _ \"github.com/nerv-project/nerv/internal/policy\"\n",
+			wantRule: "VNEXT_BRIDGE_BOUNDARY",
+		},
+		{
+			name:     "vnext/mcp 禁止导入旧 internal/runtime",
+			relFile:  "vnext/mcp/bad_rt.go",
+			content:  "package mcp\nimport _ \"github.com/nerv-project/nerv/internal/runtime\"\n",
+			wantRule: "VNEXT_NO_LEGACY_IMPORT",
+		},
+		{
+			name:     "vnext/app 禁止导入旧 internal/app",
+			relFile:  "vnext/app/bad_oldapp.go",
+			content:  "package app\nimport _ \"github.com/nerv-project/nerv/internal/app\"\n",
+			wantRule: "VNEXT_NO_LEGACY_IMPORT",
+		},
+		{
+			name:     "vnext/api 禁止导入 connectrpc",
+			relFile:  "vnext/api/bad_connect.go",
+			content:  "package api\nimport _ \"connectrpc.com/connect\"\n",
+			wantRule: "VNEXT_FORBIDDEN_THIRD_PARTY",
+		},
+		{
+			name:     "vnext/arbiter 禁止导入 charm.land",
+			relFile:  "vnext/arbiter/bad_charm.go",
+			content:  "package arbiter\nimport _ \"charm.land/bubbletea/v2\"\n",
+			wantRule: "VNEXT_FORBIDDEN_THIRD_PARTY",
+		},
+		{
+			name:     "cmd/nerv-next 禁止导入旧 internal/app",
+			relFile:  "cmd/nerv-next/bad_legacy.go",
+			content:  "package main\nimport _ \"github.com/nerv-project/nerv/internal/app\"\n",
+			wantRule: "VNEXT_CMD_BOUNDARY",
+		},
+		{
+			name:     "未归类 vnext 子目录硬报错",
+			relFile:  "vnext/rogue/sneak.go",
+			content:  "package rogue\n",
+			wantRule: "UNCLASSIFIED_PACKAGE",
+		},
+	}
+
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			full := filepath.Join(tmp, filepath.FromSlash(tc.relFile))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("创建临时目录失败: %v", err)
+			}
+			if err := os.WriteFile(full, []byte(tc.content), 0o644); err != nil {
+				t.Fatalf("写入反例文件失败: %v", err)
+			}
+			violations, err := inspectRepo(tmp)
+			if err != nil {
+				t.Fatalf("扫描反例仓库异常: %v", err)
+			}
+			matched := false
+			for _, v := range violations {
+				if v.Rule == tc.wantRule {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("反例未触发预期规则 %s，实际违规集合: %v", tc.wantRule, violations)
+			}
+		})
+	}
+
+	// 正向白名单校验：合法三窄桥与 cmd/nerv-next 组装零违规
+	t.Run("ValidVNextBridgeAndApp", func(t *testing.T) {
+		tmp := t.TempDir()
+		files := map[string]string{
+			"vnext/core/a.go":         "package core\nimport _ \"context\"\n",
+			"vnext/worktree/a.go":     "package worktree\nimport _ \"github.com/nerv-project/nerv/vnext/core\"\n",
+			"vnext/skills/a.go":       "package skills\nimport _ \"embed\"\n",
+			"vnext/driverbridge/a.go": "package driverbridge\nimport (\n\t_ \"github.com/nerv-project/nerv/vnext/core\"\n\t_ \"github.com/nerv-project/nerv/internal/drivers/codex\"\n\t_ \"github.com/nerv-project/nerv/pkg/spi\"\n\t_ \"github.com/nerv-project/nerv/pkg/nervpb/nerv/v1\"\n)\n",
+			"vnext/storage/a.go":      "package storage\nimport (\n\t_ \"github.com/nerv-project/nerv/vnext/core\"\n\t_ \"github.com/nerv-project/nerv/internal/platform/localstore\"\n)\n",
+			"vnext/transport/a.go":    "package transport\nimport (\n\t_ \"github.com/nerv-project/nerv/vnext/core\"\n\t_ \"github.com/nerv-project/nerv/internal/mesh\"\n)\n",
+			"vnext/mcp/a.go":          "package mcp\nimport _ \"github.com/nerv-project/nerv/vnext/core\"\n",
+			"vnext/arbiter/a.go":      "package arbiter\nimport _ \"github.com/nerv-project/nerv/vnext/core\"\n",
+			"vnext/api/a.go":          "package api\nimport _ \"github.com/nerv-project/nerv/vnext/core\"\n",
+			"vnext/app/a.go":          "package app\nimport (\n\t_ \"github.com/nerv-project/nerv/vnext/core\"\n\t_ \"github.com/nerv-project/nerv/vnext/driverbridge\"\n\t_ \"github.com/nerv-project/nerv/vnext/storage\"\n\t_ \"github.com/nerv-project/nerv/vnext/transport\"\n\t_ \"github.com/nerv-project/nerv/vnext/worktree\"\n\t_ \"github.com/nerv-project/nerv/vnext/skills\"\n\t_ \"github.com/nerv-project/nerv/vnext/mcp\"\n\t_ \"github.com/nerv-project/nerv/vnext/arbiter\"\n\t_ \"github.com/nerv-project/nerv/vnext/api\"\n)\n",
+			"cmd/nerv-next/main.go":   "package main\nimport _ \"github.com/nerv-project/nerv/vnext/app\"\n",
+		}
+		for rel, content := range files {
+			full := filepath.Join(tmp, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("创建目录失败: %v", err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatalf("写入文件失败: %v", err)
+			}
+		}
+		violations, err := inspectRepo(tmp)
+		if err != nil {
+			t.Fatalf("扫描正向 vNext 仓库异常: %v", err)
+		}
+		if len(violations) != 0 {
+			t.Fatalf("合法 vNext 依赖拓扑不应产生任何违规，实际: %v", violations)
+		}
+	})
+
+	// vNext 内部环路检测：vnext/mcp -> vnext/arbiter -> vnext/mcp 必须触发 MODULE_DAG_CYCLE
+	t.Run("VNext_DAG_Cycle_Detection", func(t *testing.T) {
+		tmp := t.TempDir()
+		files := map[string]string{
+			"vnext/mcp/a.go":     "package mcp\nimport _ \"github.com/nerv-project/nerv/vnext/arbiter\"\n",
+			"vnext/arbiter/b.go": "package arbiter\nimport _ \"github.com/nerv-project/nerv/vnext/mcp\"\n",
+		}
+		for rel, content := range files {
+			full := filepath.Join(tmp, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("创建目录失败: %v", err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatalf("写入文件失败: %v", err)
+			}
+		}
+		violations, err := inspectRepo(tmp)
+		if err != nil {
+			t.Fatalf("扫描 vNext 环路反例异常: %v", err)
+		}
+		foundCycle := false
+		for _, v := range violations {
+			if v.Rule == "MODULE_DAG_CYCLE" {
+				foundCycle = true
+				break
+			}
+		}
+		if !foundCycle {
+			t.Fatalf("vNext 循环依赖反例未触发 MODULE_DAG_CYCLE，实际: %v", violations)
 		}
 	})
 }
