@@ -2,6 +2,7 @@ package clitui
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -14,1001 +15,1011 @@ import (
 type modalKind int
 
 const (
-	modalNone modalKind = iota
-	modalHelp
-	modalDetail
-	modalInbox
-	modalPostMessage
-	modalSpawnAgent
-	modalSteerAgent
-	modalConfirm
+	modalNone    modalKind = iota
+	modalHelp              // 快捷键速查
+	modalDetail            // 只读详情 / 白盒归因
+	modalTCB               // 高敏卡验签指引（只读，禁止直批）
+	modalApprove           // 普通卡直批
+	modalForm              // 通用表单
 )
 
 type confirmActionKind int
 
 const (
-	confirmNone confirmActionKind = iota
-	confirmCancelTurn
+	confirmCancelTurn confirmActionKind = iota
 	confirmKillAgent
 	confirmRespawnAgent
 	confirmEmergencyStop
 	confirmResumeStop
 )
 
-// tuiModalState 管理居中 Modal Overlay 的交互表单、确认门禁与滚动详情状态。
+// tuiModalState 管理居中 Modal 的内容、滚动与点击区。
 type tuiModalState struct {
 	kind    modalKind
 	title   string
-	badge   string
-	danger  bool
-	warn    bool
+	tone    uiTone
 	errText string
 	scroll  int
-	rect    uiRect // 最近一次渲染的 Modal 外框矩形，供鼠标命中判断
 
-	// modalDetail / Explain
-	detailLines  []string
-	detailAgent  *BoardAgentItem
-	detailLoaded bool
+	subject        any                              // 正在查看的对象，随快照刷新
+	render         func(t tuiTheme, w int) []string // 非对象类只读正文（归因）
+	explainAgentID string
+	agent          *BoardAgentItem // 归因弹窗关联的 Agent，供 s/c/x/R/f 直达
 
-	// modalInbox
-	inboxCard    BoardInboxCard
-	inboxApprove bool
-	inboxRemark  textinput.Model
-	inboxAnswer  textarea.Model
+	card    BoardInboxCard
+	approve bool
+	remark  textinput.Model
 
-	// modalPostMessage
-	postChannel textinput.Model
-	postBody    textarea.Model
-	postFocus   int // 0=body, 1=channel
+	form modalFormState
 
-	// modalSpawnAgent
-	spawnFields []textinput.Model // 0:name 1:harness 2:role 3:model 4:node 5:task
-	spawnFocus  int
-
-	// modalSteerAgent
-	steerAgent BoardAgentItem
-	steerBody  textarea.Model
-
-	// modalConfirm
-	confirmKind  confirmActionKind
-	confirmAgent BoardAgentItem
-	confirmSwarm string
-	confirmInput textinput.Model // 危险确认口令 / 可选原因 / stop_epoch
-	confirmExtra textinput.Model // Resume 可选原因
-	confirmFocus int
+	rect    uiRect
+	buttons []keyHit
 }
 
-func (s *tuiModalState) isOpen() bool {
-	return s.kind != modalNone
+func (s *tuiModalState) isOpen() bool { return s.kind != modalNone }
+
+func (s *tuiModalState) close() { *s = tuiModalState{} }
+
+// ---------- 通用表单 ----------
+
+type fieldKind int
+
+const (
+	fieldInput fieldKind = iota
+	fieldArea
+	fieldChoice
+)
+
+type formField struct {
+	kind    fieldKind
+	label   string
+	input   textinput.Model
+	area    textarea.Model
+	options []string
+	choice  int
 }
 
-func (s *tuiModalState) close() {
-	*s = tuiModalState{}
+func (f *formField) value() string {
+	switch f.kind {
+	case fieldArea:
+		return strings.TrimSpace(f.area.Value())
+	case fieldChoice:
+		return f.options[f.choice]
+	default:
+		return strings.TrimSpace(f.input.Value())
+	}
+}
+
+func (f *formField) setFocus(on bool) tea.Cmd {
+	switch {
+	case f.kind == fieldArea && on:
+		return f.area.Focus()
+	case f.kind == fieldArea:
+		f.area.Blur()
+	case f.kind == fieldInput && on:
+		return f.input.Focus()
+	case f.kind == fieldInput:
+		f.input.Blur()
+	}
+	return nil
+}
+
+// modalFormState 是全部写操作共用的表单：submit 返回错误文案时保持弹窗与已输入内容。
+type modalFormState struct {
+	intro      func(d *docBuilder)
+	fields     []formField
+	focus      int
+	quick      bool // 字段均为可选补充：任意字段按 Enter 直接提交
+	submitText string
+	submit     func(v []string) (tea.Cmd, string)
+}
+
+func (f *modalFormState) hasArea() bool {
+	return slices.ContainsFunc(f.fields, func(fd formField) bool { return fd.kind == fieldArea })
+}
+
+func (f *modalFormState) moveFocus(delta int) tea.Cmd {
+	f.fields[f.focus].setFocus(false)
+	f.focus = (f.focus + delta + len(f.fields)) % len(f.fields)
+	return f.fields[f.focus].setFocus(true)
 }
 
 func newConfiguredTextInput(placeholder string, limit int, isDark bool) textinput.Model {
 	ti := textinput.New()
+	ti.Prompt = ""
 	ti.Placeholder = placeholder
 	ti.CharLimit = limit
 	ti.SetStyles(textinput.DefaultStyles(isDark))
 	return ti
 }
 
+// inputView 按列宽渲染单行输入框。textinput 设宽后按「列宽」切片「字符」来填充占位符，
+// 中文占位符会因此混入 NUL，故空值时不设宽，由外层统一补齐；重设光标使视口按新宽度重算。
+func inputView(ti *textinput.Model, w int) string {
+	if ti.Value() == "" {
+		w = 0
+	}
+	ti.SetWidth(w)
+	ti.SetCursor(ti.Position())
+	return ti.View()
+}
+
 func newConfiguredTextarea(placeholder string, height int, isDark bool) textarea.Model {
 	ta := textarea.New()
+	ta.Prompt = ""
 	ta.Placeholder = placeholder
 	ta.SetHeight(height)
 	ta.ShowLineNumbers = false
-	ta.SetStyles(textarea.DefaultStyles(isDark))
+	st := textarea.DefaultStyles(isDark)
+	st.Focused.CursorLine = lipgloss.NewStyle() // 透明底：不为光标行铺底色
+	ta.SetStyles(st)
 	return ta
 }
 
-func (m *BoardTUIModel) openHelpModal() {
-	m.modal = tuiModalState{
-		kind:  modalHelp,
-		title: tuiIconSwarm + " NERV 看板快捷键速查",
-		badge: "?",
-	}
+func (m *BoardTUIModel) inputField(label, placeholder, value string, limit int) formField {
+	ti := newConfiguredTextInput(placeholder, limit, m.isDark)
+	ti.SetValue(value)
+	return formField{kind: fieldInput, label: label, input: ti}
 }
 
-func (m *BoardTUIModel) openDetailModal(title, badge string, lines []string, ag *BoardAgentItem) {
-	m.modal = tuiModalState{
-		kind:         modalDetail,
-		title:        title,
-		badge:        badge,
-		detailLines:  lines,
-		detailAgent:  ag,
-		detailLoaded: true,
+func (m *BoardTUIModel) areaField(label, placeholder string, height int) formField {
+	return formField{kind: fieldArea, label: label, area: newConfiguredTextarea(placeholder, height, m.isDark)}
+}
+
+func (m *BoardTUIModel) openForm(title string, tn uiTone, form modalFormState) tea.Cmd {
+	m.modal = tuiModalState{kind: modalForm, title: title, tone: tn, form: form}
+	return m.modal.form.fields[form.focus].setFocus(true)
+}
+
+func (m *BoardTUIModel) submitForm() tea.Cmd {
+	form := &m.modal.form
+	values := make([]string, len(form.fields))
+	for i := range form.fields {
+		values[i] = form.fields[i].value()
+	}
+	cmd, errText := form.submit(values)
+	if errText != "" {
+		m.modal.errText = errText
+		return nil
+	}
+	m.modal.close()
+	return cmd
+}
+
+// pending 展示「正在…」提示；操作结果返回时由结果 Toast 覆盖，因此无需单独的超时清除命令。
+func (m *BoardTUIModel) pending(text string) {
+	_ = m.showToast(toastInfo, text)
+}
+
+// ---------- 打开各类 Modal ----------
+
+func (m *BoardTUIModel) openHelpModal() {
+	m.modal = tuiModalState{kind: modalHelp, title: "快捷键速查", tone: toneAccent}
+}
+
+func (m *BoardTUIModel) openSubjectModal(subject any) {
+	m.modal = tuiModalState{kind: modalDetail, tone: toneAccent, subject: subject}
+}
+
+func explainRenderer(kvs []kvPair, err error) func(tuiTheme, int) []string {
+	return func(t tuiTheme, w int) []string {
+		d := &docBuilder{t: t, w: w}
+		if err != nil {
+			d.callout(toneDanger, "查询白盒归因失败", err.Error())
+		}
+		d.kv(kvs...)
+		return d.lines
 	}
 }
 
 func (m *BoardTUIModel) openExplainModal(ag BoardAgentItem) tea.Cmd {
 	m.modal = tuiModalState{
-		kind:         modalDetail,
-		title:        fmt.Sprintf("%s Agent 归因诊断 · %s", tuiIconSwarm, ag.Name),
-		badge:        "EXPLAIN",
-		detailLines:  []string{"正在向服务端查询白盒归因证据链 (DiagnosticService.ExplainAgent)..."},
-		detailAgent:  &ag,
-		detailLoaded: false,
+		kind: modalDetail, tone: toneAccent, title: "白盒归因 · " + ag.Name,
+		agent: &ag, explainAgentID: ag.AgentID,
+		render: func(t tuiTheme, _ int) []string { return []string{t.muted.Render("正在查询归因证据链…")} },
 	}
 	return cmdExplainAgent(m.ctx, m.cfg.Clients, ag)
 }
 
+// openInboxModal 按卡片安全等级分流：高敏/在场/多签卡只进入验签指引，绝不提供直批入口。
 func (m *BoardTUIModel) openInboxModal(card BoardInboxCard, approve bool) {
-	ms := tuiModalState{
-		kind:         modalInbox,
-		inboxCard:    card,
-		inboxApprove: approve,
-	}
+	code := firstNonEmpty(card.ShortCode, card.CardID, card.ItemID)
 	switch {
-	case card.Kind == "QUESTION":
-		ms.title = fmt.Sprintf("%s 回答澄清提问 · %s", tuiIconSwarm, firstNonEmpty(card.ShortCode, card.CardID, card.ItemID))
-		ms.badge = "QUESTION"
-		ta := newConfiguredTextarea("输入自由文本回复（将经 InboxService.AnswerQuestion 送达等待中的 Agent）...", 4, m.isDark)
-		ta.Focus()
-		ms.inboxAnswer = ta
 	case card.RequiresTCB:
-		ms.title = fmt.Sprintf("%s 主权/在场验签卡（严禁绕过）", tuiIconBlocked)
-		ms.badge = "TCB REQUIRED"
-		ms.danger = true
+		m.modal = tuiModalState{kind: modalTCB, tone: toneDanger, title: tuiIconBlocked + " 在场验签 · " + code, card: card}
+	case card.CardID == "":
+		m.openSubjectModal(card) // 运行时阻塞告警没有审批卡，只能查看
+	case card.Kind == "QUESTION":
+		m.openForm("回答提问 · "+code, toneInfo, modalFormState{
+			intro:      func(d *docBuilder) { m.cardParams(d, card) },
+			fields:     []formField{m.areaField("回复正文", "输入回复，将直接送达等待中的 Agent", 4)},
+			submitText: "提交回复",
+			submit: func(v []string) (tea.Cmd, string) {
+				if v[0] == "" {
+					return nil, "回复正文不能为空"
+				}
+				m.pending("正在提交回复…")
+				return cmdAnswerQuestionCard(m.ctx, m.cfg.Clients, m.cfg.Global, card, v[0]), ""
+			},
+		})
 	default:
-		ms.title = fmt.Sprintf("%s 审批卡批复 · %s", tuiIconBlocked, firstNonEmpty(card.ShortCode, card.CardID, card.ItemID))
-		ms.badge = "INBOX"
-		ms.warn = true
-		ti := newConfiguredTextInput("可选备注（可留空）", 120, m.isDark)
+		ti := newConfiguredTextInput("可选备注", 120, m.isDark)
 		ti.Focus()
-		ms.inboxRemark = ti
+		m.modal = tuiModalState{kind: modalApprove, tone: toneWarn, title: "审批 · " + code, card: card, approve: approve, remark: ti}
 	}
-	m.modal = ms
 }
 
-func (m *BoardTUIModel) openPostMessageModal() {
+// openComposeModal 响应 m：会议室视图发言、论坛视图发帖，其余视图向当前群发板消息。
+func (m *BoardTUIModel) openComposeModal() tea.Cmd {
+	if m.focus != paneSidebar {
+		switch m.ActiveTab {
+		case tabRooms:
+			return m.openRoomSpeakModal()
+		case tabForum:
+			return m.openForumPostModal()
+		}
+	}
+	return m.openPostMessageModal()
+}
+
+// openCreateModal 响应 n：会议室视图建房、论坛视图发帖，其余视图拉起 Worker。
+func (m *BoardTUIModel) openCreateModal() tea.Cmd {
+	if m.focus != paneSidebar {
+		switch m.ActiveTab {
+		case tabRooms:
+			return m.openCreateRoomModal()
+		case tabForum:
+			return m.openForumPostModal()
+		}
+	}
+	return m.openSpawnAgentModal()
+}
+
+func (m *BoardTUIModel) defaultPostChannel() string {
+	if m.boardChannel != "" && !isDMChannel(m.boardChannel) {
+		return m.boardChannel
+	}
+	for _, msg := range slices.Backward(m.swarmMessages()) {
+		if !isDMChannel(msg.Channel) {
+			return channelName(msg.Channel)
+		}
+	}
+	return "general"
+}
+
+func liveAgents(agents []BoardAgentItem) []BoardAgentItem {
+	return slices.DeleteFunc(slices.Clone(agents), func(ag BoardAgentItem) bool { return ag.State == "DEAD" })
+}
+
+func agentNames(agents []BoardAgentItem) []string {
+	names := make([]string, len(agents))
+	for i, ag := range agents {
+		names[i] = ag.Name
+	}
+	return names
+}
+
+func (m *BoardTUIModel) openPostMessageModal() tea.Cmd {
 	if m.SelectedSwarm == "" {
-		m.showToast(toastWarn, "当前无可用 Swarm，无法发消息")
-		return
+		return m.showToast(toastWarn, "当前无可用 Swarm，无法发消息")
 	}
-	defaultCh := "general"
-	if len(m.Snapshot.Messages) > 0 && m.Snapshot.Messages[len(m.Snapshot.Messages)-1].Channel != "" {
-		defaultCh = m.Snapshot.Messages[len(m.Snapshot.Messages)-1].Channel
-	}
-	chIn := newConfiguredTextInput("频道名（默认 general）", 40, m.isDark)
-	chIn.SetValue(defaultCh)
-
-	bodyTa := newConfiguredTextarea("输入板面消息正文，含 @member 将自动触发唤醒...", 4, m.isDark)
-	bodyTa.Focus()
-
-	m.modal = tuiModalState{
-		kind:        modalPostMessage,
-		title:       fmt.Sprintf("%s 发板面消息 · %s", tuiIconSwarm, m.SelectedSwarm),
-		badge:       "POST",
-		postChannel: chIn,
-		postBody:    bodyTa,
-		postFocus:   0,
-	}
+	scopeRef := boardScopeForSnapshotSwarm(m.Snapshot, m.SelectedSwarm, m.cfg.Global.Issuer)
+	members := agentNames(liveAgents(m.swarmAgents()))
+	return m.openForm("发送板面消息 · "+m.SelectedSwarm, toneAccent, modalFormState{
+		intro: func(d *docBuilder) {
+			if len(members) > 0 {
+				d.kvStyled("可 @", "@"+strings.Join(members, " @"), d.t.strong(toneAccent))
+			}
+		},
+		fields: []formField{
+			m.inputField("频道", "留空为 general", m.defaultPostChannel(), 40),
+			m.areaField("正文", "正文中的 @成员 会唤醒对应 Agent", 5),
+		},
+		focus: 1, submitText: "发送",
+		submit: func(v []string) (tea.Cmd, string) {
+			if v[1] == "" {
+				return nil, "消息正文不能为空"
+			}
+			m.pending("正在发送消息…")
+			return cmdPostMessage(m.ctx, m.cfg.Clients, m.cfg.Global, scopeRef, strings.TrimPrefix(v[0], "#"), v[1]), ""
+		},
+	})
 }
 
-func (m *BoardTUIModel) openSpawnAgentModal() {
+func (m *BoardTUIModel) openSpawnAgentModal() tea.Cmd {
 	if m.SelectedSwarm == "" {
-		m.showToast(toastWarn, "请先选择一个 Swarm")
-		return
+		return m.showToast(toastWarn, "请先选择一个 Swarm")
 	}
-	fields := []textinput.Model{
-		newConfiguredTextInput("可选名称（留空自动生成）", 48, m.isDark),
-		newConfiguredTextInput("留空走服务端智能默认 (claude/codex/antigravity/opencode/pi/dsh/sdk)", 32, m.isDark),
-		newConfiguredTextInput("默认 worker (worker/verifier/coordinator/monitor)", 32, m.isDark),
-		newConfiguredTextInput("可选模型（留空继承默认）", 64, m.isDark),
-		newConfiguredTextInput("可选目标节点 ID（留空继承默认）", 64, m.isDark),
-		newConfiguredTextInput("可选初始任务正文（留空等待分配）", 200, m.isDark),
-	}
-	fields[2].SetValue("worker")
-	fields[0].Focus()
-
-	m.modal = tuiModalState{
-		kind:        modalSpawnAgent,
-		title:       fmt.Sprintf("%s 拉起新 Worker · %s", tuiIconSwarm, m.SelectedSwarm),
-		badge:       "SPAWN",
-		spawnFields: fields,
-		spawnFocus:  0,
-	}
+	sid := m.SelectedSwarm
+	return m.openForm("拉起 Agent · "+sid, toneAccent, modalFormState{
+		intro: func(d *docBuilder) {
+			d.kv(kvPair{"目录", firstNonEmpty(m.cfg.Cwd, "服务端默认")})
+			d.lines = append(d.lines, d.t.muted.Render("留空项由服务端继承默认值"))
+		},
+		fields: []formField{
+			m.inputField("名称", "自动生成", "", 48),
+			m.inputField("驱动", "claude / codex / antigravity / opencode / pi …", "", 32),
+			m.inputField("角色", "worker / verifier / coordinator / monitor", "worker", 32),
+			m.inputField("模型", "继承默认", "", 64),
+			m.inputField("节点", "继承默认", "", 64),
+			m.inputField("初始任务", "留空则等待分配", "", 400),
+		},
+		submitText: "拉起",
+		submit: func(v []string) (tea.Cmd, string) {
+			m.pending("正在向 " + sid + " 拉起 Agent…")
+			return cmdSpawnAgent(m.ctx, m.cfg.Clients, m.cfg.Global, sid, m.cfg.Cwd, v[0], v[1], v[2], v[3], v[4], v[5]), ""
+		},
+	})
 }
 
-func (m *BoardTUIModel) openSteerAgentModal(ag BoardAgentItem) {
-	ta := newConfiguredTextarea("输入纠偏/引导指令正文...", 4, m.isDark)
-	ta.Focus()
-	m.modal = tuiModalState{
-		kind:       modalSteerAgent,
-		title:      fmt.Sprintf("%s 引导 Agent · %s", tuiIconSwarm, ag.Name),
-		badge:      "STEER",
-		warn:       true,
-		steerAgent: ag,
-		steerBody:  ta,
-	}
+func (m *BoardTUIModel) openSteerAgentModal(ag BoardAgentItem) tea.Cmd {
+	return m.openForm("引导 · "+ag.Name, toneWarn, modalFormState{
+		intro: func(d *docBuilder) {
+			d.kv(kvPair{"目标", ag.AgentID}, kvPair{"驱动", harnessModel(ag)})
+			if h := strings.ToLower(ag.Harness); h == "acp" || h == "antigravity" {
+				d.callout(toneWarn, "该驱动不支持运行中引导", "可改用 c 取消当前轮后重新下发。")
+			}
+		},
+		fields: []formField{m.areaField("引导内容", "输入纠偏或补充指令", 5)}, submitText: "发送引导",
+		submit: func(v []string) (tea.Cmd, string) {
+			if v[0] == "" {
+				return nil, "引导内容不能为空"
+			}
+			m.pending("正在向 " + ag.Name + " 发送引导…")
+			return cmdSteerAgent(m.ctx, m.cfg.Clients, m.cfg.Global, ag, v[0]), ""
+		},
+	})
 }
 
-func (m *BoardTUIModel) openConfirmModal(kind confirmActionKind, ag BoardAgentItem, swarmID string) {
-	ms := tuiModalState{
-		kind:         modalConfirm,
-		confirmKind:  kind,
-		confirmAgent: ag,
-		confirmSwarm: swarmID,
-	}
+// openConfirmModal 打开二次确认：不可逆操作必须输入口令，其余操作可选填原因后直接 Enter。
+func (m *BoardTUIModel) openConfirmModal(kind confirmActionKind, ag BoardAgentItem, swarmID string) tea.Cmd {
+	clients, g := m.cfg.Clients, m.cfg.Global
+	reason := func() []formField { return []formField{m.inputField("原因", "可选", "", 120)} }
 	switch kind {
 	case confirmCancelTurn:
-		ms.title = fmt.Sprintf("%s 取消当前轮 · %s", tuiIconBlocked, ag.Name)
-		ms.badge = "CANCEL"
-		ms.warn = true
-		ti := newConfiguredTextInput("可选取消原因（直接按 Enter 确认）", 120, m.isDark)
-		ti.Focus()
-		ms.confirmInput = ti
-	case confirmKillAgent:
-		ms.title = fmt.Sprintf("%s 危险确认：不可逆终止 Agent", tuiIconBlocked)
-		ms.badge = "KILL"
-		ms.danger = true
-		ti := newConfiguredTextInput(fmt.Sprintf("输入 kill 或 %s 后按 Enter 确认", ag.Name), 64, m.isDark)
-		ti.Focus()
-		ms.confirmInput = ti
+		return m.openForm("取消当前轮 · "+ag.Name, toneWarn, modalFormState{
+			intro:  func(d *docBuilder) { d.text("取消该 Agent 正在进行的回合，Agent 本身保留。", d.t.text) },
+			fields: reason(), submitText: "取消当前轮",
+			submit: func(v []string) (tea.Cmd, string) {
+				m.pending("正在取消 " + ag.Name + " 当前轮…")
+				return cmdCancelTurn(m.ctx, clients, g, ag, v[0]), ""
+			},
+		})
 	case confirmRespawnAgent:
-		ms.title = fmt.Sprintf("%s 重拉 Agent · %s", tuiIconSwarm, ag.Name)
-		ms.badge = "RESPAWN"
-		ms.warn = true
-		ti := newConfiguredTextInput("可选重拉原因（直接按 Enter 确认）", 120, m.isDark)
-		ti.Focus()
-		ms.confirmInput = ti
+		return m.openForm("重拉 Agent · "+ag.Name, toneWarn, modalFormState{
+			intro:  func(d *docBuilder) { d.text("基于最近一次交接快照重新拉起该 Agent。", d.t.text) },
+			fields: reason(), submitText: "重拉",
+			submit: func(v []string) (tea.Cmd, string) {
+				m.pending("正在重拉 " + ag.Name + "…")
+				return cmdRespawnAgent(m.ctx, clients, g, ag, v[0]), ""
+			},
+		})
+	case confirmKillAgent:
+		return m.openForm("终止 Agent · "+ag.Name, toneDanger, modalFormState{
+			intro: func(d *docBuilder) {
+				d.callout(toneDanger, tuiIconBlocked+" 不可逆操作",
+					fmt.Sprintf("将永久终止 %s（%s）并删除其托管工作树 %s。", ag.Name, ag.AgentID, firstNonEmpty(ag.Worktree, "（无）")))
+			},
+			fields: []formField{m.inputField("确认", "输入 kill 或 "+ag.Name, "", 64)}, submitText: "终止",
+			submit: func(v []string) (tea.Cmd, string) {
+				if !strings.EqualFold(v[0], "kill") && v[0] != ag.Name {
+					return nil, "确认未通过：请输入 kill 或 " + ag.Name
+				}
+				m.pending("正在终止 " + ag.Name + "…")
+				return cmdKillAgent(m.ctx, clients, g, ag, "tui-kill-confirmed"), ""
+			},
+		})
 	case confirmEmergencyStop:
-		ms.title = fmt.Sprintf("%s 急停 Swarm · %s", tuiIconBlocked, swarmID)
-		ms.badge = "STOP"
-		ms.danger = true
-		ti := newConfiguredTextInput("输入 stop 后按 Enter 确认急停", 64, m.isDark)
-		ti.Focus()
-		ms.confirmInput = ti
-	case confirmResumeStop:
-		ms.title = fmt.Sprintf("%s 解除急停锁 · %s", tuiIconSwarm, swarmID)
-		ms.badge = "RESUME"
-		ms.warn = true
-		epochIn := newConfiguredTextInput("stop_epoch（默认 0 或已记录代次）", 24, m.isDark)
+		return m.openForm("急停 Swarm · "+swarmID, toneDanger, modalFormState{
+			intro: func(d *docBuilder) {
+				d.callout(toneDanger, tuiIconBlocked+" 全群急停", "立即冻结该群全部成员并下发停止锁，需按 U 显式解除后才能恢复。")
+			},
+			fields: []formField{m.inputField("确认", "输入 stop", "", 64)}, submitText: "急停",
+			submit: func(v []string) (tea.Cmd, string) {
+				if !strings.EqualFold(v[0], "stop") && v[0] != swarmID {
+					return nil, "确认未通过：请输入 stop 或 " + swarmID
+				}
+				m.pending("正在急停 " + swarmID + "…")
+				return cmdEmergencyStop(m.ctx, clients, g, swarmID, "tui-stop-confirmed"), ""
+			},
+		})
+	default:
+		epoch := ""
 		if ep := m.stopEpochBySwarm[swarmID]; ep > 0 {
-			epochIn.SetValue(strconv.FormatUint(ep, 10))
+			epoch = strconv.FormatUint(ep, 10)
 		}
-		epochIn.Focus()
-		reasonIn := newConfiguredTextInput("可选恢复原因", 120, m.isDark)
-		ms.confirmInput = epochIn
-		ms.confirmExtra = reasonIn
+		return m.openForm("解除急停锁 · "+swarmID, toneWarn, modalFormState{
+			fields: []formField{
+				m.inputField("停止代次", "stop_epoch，未知可留空", epoch, 24),
+				m.inputField("原因", "可选", "", 120),
+			},
+			quick: true, submitText: "解除急停",
+			submit: func(v []string) (tea.Cmd, string) {
+				var ep uint64
+				if v[0] != "" {
+					parsed, err := strconv.ParseUint(v[0], 10, 64)
+					if err != nil {
+						return nil, "停止代次必须为非负整数"
+					}
+					ep = parsed
+				}
+				m.pending("正在解除 " + swarmID + " 停止锁…")
+				return cmdResumeAfterStop(m.ctx, clients, g, swarmID, ep, v[1]), ""
+			},
+		})
 	}
-	m.modal = ms
 }
+
+// ---------- 会议室与论坛表单 ----------
+
+func (m *BoardTUIModel) selectedRoom() (BoardRoomItem, bool) {
+	rm, ok := m.currentSubject().(BoardRoomItem)
+	return rm, ok
+}
+
+func (m *BoardTUIModel) openRoomSpeakModal() tea.Cmd {
+	rm, ok := m.selectedRoom()
+	if !ok {
+		return m.showToast(toastWarn, "请先选中一个会议室，或按 n 新建")
+	}
+	blind := isBlindRoom(rm)
+	if !roomAllows(rm, roomSpeakAction(rm)) {
+		switch {
+		case rm.Closed:
+			return m.showToast(toastWarn, "会议室已关闭，仅可查看记录")
+		case blind && rm.MyCommitRef != "":
+			return m.showToast(toastWarn, "本轮盲稿已提交，首交即定不可修改")
+		case blind:
+			return m.showToast(toastWarn, "当前没有可由你提交的盲评轮")
+		default:
+			return m.showToast(toastWarn, "你没有该会议室的发言权限")
+		}
+	}
+	title, label, submit := "会议室发言", "发言内容", "发送"
+	if blind {
+		title, label, submit = fmt.Sprintf("提交盲稿 · 第 %d 轮", rm.Round), "立场正文", "提交盲稿"
+	}
+	return m.openForm(title, toneAccent, modalFormState{
+		intro: func(d *docBuilder) {
+			d.kv(kvPair{"主题", rm.Topic})
+			if blind {
+				d.callout(toneWarn, "首交即定", "提交后本轮内不可修改或撤回，揭晓前对其他人保持密封。")
+			}
+		},
+		fields: []formField{m.areaField(label, "输入正文", 6)}, submitText: submit,
+		submit: func(v []string) (tea.Cmd, string) {
+			if v[0] == "" {
+				return nil, "正文不能为空"
+			}
+			m.pending("正在提交到会议室…")
+			return cmdSpeakInRoom(m.ctx, m.cfg.Clients, m.cfg.Global, rm, v[0]), ""
+		},
+	})
+}
+
+const (
+	roomModeFree  = "自由讨论"
+	roomModeBlind = "独立盲评"
+)
+
+func (m *BoardTUIModel) openCreateRoomModal() tea.Cmd {
+	sw, ok := m.currentSwarm()
+	if !ok {
+		return m.showToast(toastWarn, "请先选择一个 Swarm")
+	}
+	members := m.swarmAgents()
+	return m.openForm("新建会议室 · "+firstNonEmpty(sw.ProjectName, sw.ProjectID), toneAccent, modalFormState{
+		intro: func(d *docBuilder) {
+			d.lines = append(d.lines, d.t.muted.Render("你将作为主持人入场；盲评会立即开启第 1 轮，限时 5 分钟"))
+		},
+		fields: []formField{
+			m.inputField("主题", "讨论或评审的问题", "", 200),
+			{kind: fieldChoice, label: "节奏", options: []string{roomModeFree, roomModeBlind}},
+			m.inputField("参会成员", "Agent 名称，逗号分隔", strings.Join(agentNames(liveAgents(members)), ", "), 600),
+		},
+		submitText: "创建",
+		submit: func(v []string) (tea.Cmd, string) {
+			if v[0] == "" {
+				return nil, "主题不能为空"
+			}
+			spec := roomSpec{projectID: sw.ProjectID, topic: v[0], blind: v[1] == roomModeBlind}
+			for _, name := range splitCSV(strings.ReplaceAll(v[2], "，", ",")) {
+				name = strings.TrimPrefix(name, "@")
+				i := slices.IndexFunc(members, func(ag BoardAgentItem) bool { return ag.Name == name || ag.AgentID == name })
+				if i < 0 {
+					return nil, "当前群没有名为 " + name + " 的 Agent"
+				}
+				if !slices.ContainsFunc(spec.members, func(ag BoardAgentItem) bool { return ag.AgentID == members[i].AgentID }) {
+					spec.members = append(spec.members, members[i])
+				}
+			}
+			if spec.blind && len(spec.members) == 0 {
+				return nil, "盲评室至少需要 1 名投票成员"
+			}
+			m.pending("正在新建会议室…")
+			return cmdCreateRoom(m.ctx, m.cfg.Clients, m.cfg.Global, spec), ""
+		},
+	})
+}
+
+func (m *BoardTUIModel) openPromoteRoomModal() tea.Cmd {
+	rm, ok := m.selectedRoom()
+	if !ok {
+		return m.showToast(toastWarn, "请先选中一个会议室")
+	}
+	if !roomAllows(rm, "promote_to_forum") {
+		return m.showToast(toastWarn, "该会议室当前不可毕业（盲评需先揭晓，且仅主持人可操作）")
+	}
+	authority, _, _, err := parseScopeRefLocal(rm.RoomScopeRef)
+	if err != nil {
+		return m.showToast(toastErr, err.Error())
+	}
+	return m.openForm("毕业沉淀到论坛", toneMauve, modalFormState{
+		intro: func(d *docBuilder) { d.kv(kvPair{"会议室", rm.Topic}) },
+		fields: []formField{
+			m.inputField("标题", "帖子标题", rm.Topic, 200),
+			m.areaField("结论", "沉淀到论坛的总结正文", 5),
+			m.inputField("目标论坛", "forum://<authority>/global/1", fmt.Sprintf("forum://%s/global/1", authority), 200),
+		},
+		focus: 1, submitText: "毕业沉淀",
+		submit: func(v []string) (tea.Cmd, string) {
+			if v[1] == "" {
+				return nil, "结论正文不能为空"
+			}
+			if _, kind, _, err := parseScopeRefLocal(v[2]); err != nil || !strings.HasPrefix(kind, "forum_") {
+				return nil, "目标论坛必须为 forum://<authority>/global/1 或 forum://<authority>/project.<id>/1"
+			}
+			m.pending("正在毕业沉淀…")
+			return cmdPromoteRoom(m.ctx, m.cfg.Clients, m.cfg.Global, rm.RoomScopeRef, v[2], v[0], v[1]), ""
+		},
+	})
+}
+
+func (m *BoardTUIModel) openForumPostModal() tea.Cmd {
+	return m.openForm("发布论坛新帖", toneMauve, modalFormState{
+		fields: []formField{
+			m.inputField("标题", "一句话概括结论或问题", "", 200),
+			m.areaField("正文", "输入帖子正文", 6),
+			m.inputField("引用", "可选，规范 URI，逗号分隔", "", 600),
+		},
+		submitText: "发布",
+		submit: func(v []string) (tea.Cmd, string) {
+			if v[0] == "" || v[1] == "" {
+				return nil, "标题与正文均不能为空"
+			}
+			m.pending("正在发布论坛新帖…")
+			return cmdPostForum(m.ctx, m.cfg.Clients, m.cfg.Global, v[0], v[1], splitCSV(v[2])), ""
+		},
+	})
+}
+
+// ---------- Modal 键盘 ----------
 
 // updateModal 处理 Modal 打开期间的全部键盘事件（阻止穿透至主列表）。
 func (m *BoardTUIModel) updateModal(msg tea.KeyPressMsg) tea.Cmd {
-	ks := msg.String()
-	if ks == "ctrl+c" {
-		return tea.Quit
+	if cmd, handled := m.modalKey(msg.String()); handled {
+		return cmd
 	}
-	if ks == "esc" {
-		m.modal.close()
-		return nil
-	}
+	return m.updateModalInput(msg)
+}
 
+func (m *BoardTUIModel) pressModalKey(key string) tea.Cmd {
+	cmd, _ := m.modalKey(key)
+	return cmd
+}
+
+func (m *BoardTUIModel) modalKey(ks string) (cmd tea.Cmd, handled bool) {
+	switch ks {
+	case "ctrl+c":
+		return tea.Quit, true
+	case "esc":
+		m.modal.close()
+		return nil, true
+	}
 	switch m.modal.kind {
-	case modalHelp:
-		switch ks {
-		case "?", "q", "enter":
-			m.modal.close()
-		case "j", "down":
-			m.modal.scroll++
-		case "k", "up":
-			if m.modal.scroll > 0 {
-				m.modal.scroll--
-			}
-		case "g", "home":
-			m.modal.scroll = 0
-		case "G", "end":
-			m.modal.scroll += 100
-		}
-		return nil
-
-	case modalDetail:
-		switch ks {
-		case "q", "enter":
-			m.modal.close()
-		case "j", "down":
-			m.modal.scroll++
-		case "k", "up":
-			if m.modal.scroll > 0 {
-				m.modal.scroll--
-			}
-		case "pgdown", "ctrl+d":
-			m.modal.scroll += 8
-		case "pgup", "ctrl+u":
-			m.modal.scroll = max(0, m.modal.scroll-8)
-		case "g", "home":
-			m.modal.scroll = 0
-		case "f":
-			if m.modal.detailAgent != nil && m.cfg.OnFocusAgentPane != nil {
-				ag := *m.modal.detailAgent
-				m.modal.close()
-				return cmdFocusAgentPane(m.cfg.OnFocusAgentPane, ag)
-			}
-		case "s":
-			if m.modal.detailAgent != nil {
-				ag := *m.modal.detailAgent
-				m.openSteerAgentModal(ag)
-			}
-		case "c":
-			if m.modal.detailAgent != nil {
-				ag := *m.modal.detailAgent
-				m.openConfirmModal(confirmCancelTurn, ag, ag.SwarmID)
-			}
-		case "x":
-			if m.modal.detailAgent != nil {
-				ag := *m.modal.detailAgent
-				m.openConfirmModal(confirmKillAgent, ag, ag.SwarmID)
-			}
-		case "R":
-			if m.modal.detailAgent != nil {
-				ag := *m.modal.detailAgent
-				m.openConfirmModal(confirmRespawnAgent, ag, ag.SwarmID)
-			}
-		}
-		return nil
-
-	case modalInbox:
-		card := m.modal.inboxCard
-		if card.Kind == "QUESTION" {
-			if ks == "ctrl+s" || ks == "ctrl+enter" || ks == "alt+enter" {
-				ans := strings.TrimSpace(m.modal.inboxAnswer.Value())
-				if ans == "" {
-					m.modal.errText = "回答正文不能为空"
-					return nil
-				}
-				m.modal.close()
-				m.showToast(toastInfo, "正在提交提问回复...")
-				return cmdAnswerQuestionCard(m.ctx, m.cfg.Clients, m.cfg.Global, card, ans)
-			}
-			var cmd tea.Cmd
-			m.modal.inboxAnswer, cmd = m.modal.inboxAnswer.Update(msg)
-			return cmd
-		}
-		if card.RequiresTCB {
-			switch ks {
-			case "o":
-				tcbURL := buildTCBConfirmURL(m.Snapshot.TCBURL, card.CardID)
-				if tcbURL == "" {
-					m.modal.errText = "当前服务端未宣告 TCB Origin，请使用 CLI: nervctl device sign --card " + firstNonEmpty(card.CardID, card.ShortCode)
-					return nil
-				}
-				return cmdOpenBrowser(m.cfg.OpenURLFn, "TCB 确认页", tcbURL)
-			case "j", "down":
-				m.modal.scroll++
-			case "k", "up":
-				if m.modal.scroll > 0 {
-					m.modal.scroll--
-				}
-			case "q":
-				m.modal.close()
-			case "a", "enter":
-				m.modal.errText = "安全红线：高敏/在场验签卡严禁直批绕过，请按 o 打开 TCB 确认页或使用 nervctl device sign"
-			}
-			return nil
-		}
-		// 直批审批卡
-		switch ks {
-		case "tab", "shift+tab", "left", "right":
-			m.modal.inboxApprove = !m.modal.inboxApprove
-			m.modal.errText = ""
-			return nil
-		case "o":
-			if tcbURL := buildTCBConfirmURL(m.Snapshot.TCBURL, card.CardID); tcbURL != "" {
-				return cmdOpenBrowser(m.cfg.OpenURLFn, "TCB 确认页", tcbURL)
-			}
-		case "enter", "ctrl+s":
-			approve := m.modal.inboxApprove
-			remark := m.modal.inboxRemark.Value()
-			m.modal.close()
-			m.showToast(toastInfo, "正在提交审批决策...")
-			return cmdDecideInboxCard(m.ctx, m.cfg.Clients, m.cfg.Global, card, approve, remark)
-		}
-		var cmd tea.Cmd
-		m.modal.inboxRemark, cmd = m.modal.inboxRemark.Update(msg)
-		return cmd
-
-	case modalPostMessage:
-		switch ks {
-		case "tab", "shift+tab":
-			if m.modal.postFocus == 0 {
-				m.modal.postFocus = 1
-				m.modal.postBody.Blur()
-				m.modal.postChannel.Focus()
-			} else {
-				m.modal.postFocus = 0
-				m.modal.postChannel.Blur()
-				m.modal.postBody.Focus()
-			}
-			return nil
-		case "ctrl+s", "ctrl+enter", "alt+enter":
-			return m.submitPostMessageModal()
-		case "enter":
-			// 在频道单行输入框按 Enter 直接聚焦回正文，不误发空消息
-			if m.modal.postFocus == 1 {
-				m.modal.postFocus = 0
-				m.modal.postChannel.Blur()
-				m.modal.postBody.Focus()
-				return nil
-			}
-		}
-		var cmd tea.Cmd
-		if m.modal.postFocus == 0 {
-			m.modal.postBody, cmd = m.modal.postBody.Update(msg)
-		} else {
-			m.modal.postChannel, cmd = m.modal.postChannel.Update(msg)
-		}
-		return cmd
-
-	case modalSpawnAgent:
-		switch ks {
-		case "tab", "down":
-			m.moveSpawnFocus(1)
-			return nil
-		case "shift+tab", "up":
-			m.moveSpawnFocus(-1)
-			return nil
-		case "ctrl+s":
-			return m.submitSpawnAgentModal()
-		case "enter":
-			if m.modal.spawnFocus < len(m.modal.spawnFields)-1 {
-				m.moveSpawnFocus(1)
-				return nil
-			}
-			return m.submitSpawnAgentModal()
-		}
-		var cmd tea.Cmd
-		idx := m.modal.spawnFocus
-		m.modal.spawnFields[idx], cmd = m.modal.spawnFields[idx].Update(msg)
-		return cmd
-
-	case modalSteerAgent:
-		if ks == "ctrl+s" || ks == "ctrl+enter" || ks == "alt+enter" {
-			body := strings.TrimSpace(m.modal.steerBody.Value())
-			if body == "" {
-				m.modal.errText = "引导正文不能为空"
-				return nil
-			}
-			ag := m.modal.steerAgent
-			m.modal.close()
-			m.showToast(toastInfo, fmt.Sprintf("正在向 %s 发送引导...", ag.Name))
-			return cmdSteerAgent(m.ctx, m.cfg.Clients, m.cfg.Global, ag, body)
-		}
-		var cmd tea.Cmd
-		m.modal.steerBody, cmd = m.modal.steerBody.Update(msg)
-		return cmd
-
-	case modalConfirm:
-		if m.modal.confirmKind == confirmResumeStop && (ks == "tab" || ks == "shift+tab" || ks == "up" || ks == "down") {
-			if m.modal.confirmFocus == 0 {
-				m.modal.confirmFocus = 1
-				m.modal.confirmInput.Blur()
-				m.modal.confirmExtra.Focus()
-			} else {
-				m.modal.confirmFocus = 0
-				m.modal.confirmExtra.Blur()
-				m.modal.confirmInput.Focus()
-			}
-			return nil
-		}
-		if ks == "enter" || ks == "ctrl+s" {
-			return m.submitConfirmModal()
-		}
-		var cmd tea.Cmd
-		if m.modal.confirmKind == confirmResumeStop && m.modal.confirmFocus == 1 {
-			m.modal.confirmExtra, cmd = m.modal.confirmExtra.Update(msg)
-		} else {
-			m.modal.confirmInput, cmd = m.modal.confirmInput.Update(msg)
-		}
-		return cmd
+	case modalHelp, modalDetail:
+		return m.readerKey(ks), true
+	case modalTCB:
+		return m.tcbKey(ks), true
+	case modalApprove:
+		return m.approveKey(ks)
+	default:
+		return m.formKey(ks)
 	}
-	return nil
 }
 
-func (m *BoardTUIModel) moveSpawnFocus(delta int) {
-	if len(m.modal.spawnFields) == 0 {
-		return
+func (m *BoardTUIModel) modalAgent() (BoardAgentItem, bool) {
+	if m.modal.agent != nil {
+		return *m.modal.agent, true
 	}
-	m.modal.spawnFields[m.modal.spawnFocus].Blur()
-	n := len(m.modal.spawnFields)
-	m.modal.spawnFocus = (m.modal.spawnFocus + delta + n) % n
-	m.modal.spawnFields[m.modal.spawnFocus].Focus()
+	ag, ok := m.modal.subject.(BoardAgentItem)
+	return ag, ok
 }
 
-func (m *BoardTUIModel) submitPostMessageModal() tea.Cmd {
-	body := strings.TrimSpace(m.modal.postBody.Value())
-	if body == "" {
-		m.modal.errText = "消息正文不能为空"
-		return nil
-	}
-	ch := strings.TrimSpace(m.modal.postChannel.Value())
-	scopeRef := boardScopeForSnapshotSwarm(m.Snapshot, m.SelectedSwarm, m.cfg.Global.Issuer)
-	m.modal.close()
-	m.showToast(toastInfo, "正在发送板面消息...")
-	return cmdPostMessage(m.ctx, m.cfg.Clients, m.cfg.Global, scopeRef, ch, body)
-}
-
-func (m *BoardTUIModel) submitSpawnAgentModal() tea.Cmd {
-	if len(m.modal.spawnFields) < 6 {
-		return nil
-	}
-	name := m.modal.spawnFields[0].Value()
-	harness := m.modal.spawnFields[1].Value()
-	role := m.modal.spawnFields[2].Value()
-	model := m.modal.spawnFields[3].Value()
-	nodeID := m.modal.spawnFields[4].Value()
-	task := m.modal.spawnFields[5].Value()
-	sid := m.SelectedSwarm
-	m.modal.close()
-	m.showToast(toastInfo, fmt.Sprintf("正在向 %s 拉起新 Worker...", sid))
-	return cmdSpawnAgent(m.ctx, m.cfg.Clients, m.cfg.Global, sid, m.cfg.Cwd, name, harness, role, model, nodeID, task)
-}
-
-func (m *BoardTUIModel) submitConfirmModal() tea.Cmd {
-	val := strings.TrimSpace(m.modal.confirmInput.Value())
-	switch m.modal.confirmKind {
-	case confirmCancelTurn:
-		ag := m.modal.confirmAgent
-		m.modal.close()
-		m.showToast(toastInfo, fmt.Sprintf("正在取消 %s 当前轮...", ag.Name))
-		return cmdCancelTurn(m.ctx, m.cfg.Clients, m.cfg.Global, ag, val)
-
-	case confirmKillAgent:
-		ag := m.modal.confirmAgent
-		if !strings.EqualFold(val, "kill") && val != ag.Name {
-			m.modal.errText = fmt.Sprintf("二次确认未通过：请输入 kill 或 %s 后再按 Enter", ag.Name)
-			return nil
-		}
-		m.modal.close()
-		m.showToast(toastWarn, fmt.Sprintf("正在不可逆终止 %s...", ag.Name))
-		return cmdKillAgent(m.ctx, m.cfg.Clients, m.cfg.Global, ag, "tui-kill-confirmed")
-
-	case confirmRespawnAgent:
-		ag := m.modal.confirmAgent
-		m.modal.close()
-		m.showToast(toastInfo, fmt.Sprintf("正在重拉 %s...", ag.Name))
-		return cmdRespawnAgent(m.ctx, m.cfg.Clients, m.cfg.Global, ag, val)
-
-	case confirmEmergencyStop:
-		sid := m.modal.confirmSwarm
-		if !strings.EqualFold(val, "stop") && val != sid {
-			m.modal.errText = fmt.Sprintf("二次确认未通过：请输入 stop 或 %s 后再按 Enter", sid)
-			return nil
-		}
-		m.modal.close()
-		m.showToast(toastWarn, fmt.Sprintf("正在急停 Swarm %s...", sid))
-		return cmdEmergencyStop(m.ctx, m.cfg.Clients, m.cfg.Global, sid, "tui-stop-confirmed")
-
-	case confirmResumeStop:
-		sid := m.modal.confirmSwarm
-		var epoch uint64
-		if val != "" {
-			parsed, err := strconv.ParseUint(val, 10, 64)
-			if err != nil {
-				m.modal.errText = "stop_epoch 必须为非负整数"
-				return nil
-			}
-			epoch = parsed
-		}
-		reason := strings.TrimSpace(m.modal.confirmExtra.Value())
-		m.modal.close()
-		m.showToast(toastInfo, fmt.Sprintf("正在解除 Swarm %s 停止锁...", sid))
-		return cmdResumeAfterStop(m.ctx, m.cfg.Clients, m.cfg.Global, sid, epoch, reason)
-	}
-	return nil
-}
-
-// renderModalOverlay 将居中 Modal 框通过 lipgloss.NewLayer + NewCompositor 叠加到主画面之上。
-func (m *BoardTUIModel) renderModalOverlay(base string) string {
-	w, h := m.width, m.height
-	modalW := clampInt(w-8, 34, 78)
-	if w < 44 {
-		modalW = max(24, w-2)
-	}
-	modalH := clampInt(h-4, 10, 26)
-	if h < 14 {
-		modalH = max(8, h-2)
-	}
-	innerW := max(10, modalW-4)
-	bodyMaxH := max(3, modalH-4) // 顶框 + 底部提示行 + 底框 + 1 分割空行
-
-	var bodyLines []string
-	var footer string
-
-	switch m.modal.kind {
-	case modalHelp:
-		bodyLines = m.buildHelpModalLines(innerW)
-		footer = "↑↓/jk 滚动  Esc/?/Enter 关闭"
-
-	case modalDetail:
-		for _, ln := range m.modal.detailLines {
-			bodyLines = append(bodyLines, wrapDisplayWidth(ln, innerW)...)
-		}
-		if m.modal.detailAgent != nil {
-			footer = "↑↓ 滚动  s 引导  c 取消  x 终止  R 重拉"
-			if m.cfg.OnFocusAgentPane != nil {
-				footer += "  f 聚焦"
-			}
-			footer += "  Esc 关闭"
-		} else {
-			footer = "↑↓/jk 滚动  Esc/Enter 关闭"
-		}
-
-	case modalInbox:
-		bodyLines, footer = m.buildInboxModalLines(innerW)
-
-	case modalPostMessage:
-		bodyLines, footer = m.buildPostModalLines(innerW)
-
-	case modalSpawnAgent:
-		bodyLines, footer = m.buildSpawnModalLines(innerW)
-
-	case modalSteerAgent:
-		bodyLines, footer = m.buildSteerModalLines(innerW)
-
-	case modalConfirm:
-		bodyLines, footer = m.buildConfirmModalLines(innerW)
-	}
-
-	if m.modal.errText != "" {
-		bodyLines = append(bodyLines, "")
-		for _, el := range wrapDisplayWidth(tuiIconBlocked+" "+m.modal.errText, innerW) {
-			bodyLines = append(bodyLines, m.theme.dead.Render(el))
-		}
-	}
-
-	// 可滚动裁剪（仅对列表/详情/帮助/TCB 等长文本启用滚动）
-	maxScroll := max(0, len(bodyLines)-bodyMaxH)
-	if m.modal.scroll > maxScroll {
-		m.modal.scroll = maxScroll
-	}
-	if m.modal.scroll < 0 {
+func (m *BoardTUIModel) scrollModal(ks string) {
+	switch ks {
+	case "j", "down":
+		m.modal.scroll++
+	case "k", "up":
+		m.modal.scroll--
+	case "pgdown", "ctrl+d", "space":
+		m.modal.scroll += 8
+	case "pgup", "ctrl+u":
+		m.modal.scroll -= 8
+	case "g", "home":
 		m.modal.scroll = 0
+	case "G", "end":
+		m.modal.scroll = 1 << 20
 	}
-	visible := bodyLines
-	if len(bodyLines) > bodyMaxH {
-		visible = bodyLines[m.modal.scroll:min(len(bodyLines), m.modal.scroll+bodyMaxH)]
-	}
+}
 
-	// 组装含 1 列左右内边距与底部分割提示行的框内文本
-	padded := make([]string, 0, modalH-2)
-	for i := 0; i < bodyMaxH; i++ {
-		if i < len(visible) {
-			padded = append(padded, " "+padOrTruncateANSI(visible[i], innerW)+" ")
-		} else {
-			padded = append(padded, strings.Repeat(" ", innerW+2))
+// readerKey 处理只读弹窗：滚动、关闭，以及对象详情内的直达操作。
+func (m *BoardTUIModel) readerKey(ks string) tea.Cmd {
+	switch ks {
+	case "q", "enter", "?":
+		m.modal.close()
+		return nil
+	case "s", "c", "x", "R", "e":
+		if ag, ok := m.modalAgent(); ok {
+			return m.openAgentAction(ks, ag)
+		}
+		return nil
+	case "f":
+		if ag, ok := m.modalAgent(); ok && m.cfg.OnFocusAgentPane != nil {
+			m.modal.close()
+			return cmdFocusAgentPane(m.cfg.OnFocusAgentPane, ag)
+		}
+		return nil
+	case "m", "n", "p":
+		if m.modal.kind == modalDetail && slices.ContainsFunc(m.modalActions(), func(a keyAction) bool { return a.key == ks }) {
+			m.modal.close()
+			return m.handleKey(ks)
+		}
+		return nil
+	}
+	m.scrollModal(ks)
+	return nil
+}
+
+func (m *BoardTUIModel) tcbKey(ks string) tea.Cmd {
+	card := m.modal.card
+	switch ks {
+	case "q":
+		m.modal.close()
+	case "o":
+		if u := buildTCBConfirmURL(m.Snapshot.TCBURL, card.CardID); u != "" {
+			return cmdOpenBrowser(m.cfg.OpenURLFn, "TCB 确认页", u)
+		}
+		m.modal.errText = "服务端未宣告 TCB 地址，请改用下方 CLI 验签命令"
+	case "a", "d", "enter":
+		m.modal.errText = "该卡必须在场验签，终端内严禁绕过：按 o 打开确认页，或使用 CLI 验签"
+	default:
+		m.scrollModal(ks)
+	}
+	return nil
+}
+
+func (m *BoardTUIModel) approveKey(ks string) (tea.Cmd, bool) {
+	switch ks {
+	case "tab", "shift+tab", "left", "right":
+		m.modal.approve = !m.modal.approve
+		return nil, true
+	case "enter", "ctrl+s":
+		card, approve, remark := m.modal.card, m.modal.approve, m.modal.remark.Value()
+		m.modal.close()
+		m.pending("正在提交审批决策…")
+		return cmdDecideInboxCard(m.ctx, m.cfg.Clients, m.cfg.Global, card, approve, remark), true
+	}
+	return nil, false
+}
+
+func (m *BoardTUIModel) formKey(ks string) (tea.Cmd, bool) {
+	form := &m.modal.form
+	field := &form.fields[form.focus]
+	switch ks {
+	case "ctrl+s", "ctrl+enter", "alt+enter":
+		return m.submitForm(), true
+	case "tab":
+		return form.moveFocus(1), true
+	case "shift+tab":
+		return form.moveFocus(-1), true
+	}
+	if field.kind == fieldArea {
+		return nil, false
+	}
+	switch ks {
+	case "down":
+		return form.moveFocus(1), true
+	case "up":
+		return form.moveFocus(-1), true
+	case "enter":
+		if !form.quick && form.focus < len(form.fields)-1 {
+			return form.moveFocus(1), true
+		}
+		return m.submitForm(), true
+	case "left", "right", "space":
+		if field.kind == fieldChoice {
+			field.choice = (field.choice + 1) % len(field.options)
+			return nil, true
 		}
 	}
-	sep := m.theme.inactiveBorder.Render(strings.Repeat("─", innerW+2))
-	padded = append(padded, sep)
-	padded = append(padded, " "+m.theme.muted.Render(truncateDisplayWidth(footer, innerW))+" ")
+	return nil, false
+}
 
-	borderSt := m.theme.activeBorder
-	titleSt := m.theme.activeTitle
-	if m.modal.danger {
-		borderSt = m.theme.dangerBorder
-		titleSt = m.theme.dangerTitle
-	} else if m.modal.warn {
-		borderSt = m.theme.warnBorder
-		titleSt = m.theme.warnTitle
+// updateModalInput 将按键或粘贴内容送入当前聚焦的输入组件。
+func (m *BoardTUIModel) updateModalInput(msg tea.Msg) (cmd tea.Cmd) {
+	switch m.modal.kind {
+	case modalApprove:
+		m.modal.remark, cmd = m.modal.remark.Update(msg)
+	case modalForm:
+		m.modal.errText = ""
+		switch f := &m.modal.form.fields[m.modal.form.focus]; f.kind {
+		case fieldArea:
+			f.area, cmd = f.area.Update(msg)
+		case fieldInput:
+			f.input, cmd = f.input.Update(msg)
+		}
 	}
+	return cmd
+}
 
-	scrollBadge := ""
-	if maxScroll > 0 {
-		scrollBadge = fmt.Sprintf("%d/%d", m.modal.scroll+1, maxScroll+1)
+// ---------- Modal 渲染 ----------
+
+func (m *BoardTUIModel) modalActions() []keyAction {
+	closeAct := keyAction{key: "esc", hint: "Esc", label: "关闭"}
+	switch m.modal.kind {
+	case modalDetail:
+		if m.modal.subject != nil {
+			v := m.describe(m.modal.subject, 40)
+			// 弹窗内只保留可直接执行的单键动作
+			acts := slices.DeleteFunc(v.actions, func(a keyAction) bool { return a.key == "enter" || a.key == "X" || a.key == "U" || a.key == "w" })
+			return append(acts, closeAct)
+		}
+		acts := []keyAction{act("s", "引导"), act("c", "取消"), act("x", "终止"), act("R", "重拉")}
+		if m.cfg.OnFocusAgentPane != nil {
+			acts = append(acts, act("f", "聚焦"))
+		}
+		return append(acts, closeAct)
+	case modalTCB:
+		return []keyAction{act("o", "打开 TCB 确认页"), closeAct}
+	case modalApprove:
+		return []keyAction{{key: "enter", hint: "Enter", label: "提交"}, {key: "tab", hint: "Tab", label: "切换"}, {key: "esc", hint: "Esc", label: "取消"}}
+	case modalForm:
+		form := &m.modal.form
+		acts := []keyAction{{key: "ctrl+s", hint: "Ctrl+S", label: form.submitText}}
+		if form.quick || (!form.hasArea() && len(form.fields) == 1) {
+			acts[0] = keyAction{key: "enter", hint: "Enter", label: form.submitText}
+		}
+		if len(form.fields) > 1 {
+			acts = append(acts, keyAction{key: "tab", hint: "Tab", label: "下一项"})
+		}
+		return append(acts, keyAction{key: "esc", hint: "Esc", label: "取消"})
+	default:
+		return []keyAction{closeAct}
 	}
-	box := renderPanelBox(m.theme, panelBoxOpts{
-		title:       m.modal.title,
-		badge:       m.modal.badge,
-		footer:      scrollBadge,
-		lines:       padded,
-		width:       modalW,
-		height:      modalH,
-		focused:     true,
-		borderStyle: &borderSt,
-		titleStyle:  &titleSt,
+}
+
+// modalBody 返回弹窗正文，以及表单聚焦字段的行区间（用于小屏自动滚动到焦点）。
+func (m *BoardTUIModel) modalBody(w int) (lines []string, focusFirst, focusLast int) {
+	t := m.theme
+	d := &docBuilder{t: t, w: w}
+	focusFirst = -1
+	switch m.modal.kind {
+	case modalHelp:
+		m.helpBody(d)
+	case modalDetail:
+		if m.modal.subject == nil {
+			d.lines = m.modal.render(t, w)
+			break
+		}
+		v := m.describe(m.modal.subject, w)
+		m.modal.title = v.title
+		d.lines = append([]string{m.headingLine(v, w), t.inactiveBorder.Render(strings.Repeat("─", w))}, v.lines...)
+	case modalTCB:
+		m.tcbBody(d)
+	case modalApprove:
+		m.approveBody(d)
+	case modalForm:
+		focusFirst, focusLast = m.formBody(d)
+	}
+	if m.modal.errText != "" {
+		d.callout(toneDanger, m.modal.errText, "")
+		if m.modal.kind == modalForm {
+			focusLast = len(d.lines) - 1
+		}
+	}
+	return d.lines, focusFirst, focusLast
+}
+
+func (m *BoardTUIModel) tcbBody(d *docBuilder) {
+	c := m.modal.card
+	d.callout(toneDanger, tuiIconBlocked+" 需主权在场验签，终端内严禁绕过",
+		"请在独立可信端核对下方短码与参数，两端一致后再签字。")
+	d.lines = append(d.lines, "")
+	if u := buildTCBConfirmURL(m.Snapshot.TCBURL, c.CardID); u != "" {
+		d.kvStyled("确认页", u, d.t.fg(toneInfo))
+	}
+	d.kvStyled("CLI", "nervctl device sign --card "+c.CardID, d.t.fg(toneInfo))
+	d.kv(m.cardKVs(c)...)
+	m.cardParams(d, c)
+}
+
+func (m *BoardTUIModel) approveBody(d *docBuilder) {
+	c, t := m.modal.card, d.t
+	d.kv(m.cardKVs(c)...)
+	m.cardParams(d, c)
+	if c.LocalTrustOnly {
+		d.callout(toneWarn, "LOCAL_TRUST_ONLY", "会话直批，对本机同 UID 进程无防护。")
+	}
+	yes, no := t.pill("批准", toneNeutral), t.pill("拒绝", toneNeutral)
+	if m.modal.approve {
+		yes = t.solidPill(tuiIconDone+" 批准", toneOK)
+	} else {
+		no = t.solidPill(tuiIconDead+" 拒绝", toneDanger)
+	}
+	d.lines = append(d.lines, "", t.muted.Render(padDisplayWidth("决策", kvLabelWidth))+yes+" "+no)
+	d.lines = append(d.lines, t.muted.Render(padDisplayWidth("备注", kvLabelWidth))+inputView(&m.modal.remark, max(8, d.w-kvLabelWidth-1)))
+}
+
+func (m *BoardTUIModel) formBody(d *docBuilder) (focusFirst, focusLast int) {
+	t, form := d.t, &m.modal.form
+	if form.intro != nil {
+		form.intro(d)
+		d.lines = append(d.lines, "")
+	}
+	for i := range form.fields {
+		f := &form.fields[i]
+		first := len(d.lines)
+		focused := i == form.focus
+		mark, labelSt, boxSt := " ", t.muted, t.inactiveBorder
+		if focused {
+			mark, labelSt, boxSt = tuiIconBar, t.strong(m.modal.tone), t.fg(m.modal.tone)
+		}
+		label := labelSt.Render(mark + " " + padDisplayWidth(f.label, kvLabelWidth))
+		switch f.kind {
+		case fieldArea:
+			d.lines = append(d.lines, label, boxSt.Render("╭"+strings.Repeat("─", d.w-2)+"╮"))
+			f.area.SetWidth(d.w - 4)
+			for _, ln := range strings.Split(f.area.View(), "\n") {
+				d.lines = append(d.lines, boxSt.Render("│")+" "+padOrTruncateANSI(ln, d.w-4)+" "+boxSt.Render("│"))
+			}
+			d.lines = append(d.lines, boxSt.Render("╰"+strings.Repeat("─", d.w-2)+"╯"))
+		case fieldChoice:
+			row := label
+			for j, opt := range f.options {
+				if j == f.choice {
+					row += t.solidPill(opt, toneAccent) + " "
+				} else {
+					row += t.pill(opt, toneNeutral) + " "
+				}
+			}
+			d.lines = append(d.lines, row)
+		default:
+			d.lines = append(d.lines, label+inputView(&f.input, max(6, d.w-kvLabelWidth-3)))
+		}
+		if focused {
+			focusFirst, focusLast = first, len(d.lines)-1
+		}
+	}
+	return focusFirst, focusLast
+}
+
+func (m *BoardTUIModel) helpBody(d *docBuilder) {
+	groups := []struct {
+		title string
+		keys  [][2]string
+	}{
+		{"导航", [][2]string{
+			{"1 – 6", "Agents / Board / Inbox / Topology / Rooms / Forum"},
+			{"j k ↑ ↓", "移动光标；详情栏内滚动"},
+			{"g G PgUp PgDn", "跳到首尾 / 翻页"},
+			{"Tab h l", "切换左栏、主列表、详情栏"},
+			{"[ ]", "上一个 / 下一个 Swarm"},
+			{"Enter", "展开完整详情或进入审批"},
+			{"/", "实时筛选；论坛中按 Enter 做全文检索"},
+			{"r w", "立即刷新 / 打开网页控制台"},
+		}},
+		{"Agent", [][2]string{
+			{"n", "拉起新 Agent"},
+			{"s c", "引导 / 取消当前轮"},
+			{"x R", "终止（需输入确认）/ 重拉"},
+			{"e f", "白盒归因 / 聚焦宿主面板"},
+		}},
+		{"审批", [][2]string{
+			{"a d", "批准 / 拒绝可直批的卡片"},
+			{"o", "在浏览器打开 TCB 在场验签页"},
+		}},
+		{"协作", [][2]string{
+			{"m", "发板面消息；Rooms 中为发言，Forum 中为发帖"},
+			{", .", "Board 切换频道（< > 同效）"},
+			{"t Space", "Topology 切换全局拓扑 / 协作星图"},
+			{"n p", "Rooms 新建会议室 / 毕业沉淀到论坛"},
+		}},
+		{"群控", [][2]string{
+			{"X U", "急停当前 Swarm / 解除急停锁"},
+			{"? q", "本帮助 / 退出"},
+		}},
+	}
+	keyW := 15
+	for _, g := range groups {
+		d.section(g.title, "")
+		for _, k := range g.keys {
+			for i, ln := range wrapDisplayWidth(k[1], max(8, d.w-keyW)) {
+				key := ""
+				if i == 0 {
+					key = k[0]
+				}
+				d.lines = append(d.lines, d.t.strong(toneInfo).Render(padDisplayWidth(key, keyW))+ln)
+			}
+		}
+	}
+	d.section("鼠标", "")
+	d.text("点击可切换面板、视图、频道、拓扑节点与底部按钮；滚轮只滚动指针所在面板。", d.t.text)
+}
+
+// renderModalOverlay 将居中 Modal 叠加到弱化后的主画面之上。
+func (m *BoardTUIModel) renderModalOverlay(base string) string {
+	t, w, h := m.theme, m.width, m.height
+	modalW := min(w-2, 80)
+	innerW := modalW - 4
+
+	body, focusFirst, focusLast := m.modalBody(innerW)
+	buttons, hits := flowButtons(m.modalActions(), innerW, func(a keyAction, i int) string {
+		text := "[ " + a.hint + " " + a.label + " ]"
+		if i == 0 && m.modal.kind != modalHelp && a.key != "esc" {
+			return t.strong(m.modal.tone).Render(text)
+		}
+		return t.muted.Render(text)
 	})
 
-	mx := max(0, (w-modalW)/2)
-	my := max(0, (h-modalH)/2)
-	m.modal.rect = uiRect{x: mx, y: my, w: modalW, h: modalH}
+	const chrome = 3 // 上下边框 + 按钮分隔线
+	viewH := clampInt(len(body), 1, max(1, h-2-chrome-len(buttons)))
+	modalH := viewH + chrome + len(buttons)
+	if focusFirst >= 0 {
+		if focusLast >= m.modal.scroll+viewH {
+			m.modal.scroll = focusLast - viewH + 1
+		}
+		m.modal.scroll = min(m.modal.scroll, focusFirst)
+	}
+	m.modal.scroll = clampInt(m.modal.scroll, 0, max(0, len(body)-viewH))
 
-	baseLayer := lipgloss.NewLayer(base).ID("base").X(0).Y(0).Z(0)
-	modalLayer := lipgloss.NewLayer(box).ID("modal").X(mx).Y(my).Z(1)
-	comp := lipgloss.NewCompositor(baseLayer, modalLayer)
-	rendered := comp.Render()
+	lines := make([]string, 0, modalH-2)
+	for _, ln := range body[m.modal.scroll:min(len(body), m.modal.scroll+viewH)] {
+		lines = append(lines, " "+ln)
+	}
+	lines = append(lines, t.inactiveBorder.Render(strings.Repeat("─", modalW-2)))
+	for _, ln := range buttons {
+		lines = append(lines, " "+ln)
+	}
+	footer := ""
+	if len(body) > viewH {
+		footer = fmt.Sprintf("%d%%", 100*(m.modal.scroll+viewH)/len(body))
+	}
+	box := renderPanelBox(t, panelBoxOpts{
+		title: m.modal.title, footer: footer, lines: lines, width: modalW, height: modalH,
+		focused: true, modal: true, tone: m.modal.tone, scroll: scrollInfo{m.modal.scroll, viewH, len(body)},
+	})
 
-	// 严守宽高红线：确保叠加后总行数 == h 且每行可见宽度 <= w
-	rows := strings.Split(rendered, "\n")
-	if len(rows) > h {
-		rows = rows[:h]
+	x, y := (w-modalW)/2, (h-modalH)/2
+	m.modal.rect = uiRect{x, y, modalW, modalH}
+	m.modal.buttons = nil
+	for _, hit := range hits {
+		hit.x += x + 2
+		hit.y += y + modalH - 1 - len(buttons)
+		m.modal.buttons = append(m.modal.buttons, hit)
 	}
-	for len(rows) < h {
-		rows = append(rows, strings.Repeat(" ", w))
-	}
-	for i := range rows {
-		rows[i] = padOrTruncateANSI(rows[i], w)
-	}
-	return strings.Join(rows, "\n")
-}
 
-func (m *BoardTUIModel) buildHelpModalLines(w int) []string {
-	entries := [][2]string{
-		{"[导航与视图]", ""},
-		{"j/k 或 ↑/↓", "在当前焦点面板移动行游标或滚动详情"},
-		{"h/l 或 Tab/Shift+Tab", "在 左栏(Swarms/Nodes) / 中栏 / 右详情栏 之间切换焦点"},
-		{"1 / 2 / 3", "切换主视图：1:Agents  2:Board  3:Inbox&Tasks"},
-		{"[ / ]", "快速切换上一个 / 下一个 Swarm（自动切换实时流）"},
-		{"g / G", "跳到当前列表顶部 / 底部"},
-		{"/", "实时关键词筛选当前视图（Esc 清除筛选）"},
-		{"Enter", "打开当前选中项完整详情 / 审批 Modal"},
-		{"r", "立即手动刷新全量快照"},
-		{"", ""},
-		{"[高频作战闭环]", ""},
-		{"a / d", "批准 / 拒绝当前审批卡（高敏/在场卡严格走 TCB 确认）"},
-		{"o", "在浏览器打开当前卡片的 /tcb/confirm 验签链接"},
-		{"m", "向当前 Swarm 发板面消息（正文含 @member 自动唤醒）"},
-		{"n", "拉起新 Worker（留空字段走服务端默认继承）"},
-		{"s / c", "向选中 Agent 发送 Steer 引导 / 取消当前轮"},
-		{"x / R", "危险二次确认 Kill Agent / Respawn 重拉 Agent"},
-		{"e", "调用 ExplainAgent 展示卡住白盒归因证据链"},
-		{"X / U", "急停当前 Swarm / 解除 Swarm 急停锁"},
-		{"w", "在默认浏览器打开当前视图对应的 Web Console"},
-		{"", ""},
-		{"[原生鼠标]", ""},
-		{"左键点击", "切换焦点面板、点击视图标签、选中 Swarm/Node/行项、点红警进 Inbox"},
-		{"鼠标滚轮", "仅滚动鼠标悬停所在面板，不触发方向键暴走"},
-		{"q / Ctrl+C", "干净退出 TUI 并恢复终端"},
-	}
-	var out []string
-	for _, e := range entries {
-		if e[1] == "" {
-			if e[0] == "" {
-				out = append(out, "")
-			} else {
-				out = append(out, m.theme.sectionHdr.Render(truncateDisplayWidth(e[0], w)))
+	rows := strings.Split(base, "\n")
+	boxRows := strings.Split(box, "\n")
+	for i, row := range rows {
+		plain := stripANSI(row)
+		if i < y || i >= y+modalH {
+			if m.toast.level == toastNone || i != h-2 { // Toast 是弹窗内操作的即时反馈，保持原色
+				rows[i] = t.dimmed.Render(plain)
 			}
 			continue
 		}
-		line := m.theme.keyHint.Render(padDisplayWidth(e[0], min(22, w/2))) + " " + e[1]
-		out = append(out, truncateANSI(line, w))
+		rows[i] = t.dimmed.Render(sliceColumns(plain, 0, x)) + boxRows[i-y] + t.dimmed.Render(sliceColumns(plain, x+modalW, w-x-modalW))
 	}
-	return out
-}
-
-func (m *BoardTUIModel) buildInboxModalLines(w int) ([]string, string) {
-	c := m.modal.inboxCard
-	var lines []string
-	addKV := func(k, v string) {
-		if v == "" {
-			return
-		}
-		prefix := m.theme.muted.Render(padDisplayWidth(k+":", 12)) + " "
-		avail := max(8, w-13)
-		wrapped := wrapDisplayWidth(v, avail)
-		for i, wl := range wrapped {
-			if i == 0 {
-				lines = append(lines, prefix+wl)
-			} else {
-				lines = append(lines, strings.Repeat(" ", 13)+wl)
-			}
-		}
-	}
-
-	addKV("Card ID", firstNonEmpty(c.CardID, c.ItemID))
-	if c.ShortCode != "" {
-		addKV("短码", c.ShortCode)
-	}
-	addKV("类型/动作", firstNonEmpty(c.ActionType, c.Kind))
-	if c.AuthorityName != "" {
-		addKV("权威域", c.AuthorityName)
-	}
-	if c.SwarmID != "" || c.AgentID != "" {
-		addKV("归属", fmt.Sprintf("%s / %s", firstNonEmpty(c.SwarmID, "-"), firstNonEmpty(c.AgentID, "-")))
-	}
-	if c.Expired {
-		lines = append(lines, m.theme.dead.Render("状态: 已过期 (EXPIRED)"))
-	} else if c.ExpiresInSec > 0 {
-		addKV("剩余有效", formatCountdown(c.ExpiresInSec))
-	}
-	if len(c.RenderedParams) > 0 {
-		lines = append(lines, m.theme.sectionHdr.Render("已渲染参数:"))
-		for _, p := range c.RenderedParams {
-			val := p.NewValue
-			if p.OldValue != "" {
-				val = p.OldValue + " -> " + p.NewValue
-			}
-			crit := ""
-			if p.Critical {
-				crit = " [关键]"
-			}
-			for _, wl := range wrapDisplayWidth(fmt.Sprintf("  %s = %s%s", p.Label, val, crit), w) {
-				lines = append(lines, wl)
-			}
-		}
-	} else if c.Summary != "" {
-		addKV("摘要", c.Summary)
-	}
-	if c.OperatorSummaryUnsigned != "" {
-		lines = append(lines, m.theme.muted.Render("[未签名 Operator 附注，不作为签字依据]:"))
-		for _, wl := range wrapDisplayWidth("  "+c.OperatorSummaryUnsigned, w) {
-			lines = append(lines, m.theme.muted.Render(wl))
-		}
-	}
-
-	if c.Kind == "QUESTION" {
-		lines = append(lines, "")
-		lines = append(lines, m.theme.sectionHdr.Render("自由文本回复 (InboxService.AnswerQuestion):"))
-		m.modal.inboxAnswer.SetWidth(w)
-		lines = append(lines, strings.Split(m.modal.inboxAnswer.View(), "\n")...)
-		return lines, "Ctrl+S/Ctrl+Enter 提交回复  Esc 取消"
-	}
-
-	if c.RequiresTCB {
-		lines = append(lines, "")
-		warnMsg := fmt.Sprintf("%s 安全红线：此卡需主权/在场验签 (%s)，TUI 严禁绕过签字！",
-			tuiIconBlocked, firstNonEmpty(c.RequiredPresence, c.SovereignClass, c.Kind))
-		for _, wl := range wrapDisplayWidth(warnMsg, w) {
-			lines = append(lines, m.theme.dead.Render(wl))
-		}
-		if len(c.RequiredSigners) > 1 {
-			addKV("多签要求", strings.Join(c.RequiredSigners, ", "))
-		}
-		tcbURL := buildTCBConfirmURL(m.Snapshot.TCBURL, c.CardID)
-		if tcbURL != "" {
-			addKV("TCB 确认页", tcbURL)
-		} else {
-			addKV("TCB 确认页", "未配置 TCB Origin，请使用独立可信端或 CLI 验签")
-		}
-		if c.ShortCode != "" {
-			addKV("核对短码", c.ShortCode)
-		}
-		cliCmd := "nervctl device sign --card " + firstNonEmpty(c.CardID, "<card_id>")
-		if c.ShortCode != "" && c.CardID == "" {
-			cliCmd = "nervctl device sign --short-code " + c.ShortCode
-		}
-		addKV("CLI 验签", cliCmd)
-		return lines, "o 浏览器打开 TCB 确认页  ↑↓ 滚动  Esc 关闭"
-	}
-
-	// 普通直批卡
-	lines = append(lines, "")
-	if c.LocalTrustOnly {
-		lines = append(lines, m.theme.blocked.Render("提示: LOCAL_TRUST_ONLY（会话直批，对本机同 UID Agent 无防护）"))
-	}
-	approveLabel := "  批准 (Approve)  "
-	denyLabel := "  拒绝 (Deny)  "
-	var choiceBar string
-	if m.modal.inboxApprove {
-		choiceBar = m.theme.tabActive.Render(approveLabel) + "  " + m.theme.tabInactive.Render("["+strings.TrimSpace(denyLabel)+"]")
-	} else {
-		choiceBar = m.theme.tabInactive.Render("["+strings.TrimSpace(approveLabel)+"]") + "  " + m.theme.alertBadge.Render(denyLabel)
-	}
-	lines = append(lines, "决策选项: "+choiceBar)
-	m.modal.inboxRemark.SetWidth(max(10, w-8))
-	lines = append(lines, "可选备注: "+m.modal.inboxRemark.View())
-	return lines, "Tab/←→ 切换批准/拒绝  Enter 提交  o 开 TCB  Esc 取消"
-}
-
-func (m *BoardTUIModel) buildPostModalLines(w int) ([]string, string) {
-	scopeRef := boardScopeForSnapshotSwarm(m.Snapshot, m.SelectedSwarm, m.cfg.Global.Issuer)
-	lines := []string{
-		m.theme.muted.Render("目标作用域: ") + truncateDisplayWidth(scopeRef, max(10, w-12)),
-	}
-	m.modal.postChannel.SetWidth(max(10, w-10))
-	chPrefix := "频道: "
-	if m.modal.postFocus == 1 {
-		chPrefix = m.theme.activeTitle.Render(tuiIconCursor + " 频道: ")
-	}
-	lines = append(lines, chPrefix+m.modal.postChannel.View())
-	bodyTitle := "消息正文（正文含 @member 自动唤醒对应成员）:"
-	if m.modal.postFocus == 0 {
-		bodyTitle = m.theme.activeTitle.Render(tuiIconCursor + " " + bodyTitle)
-	} else {
-		bodyTitle = m.theme.muted.Render(bodyTitle)
-	}
-	lines = append(lines, bodyTitle)
-	m.modal.postBody.SetWidth(w)
-	lines = append(lines, strings.Split(m.modal.postBody.View(), "\n")...)
-	return lines, "Ctrl+S/Ctrl+Enter 发送  Tab 切频道/正文  Esc 取消"
-}
-
-func (m *BoardTUIModel) buildSpawnModalLines(w int) ([]string, string) {
-	labels := []string{"名称", "驱动", "角色", "模型", "节点", "任务"}
-	lines := []string{
-		m.theme.muted.Render(fmt.Sprintf("Swarm: %s  目录: %s（留空项走服务端默认继承）",
-			m.SelectedSwarm, firstNonEmpty(m.cfg.Cwd, "-"))),
-		"",
-	}
-	inputW := max(10, w-10)
-	for i := range m.modal.spawnFields {
-		m.modal.spawnFields[i].SetWidth(inputW)
-		lbl := padDisplayWidth(labels[i]+":", 6)
-		if i == m.modal.spawnFocus {
-			lbl = m.theme.activeTitle.Render(tuiIconCursor + " " + lbl)
-		} else {
-			lbl = m.theme.muted.Render("  " + lbl)
-		}
-		lines = append(lines, lbl+m.modal.spawnFields[i].View())
-	}
-	return lines, "Tab/↑↓ 切字段  Enter 下一项/提交  Ctrl+S 立即拉起  Esc 取消"
-}
-
-func (m *BoardTUIModel) buildSteerModalLines(w int) ([]string, string) {
-	ag := m.modal.steerAgent
-	lines := []string{
-		fmt.Sprintf("目标 Agent: %s (%s)  驱动: %s  状态: %s", ag.Name, ag.AgentID, firstNonEmpty(ag.Harness, "-"), ag.State),
-	}
-	h := strings.ToLower(ag.Harness)
-	if h == "acp" || h == "antigravity" {
-		lines = append(lines, m.theme.blocked.Render(tuiIconBlocked+" 提示: ACP/Antigravity 不支持运行中 steer，可改用 c 取消当前轮"))
-	}
-	lines = append(lines, "")
-	lines = append(lines, m.theme.sectionHdr.Render("引导指令正文:"))
-	m.modal.steerBody.SetWidth(w)
-	lines = append(lines, strings.Split(m.modal.steerBody.View(), "\n")...)
-	return lines, "Ctrl+S/Ctrl+Enter 发送引导  Esc 取消"
-}
-
-func (m *BoardTUIModel) buildConfirmModalLines(w int) ([]string, string) {
-	var lines []string
-	switch m.modal.confirmKind {
-	case confirmCancelTurn:
-		ag := m.modal.confirmAgent
-		lines = append(lines, fmt.Sprintf("确认取消 Agent %s (%s) 的当前在途回合？", ag.Name, ag.AgentID))
-		lines = append(lines, "")
-		m.modal.confirmInput.SetWidth(max(10, w-8))
-		lines = append(lines, "原因: "+m.modal.confirmInput.View())
-		return lines, "Enter 确认取消当前轮  Esc 返回"
-
-	case confirmKillAgent:
-		ag := m.modal.confirmAgent
-		for _, wl := range wrapDisplayWidth(fmt.Sprintf("%s 危险警告：Kill 不可逆！将永久终止 Agent %s (%s) 并删除其托管 worktree（%s）。",
-			tuiIconBlocked, ag.Name, ag.AgentID, firstNonEmpty(ag.Worktree, "无")), w) {
-			lines = append(lines, m.theme.dead.Render(wl))
-		}
-		lines = append(lines, "")
-		m.modal.confirmInput.SetWidth(max(10, w-10))
-		lines = append(lines, "二次确认: "+m.modal.confirmInput.View())
-		return lines, "输入 kill 或 Agent 名称后按 Enter 执行  Esc 取消"
-
-	case confirmRespawnAgent:
-		ag := m.modal.confirmAgent
-		lines = append(lines, fmt.Sprintf("确认重拉 Agent %s (%s) (RESPAWN_FROM_HANDOFF)？", ag.Name, ag.AgentID))
-		lines = append(lines, "")
-		m.modal.confirmInput.SetWidth(max(10, w-8))
-		lines = append(lines, "原因: "+m.modal.confirmInput.View())
-		return lines, "Enter 确认重拉  Esc 取消"
-
-	case confirmEmergencyStop:
-		for _, wl := range wrapDisplayWidth(fmt.Sprintf("%s 危险警告：急停将立即冻结 Swarm %s 全部成员准入并下发停止锁（需显式 U 解除）。",
-			tuiIconBlocked, m.modal.confirmSwarm), w) {
-			lines = append(lines, m.theme.dead.Render(wl))
-		}
-		lines = append(lines, "")
-		m.modal.confirmInput.SetWidth(max(10, w-10))
-		lines = append(lines, "二次确认: "+m.modal.confirmInput.View())
-		return lines, "输入 stop 后按 Enter 触发急停  Esc 取消"
-
-	case confirmResumeStop:
-		lines = append(lines, fmt.Sprintf("确认显式解除 Swarm %s 的急停锁？", m.modal.confirmSwarm))
-		lines = append(lines, "")
-		m.modal.confirmInput.SetWidth(max(10, w-14))
-		m.modal.confirmExtra.SetWidth(max(10, w-14))
-		epLbl := "  stop_epoch: "
-		rsLbl := "  恢复原因:   "
-		if m.modal.confirmFocus == 0 {
-			epLbl = m.theme.activeTitle.Render(tuiIconCursor + " stop_epoch: ")
-		} else {
-			rsLbl = m.theme.activeTitle.Render(tuiIconCursor + " 恢复原因:   ")
-		}
-		lines = append(lines, epLbl+m.modal.confirmInput.View())
-		lines = append(lines, rsLbl+m.modal.confirmExtra.View())
-		return lines, "Tab 切字段  Enter 确认解除急停锁  Esc 取消"
-	}
-	return lines, "Esc 关闭"
+	return strings.Join(rows, "\n")
 }

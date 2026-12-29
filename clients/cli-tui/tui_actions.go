@@ -33,14 +33,17 @@ type actionDoneMsg struct {
 	refresh     bool
 	stopSwarmID string
 	stopEpoch   uint64
+
+	// 写入成功后，下一次快照到达时在 selectTab 视图中选中 selectKey 对应条目。
+	selectTab int
+	selectKey string
 }
 
 // explainResultMsg 承载 DiagnosticService.ExplainAgent 的白盒归因输出。
 type explainResultMsg struct {
-	agentID   string
-	agentName string
-	lines     []string
-	err       error
+	agentID string
+	kvs     []kvPair
+	err     error
 }
 
 // pollTickMsg 触发周期性快照刷新（在流未直连或保底同步时生效）。
@@ -96,15 +99,24 @@ func buildWebConsoleURL(baseWebURL, swarmID string, activeTab int) string {
 		return ""
 	}
 	switch activeTab {
-	case 1:
+	case tabBoard:
 		if strings.TrimSpace(swarmID) != "" {
 			return base + "/chat/" + url.PathEscape(swarmID)
 		}
 		return base + "/chat"
-	case 2:
+	case tabInbox:
 		return base + "/inbox"
-	case 0:
+	case tabAgents:
 		return base + "/agents"
+	case tabTopology:
+		if strings.TrimSpace(swarmID) != "" {
+			return base + "/map/" + url.PathEscape(swarmID)
+		}
+		return base + "/map"
+	case tabRooms:
+		return base + "/rooms"
+	case tabForum:
+		return base + "/forums"
 	default:
 		return base + "/overview"
 	}
@@ -356,51 +368,50 @@ func cmdAnswerQuestionCard(
 	}
 }
 
-// cmdPostMessage 调用 CollabService.PostMessage 向当前 Swarm 发板消息（服务端定序自动解析 @member）。
+// cmdPostMessage 向当前 Swarm 发板消息（服务端定序自动解析正文 @member 并唤醒）。
 func cmdPostMessage(
 	parent context.Context,
 	clients *Clients,
 	g GlobalConfig,
 	scopeRef, channel, body string,
 ) tea.Cmd {
+	ch := firstNonEmpty(channel, "general")
+	return cmdPost(parent, clients, g, &nervv1.PostMessageRequest{
+		ScopeRef: scopeRef,
+		Channel:  ch,
+		Intent:   nervv1.IntentKind_INTENT_KIND_MESSAGE,
+		Body:     body,
+	}, func(seq uint64) string { return fmt.Sprintf("已发送消息 #%d [%s]", seq, ch) })
+}
+
+// cmdPost 是板面与会议室共用的 CollabService.PostMessage 提交通道。
+func cmdPost(
+	parent context.Context,
+	clients *Clients,
+	g GlobalConfig,
+	req *nervv1.PostMessageRequest,
+	doneText func(seq uint64) string,
+) tea.Cmd {
 	return func() tea.Msg {
 		if clients == nil || clients.Collab == nil {
 			return actionDoneMsg{ok: false, message: "未连接到 CollabService"}
 		}
-		text := strings.TrimSpace(body)
-		if text == "" {
-			return actionDoneMsg{ok: false, message: "消息正文不能为空"}
-		}
-		ch := strings.TrimSpace(channel)
-		if ch == "" {
-			ch = "general"
-		}
-		opKey, err := g.NewOpKey(scopeRef)
+		opKey, err := g.NewOpKey(req.GetScopeRef())
 		if err != nil {
 			return actionDoneMsg{ok: false, message: err.Error()}
 		}
+		req.OpKey = opKey
 		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
 		defer cancel()
 
-		resp, err := clients.Collab.PostMessage(ctx, connect.NewRequest(&nervv1.PostMessageRequest{
-			OpKey:    opKey,
-			ScopeRef: scopeRef,
-			Channel:  ch,
-			Intent:   nervv1.IntentKind_INTENT_KIND_MESSAGE,
-			Body:     text,
-		}))
+		resp, err := clients.Collab.PostMessage(ctx, connect.NewRequest(req))
 		if err != nil {
 			return actionDoneMsg{ok: false, message: fmt.Sprintf("发消息失败: %v", err)}
 		}
 		if cliErr := CheckOpResult(resp.Msg.GetResult()); cliErr != nil {
 			return actionDoneMsg{ok: false, message: cliErr.Message}
 		}
-		seq := resp.Msg.GetMessage().GetRef().GetSeq()
-		return actionDoneMsg{
-			ok:      true,
-			message: fmt.Sprintf("已发送消息 #%d [%s]", seq, ch),
-			refresh: true,
-		}
+		return actionDoneMsg{ok: true, refresh: true, message: doneText(resp.Msg.GetMessage().GetRef().GetSeq())}
 	}
 }
 
@@ -599,7 +610,7 @@ func execControlAgent(
 func cmdExplainAgent(parent context.Context, clients *Clients, ag BoardAgentItem) tea.Cmd {
 	return func() tea.Msg {
 		if clients == nil || clients.Diagnostic == nil {
-			return explainResultMsg{agentID: ag.AgentID, agentName: ag.Name, err: fmt.Errorf("未连接到 DiagnosticService")}
+			return explainResultMsg{agentID: ag.AgentID, err: fmt.Errorf("未连接到 DiagnosticService")}
 		}
 		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
 		defer cancel()
@@ -608,59 +619,42 @@ func cmdExplainAgent(parent context.Context, clients *Clients, ag BoardAgentItem
 			AgentId: ag.AgentID,
 		}))
 		if err != nil {
-			return explainResultMsg{agentID: ag.AgentID, agentName: ag.Name, err: err}
+			return explainResultMsg{agentID: ag.AgentID, err: err}
 		}
 		exp := resp.Msg.GetExplanation()
 		if exp == nil {
-			return explainResultMsg{agentID: ag.AgentID, agentName: ag.Name, err: fmt.Errorf("服务端未返回归因数据")}
+			return explainResultMsg{agentID: ag.AgentID, err: fmt.Errorf("服务端未返回归因数据")}
 		}
-
-		lines := []string{
-			fmt.Sprintf("Agent ID      : %s", firstNonEmpty(exp.GetAgentId(), ag.AgentID)),
-			fmt.Sprintf("Swarm ID      : %s", firstNonEmpty(exp.GetSwarmId(), ag.SwarmID)),
-			fmt.Sprintf("Node/Instance : %s / %s (run_epoch=%d, stop_epoch=%d)",
-				firstNonEmpty(exp.GetNodeId(), "-"),
-				firstNonEmpty(exp.GetInstanceId(), "-"),
-				exp.GetRunEpoch(),
-				exp.GetStopEpoch(),
-			),
-			fmt.Sprintf("运行态 / 角色 : %s / %s (ownership=%s)",
-				exp.GetRuntimeState().String(),
-				firstNonEmpty(exp.GetRole(), ag.Role, "-"),
-				exp.GetOwnership().String(),
-			),
-			fmt.Sprintf("双谓词状态    : turn_open=%v  quiesce=%s  wait_gen=%d",
-				exp.GetTurnOpen(),
-				exp.GetQuiesceState().String(),
-				exp.GetWaitGeneration(),
-			),
-			fmt.Sprintf("阻塞分类      : %s", shortEnumName(exp.GetBlockedKind().String(), "BLOCKED_KIND_")),
-			fmt.Sprintf("阻塞原因      : %s", firstNonEmpty(exp.GetBlockedReason(), "无")),
-			fmt.Sprintf("草稿避让      : active=%v  remaining_ms=%d", exp.GetDraftWaitActive(), exp.GetDraftWaitRemainingMs()),
-			fmt.Sprintf("信任等级/基线 : %s / prompt=%s rev=%d", exp.GetTrustTier().String(), exp.GetPromptMode().String(), exp.GetBaselineRev()),
-			fmt.Sprintf("MCP 端点      : %s", firstNonEmpty(exp.GetMcpEndpointPath(), "-")),
-		}
-		if len(exp.GetPendingCardIds()) > 0 {
-			lines = append(lines, fmt.Sprintf("待签卡片      : %s", strings.Join(exp.GetPendingCardIds(), ", ")))
-		}
-		if len(exp.GetMatchedPolicyRules()) > 0 {
-			lines = append(lines, fmt.Sprintf("命中策略规则  : %s", strings.Join(exp.GetMatchedPolicyRules(), ", ")))
-		}
-		if exp.GetRemainingWindowWakeups() > 0 {
-			lines = append(lines, fmt.Sprintf("窗口剩余唤醒  : %d", exp.GetRemainingWindowWakeups()))
-		}
-		if exp.GetToolsListSha256() != "" {
-			lines = append(lines, fmt.Sprintf("Tools SHA256  : %s", exp.GetToolsListSha256()))
-		}
-		if exp.GetLastTurnCloseReason() != 0 {
-			lines = append(lines, fmt.Sprintf("上轮关闭原因  : %s", exp.GetLastTurnCloseReason().String()))
-		}
-		return explainResultMsg{
-			agentID:   ag.AgentID,
-			agentName: ag.Name,
-			lines:     lines,
-		}
+		return explainResultMsg{agentID: ag.AgentID, kvs: explanationKVs(exp)}
 	}
+}
+
+func explanationKVs(exp *nervv1.AgentExplanation) []kvPair {
+	kvs := []kvPair{
+		{"运行态", shortEnumName(exp.GetRuntimeState().String(), "RUNTIME_STATE_")},
+		{"阻塞分类", shortEnumName(exp.GetBlockedKind().String(), "BLOCKED_KIND_")},
+		{"阻塞原因", exp.GetBlockedReason()},
+		{"待签卡片", strings.Join(exp.GetPendingCardIds(), ", ")},
+		{"命中策略", strings.Join(exp.GetMatchedPolicyRules(), ", ")},
+		{"双谓词", fmt.Sprintf("turn_open=%v · quiesce=%s · wait_gen=%d", exp.GetTurnOpen(),
+			firstNonEmpty(shortEnumName(exp.GetQuiesceState().String(), "QUIESCE_STATE_"), "-"), exp.GetWaitGeneration())},
+		{"草稿避让", fmt.Sprintf("active=%v · 剩余 %dms", exp.GetDraftWaitActive(), exp.GetDraftWaitRemainingMs())},
+		{"上轮关闭", shortEnumName(exp.GetLastTurnCloseReason().String(), "TURN_CLOSE_REASON_")},
+		{"Agent ID", exp.GetAgentId()},
+		{"Swarm ID", exp.GetSwarmId()},
+		{"节点", exp.GetNodeId()},
+		{"实例", fmt.Sprintf("%s · run=%d · stop=%d", firstNonEmpty(exp.GetInstanceId(), "-"), exp.GetRunEpoch(), exp.GetStopEpoch())},
+		{"角色归属", firstNonEmpty(exp.GetRole(), "-") + " · " + shortEnumName(exp.GetOwnership().String(), "OWNERSHIP_MODE_")},
+		{"信任基线", fmt.Sprintf("%s · %s · rev %d",
+			firstNonEmpty(shortEnumName(exp.GetTrustTier().String(), "TRUST_TIER_"), "-"),
+			firstNonEmpty(shortEnumName(exp.GetPromptMode().String(), "PROMPT_MODE_"), "-"), exp.GetBaselineRev())},
+		{"MCP 端点", exp.GetMcpEndpointPath()},
+		{"工具摘要", exp.GetToolsListSha256()},
+	}
+	if n := exp.GetRemainingWindowWakeups(); n > 0 {
+		kvs = append(kvs, kvPair{"剩余唤醒", fmt.Sprint(n)})
+	}
+	return kvs
 }
 
 // cmdEmergencyStop 调用 SwarmService.EmergencyStop 对当前 Swarm 触发急停。

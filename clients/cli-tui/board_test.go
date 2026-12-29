@@ -36,6 +36,7 @@ type boardTestStub struct {
 	nervv1connect.UnimplementedDiagnosticServiceHandler
 	nervv1connect.UnimplementedMeshServiceHandler
 	nervv1alpha1connect.UnimplementedTaskBoardServiceHandler
+	nervv1alpha1connect.UnimplementedGlobalForumServiceHandler
 
 	mu              sync.Mutex
 	repoA           string
@@ -49,6 +50,19 @@ type boardTestStub struct {
 	rpcDelay        time.Duration
 	afterFirstDelay time.Duration
 	now             time.Time
+
+	browseForum func(ctx context.Context) ([]*nervv1.BoardMessage, error) // 为 nil 时等同服务端未实现
+}
+
+func (s *boardTestStub) BrowseGlobalForum(ctx context.Context, _ *connect.Request[nervv1alpha1.BrowseGlobalForumRequest]) (*connect.Response[nervv1alpha1.BrowseGlobalForumResponse], error) {
+	if s.browseForum == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, nil)
+	}
+	posts, err := s.browseForum(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&nervv1alpha1.BrowseGlobalForumResponse{Posts: posts}), nil
 }
 
 func (s *boardTestStub) sleepRPC(ctx context.Context, isListSwarms bool) error {
@@ -87,6 +101,8 @@ func (s *boardTestStub) handler() http.Handler {
 	p, h = nervv1connect.NewMeshServiceHandler(s)
 	mux.Handle(p, h)
 	p, h = nervv1alpha1connect.NewTaskBoardServiceHandler(s)
+	mux.Handle(p, h)
+	p, h = nervv1alpha1connect.NewGlobalForumServiceHandler(s)
 	mux.Handle(p, h)
 	return mux
 }
@@ -234,7 +250,9 @@ func (s *boardTestStub) ListAgents(ctx context.Context, _ *connect.Request[nervv
 	}
 	var builderMeta *nervv1.AgentDisplayMeta
 	if wtA2 != "" {
-		builderMeta = &nervv1.AgentDisplayMeta{Tokens: map[string]string{"worktree_path": wtA2}}
+		builderMeta = &nervv1.AgentDisplayMeta{Tokens: map[string]string{
+			"worktree_path": wtA2, "effort": "high", "permission_mode": "PERMISSION_MODE_AUTO_WORKSPACE",
+		}}
 	}
 	return connect.NewResponse(&nervv1.ListAgentsResponse{
 		Agents: []*nervv1.Agent{
@@ -324,7 +342,8 @@ func (s *boardTestStub) ListRooms(ctx context.Context, _ *connect.Request[nervv1
 				RoomScopeRef: "room://hub-local/rm-design/1",
 				ProjectId:    "proj-beta",
 				Config:       &nervv1.ScopeConfig{Topic: "面板架构评审", Rhythm: nervv1.RoomRhythm_ROOM_RHYTHM_BLIND_ROUND},
-				State:        &nervv1.RoomStateHeader{Round: 1, Phase: nervv1.BlindRoundPhase_BLIND_ROUND_PHASE_COMMITTING, CommittedCount: 2, VoterCount: 3},
+				State:        &nervv1.RoomStateHeader{Round: 1, Phase: nervv1.BlindRoundPhase_BLIND_ROUND_PHASE_COMMITTING, CommittedCount: 2, VoterCount: 3,
+					MyRole: nervv1.RoomRole_ROOM_ROLE_VOTER, AllowedActions: []string{"commit_entry"}},
 			},
 		},
 	}), nil
@@ -440,6 +459,68 @@ func TestBoardJSONSnapshotCWDMatchAndWatchStream(t *testing.T) {
 	}
 }
 
+// TestBoardSnapshotForumOptionalAndExtendedFields 验证论坛数据随快照并发拉取，且未实现、报错或挂起都绝不阻断主刷新；
+// 同时守住新增字段的取值来源与既有 JSON 字段名。
+func TestBoardSnapshotForumOptionalAndExtendedFields(t *testing.T) {
+	now := time.Unix(1760000000, 0)
+	posts := []*nervv1.BoardMessage{
+		{Ref: &nervv1.EventRef{Seq: 3}, From: "ag-a1", Title: "较早的帖子", Body: "早期结论"},
+		{Ref: &nervv1.EventRef{Seq: 9}, From: "ag-a2", Title: "最新的帖子", Body: "中文检索结论", RefUris: []string{"board://hub-local/sw-alpha/1/12"}, CreatedAt: timestamppb.New(now)},
+	}
+	for _, tc := range []struct {
+		name      string
+		browse    func(ctx context.Context) ([]*nervv1.BoardMessage, error)
+		wantPosts int
+		wantKey   bool
+	}{
+		{"正常返回", func(context.Context) ([]*nervv1.BoardMessage, error) { return posts, nil }, 2, true},
+		{"服务端未实现", nil, 0, false},
+		{"服务端报错", func(context.Context) ([]*nervv1.BoardMessage, error) {
+			return nil, connect.NewError(connect.CodeInternal, io.ErrUnexpectedEOF)
+		}, 0, false},
+		{"服务端挂起", func(ctx context.Context) ([]*nervv1.BoardMessage, error) { <-ctx.Done(); return nil, ctx.Err() }, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &boardTestStub{repoA: "/repo/a", repoB: "/repo/b", worktreeA2: "/repo/a/wt-tui", pendingCards: 1, now: now, browseForum: tc.browse}
+			ts := httptest.NewServer(stub.handler())
+			defer ts.Close()
+			app := newTestApp(ts, false)
+			app.NowUnix = func() int64 { return now.Unix() }
+
+			start := time.Now()
+			code, out, errOut := runCLI(app, "--endpoint", ts.URL, "board", "--swarm", "sw-alpha", "--json")
+			if elapsed := time.Since(start); code != clitui.ExitOK || elapsed > 1500*time.Millisecond {
+				t.Fatalf("论坛状态不应影响主刷新: code=%d 耗时=%v err=%s", code, elapsed, errOut)
+			}
+			var snap clitui.BoardSnapshot
+			if err := json.Unmarshal([]byte(out), &snap); err != nil {
+				t.Fatalf("解析快照失败: %v", err)
+			}
+			if len(snap.ForumPosts) != tc.wantPosts || strings.Contains(out, `"forum_posts"`) != tc.wantKey {
+				t.Fatalf("论坛帖数应为 %d，实际 %+v", tc.wantPosts, snap.ForumPosts)
+			}
+			if tc.wantPosts > 0 && (snap.ForumPosts[0].Seq != 9 || snap.ForumPosts[0].Title != "最新的帖子" || len(snap.ForumPosts[0].RefURIs) != 1 || snap.ForumPosts[0].CreatedAt == "") {
+				t.Fatalf("论坛帖应最新在前且字段完整: %+v", snap.ForumPosts)
+			}
+			if len(snap.Agents) != 5 || len(snap.Messages) != 1 || len(snap.Rooms) != 1 || len(snap.Tasks) != 3 {
+				t.Fatalf("主数据不完整: agents=%d msgs=%d rooms=%d tasks=%d", len(snap.Agents), len(snap.Messages), len(snap.Rooms), len(snap.Tasks))
+			}
+			if rm := snap.Rooms[0]; rm.MyRole != "VOTER" || !slices.Equal(rm.AllowedActions, []string{"commit_entry"}) {
+				t.Fatalf("会议室个人视角应取自 ListRooms: %+v", rm)
+			}
+			i := slices.IndexFunc(snap.Agents, func(ag clitui.BoardAgentItem) bool { return ag.AgentID == "ag-a2" })
+			if ag := snap.Agents[i]; ag.Effort != "high" || ag.PermissionMode != "AUTO_WORKSPACE" {
+				t.Fatalf("Effort / PermissionMode 应取自服务端展示元数据: %+v", ag)
+			}
+			for _, key := range []string{`"selected_swarm_id"`, `"swarms"`, `"nodes"`, `"agents"`, `"messages"`, `"rooms"`, `"tasks"`, `"inbox_cards"`, `"summary"`, `"updated_at"`, `"agent_id"`, `"runtime_state"`, `"room_scope_ref"`, `"short_code"`} {
+				if !strings.Contains(out, key) {
+					t.Fatalf("既有 JSON 字段 %s 不得改名或删除", key)
+				}
+			}
+		})
+	}
+}
+
 func TestBoardInteractiveTUIViewsKeysAndHerdrSidebarHook(t *testing.T) {
 	now := time.Unix(1760000000, 0)
 	stub := &boardTestStub{repoA: "/repo/a", repoB: "/repo/b", pendingCards: 1, now: now}
@@ -460,10 +541,10 @@ func TestBoardInteractiveTUIViewsKeysAndHerdrSidebarHook(t *testing.T) {
 	app.TermProbe = &probe
 	app.IO.In = pr
 
-	// 依次按视图热键 2 -> 3 -> 1 -> r -> q，留足单帧渲染间隔供 Bubble Tea v2 渲染全部视图
+	// 依次按视图热键 2 -> 3 -> 5 -> 1 -> r -> q，留足单帧渲染间隔供 Bubble Tea v2 渲染全部视图
 	go func() {
 		defer pw.Close()
-		for _, ch := range []string{"2", "3", "1", "r", "q"} {
+		for _, ch := range []string{"2", "3", "5", "1", "r", "q"} {
 			time.Sleep(45 * time.Millisecond)
 			_, _ = pw.Write([]byte(ch))
 		}
@@ -483,7 +564,7 @@ func TestBoardInteractiveTUIViewsKeysAndHerdrSidebarHook(t *testing.T) {
 		"sw-alpha",
 		"node-local",
 		"builder",
-		"[done]",
+		"[DONE]",
 		"面板架构评审",
 		"PERM-7788",
 		"实现 herdr 宿主探测",
@@ -873,7 +954,11 @@ func TestBoardTUINarrow58ColZeroWrapAllTabs(t *testing.T) {
 	dims := [][2]int{{58, 39}, {58, 24}, {48, 20}, {40, 14}, {86, 26}, {100, 30}, {120, 34}, {160, 40}}
 	for _, dim := range dims {
 		w, h := dim[0], dim[1]
-		for tab := 0; tab < 3; tab++ {
+		tabLabel := "1:Agents"
+		if w < 86 {
+			tabLabel = "1:Ag"
+		}
+		for tab := 0; tab < 6; tab++ {
 			model.ActiveTab = tab
 			frame := model.Render(w, h)
 			rows := strings.Split(frame, "\n")
@@ -892,7 +977,7 @@ func TestBoardTUINarrow58ColZeroWrapAllTabs(t *testing.T) {
 			if !strings.Contains(rows[0], "NERV") {
 				t.Fatalf("(%dx%d tab=%d) 第 0 行应为标题栏，实际: %q", w, h, tab, rows[0])
 			}
-			if !strings.Contains(rows[2], "1:Agents") {
+			if !strings.Contains(rows[2], tabLabel) {
 				t.Fatalf("(%dx%d tab=%d) 第 2 行应为视图标签栏，实际: %q", w, h, tab, rows[2])
 			}
 		}

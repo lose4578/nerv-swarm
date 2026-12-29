@@ -2,6 +2,8 @@ package clitui
 
 import (
 	"fmt"
+	"hash/fnv"
+	"image/color"
 	"strings"
 	"time"
 	"unicode"
@@ -19,216 +21,319 @@ const (
 	tuiIconDone    = "✓"
 	tuiIconSwarm   = "◆"
 	tuiIconCursor  = "▸"
-	tuiIconLive    = "●"
-	tuiIconPoll    = "○"
-	tuiIconNodeOn  = "●"
-	tuiIconNodeOff = "○"
+	tuiIconIdle    = "○"
+	tuiIconBar     = "▌"
+	tuiIconThumb   = "┃"
 )
 
-// tuiTheme 定义透明底自适应 Superfile 视觉样式体系（不写死深色整页背景，自然融入宿主终端配色）。
+// uiTone 是全界面唯一的语义色调枚举：文字、柔和胶囊与实心胶囊均由它派生，避免各视图各自配色。
+type uiTone int
+
+const (
+	toneNeutral uiTone = iota
+	toneAccent
+	toneOK
+	toneInfo
+	toneWarn
+	toneDanger
+	toneMauve
+	toneCount
+)
+
+type toneStyle struct {
+	fg    lipgloss.Style // 透明底文字
+	soft  lipgloss.Style // 柔和底胶囊
+	solid lipgloss.Style // 高对比实心胶囊
+}
+
+// tuiTheme 定义透明底自适应视觉体系：只有选中行与胶囊带局部底色，整页底色始终交给宿主终端。
 type tuiTheme struct {
 	isDark bool
+	tones  [toneCount]toneStyle
 
-	// 边框与标题样式
 	activeBorder   lipgloss.Style
 	inactiveBorder lipgloss.Style
-	dangerBorder   lipgloss.Style
-	warnBorder     lipgloss.Style
-	activeTitle    lipgloss.Style
-	inactiveTitle  lipgloss.Style
-	dangerTitle    lipgloss.Style
-	warnTitle      lipgloss.Style
 
-	// 语义前景色
-	brand      lipgloss.Style
-	accent     lipgloss.Style
-	muted      lipgloss.Style
-	subtle     lipgloss.Style
-	text       lipgloss.Style
-	boldText   lipgloss.Style
-	running    lipgloss.Style
-	waiting    lipgloss.Style
-	blocked    lipgloss.Style
-	dead       lipgloss.Style
-	done       lipgloss.Style
-	live       lipgloss.Style
-	poll       lipgloss.Style
-	alertBadge lipgloss.Style
-
-	// 交互行与标签样式
-	selectedRow lipgloss.Style
-	tabActive   lipgloss.Style
-	tabInactive lipgloss.Style
-	keyHint     lipgloss.Style
-	keyDesc     lipgloss.Style
-	sectionHdr  lipgloss.Style
-
-	// Toast 样式
-	toastInfo lipgloss.Style
-	toastOK   lipgloss.Style
-	toastWarn lipgloss.Style
-	toastErr  lipgloss.Style
+	text     lipgloss.Style
+	bold     lipgloss.Style
+	muted    lipgloss.Style
+	subtle   lipgloss.Style
+	dimmed   lipgloss.Style // Modal 打开时的底层画面
+	selBg    color.Color
+	speakers []lipgloss.Style
 }
 
 func newTUITheme(isDark bool) tuiTheme {
 	ld := lipgloss.LightDark(isDark)
+	pick := func(light, dark string) color.Color { return ld(lipgloss.Color(light), lipgloss.Color(dark)) }
+	fg := func(c color.Color) lipgloss.Style { return lipgloss.NewStyle().Foreground(c) }
 
-	cAccent := ld(lipgloss.Color("#0284C7"), lipgloss.Color("#38BDF8"))
-	cAccentSoft := ld(lipgloss.Color("#0369A1"), lipgloss.Color("#7DD3FC"))
-	cInactiveBorder := ld(lipgloss.Color("#94A3B8"), lipgloss.Color("#475569"))
-	cMuted := ld(lipgloss.Color("#64748B"), lipgloss.Color("#94A3B8"))
-	cSubtle := ld(lipgloss.Color("#94A3B8"), lipgloss.Color("#64748B"))
-	cGreen := ld(lipgloss.Color("#059669"), lipgloss.Color("#34D399"))
-	cCyan := ld(lipgloss.Color("#0891B2"), lipgloss.Color("#22D3EE"))
-	cYellow := ld(lipgloss.Color("#D97706"), lipgloss.Color("#FBBF24"))
-	cRed := ld(lipgloss.Color("#DC2626"), lipgloss.Color("#F87171"))
-	cAlertBg := ld(lipgloss.Color("#DC2626"), lipgloss.Color("#B91C1C"))
-	cAlertFg := lipgloss.Color("#FFFFFF")
-	cSelBg := ld(lipgloss.Color("#E0F2FE"), lipgloss.Color("#1E293B"))
-	cSelFg := ld(lipgloss.Color("#0C4A6E"), lipgloss.Color("#F0F9FF"))
-	cTabBg := ld(lipgloss.Color("#0284C7"), lipgloss.Color("#0EA5E9"))
-	cTabFg := lipgloss.Color("#FFFFFF")
-
-	return tuiTheme{
-		isDark: isDark,
-
-		activeBorder:   lipgloss.NewStyle().Foreground(cAccent),
-		inactiveBorder: lipgloss.NewStyle().Foreground(cInactiveBorder),
-		dangerBorder:   lipgloss.NewStyle().Foreground(cRed),
-		warnBorder:     lipgloss.NewStyle().Foreground(cYellow),
-		activeTitle:    lipgloss.NewStyle().Bold(true).Foreground(cAccent),
-		inactiveTitle:  lipgloss.NewStyle().Bold(true).Foreground(cMuted),
-		dangerTitle:    lipgloss.NewStyle().Bold(true).Foreground(cRed),
-		warnTitle:      lipgloss.NewStyle().Bold(true).Foreground(cYellow),
-
-		brand:      lipgloss.NewStyle().Bold(true).Foreground(cAccent),
-		accent:     lipgloss.NewStyle().Foreground(cAccentSoft),
-		muted:      lipgloss.NewStyle().Foreground(cMuted),
-		subtle:     lipgloss.NewStyle().Foreground(cSubtle),
-		text:       lipgloss.NewStyle(),
-		boldText:   lipgloss.NewStyle().Bold(true),
-		running:    lipgloss.NewStyle().Bold(true).Foreground(cGreen),
-		waiting:    lipgloss.NewStyle().Foreground(cCyan),
-		blocked:    lipgloss.NewStyle().Bold(true).Foreground(cYellow),
-		dead:       lipgloss.NewStyle().Foreground(cRed),
-		done:       lipgloss.NewStyle().Foreground(cGreen),
-		live:       lipgloss.NewStyle().Bold(true).Foreground(cGreen),
-		poll:       lipgloss.NewStyle().Foreground(cMuted),
-		alertBadge: lipgloss.NewStyle().Bold(true).Foreground(cAlertFg).Background(cAlertBg),
-
-		selectedRow: lipgloss.NewStyle().Bold(true).Foreground(cSelFg).Background(cSelBg),
-		tabActive:   lipgloss.NewStyle().Bold(true).Foreground(cTabFg).Background(cTabBg),
-		tabInactive: lipgloss.NewStyle().Foreground(cMuted),
-		keyHint:     lipgloss.NewStyle().Bold(true).Foreground(cAccent),
-		keyDesc:     lipgloss.NewStyle().Foreground(cMuted),
-		sectionHdr:  lipgloss.NewStyle().Bold(true).Foreground(cAccentSoft),
-
-		toastInfo: lipgloss.NewStyle().Bold(true).Foreground(cCyan),
-		toastOK:   lipgloss.NewStyle().Bold(true).Foreground(cGreen),
-		toastWarn: lipgloss.NewStyle().Bold(true).Foreground(cYellow),
-		toastErr:  lipgloss.NewStyle().Bold(true).Foreground(cRed),
+	onSolid := pick("#FFFFFF", "#10131F")
+	tone := func(main, soft color.Color) toneStyle {
+		return toneStyle{
+			fg:    fg(main),
+			soft:  fg(main).Background(soft).Bold(true),
+			solid: fg(onSolid).Background(main).Bold(true),
+		}
 	}
+
+	accent := pick("#2563EB", "#7AA2F7")
+	green := pick("#15803D", "#9ECE6A")
+	teal := pick("#0E7490", "#7DCFFF")
+	amber := pick("#B45309", "#E0AF68")
+	red := pick("#C81E3A", "#F7768E")
+	mauve := pick("#7C3AED", "#BB9AF7")
+	muted := pick("#5B6478", "#9AA5CE")
+
+	t := tuiTheme{
+		isDark:         isDark,
+		activeBorder:   fg(accent),
+		inactiveBorder: fg(pick("#B8C1D3", "#3E4666")),
+		text:           lipgloss.NewStyle(),
+		bold:           lipgloss.NewStyle().Bold(true),
+		muted:          fg(muted),
+		subtle:         fg(pick("#8A93A8", "#6B7499")),
+		dimmed:         fg(pick("#A9B1C2", "#4A5170")),
+		selBg:          pick("#DCE6FB", "#283457"),
+		speakers: []lipgloss.Style{
+			fg(accent), fg(mauve), fg(teal), fg(green), fg(amber), fg(pick("#BE185D", "#FF9E9E")),
+		},
+	}
+	t.tones[toneNeutral] = tone(muted, pick("#E6EAF2", "#2A2F45"))
+	t.tones[toneAccent] = tone(accent, pick("#DCE6FB", "#24305A"))
+	t.tones[toneOK] = tone(green, pick("#DCF3E3", "#22382B"))
+	t.tones[toneInfo] = tone(teal, pick("#D5EFF5", "#1B3644"))
+	t.tones[toneWarn] = tone(amber, pick("#FBEBCB", "#3E3320"))
+	t.tones[toneDanger] = tone(red, pick("#FBDDE2", "#45232F"))
+	t.tones[toneMauve] = tone(mauve, pick("#EBE0FC", "#35294F"))
+	return t
 }
 
-func (t tuiTheme) agentStateGlyph(state string) string {
+func (t tuiTheme) fg(tn uiTone) lipgloss.Style { return t.tones[tn].fg }
+
+// strong 返回加粗的语义前景色，用于标题与强调状态。
+func (t tuiTheme) strong(tn uiTone) lipgloss.Style { return t.tones[tn].fg.Bold(true) }
+
+// pill 渲染柔和底胶囊；solidPill 渲染高对比实心胶囊（品牌、激活标签、待审批告警）。
+func (t tuiTheme) pill(text string, tn uiTone) string {
+	return t.tones[tn].soft.Render(" " + text + " ")
+}
+
+func (t tuiTheme) solidPill(text string, tn uiTone) string {
+	return t.tones[tn].solid.Render(" " + text + " ")
+}
+
+// speaker 按名称稳定散列分配发送者配色，同一发送者在所有视图中颜色一致。
+func (t tuiTheme) speaker(name string) lipgloss.Style {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name))
+	return t.speakers[h.Sum32()%uint32(len(t.speakers))]
+}
+
+// statusView 是某个业务状态的统一呈现（图标 + 短标签 + 色调）。
+type statusView struct {
+	glyph string
+	label string
+	tone  uiTone
+}
+
+func (s statusView) String() string { return s.glyph + " " + s.label }
+
+func agentStatusView(state string) statusView {
 	switch state {
 	case "RUNNING":
-		return t.running.Render(tuiIconRunning)
+		return statusView{tuiIconRunning, "RUN", toneOK}
 	case "WAITING":
-		return t.waiting.Render(tuiIconWaiting)
+		return statusView{tuiIconWaiting, "WAIT", toneInfo}
 	case "BLOCKED":
-		return t.blocked.Render(tuiIconBlocked)
+		return statusView{tuiIconBlocked, "BLK", toneWarn}
 	case "DEAD":
-		return t.dead.Render(tuiIconDead)
+		return statusView{tuiIconDead, "DEAD", toneDanger}
+	case "SUSPENDED":
+		return statusView{tuiIconIdle, "SUSP", toneNeutral}
 	default:
-		return t.muted.Render(tuiIconPoll)
+		return statusView{tuiIconIdle, firstNonEmpty(state, "UNK"), toneNeutral}
 	}
 }
 
-func (t tuiTheme) agentStateLabel(state string) string {
-	switch state {
-	case "RUNNING":
-		return t.running.Render(tuiIconRunning + " RUN")
-	case "WAITING":
-		return t.waiting.Render(tuiIconWaiting + " WAIT")
-	case "BLOCKED":
-		return t.blocked.Render(tuiIconBlocked + " BLK")
-	case "DEAD":
-		return t.dead.Render(tuiIconDead + " DEAD")
-	default:
-		return t.muted.Render(tuiIconPoll + " " + firstNonEmpty(state, "UNK"))
-	}
-}
-
-func (t tuiTheme) taskStatusStyle(status string) lipgloss.Style {
+func taskStatusView(status string) statusView {
 	switch status {
-	case "DONE":
-		return t.done
-	case "BLOCKED":
-		return t.dead
 	case "IN_PROGRESS":
-		return t.waiting
+		return statusView{tuiIconRunning, status, toneInfo}
+	case "BLOCKED":
+		return statusView{tuiIconBlocked, status, toneDanger}
+	case "DONE":
+		return statusView{tuiIconDone, status, toneOK}
+	case "OPEN":
+		return statusView{tuiIconIdle, status, toneAccent}
 	default:
-		return t.text
+		return statusView{tuiIconDead, firstNonEmpty(status, "-"), toneNeutral}
 	}
+}
+
+// ---------- 行与胶囊排版 ----------
+
+// span 是一段单一样式的单行文本。列表行以 span 组装，选中底色由 renderRow 统一叠加，不会被内部样式重置打断。
+type span struct {
+	text string
+	st   lipgloss.Style
+}
+
+// cell 生成定宽列（超宽截断、不足补空格）并自带 1 列右侧间隔。
+func cell(text string, width int, st lipgloss.Style) span {
+	return span{padDisplayWidth(text, width) + " ", st}
+}
+
+type rowState int
+
+const (
+	rowPlain    rowState = iota
+	rowSelected          // 选中但所在面板未聚焦
+	rowActive            // 选中且所在面板聚焦
+)
+
+func rowStateOf(selected, focused bool) rowState {
+	switch {
+	case selected && focused:
+		return rowActive
+	case selected:
+		return rowSelected
+	default:
+		return rowPlain
+	}
+}
+
+// renderRow 渲染首列为选中色条的定宽行：总显示列宽恒等于 width。
+func (t tuiTheme) renderRow(spans []span, width int, state rowState) string {
+	if width <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	paint := func(text string, st lipgloss.Style) {
+		if state == rowActive {
+			st = st.Background(t.selBg)
+		}
+		b.WriteString(st.Render(text))
+	}
+	switch state {
+	case rowActive:
+		paint(tuiIconBar, t.strong(toneAccent))
+	case rowSelected:
+		paint(tuiIconBar, t.subtle)
+	default:
+		paint(" ", t.text)
+	}
+	used := 1
+	for _, sp := range spans {
+		room := width - used
+		if room <= 0 {
+			break
+		}
+		text := truncateDisplayWidth(sp.text, room)
+		if text == "" {
+			continue
+		}
+		paint(text, sp.st)
+		used += displayWidth(text)
+	}
+	if used < width {
+		paint(strings.Repeat(" ", width-used), t.text)
+	}
+	return b.String()
+}
+
+// centerLine 将已着色的单行内容水平居中到 width 列。
+func centerLine(s string, width int) string {
+	pad := max(0, (width-visibleDisplayWidth(s))/2)
+	return strings.Repeat(" ", pad) + s
+}
+
+// ---------- 圆角面板 ----------
+
+// scrollInfo 描述可滚动内容窗口；total <= visible 时不渲染滚动条。
+type scrollInfo struct {
+	offset  int
+	visible int
+	total   int
+}
+
+// thumb 返回滚动条滑块在高度为 rows 的轨道中的起止行。
+func (s scrollInfo) thumb(rows int) (start, end int) {
+	if s.total <= s.visible || rows <= 0 {
+		return 0, 0
+	}
+	size := max(1, rows*s.visible/s.total)
+	start = (rows - size) * s.offset / (s.total - s.visible)
+	return start, start + size
 }
 
 type panelBoxOpts struct {
-	title       string
-	badge       string
-	footer      string
-	lines       []string
-	width       int
-	height      int
-	focused     bool
-	borderStyle *lipgloss.Style
-	titleStyle  *lipgloss.Style
+	title      string
+	badge      string
+	footer     string
+	lines      []string
+	width      int
+	height     int
+	focused    bool
+	modal      bool   // 弹窗标题用实色胶囊；常规面板用柔和底，避免与激活标签连成一片
+	tone       uiTone // 聚焦时边框与标题胶囊的色调，零值按主色处理
+	scroll     scrollInfo
+	scrollFrom int // 滚动条轨道起始正文行（跳过固定表头）
 }
 
-// renderPanelBox 渲染仿 Superfile 圆角面板（标题内嵌于顶框线，严格保证宽 == width 且高 == height，零折行）。
+// renderPanelBox 渲染圆角面板：标题胶囊内嵌上边框，计数内嵌下边框，滚动条滑块叠加在右边框上。
+// 严格保证宽 == width 且高 == height。
 func renderPanelBox(theme tuiTheme, opts panelBoxOpts) string {
-	w := opts.width
-	h := opts.height
-	if w < 4 {
-		w = 4
-	}
-	if h < 3 {
-		h = 3
-	}
+	w := max(4, opts.width)
+	h := max(3, opts.height)
 
+	tone := opts.tone
+	if tone == toneNeutral {
+		tone = toneAccent
+	}
 	bdr := lipgloss.RoundedBorder()
-	borderSt := theme.inactiveBorder
-	titleSt := theme.inactiveTitle
+	borderSt, titleSt := theme.inactiveBorder, theme.muted.Bold(true)
 	if opts.focused {
-		borderSt = theme.activeBorder
-		titleSt = theme.activeTitle
+		borderSt, titleSt = theme.fg(tone), theme.tones[tone].soft
 	}
-	if opts.borderStyle != nil {
-		borderSt = *opts.borderStyle
-	}
-	if opts.titleStyle != nil {
-		titleSt = *opts.titleStyle
+	if opts.modal {
+		titleSt = theme.tones[tone].solid
 	}
 
 	innerW := w - 2
-	topLine := buildBorderLine(bdr.TopLeft, bdr.Top, bdr.TopRight, opts.title, opts.badge, innerW, borderSt, titleSt, theme.muted)
-	botLine := buildBorderLine(bdr.BottomLeft, bdr.Bottom, bdr.BottomRight, "", opts.footer, innerW, borderSt, theme.muted, theme.subtle)
+	bodyRows := h - 2
+	out := make([]string, 0, h)
+	out = append(out, buildBorderLine(bdr.TopLeft, bdr.Top, bdr.TopRight, opts.title, opts.badge, innerW, borderSt, titleSt, theme.muted))
 
 	leftEdge := borderSt.Render(bdr.Left)
 	rightEdge := borderSt.Render(bdr.Right)
-
-	bodyRows := h - 2
-	out := make([]string, 0, h)
-	out = append(out, topLine)
+	thumbEdge := theme.fg(tone).Render(tuiIconThumb)
+	thumbStart, thumbEnd := opts.scroll.thumb(min(opts.scroll.visible, bodyRows-opts.scrollFrom))
 	for i := 0; i < bodyRows; i++ {
-		var content string
+		content := ""
 		if i < len(opts.lines) {
 			content = opts.lines[i]
 		}
-		out = append(out, leftEdge+padOrTruncateANSI(content, innerW)+rightEdge)
+		edge := rightEdge
+		if track := i - opts.scrollFrom; track >= thumbStart && track < thumbEnd {
+			edge = thumbEdge
+		}
+		out = append(out, leftEdge+padOrTruncateANSI(content, innerW)+edge)
 	}
-	out = append(out, botLine)
+	out = append(out, buildBorderLine(bdr.BottomLeft, bdr.Bottom, bdr.BottomRight, "", opts.footer, innerW, borderSt, theme.muted, theme.muted))
 	return strings.Join(out, "\n")
+}
+
+// joinColumns 按行拼接等高文本块，块间保留 gap 列透明间距。
+func joinColumns(gap int, blocks ...string) string {
+	sep := strings.Repeat(" ", gap)
+	rows := strings.Split(blocks[0], "\n")
+	for _, block := range blocks[1:] {
+		for i, ln := range strings.Split(block, "\n") {
+			rows[i] += sep + ln
+		}
+	}
+	return strings.Join(rows, "\n")
 }
 
 func buildBorderLine(
@@ -301,25 +406,11 @@ func buildBorderLine(
 }
 
 func shortClockTime(rfc3339 string) string {
-	if rfc3339 == "" {
-		return "--:--:--"
-	}
 	t, err := time.Parse(time.RFC3339, rfc3339)
 	if err != nil {
-		if len(rfc3339) >= 19 {
-			return rfc3339[11:19]
-		}
-		return rfc3339
+		return "--:--:--"
 	}
 	return t.Local().Format("15:04:05")
-}
-
-func shortHHMM(rfc3339 string) string {
-	clock := shortClockTime(rfc3339)
-	if len(clock) >= 5 {
-		return clock[:5]
-	}
-	return clock
 }
 
 func formatCountdown(sec int64) string {
@@ -332,57 +423,59 @@ func formatCountdown(sec int64) string {
 	return fmt.Sprintf("%dh%02dm", sec/3600, (sec%3600)/60)
 }
 
+// normalizeRune 归一化会让不同终端列宽判定不一致的字符：剥离变体选择符、零宽/双向控制符与肤色修饰符，
+// 将区域旗帜字母还原为普通字母。第二个返回值为 false 表示应丢弃该字符。
+func normalizeRune(r rune) (rune, bool) {
+	switch {
+	case r >= 0x1f1e6 && r <= 0x1f1ff:
+		return 'A' + (r - 0x1f1e6), true
+	case r >= 0x1f3fb && r <= 0x1f3ff:
+		return 0, false
+	case r < 0x20 || (r >= 0x7f && r < 0xa0):
+		return 0, false
+	case r > 0x7f && runeDisplayWidth(r) == 0:
+		return r, unicode.Is(unicode.Mn, r) && (r < 0xfe00 || r > 0xfe0f)
+	default:
+		return r, true
+	}
+}
+
 // sanitizeSingleLine 折叠换行与制表符为空格并移除控制字符，避免多行内容或原始 ESC 破坏单行布局。
 func sanitizeSingleLine(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
-		switch {
-		case r == '\r' || r == '\n' || r == '\t':
+		if r == '\r' || r == '\n' || r == '\t' {
 			b.WriteByte(' ')
-		case r < 0x20 || (r >= 0x7f && r < 0xa0):
 			continue
-		default:
-			b.WriteRune(r)
+		}
+		if nr, ok := normalizeRune(r); ok {
+			b.WriteRune(nr)
 		}
 	}
 	return b.String()
 }
 
-// runeDisplayWidth 计算单个 Unicode 字符在终端中的实际显示列宽（0：控制/组合符；2：CJK/全角/Emoji；1：常规窄字符）。
-func runeDisplayWidth(r rune) int {
-	if r < 0x20 || (r >= 0x7f && r < 0xa0) {
-		return 0
-	}
-	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
-		return 0
-	}
-	if isWideRune(r) {
-		return 2
-	}
-	return 1
+// oneLine 折叠全部连续空白，生成列表预览用的紧凑单行文本。
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(sanitizeSingleLine(s)), " ")
 }
 
-func isWideRune(r rune) bool {
-	if unicode.Is(unicode.Han, r) {
-		return true
+// runeDisplayWidth 返回单个字符的终端显示列宽。除高频区段走快路径外，统一以 lipgloss 口径为准，
+// 保证面板对齐与 Bubble Tea 渲染器的单元格计算完全一致。
+func runeDisplayWidth(r rune) int {
+	switch {
+	case r < 0x20 || (r >= 0x7f && r < 0xa0):
+		return 0
+	case r < 0x7f:
+		return 1
+	case r >= 0x2500 && r <= 0x25fc:
+		return 1
+	case r >= 0x4e00 && r <= 0x9fff:
+		return 2
+	default:
+		return lipgloss.Width(string(r))
 	}
-	return (r >= 0x1100 && r <= 0x115f) ||
-		r == 0x2329 || r == 0x232a ||
-		(r >= 0x2e80 && r <= 0x303e) ||
-		(r >= 0x3040 && r <= 0x33ff) ||
-		(r >= 0x3400 && r <= 0x4dbf) ||
-		(r >= 0x4e00 && r <= 0xa4cf) ||
-		(r >= 0xa960 && r <= 0xa97c) ||
-		(r >= 0xac00 && r <= 0xd7a3) ||
-		(r >= 0xf900 && r <= 0xfaff) ||
-		(r >= 0xfe10 && r <= 0xfe19) ||
-		(r >= 0xfe30 && r <= 0xfe6f) ||
-		(r >= 0xff00 && r <= 0xff60) ||
-		(r >= 0xffe0 && r <= 0xffe6) ||
-		(r >= 0x1f300 && r <= 0x1faff) ||
-		(r >= 0x20000 && r <= 0x2fffd) ||
-		(r >= 0x30000 && r <= 0x3fffd)
 }
 
 func displayWidth(s string) int {
@@ -504,6 +597,50 @@ func truncateANSI(s string, maxWidth int) string {
 	return out.String()
 }
 
+// stripANSI 移除全部 CSI 样式序列。
+func stripANSI(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] != 0x1b {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		i += 2 // 跳过 ESC [
+		for i < len(s) && !(s[i] >= 0x40 && s[i] <= 0x7e) {
+			i++
+		}
+		i++
+	}
+	return b.String()
+}
+
+// sliceColumns 截取纯文本 [from, from+width) 显示列；被边界切开的宽字符以空格填充，结果恒为 width 列。
+func sliceColumns(plain string, from, width int) string {
+	var b strings.Builder
+	col, used := 0, 0
+	for _, r := range plain {
+		rw := runeDisplayWidth(r)
+		start, end := col, col+rw
+		col = end
+		if end <= from || rw == 0 {
+			continue
+		}
+		if start >= from+width {
+			break
+		}
+		if start < from || end > from+width {
+			part := min(end, from+width) - max(start, from)
+			b.WriteString(strings.Repeat(" ", part))
+			used += part
+			continue
+		}
+		b.WriteRune(r)
+		used += rw
+	}
+	return b.String() + strings.Repeat(" ", max(0, width-used))
+}
+
 // padOrTruncateANSI 将含 ANSI 序列的单行文本严格对齐到精确 width 显示列（超宽截断，不足补空格）。
 func padOrTruncateANSI(s string, width int) string {
 	if width <= 0 {
@@ -521,41 +658,60 @@ func padOrTruncateANSI(s string, width int) string {
 	return t
 }
 
-// wrapDisplayWidth 按 CJK 显示列宽折行多段正文，确保每行严格 <= width，用于详情面板与 Modal 渲染。
+const (
+	noLineStart = "，。、；：！？）》】」』”’,.;:!?)]}…"
+	noLineEnd   = "（《【「『“‘([{"
+)
+
+// canBreakBetween 判定 prev 与 next 之间是否允许折行：空白后、宽字符两侧可断，但标点不落行首、开括号不落行尾。
+func canBreakBetween(prev, next rune) bool {
+	if prev == ' ' {
+		return true
+	}
+	if strings.ContainsRune(noLineStart, next) || strings.ContainsRune(noLineEnd, prev) {
+		return false
+	}
+	return runeDisplayWidth(prev) == 2 || runeDisplayWidth(next) == 2
+}
+
+// wrapDisplayWidth 按显示列宽折行多段正文：每行严格 <= width，西文单词尽量不拆分，CJK 遵循基本避头尾。
 func wrapDisplayWidth(text string, width int) []string {
 	if width <= 0 {
 		return nil
 	}
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	rawLines := strings.Split(text, "\n")
 	var out []string
-	for _, raw := range rawLines {
-		if raw == "" {
-			out = append(out, "")
-			continue
+	for _, raw := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		var line []rune
+		lineW, breakAt, hasInk := 0, 0, false // hasInk 为 false 时不在缩进处断行
+		flush := func(end int) {
+			out = append(out, strings.TrimRight(string(line[:end]), " "))
+			rest := line[end:]
+			for len(rest) > 0 && rest[0] == ' ' {
+				rest = rest[1:]
+			}
+			line = append([]rune(nil), rest...)
+			lineW, breakAt, hasInk = displayWidth(string(line)), 0, len(line) > 0
 		}
-		var cur strings.Builder
-		curW := 0
-		for _, r := range raw {
-			if r == '\t' {
-				r = ' '
-			}
-			if r < 0x20 || (r >= 0x7f && r < 0xa0) {
-				continue
-			}
+		for _, r := range sanitizeSingleLine(raw) {
 			rw := runeDisplayWidth(r)
-			if curW+rw > width && curW > 0 {
-				out = append(out, cur.String())
-				cur.Reset()
-				curW = 0
-			}
 			if rw > width {
 				continue
 			}
-			cur.WriteRune(r)
-			curW += rw
+			if n := len(line); hasInk && canBreakBetween(line[n-1], r) {
+				breakAt = n
+			}
+			for lineW+rw > width && len(line) > 0 {
+				if breakAt > 0 {
+					flush(breakAt)
+				} else {
+					flush(len(line))
+				}
+			}
+			line = append(line, r)
+			lineW += rw
+			hasInk = hasInk || r != ' '
 		}
-		out = append(out, cur.String())
+		out = append(out, strings.TrimRight(string(line), " "))
 	}
 	return out
 }

@@ -4,15 +4,20 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"image/color"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"connectrpc.com/connect"
 	clitui "github.com/nerv-project/nerv/clients/cli-tui"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
@@ -32,6 +37,8 @@ type tuiActionStub struct {
 	nervv1connect.UnimplementedMeshServiceHandler
 	nervv1alpha1connect.UnimplementedAgentLifecycleServiceHandler
 	nervv1alpha1connect.UnimplementedTaskBoardServiceHandler
+	nervv1alpha1connect.UnimplementedGlobalForumServiceHandler
+	nervv1alpha1connect.UnimplementedAgentActivityServiceHandler
 
 	mu sync.Mutex
 
@@ -49,6 +56,15 @@ type tuiActionStub struct {
 	tailScopesSeen  []string
 	streamPushCh    chan string
 	streamAvailable bool
+
+	roomReads        []string
+	createRoomReqs   []*nervv1.CreateRoomRequest
+	controlRoomReqs  []*nervv1.ControlRoomRequest
+	forumSearches    []string
+	forumPosts       []*nervv1alpha1.PostGlobalForumRequest
+	activityReads    []string
+	slowActivityOf   string        // 该 Agent 的活动查询被挂起，直到 slowActivityGate 关闭
+	slowActivityGate chan struct{} // 用于构造乱序返回
 }
 
 func newTUIActionStub() *tuiActionStub {
@@ -133,7 +149,87 @@ func (s *tuiActionStub) handler() http.Handler {
 	mux.Handle(p, h)
 	p, h = nervv1alpha1connect.NewTaskBoardServiceHandler(s)
 	mux.Handle(p, h)
+	p, h = nervv1alpha1connect.NewGlobalForumServiceHandler(s)
+	mux.Handle(p, h)
+	p, h = nervv1alpha1connect.NewAgentActivityServiceHandler(s)
+	mux.Handle(p, h)
 	return mux
+}
+
+func (s *tuiActionStub) ReadMessages(_ context.Context, req *connect.Request[nervv1.ReadMessagesRequest]) (*connect.Response[nervv1.ReadMessagesResponse], error) {
+	ref := req.Msg.GetScopeRef()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.roomReads = append(s.roomReads, ref)
+	// 与真实服务端一致：ReadMessages 的状态头不含个人视角（my_role / allowed_actions / my_commit_ref）
+	if strings.Contains(ref, "rm-tui") { // 盲评收稿期：正文密封
+		return connect.NewResponse(&nervv1.ReadMessagesResponse{RoomState: &nervv1.RoomStateHeader{Round: 1}}), nil
+	}
+	return connect.NewResponse(&nervv1.ReadMessagesResponse{
+		Messages: []*nervv1.BoardMessage{
+			{Ref: &nervv1.EventRef{Seq: 1}, From: "ag-a1", Body: "建议先冻结契约再并行开发"},
+			{Ref: &nervv1.EventRef{Seq: 2}, From: "ag-a2", Body: "同意，冻结窗口定为今晚"},
+		},
+		RoomState: &nervv1.RoomStateHeader{VoterCount: 2},
+	}), nil
+}
+
+func (s *tuiActionStub) CreateRoom(_ context.Context, req *connect.Request[nervv1.CreateRoomRequest]) (*connect.Response[nervv1.CreateRoomResponse], error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.createRoomReqs = append(s.createRoomReqs, req.Msg)
+	return connect.NewResponse(&nervv1.CreateRoomResponse{
+		Result:       &nervv1.OpResult{Key: req.Msg.GetOpKey(), Status: nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED},
+		RoomScopeRef: "room://hub-local/" + req.Msg.GetConfig().GetScopeId() + "/1",
+	}), nil
+}
+
+func (s *tuiActionStub) ControlRoom(_ context.Context, req *connect.Request[nervv1.ControlRoomRequest]) (*connect.Response[nervv1.ControlRoomResponse], error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.controlRoomReqs = append(s.controlRoomReqs, req.Msg)
+	return connect.NewResponse(&nervv1.ControlRoomResponse{
+		Result: &nervv1.OpResult{Key: req.Msg.GetOpKey(), Status: nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED},
+	}), nil
+}
+
+func (s *tuiActionStub) SearchGlobalForum(_ context.Context, req *connect.Request[nervv1alpha1.SearchGlobalForumRequest]) (*connect.Response[nervv1alpha1.SearchGlobalForumResponse], error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.forumSearches = append(s.forumSearches, req.Msg.GetQuery())
+	return connect.NewResponse(&nervv1alpha1.SearchGlobalForumResponse{Matches: []*nervv1.BoardMessage{
+		{Ref: &nervv1.EventRef{Seq: 88}, From: "ag-a2", Title: "服务端检索命中帖", Body: "快照窗口之外的历史结论"},
+	}}), nil
+}
+
+func (s *tuiActionStub) PostGlobalForum(_ context.Context, req *connect.Request[nervv1alpha1.PostGlobalForumRequest]) (*connect.Response[nervv1alpha1.PostGlobalForumResponse], error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.forumPosts = append(s.forumPosts, req.Msg)
+	return connect.NewResponse(&nervv1alpha1.PostGlobalForumResponse{
+		Result: &nervv1.OpResult{Key: req.Msg.GetOpKey(), Status: nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED},
+		Post:   &nervv1.BoardMessage{Ref: &nervv1.EventRef{Seq: 99}, Title: req.Msg.GetTitle()},
+	}), nil
+}
+
+func (s *tuiActionStub) ListAgentActivity(ctx context.Context, req *connect.Request[nervv1alpha1.ListAgentActivityRequest]) (*connect.Response[nervv1alpha1.ListAgentActivityResponse], error) {
+	id := req.Msg.GetAgentId()
+	s.mu.Lock()
+	s.activityReads = append(s.activityReads, id)
+	gate := s.slowActivityGate
+	slow := id == s.slowActivityOf
+	s.mu.Unlock()
+	if slow {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return connect.NewResponse(&nervv1alpha1.ListAgentActivityResponse{Items: []*nervv1alpha1.AgentActivityItem{
+		{ActivitySeq: 1, AgentId: id, Kind: nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TURN_START, Title: "回合开始"},
+		{ActivitySeq: 2, AgentId: id, Kind: nervv1alpha1.AgentActivityKind_AGENT_ACTIVITY_KIND_TOOL_CALL, Title: "活动来自 " + id, Status: "running"},
+	}}), nil
 }
 
 func (s *tuiActionStub) GetCard(_ context.Context, req *connect.Request[nervv1.GetCardRequest]) (*connect.Response[nervv1.GetCardResponse], error) {
@@ -438,7 +534,7 @@ func TestTUIResponsiveBreakpointsAndZeroWrapWithModals(t *testing.T) {
 	if strings.Contains(narrowFrame, "Swarms & Nodes") {
 		t.Fatal("58 列窄屏应折叠为单栏，不应渲染左栏 Swarms & Nodes")
 	}
-	if !strings.Contains(narrowFrame, "sw-alpha (1/2)") || !strings.Contains(narrowFrame, "1:Agents") {
+	if !strings.Contains(narrowFrame, "sw-alpha (1/2)") || !strings.Contains(narrowFrame, "1:Ag") {
 		t.Fatalf("58 列窄屏缺少顶部 Swarm 切换条或视图标签:\n%s", narrowFrame)
 	}
 
@@ -1026,5 +1122,621 @@ func TestTUIEmptySwarmToastTimerAndFocusKeyHints(t *testing.T) {
 				t.Fatalf("带 f 聚焦提示的窄屏 (%dx%d) 第 %d 行超宽 %d > %d: %q", dim[0], dim[1], idx, cols, dim[0], row)
 			}
 		}
+	}
+}
+
+// ---------- 六大视图、三栏联动与协作闭环 ----------
+
+const tuiDMChannel = "dm.v2.61672d6131_61672d6132" // ag-a1 ↔ ag-a2
+
+// sampleSixViewSnapshot 在基础快照上补齐六大视图所需的多频道消息、三类会议室与论坛帖。
+func sampleSixViewSnapshot() clitui.BoardSnapshot {
+	snap := sampleRichBoardSnapshot()
+	snap.Swarms = append(snap.Swarms, clitui.BoardSwarmItem{SwarmID: "swarm_empty_with_a_very_long_identifier_0001", ProjectID: "proj-c", Title: "尚未拉起成员的空群"})
+	snap.Nodes[0].RelayRegion = "ap-east"
+	snap.Agents[0].Effort, snap.Agents[0].PermissionMode, snap.Agents[0].OwnershipMode = "high", "AUTO_WORKSPACE", "SPAWNED"
+	snap.Agents[0].WorkDir = "/home/dev/nerv"
+	snap.Messages = append(snap.Messages,
+		clitui.BoardMessageItem{Seq: 12, Channel: "design", From: "ag-a1", Intent: "MESSAGE", Body: "@builder [REVIEW] 请复核拓扑连线", Mentions: []string{"ag-a2"}, CreatedAt: "2026-12-29T05:29:10Z"},
+		clitui.BoardMessageItem{Seq: 13, Channel: "design", From: "ag-a1", Intent: "MESSAGE", Body: "@builder [BLOCKED] 等待契约冻结", Mentions: []string{"ag-a2"}, CreatedAt: "2026-12-29T05:29:20Z"},
+		clitui.BoardMessageItem{Seq: 14, Channel: tuiDMChannel, From: "ag-a2", Intent: "MESSAGE", Body: "私信同步：" + strings.Repeat("长正文必须完整折行展示不得硬切，", 8) + "全文到此结束", CreatedAt: "2026-12-29T05:29:30Z", EventURI: "board://hub-local/sw-alpha/1/14"},
+	)
+	snap.Rooms[0].AllowedActions = []string{"commit_entry"}
+	snap.Rooms = append(snap.Rooms,
+		clitui.BoardRoomItem{RoomScopeRef: "room://hub-local/rm-free/1", Topic: "接口冻结节奏讨论", Rhythm: "FREE_FLOOR", MyRole: "MODERATOR", AllowedActions: []string{"post_message", "promote_to_forum", "close"}, Participants: []string{"ag-a1", "ag-a2"}, CreatedAt: "2026-12-29T03:00:00Z"},
+		clitui.BoardRoomItem{RoomScopeRef: "room://hub-local/rm-old/1", Topic: "历史方案归档", Rhythm: "FREE_FLOOR", Closed: true},
+	)
+	snap.ForumPosts = []clitui.BoardForumPostItem{
+		{Seq: 9, From: "ag-a1", Title: "窄屏零折行结论", Body: "统一以渲染器口径计算列宽。" + strings.Repeat("补充论证与复现步骤，", 12) + "结论到此为止", RefURIs: []string{"room://hub-local/rm-tui/1"}, CreatedAt: "2026-12-29T04:00:00Z"},
+		{Seq: 3, From: "ag-a2", Title: "TUI polish notes", Body: "Follow up on scroll behaviour.", CreatedAt: "2026-12-27T04:00:00Z"},
+	}
+	return snap
+}
+
+// assertFrame 校验帧严格等于目标尺寸：行数精确、逐行列宽不超（测试口径与渲染器口径双重核对），且不含私有区图标与控制字符。
+func assertFrame(t *testing.T, name, frame string, w, h int) {
+	t.Helper()
+	rows := strings.Split(frame, "\n")
+	if len(rows) != h {
+		t.Fatalf("%s (%dx%d) 行数 %d != %d", name, w, h, len(rows), h)
+	}
+	for i, row := range rows {
+		if a, b := testVisibleCols(row), lipgloss.Width(row); a > w || b > w {
+			t.Fatalf("%s (%dx%d) 第 %d 行超宽（测试口径 %d，渲染器口径 %d）:\n%q", name, w, h, i, a, b, stripANSISeq(row))
+		}
+		for _, r := range stripANSISeq(row) {
+			if unicode.Is(unicode.Co, r) || unicode.IsControl(r) {
+				t.Fatalf("%s (%dx%d) 第 %d 行含私有区图标或控制字符 %U:\n%q", name, w, h, i, r, row)
+			}
+		}
+	}
+}
+
+func assertContains(t *testing.T, name, frame string, wants ...string) {
+	t.Helper()
+	plain := stripANSISeq(frame)
+	for _, want := range wants {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("%s 缺少关键元素 %q:\n%s", name, want, plain)
+		}
+	}
+}
+
+func assertNotContains(t *testing.T, name, frame string, bans ...string) {
+	t.Helper()
+	plain := stripANSISeq(frame)
+	for _, ban := range bans {
+		if strings.Contains(plain, ban) {
+			t.Fatalf("%s 不应出现 %q:\n%s", name, ban, plain)
+		}
+	}
+}
+
+// clickText 在渲染帧中定位文本首次出现的位置并于其上点击左键，用于核对命中区与画面完全同步。
+func clickText(t *testing.T, m *clitui.BoardTUIModel, w, h int, text string) tea.Cmd {
+	t.Helper()
+	for y, row := range strings.Split(m.Render(w, h), "\n") {
+		if x := colOfSubstring(row, text); x >= 0 {
+			_, cmd := m.Update(tea.MouseClickMsg{X: x + 1, Y: y, Button: tea.MouseLeft})
+			return cmd
+		}
+	}
+	t.Fatalf("(%dx%d) 画面中找不到可点击文本 %q:\n%s", w, h, text, stripANSISeq(m.Render(w, h)))
+	return nil
+}
+
+// settleUntil 像 Bubble Tea 运行时一样并发执行命令并回灌消息，直至条件成立；超时即失败。
+func settleUntil(t *testing.T, m *clitui.BoardTUIModel, cmd tea.Cmd, what string, done func() bool) {
+	t.Helper()
+	msgs := make(chan tea.Msg, 256)
+	run := func(c tea.Cmd) {
+		if c != nil {
+			go func() { msgs <- c() }()
+		}
+	}
+	run(cmd)
+	deadline := time.After(5 * time.Second)
+	for !done() {
+		select {
+		case msg := <-msgs:
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, c := range batch {
+					run(c)
+				}
+				continue
+			}
+			_, next := m.Update(msg)
+			run(next)
+		case <-deadline:
+			t.Fatalf("等待「%s」超时:\n%s", what, stripANSISeq(m.Render(150, 40)))
+		}
+	}
+}
+
+func frameHas(m *clitui.BoardTUIModel, text string) func() bool {
+	return func() bool { return strings.Contains(stripANSISeq(m.Render(150, 40)), text) }
+}
+
+type tuiRig struct {
+	stub   *tuiActionStub
+	model  *clitui.BoardTUIModel
+	opened chan string // 命令协程打开的网址，经通道交回测试协程
+}
+
+// newTUIRig 组装连接真实 ConnectRPC 假后端的模型；快照刷新固定返回 snap 的当前内容。
+func newTUIRig(t *testing.T, snap *clitui.BoardSnapshot) tuiRig {
+	t.Helper()
+	stub := newTUIActionStub()
+	ts := httptest.NewServer(stub.handler())
+	t.Cleanup(ts.Close)
+	g := clitui.GlobalConfig{Endpoint: ts.URL, Issuer: "hub-local", Subject: "human:alice", Owner: "human:alice", ClientID: "nervctl-test"}
+	clients, err := clitui.NewClients(g, ts.Client())
+	if err != nil {
+		t.Fatalf("创建客户端失败: %v", err)
+	}
+	opened := make(chan string, 16)
+	m := clitui.NewBoardTUIModelWithConfig(context.Background(), clitui.BoardTUIConfig{
+		Host: clitui.TermHostInfo{Kind: clitui.TermHostHerdr}, Clients: clients, Global: g, InitialSwarm: "sw-alpha",
+		FetchFn:   func(context.Context, string) (clitui.BoardSnapshot, error) { return *snap, nil },
+		OpenURLFn: func(u string) error { opened <- u; return nil },
+	})
+	m.ApplySnapshot(*snap, nil)
+	_ = m.Render(150, 40)
+	return tuiRig{stub: stub, model: m, opened: opened}
+}
+
+// TestTUISixViewsAndModalsZeroOverflow 验证六大视图、两种拓扑、空态、全部弹窗在三档尺寸与深浅主题下零溢出且关键元素齐全。
+func TestTUISixViewsAndModalsZeroOverflow(t *testing.T) {
+	newModel := func(snap clitui.BoardSnapshot) *clitui.BoardTUIModel {
+		m := clitui.NewBoardTUIModel(clitui.TermHostInfo{Kind: clitui.TermHostHerdr}, "sw-alpha")
+		m.ApplySnapshot(snap, nil)
+		return m
+	}
+	views := []struct {
+		label, short string
+		wants        []string
+	}{
+		{"1:Agents", "1:Ag", []string{"状态", "名称", "● RUN", "▲ BLK", "coordinator", "builder"}},
+		{"2:Board", "2:Bd", []string{"#all", "#general", "[DONE]", "[BLOCKED]", "[REVIEW]", "@builder"}},
+		{"3:Inbox", "3:In", []string{"待审批", "DIR-1001", "[直批]", "SOV-9999", "[TCB]", "ASK-2026", "任务", "IN_PROGRESS", "BLOCKED"}},
+		{"4:Topology", "4:Tp", []string{"全局拓扑", "协作星图", "Hub · hub-local", "node-local"}},
+		{"5:Rooms", "5:Rm", []string{"● OPEN", "✕ CLOSED", "BLIND_", "FREE", "R1 2/3", "历史方案归档"}},
+		{"6:Forum", "6:Fm", []string{"窄屏零折行结论", "引用", "TUI polish notes", "Follow up on scroll"}},
+	}
+	dims := [][2]int{{150, 40}, {100, 32}, {58, 30}}
+	snap := sampleSixViewSnapshot()
+	for _, light := range []bool{false, true} {
+		for _, dim := range dims {
+			w, h := dim[0], dim[1]
+			for tab, v := range views {
+				name := fmt.Sprintf("%s（浅色=%t）", v.label, light)
+				m := newModel(snap)
+				if light {
+					_, _ = m.Update(tea.BackgroundColorMsg{Color: color.White})
+				}
+				sendKey(m, rune('1'+tab))
+				frame := m.Render(w, h)
+				assertFrame(t, name, frame, w, h)
+				assertContains(t, name, frame, v.wants...)
+				for _, other := range views {
+					if w < 86 {
+						assertContains(t, name, frame, other.short)
+					} else {
+						assertContains(t, name, frame, other.label)
+					}
+				}
+				if tab == 3 {
+					sendKey(m, 't')
+					star := m.Render(w, h)
+					assertFrame(t, "协作星图", star, w, h)
+					assertContains(t, "协作星图", star, "coordinator", "builder", "╰──", "┴")
+				}
+
+				empty := newModel(clitui.BoardSnapshot{UpdatedAt: "2026-12-29T05:30:00Z"})
+				sendKey(empty, rune('1'+tab))
+				assertFrame(t, v.label+" 空态", empty.Render(w, h), w, h)
+			}
+		}
+	}
+
+	modals := []struct {
+		name string
+		keys string
+		want string
+	}{
+		{"帮助", "?", "快捷键速查"}, {"Agent 详情", "\r", "运行"}, {"发板", "m", "[ Ctrl+S 发送 ]"}, {"拉起", "n", "拉起 Agent"},
+		{"引导", "s", "发送引导"}, {"取消轮", "c", "取消当前轮"}, {"终止", "x", "不可逆操作"}, {"重拉", "R", "重拉 Agent"}, {"归因", "e", "白盒归因"},
+		{"急停", "X", "全群急停"}, {"解除急停", "U", "解除急停锁"},
+		{"直批", "3a", "[ Enter 提交 ]"}, {"TCB 验签", "3ja", "严禁绕过"}, {"回答提问", "3jja", "提交回复"}, {"任务详情", "3jjj\r", "任务"},
+		{"消息详情", "2\r", "全文到此结束"}, {"会议室详情", "5\r", "会议记录"}, {"盲稿", "5m", "首交即定"}, {"会议室发言", "5jm", "会议室发言"},
+		{"新建会议室", "5n", "独立盲评"}, {"毕业", "5jp", "目标论坛"}, {"帖子详情", "6\r", "结论到此为止"}, {"发帖", "6n", "发布论坛新帖"},
+	}
+	for _, dim := range dims {
+		w, h := dim[0], dim[1]
+		for _, mo := range modals {
+			m := newModel(snap)
+			_ = m.Render(w, h)
+			for _, r := range mo.keys {
+				if r == '\r' {
+					sendSpecialKey(m, tea.KeyEnter, 0)
+				} else {
+					sendKey(m, r)
+				}
+			}
+			frame := m.Render(w, h)
+			assertFrame(t, mo.name+" 弹窗", frame, w, h)
+			assertContains(t, mo.name+" 弹窗", frame, "Esc")
+			// 长内容弹窗滚到底后必须能看到正文结尾
+			for range 60 {
+				if strings.Contains(stripANSISeq(m.Render(w, h)), mo.want) {
+					break
+				}
+				sendSpecialKey(m, tea.KeyDown, 0)
+			}
+			assertContains(t, mo.name+" 弹窗", m.Render(w, h), mo.want)
+			// 极小尺寸同样不得溢出
+			assertFrame(t, mo.name+" 弹窗", m.Render(40, 14), 40, 14)
+		}
+	}
+}
+
+// TestTUISidebarBadgesAndNodeInspector 验证左栏计数徽标绝不截断，选中 Node 时右栏联动完整情报卡。
+func TestTUISidebarBadgesAndNodeInspector(t *testing.T) {
+	m := clitui.NewBoardTUIModel(clitui.TermHostInfo{Kind: clitui.TermHostHerdr}, "sw-alpha")
+	m.ApplySnapshot(sampleSixViewSnapshot(), nil)
+	for _, w := range []int{86, 100, 120, 150, 200} {
+		frame := m.Render(w, 36)
+		assertContains(t, fmt.Sprintf("%d 列左栏", w), frame, "Swarms", "Nodes", "0/0", "1/3 ▲2", "2ms", "离线")
+		assertNotContains(t, fmt.Sprintf("%d 列左栏", w), frame, "0…", "0/…", "1/…")
+	}
+
+	clickText(t, m, 150, 40, "● node-local")
+	node := m.Render(150, 40)
+	assertContains(t, "节点情报卡", node,
+		"节点详情", "节点 ID", "ONLINE", "2 ms", "ap-east", "dev-box", "● claude", "● codex", "○ opencode", "挂载 Agent", "coordinator", "builder")
+	if m.SelectedSwarm != "sw-alpha" {
+		t.Fatalf("选中 Node 不应切换当前 Swarm，实际 %q", m.SelectedSwarm)
+	}
+	sendKey(m, 'j')
+	assertContains(t, "离线节点情报卡", m.Render(150, 40), "OFFLINE", "gpu-01", "● opencode", "beta-worker")
+	// 操作键只作用于右栏正在展示的对象：展示节点时不得误伤主列表里的 Agent
+	sendKey(m, 'x')
+	assertContains(t, "选中节点时按 x", m.Render(150, 40), "请先选中一个 Agent")
+	sendKey(m, 'k')
+	sendKey(m, 'k')
+	assertContains(t, "左栏回到 Swarm", m.Render(150, 40), "0/0")
+	if m.SelectedSwarm != "swarm_empty_with_a_very_long_identifier_0001" {
+		t.Fatalf("左栏光标移到 Swarm 应切群，实际 %q", m.SelectedSwarm)
+	}
+}
+
+// TestTUIBoardChannelsMentionsAndPostChannel 验证频道筛选（键盘与鼠标）、私信频道可读化、@mention 高亮与发板频道继承。
+func TestTUIBoardChannelsMentionsAndPostChannel(t *testing.T) {
+	snap := sampleSixViewSnapshot()
+	rig := newTUIRig(t, &snap)
+	m := rig.model
+	sendKey(m, '2')
+	all := m.Render(150, 40)
+	assertContains(t, "全部频道", all, "#all 5", "#general 2", "#design 2", "DM coordinator↔builder 1", "请复核拓扑连线", "全文到此结束", "board://hub-local/sw-alpha")
+	assertNotContains(t, "全部频道", all, "dm.v2.")
+
+	sendKey(m, '.')
+	assertContains(t, "#general", m.Render(150, 40), "已提交首个版本")
+	assertNotContains(t, "#general", m.Render(150, 40), "请复核拓扑连线")
+	sendKey(m, '>')
+	design := m.Render(150, 40)
+	assertContains(t, "#design", design, "请复核拓扑连线", "等待契约冻结", "2/2")
+	assertNotContains(t, "#design", design, "已提交首个版本")
+	mentioned := false
+	for _, row := range strings.Split(design, "\n") {
+		if i := strings.Index(row, "@builder"); i > 0 && strings.Contains(stripANSISeq(row), "#12") {
+			mentioned = strings.HasSuffix(row[:i], "m") && strings.HasPrefix(row[i+len("@builder"):], "\x1b[")
+		}
+	}
+	if !mentioned {
+		t.Fatalf("列表中的 @builder 应作为独立样式片段高亮:\n%q", design)
+	}
+
+	// 发板弹窗默认沿用当前频道，并提示本群可 @ 成员
+	sendKey(m, 'm')
+	assertContains(t, "发板弹窗", m.Render(150, 40), "可 @", "@coordinator @builder", "design")
+	sendStringKeys(m, "@builder 开始联调")
+	settleUntil(t, m, sendSpecialKey(m, 's', tea.ModCtrl), "发板成功提示", frameHas(m, "✓"))
+	rig.stub.mu.Lock()
+	if len(rig.stub.postedMsgs) != 1 || rig.stub.postedMsgs[0].GetChannel() != "design" || rig.stub.postedMsgs[0].GetBody() != "@builder 开始联调" {
+		t.Fatalf("PostMessage 应携带当前频道与正文: %+v", rig.stub.postedMsgs)
+	}
+	rig.stub.mu.Unlock()
+
+	clickText(t, m, 150, 40, "DM coordinator")
+	assertContains(t, "点击私信频道", m.Render(150, 40), "1/1", "私信同步")
+	clickText(t, m, 150, 40, "#all")
+	assertContains(t, "点击 #all", m.Render(150, 40), "5/5")
+	sendKey(m, ',')
+	assertContains(t, "从 #all 向前循环", m.Render(150, 40), "1/1", "私信同步")
+
+	// 切群后新快照到达前，不得把上一个群的消息当作本群内容
+	sendKey(m, ']')
+	assertNotContains(t, "切群过渡帧", m.Render(150, 40), "私信同步", "请复核拓扑连线")
+}
+
+// TestTUITopologyModesEdgesAndLinkage 验证拓扑双模式、协作边聚合与光标联动右栏。
+func TestTUITopologyModesEdgesAndLinkage(t *testing.T) {
+	m := clitui.NewBoardTUIModel(clitui.TermHostInfo{Kind: clitui.TermHostHerdr}, "sw-alpha")
+	m.ApplySnapshot(sampleSixViewSnapshot(), nil)
+	sendKey(m, '4')
+	global := m.Render(150, 44)
+	assertContains(t, "全局拓扑", global, "Hub · hub-local", "node-local", "node-gpu", "├──▶", "╰──▶", "beta-worker", "权威")
+
+	// 光标依次经过 Hub → Node → Swarm → Agent，右栏同步切换
+	for _, want := range []string{"节点详情", "Swarm 详情", "Agent 详情"} {
+		sendKey(m, 'j')
+		assertContains(t, "全局拓扑光标联动", m.Render(150, 44), want)
+	}
+	sendKey(m, 'k')
+	assertContains(t, "全局拓扑光标回退", m.Render(150, 44), "Swarm 详情")
+
+	sendSpecialKey(m, tea.KeySpace, 0)
+	star := m.Render(150, 44)
+	// mentions 以名称或 ID 记录同一成员时应聚合为一条边
+	assertContains(t, "协作星图", star, "协作流", "coordinator ──(3)──▶ builder", "builder     ──(1)──▶ coordinator")
+	assertNotContains(t, "协作星图", star, "beta-worker")
+	clickText(t, m, 150, 44, "worker · codex/gpt-5.4")
+	assertContains(t, "点击星图卡片", m.Render(150, 44), "等待权限签字", "ag-a2", "wt/feat-tui")
+	// 切换模式后光标应停在同一对象上
+	clickText(t, m, 150, 44, "全局拓扑")
+	assertContains(t, "切回全局拓扑", m.Render(150, 44), "Hub · hub-local", "ag-a2", "wt/feat-tui")
+	clickText(t, m, 150, 44, "协作星图")
+	assertNotContains(t, "点击协作星图", m.Render(150, 44), "Hub · hub-local")
+	sendKey(m, 'e')
+	assertContains(t, "拓扑中归因", m.Render(150, 44), "白盒归因 · builder")
+}
+
+// TestTUIRoomsReadSpeakCreatePromote 验证会议室消息拉取、发言、盲稿、建房与毕业沉淀的 RPC 闭环。
+func TestTUIRoomsReadSpeakCreatePromote(t *testing.T) {
+	snap := sampleSixViewSnapshot()
+	rig := newTUIRig(t, &snap)
+	m, stub := rig.model, rig.stub
+
+	// 1. 盲评收稿期：只允许提交盲稿，不可毕业
+	settleUntil(t, m, sendKey(m, '5'), "盲评室状态", frameHas(m, "立场正文在揭晓前保持密封"))
+	sendKey(m, 'p')
+	assertContains(t, "收稿期毕业", m.Render(150, 40), "当前不可毕业")
+	sendKey(m, 'm')
+	sendStringKeys(m, "独立立场")
+	settleUntil(t, m, sendSpecialKey(m, 's', tea.ModCtrl), "盲稿提交", frameHas(m, "已提交第 1 轮盲稿"))
+	stub.mu.Lock()
+	if got := stub.postedMsgs[0]; got.GetIntent() != nervv1.IntentKind_INTENT_KIND_ROUND_ENTRY || got.GetRound() != 1 || got.GetScopeRef() != "room://hub-local/rm-tui/1" {
+		t.Fatalf("盲评室发言必须以 ROUND_ENTRY 携带轮次提交: %+v", got)
+	}
+	stub.mu.Unlock()
+
+	// 2. 自由讨论室：拉取记录、Enter 展开、发言
+	settleUntil(t, m, sendKey(m, 'j'), "会议记录", frameHas(m, "冻结窗口定为今晚"))
+	assertContains(t, "会议记录", m.Render(150, 40), "建议先冻结契约再并行开发", "2 条", "参会", "coordinator、builder")
+	sendSpecialKey(m, tea.KeyEnter, 0)
+	assertContains(t, "会议室弹窗", m.Render(150, 40), "建议先冻结契约再并行开发", "[ m 发言 ]", "[ p 毕业 ]")
+	sendSpecialKey(m, tea.KeyEsc, 0)
+	sendKey(m, 'm')
+	sendStringKeys(m, "补充一条意见")
+	settleUntil(t, m, sendSpecialKey(m, 's', tea.ModCtrl), "发言", frameHas(m, "已在会议室发言"))
+	stub.mu.Lock()
+	if got := stub.postedMsgs[1]; got.GetIntent() != nervv1.IntentKind_INTENT_KIND_MESSAGE || got.GetScopeRef() != "room://hub-local/rm-free/1" || got.GetBody() != "补充一条意见" {
+		t.Fatalf("讨论室发言请求不符预期: %+v", got)
+	}
+	if !slices.Contains(stub.roomReads, "room://hub-local/rm-free/1") {
+		t.Fatalf("未按 RoomScopeRef 拉取会议室消息: %v", stub.roomReads)
+	}
+	stub.mu.Unlock()
+
+	// 3. 毕业沉淀到论坛
+	sendKey(m, 'p')
+	sendStringKeys(m, "冻结窗口统一为当晚")
+	settleUntil(t, m, sendSpecialKey(m, 's', tea.ModCtrl), "毕业沉淀", frameHas(m, "已毕业沉淀到论坛"))
+	stub.mu.Lock()
+	if got := stub.controlRoomReqs[0]; got.GetAction() != nervv1.RoomControlAction_ROOM_CONTROL_ACTION_PROMOTE_TO_FORUM ||
+		got.GetRoomScopeRef() != "room://hub-local/rm-free/1" || got.GetTargetScopeRef() != "forum://hub-local/global/1" ||
+		got.GetSummaryTitle() != "接口冻结节奏讨论" || got.GetSummaryBody() != "冻结窗口统一为当晚" || got.GetOpKey() == nil {
+		t.Fatalf("毕业请求不符预期: %+v", got)
+	}
+	stub.mu.Unlock()
+
+	// 4. 新建盲评室：发起人为主持人、成员为投票人，并立即开启第 1 轮
+	sendKey(m, 'n')
+	sendStringKeys(m, "列宽口径裁决")
+	sendSpecialKey(m, tea.KeyTab, 0)
+	sendSpecialKey(m, tea.KeyRight, 0)
+	settleUntil(t, m, sendSpecialKey(m, 's', tea.ModCtrl), "新建盲评室", frameHas(m, "并开启第 1 轮（2 票）"))
+	stub.mu.Lock()
+	cfg := stub.createRoomReqs[0].GetConfig()
+	if stub.createRoomReqs[0].GetProjectId() != "proj-a" || cfg.GetTopic() != "列宽口径裁决" || cfg.GetRhythm() != nervv1.RoomRhythm_ROOM_RHYTHM_BLIND_ROUND || !cfg.GetEscrowEnabled() {
+		t.Fatalf("盲评室配置不符预期: %+v", stub.createRoomReqs[0])
+	}
+	if ps := cfg.GetParticipants(); len(ps) != 3 || ps[0].GetRole() != nervv1.RoomRole_ROOM_ROLE_MODERATOR || ps[1].GetRole() != nervv1.RoomRole_ROOM_ROLE_VOTER {
+		t.Fatalf("参会角色不符预期: %+v", cfg.GetParticipants())
+	}
+	if open := stub.controlRoomReqs[1]; open.GetAction() != nervv1.RoomControlAction_ROOM_CONTROL_ACTION_OPEN_ROUND || !slices.Equal(open.GetRoundSpec().GetVoters(), []string{"ag-a1", "ag-a2"}) {
+		t.Fatalf("盲评室应立即开启首轮: %+v", open)
+	}
+	stub.mu.Unlock()
+
+	// 5. 本轮已交盲稿后不可再次提交；已关闭会议室不可发言；成员写错时在弹窗内报错而不发请求
+	snap.Rooms[0].AllowedActions, snap.Rooms[0].MyCommitRef = nil, "room://hub-local/rm-tui/1/7"
+	m.ApplySnapshot(snap, nil)
+	sendKey(m, 'g')
+	sendKey(m, 'm')
+	assertContains(t, "重复提交盲稿", m.Render(150, 40), "本轮盲稿已提交")
+	sendKey(m, 'G')
+	sendKey(m, 'm')
+	assertContains(t, "已关闭会议室", m.Render(150, 40), "会议室已关闭")
+	sendKey(m, 'n')
+	sendStringKeys(m, "主题")
+	sendSpecialKey(m, tea.KeyTab, 0)
+	sendSpecialKey(m, tea.KeyTab, 0)
+	sendStringKeys(m, ", ghost")
+	sendSpecialKey(m, 's', tea.ModCtrl)
+	assertContains(t, "未知成员", m.Render(150, 40), "当前群没有名为 ghost 的 Agent")
+}
+
+// TestTUIForumSearchPostAndPreview 验证论坛列表与正文折行、服务端检索与恢复、发帖后自动选中新帖。
+func TestTUIForumSearchPostAndPreview(t *testing.T) {
+	snap := sampleSixViewSnapshot()
+	rig := newTUIRig(t, &snap)
+	m, stub := rig.model, rig.stub
+	sendKey(m, '6')
+	assertContains(t, "论坛列表", m.Render(150, 40), "窄屏零折行结论", "引用 1", "结论到此为止", "room://hub-local/rm-tui/1")
+
+	sendKey(m, '/')
+	sendStringKeys(m, "历史结论")
+	settleUntil(t, m, sendSpecialKey(m, tea.KeyEnter, 0), "论坛检索", frameHas(m, "检索「历史结论」命中 1"))
+	hit := m.Render(150, 40)
+	assertContains(t, "检索结果", hit, "服务端检索命中帖", "快照窗口之外的历史结论")
+	assertNotContains(t, "检索结果", hit, "TUI polish notes")
+	sendSpecialKey(m, tea.KeyEsc, 0)
+	assertContains(t, "清除检索", m.Render(150, 40), "TUI polish notes", "公共广场")
+	assertNotContains(t, "清除检索", m.Render(150, 40), "服务端检索命中帖")
+
+	sendKey(m, 'n')
+	sendSpecialKey(m, 's', tea.ModCtrl)
+	assertContains(t, "空标题", m.Render(150, 40), "标题与正文均不能为空")
+	sendStringKeys(m, "列宽口径")
+	sendSpecialKey(m, tea.KeyTab, 0)
+	sendStringKeys(m, "以渲染器为准")
+	sendSpecialKey(m, tea.KeyTab, 0)
+	sendStringKeys(m, "board://hub-local/sw-alpha/1/14")
+	snap.ForumPosts = append([]clitui.BoardForumPostItem{{Seq: 99, From: "human:alice", Title: "列宽口径", Body: "以渲染器为准"}}, snap.ForumPosts...)
+	settleUntil(t, m, sendSpecialKey(m, 's', tea.ModCtrl), "发帖后选中新帖", frameHas(m, "◆ #99"))
+	stub.mu.Lock()
+	defer stub.mu.Unlock()
+	if !slices.Equal(stub.forumSearches, []string{"历史结论"}) {
+		t.Fatalf("检索词应原样提交服务端: %v", stub.forumSearches)
+	}
+	if len(stub.forumPosts) != 1 || stub.forumPosts[0].GetTitle() != "列宽口径" || stub.forumPosts[0].GetBody() != "以渲染器为准" ||
+		!slices.Equal(stub.forumPosts[0].GetRefUris(), []string{"board://hub-local/sw-alpha/1/14"}) || stub.forumPosts[0].GetOpKey() == nil {
+		t.Fatalf("发帖请求不符预期: %+v", stub.forumPosts)
+	}
+}
+
+// TestTUIAgentActivityStaleResponseDropped 验证选中 Agent 的活动摘要异步加载，且先发后至的旧响应不会覆盖当前对象。
+func TestTUIAgentActivityStaleResponseDropped(t *testing.T) {
+	snap := sampleSixViewSnapshot()
+	rig := newTUIRig(t, &snap)
+	m, stub := rig.model, rig.stub
+	stub.slowActivityOf, stub.slowActivityGate = "ag-a1", make(chan struct{})
+
+	// 先选中响应缓慢的 coordinator，等请求确已发出后切到 builder
+	staleCh := make(chan tea.Msg, 1)
+	_, load := m.Update(sendKey(m, '1')())
+	go func() { staleCh <- load() }()
+	sent := func() bool {
+		stub.mu.Lock()
+		defer stub.mu.Unlock()
+		return slices.Contains(stub.activityReads, "ag-a1")
+	}
+	for deadline := time.Now().Add(5 * time.Second); !sent(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("防抖到期后应发出 coordinator 的活动查询")
+		}
+	}
+	settleUntil(t, m, sendKey(m, 'j'), "builder 活动", frameHas(m, "活动来自 ag-a2"))
+	close(stub.slowActivityGate)
+	_, _ = m.Update(<-staleCh)
+	frame := m.Render(150, 40)
+	assertContains(t, "旧响应到达后", frame, "活动来自 ag-a2", "TOOL_CALL")
+	assertNotContains(t, "旧响应到达后", frame, "活动来自 ag-a1")
+}
+
+// TestTUIMouseHitBoxesAcrossTiers 验证三档布局下六标签、顶栏告警、左栏、拓扑、按钮的点击区与画面同步，滚轮仅滚动悬停面板。
+func TestTUIMouseHitBoxesAcrossTiers(t *testing.T) {
+	snap := sampleSixViewSnapshot()
+	for i := range 60 {
+		snap.Agents = append(snap.Agents, clitui.BoardAgentItem{AgentID: fmt.Sprintf("ag-x%02d", i), SwarmID: "sw-alpha", Name: fmt.Sprintf("extra-%02d", i), Role: "worker", Harness: "claude", NodeID: "node-local", State: "WAITING"})
+	}
+	newModel := func() *clitui.BoardTUIModel {
+		m := clitui.NewBoardTUIModel(clitui.TermHostInfo{Kind: clitui.TermHostHerdr}, "sw-alpha")
+		m.ApplySnapshot(snap, nil)
+		return m
+	}
+	for _, dim := range [][2]int{{150, 40}, {100, 32}, {58, 30}} {
+		w, h := dim[0], dim[1]
+		labels := []string{"1:Agents", "2:Board", "3:Inbox", "4:Topology", "5:Rooms", "6:Forum"}
+		alert := "3 待审批"
+		if w < 86 {
+			labels = []string{"1:Ag", "2:Bd", "3:In", "4:Tp", "5:Rm", "6:Fm"}
+			alert = "▲3"
+		}
+		m := newModel()
+		for _, tab := range []int{5, 0, 4, 1, 3, 2} {
+			clickText(t, m, w, h, labels[tab])
+			if m.ActiveTab != tab {
+				t.Fatalf("(%dx%d) 点击 %s 后 ActiveTab=%d", w, h, labels[tab], m.ActiveTab)
+			}
+		}
+		clickText(t, m, w, h, labels[0])
+		clickText(t, m, w, h, alert)
+		if m.ActiveTab != 2 {
+			t.Fatalf("(%dx%d) 点击顶栏告警应直达 Inbox，实际 %d", w, h, m.ActiveTab)
+		}
+		clickText(t, m, w, h, labels[3])
+		clickText(t, m, w, h, "协作星图")
+		assertNotContains(t, "点击拓扑模式", m.Render(w, h), "Hub ·")
+	}
+
+	// 宽屏：滚轮只影响悬停面板，光标与右栏对象保持不变；滚动后的行点击仍准确
+	m := newModel()
+	before := strings.Split(m.Render(150, 40), "\n")
+	side, detail := func(rows []string) string { return cutColumns(rows, 0, 28) }, func(rows []string) string { return cutColumns(rows, 108, 150) }
+	for range 5 {
+		_, _ = m.Update(tea.MouseWheelMsg{X: 60, Y: 12, Button: tea.MouseWheelDown})
+	}
+	after := strings.Split(m.Render(150, 40), "\n")
+	if side(before) != side(after) || detail(before) != detail(after) {
+		t.Fatal("在主面板滚轮不应改动左栏或右栏")
+	}
+	assertNotContains(t, "主面板滚动", cutColumns(after, 28, 108), "▌● RUN")
+	assertContains(t, "主面板滚动", cutColumns(after, 28, 108), "extra-30")
+	clickText(t, m, 150, 40, "extra-30")
+	assertContains(t, "滚动后点击行", m.Render(150, 40), "ag-x30")
+
+	// 右栏按钮等价于按键
+	clickText(t, m, 150, 40, "x 终止")
+	assertContains(t, "点击右栏按钮", m.Render(150, 40), "终止 Agent · ")
+	clickText(t, m, 150, 40, "[ Esc 取消 ]")
+	assertNotContains(t, "点击取消按钮", m.Render(150, 40), "不可逆操作")
+
+	clickText(t, m, 150, 40, "sw-beta")
+	if m.SelectedSwarm != "sw-beta" {
+		t.Fatalf("点击左栏 Swarm 应切群，实际 %q", m.SelectedSwarm)
+	}
+}
+
+// cutColumns 从 ASCII 与单宽字符对齐的帧中截取 [from,to) 列，用于逐面板比对。
+func cutColumns(rows []string, from, to int) string {
+	var b strings.Builder
+	for _, row := range rows {
+		col := 0
+		for _, r := range stripANSISeq(row) {
+			if col >= from && col < to {
+				b.WriteRune(r)
+			}
+			col += testVisibleCols(string(r))
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// TestTUIBrowserURLsPerView 验证六视图的网页直达路径，以及 TCB 地址绝不携带短码。
+func TestTUIBrowserURLsPerView(t *testing.T) {
+	snap := sampleSixViewSnapshot()
+	rig := newTUIRig(t, &snap)
+	m := rig.model
+	for i, want := range []string{"/agents", "/chat/sw-alpha", "/inbox", "/map/sw-alpha", "/rooms", "/forums"} {
+		sendKey(m, rune('1'+i))
+		settleUntil(t, m, sendKey(m, 'w'), "打开网页", func() bool { return len(rig.opened) > 0 })
+		if got := <-rig.opened; got != "http://127.0.0.1:7420"+want {
+			t.Fatalf("视图 %d 的网页地址应为 %s，实际 %s", i+1, want, got)
+		}
+	}
+	sendKey(m, '3')
+	sendKey(m, 'j')
+	settleUntil(t, m, sendKey(m, 'o'), "打开 TCB", func() bool { return len(rig.opened) > 0 })
+	if got := <-rig.opened; got != "http://127.0.0.1:7421/tcb/confirm?card_id=card-tcb-1" {
+		t.Fatalf("TCB 地址只允许携带 card_id，实际 %s", got)
+	}
+	// 高敏卡在任何按键组合下都不得触发直批
+	for _, key := range "ad" {
+		sendKey(m, key)
+		for _, confirm := range []rune{'a', 'd', tea.KeyEnter} {
+			sendSpecialKey(m, confirm, 0)
+		}
+		assertContains(t, "TCB 卡", m.Render(150, 40), "终端内严禁绕过")
+		assertNotContains(t, "TCB 卡", m.Render(150, 40), "[ Enter 提交 ]")
+		sendSpecialKey(m, tea.KeyEsc, 0)
+	}
+	rig.stub.mu.Lock()
+	defer rig.stub.mu.Unlock()
+	if len(rig.stub.decidedReqs) != 0 {
+		t.Fatalf("高敏卡严禁调用 DecideCard: %+v", rig.stub.decidedReqs)
 	}
 }

@@ -1,6 +1,7 @@
 package clitui
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"connectrpc.com/connect"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	nervv1alpha1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1alpha1"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // BoardSnapshot 是 `nervctl board --json` 与交互式 TUI 共享的单一数据源快照。
@@ -31,10 +33,12 @@ type BoardSnapshot struct {
 	Rooms           []BoardRoomItem    `json:"rooms"`
 	Tasks           []BoardTaskItem    `json:"tasks"`
 	InboxCards      []BoardInboxCard   `json:"inbox_cards"`
-	Summary         BoardSummaryCounts `json:"summary"`
-	WebURL          string             `json:"web_url,omitempty"`
-	TCBURL          string             `json:"tcb_url,omitempty"`
-	UpdatedAt       string             `json:"updated_at"`
+	// ForumPosts 为公共广场论坛帖子（最新在前）；nil 表示本次未取到（服务未启用或超时），空切片表示确实无帖。
+	ForumPosts []BoardForumPostItem `json:"forum_posts,omitempty"`
+	Summary    BoardSummaryCounts   `json:"summary"`
+	WebURL     string               `json:"web_url,omitempty"`
+	TCBURL     string               `json:"tcb_url,omitempty"`
+	UpdatedAt  string               `json:"updated_at"`
 }
 
 // BoardSummaryCounts 汇总当前集群与活跃群的核心状态计数。
@@ -69,6 +73,8 @@ type BoardNodeItem struct {
 	DirectLatencyMs uint32   `json:"direct_latency_ms,omitempty"`
 	RelayRegion     string   `json:"relay_region,omitempty"`
 	LocalTrustOnly  bool     `json:"local_trust_only,omitempty"`
+	HeartbeatAt     string   `json:"heartbeat_at,omitempty"` // 最近一次 NodeBeacon 上报时间
+	UpdatedAt       string   `json:"updated_at,omitempty"`   // 节点登记状态最近变更时间
 }
 
 // BoardSwarmItem 表示看板中的单个 Swarm 摘要行。
@@ -105,6 +111,23 @@ type BoardAgentItem struct {
 	Worktree      string `json:"worktree,omitempty"`
 	RepoID        string `json:"repo_id,omitempty"`
 	PendingCards  uint32 `json:"pending_cards"`
+
+	// 出生计划参数：服务端经 DisplayMeta.Tokens 下发，未下发时为空。
+	Effort         string `json:"effort,omitempty"`
+	PermissionMode string `json:"permission_mode,omitempty"`
+	WorkDir        string `json:"work_dir,omitempty"`
+
+	OwnershipMode string   `json:"ownership_mode,omitempty"`
+	TrustTier     string   `json:"trust_tier,omitempty"`
+	OwnerID       string   `json:"owner_id,omitempty"`
+	RoleFlags     []string `json:"role_flags,omitempty"`
+	InstanceID    string   `json:"instance_id,omitempty"`
+	RunEpoch      uint64   `json:"run_epoch,omitempty"`
+	StopEpoch     uint64   `json:"stop_epoch,omitempty"`
+	TurnOpen      bool     `json:"turn_open,omitempty"`
+	QuiesceState  string   `json:"quiesce_state,omitempty"`
+	BaseCommit    string   `json:"base_commit,omitempty"`
+	Redacted      bool     `json:"redacted,omitempty"`
 }
 
 // BoardMessageItem 表示当前选中 Swarm 的最新 #seq 协作消息。
@@ -118,6 +141,19 @@ type BoardMessageItem struct {
 	Title     string   `json:"title,omitempty"`
 	Body      string   `json:"body"`
 	Mentions  []string `json:"mentions,omitempty"`
+	RefURIs   []string `json:"ref_uris,omitempty"`
+	Round     uint32   `json:"round,omitempty"`
+	CreatedAt string   `json:"created_at,omitempty"`
+}
+
+// BoardForumPostItem 表示公共广场论坛的单个帖子。
+type BoardForumPostItem struct {
+	Seq       uint64   `json:"seq"`
+	EventURI  string   `json:"event_uri,omitempty"`
+	From      string   `json:"from"`
+	Title     string   `json:"title,omitempty"`
+	Body      string   `json:"body"`
+	RefURIs   []string `json:"ref_uris,omitempty"`
 	CreatedAt string   `json:"created_at,omitempty"`
 }
 
@@ -132,6 +168,17 @@ type BoardRoomItem struct {
 	CommittedCount uint32 `json:"committed_count,omitempty"`
 	VoterCount     uint32 `json:"voter_count,omitempty"`
 	Closed         bool   `json:"closed"`
+
+	MinQuorum    uint32   `json:"min_quorum,omitempty"`
+	Deadline     string   `json:"deadline,omitempty"`
+	Participants []string `json:"participants,omitempty"`
+	CreatedBy    string   `json:"created_by,omitempty"`
+	CreatedAt    string   `json:"created_at,omitempty"`
+
+	// 调用方个人视角：服务端仅在 ListRooms 中裁定，ReadMessages 的状态头不携带。
+	MyRole         string   `json:"my_role,omitempty"`
+	AllowedActions []string `json:"allowed_actions,omitempty"`
+	MyCommitRef    string   `json:"my_commit_ref,omitempty"`
 }
 
 // BoardTaskItem 表示当前 Swarm 的结构化任务卡片。
@@ -145,6 +192,9 @@ type BoardTaskItem struct {
 	AssigneeAgentID string `json:"assignee_agent_id,omitempty"`
 	Channel         string `json:"channel,omitempty"`
 	BlockedReason   string `json:"blocked_reason,omitempty"`
+	Body            string `json:"body,omitempty"`
+	CreatedBy       string `json:"created_by,omitempty"`
+	UpdatedAt       string `json:"updated_at,omitempty"`
 }
 
 // BoardParamLine 表示待审批卡中后端渲染的参数对比行。
@@ -752,6 +802,7 @@ func (a *App) fetchBoardSnapshot(
 			nodesResp, nodesErr = c.Mesh.ListNodes(reqCtx, connect.NewRequest(&nervv1.ListNodesRequest{}))
 		}()
 	}
+	forumCh := startForumFetch(ctx, c)
 	wave1.Wait()
 
 	// 核心拉取 ListSwarms 必需成功，其余按确定性顺序校验非可选错误。
@@ -814,6 +865,8 @@ func (a *App) fetchBoardSnapshot(
 				DirectLatencyMs: nd.GetDirectLatencyMs(),
 				RelayRegion:     nd.GetRelayRegion(),
 				LocalTrustOnly:  nd.GetLocalTrustOnly(),
+				HeartbeatAt:     rfc3339OrEmpty(beacon.GetReportedAt()),
+				UpdatedAt:       rfc3339OrEmpty(nd.GetUpdatedAt()),
 			}
 			if beacon != nil {
 				item.Hostname = beacon.GetHostname()
@@ -1011,21 +1064,36 @@ func (a *App) fetchBoardSnapshot(
 		if wtPath := strings.TrimSpace(ag.GetDisplayMeta().GetTokens()["worktree_path"]); wtPath != "" {
 			worktree = wtPath
 		}
+		launch := ag.GetDisplayMeta().GetTokens()
 		snap.Agents = append(snap.Agents, BoardAgentItem{
-			AgentID:       ag.GetAgentId(),
-			SwarmID:       ag.GetSwarmId(),
-			Name:          firstNonEmpty(ag.GetName(), ag.GetAgentId()),
-			Role:          ag.GetRole(),
-			Harness:       ag.GetHarness(),
-			Model:         ag.GetModel(),
-			NodeID:        ag.GetNodeId(),
-			State:         normalizeAgentBoardState(ag.GetRuntimeState()),
-			RuntimeState:  ag.GetRuntimeState().String(),
-			BlockedKind:   shortEnumName(ag.GetBlockedKind().String(), "BLOCKED_KIND_"),
-			BlockedReason: ag.GetBlockedReason(),
-			Worktree:      worktree,
-			RepoID:        repoID,
-			PendingCards:  pendingByAgent[ag.GetAgentId()],
+			AgentID:        ag.GetAgentId(),
+			SwarmID:        ag.GetSwarmId(),
+			Name:           firstNonEmpty(ag.GetName(), ag.GetAgentId()),
+			Role:           ag.GetRole(),
+			Harness:        ag.GetHarness(),
+			Model:          ag.GetModel(),
+			NodeID:         ag.GetNodeId(),
+			State:          normalizeAgentBoardState(ag.GetRuntimeState()),
+			RuntimeState:   ag.GetRuntimeState().String(),
+			BlockedKind:    shortEnumName(ag.GetBlockedKind().String(), "BLOCKED_KIND_"),
+			BlockedReason:  ag.GetBlockedReason(),
+			Worktree:       worktree,
+			RepoID:         repoID,
+			PendingCards:   pendingByAgent[ag.GetAgentId()],
+			Effort:         launch["effort"],
+			PermissionMode: shortEnumName(launch["permission_mode"], "PERMISSION_MODE_"),
+			WorkDir:        launch["work_dir"],
+			OwnershipMode:  shortEnumName(ag.GetOwnership().String(), "OWNERSHIP_MODE_"),
+			TrustTier:      shortEnumName(ag.GetTrustTier().String(), "TRUST_TIER_"),
+			OwnerID:        ag.GetOwnerId(),
+			RoleFlags:      slices.Clone(ag.GetRoleFlags()),
+			InstanceID:     ag.GetInstanceId(),
+			RunEpoch:       ag.GetRunEpoch(),
+			StopEpoch:      ag.GetStopEpoch(),
+			TurnOpen:       ag.GetTurnOpen(),
+			QuiesceState:   shortEnumName(ag.GetQuiesceState().String(), "QUIESCE_STATE_"),
+			BaseCommit:     wb.GetBaseCommit(),
+			Redacted:       ag.GetRedacted(),
 		})
 	}
 	slices.SortStableFunc(snap.Agents, func(a, b BoardAgentItem) int {
@@ -1074,8 +1142,9 @@ func (a *App) fetchBoardSnapshot(
 		go func() {
 			defer wave2.Done()
 			roomResp, rErr = c.Collab.ListRooms(reqCtx, connect.NewRequest(&nervv1.ListRoomsRequest{
-				ProjectId: projID,
-				SwarmId:   selectedID,
+				ProjectId:     projID,
+				SwarmId:       selectedID,
+				IncludeClosed: true,
 			}))
 		}()
 		go func() {
@@ -1087,28 +1156,7 @@ func (a *App) fetchBoardSnapshot(
 		wave2.Wait()
 
 		if mErr == nil {
-			for _, m := range msgResp.Msg.GetMessages() {
-				mentions := m.GetResolvedMentions()
-				if len(mentions) == 0 {
-					mentions = m.GetExplicitMentions()
-				}
-				created := ""
-				if ts := m.GetCreatedAt(); ts != nil && ts.IsValid() {
-					created = ts.AsTime().UTC().Format(time.RFC3339)
-				}
-				snap.Messages = append(snap.Messages, BoardMessageItem{
-					Seq:       m.GetRef().GetSeq(),
-					EventURI:  m.GetEventUri(),
-					Channel:   m.GetChannel(),
-					From:      m.GetFrom(),
-					Intent:    shortEnumName(m.GetIntent().String(), "INTENT_KIND_"),
-					Done:      m.GetIntent() == nervv1.IntentKind_INTENT_KIND_DONE,
-					Title:     m.GetTitle(),
-					Body:      m.GetBody(),
-					Mentions:  mentions,
-					CreatedAt: created,
-				})
-			}
+			snap.Messages = append(snap.Messages, boardMessagesFromProto(msgResp.Msg.GetMessages())...)
 		} else if !isOptionalRPCErr(mErr) && connect.CodeOf(mErr) != connect.CodeNotFound {
 			return snap, mErr
 		}
@@ -1125,8 +1173,26 @@ func (a *App) fetchBoardSnapshot(
 					CommittedCount: rm.GetState().GetCommittedCount(),
 					VoterCount:     rm.GetState().GetVoterCount(),
 					Closed:         rm.GetClosed(),
+					MinQuorum:      rm.GetState().GetMinQuorum(),
+					Deadline:       rfc3339OrEmpty(rm.GetState().GetDeadline()),
+					Participants:   roomParticipantIDs(rm.GetConfig().GetParticipants()),
+					CreatedBy:      rm.GetCreatedBy().GetSubjectId(),
+					CreatedAt:      rfc3339OrEmpty(rm.GetCreatedAt()),
+					MyRole:         shortEnumName(rm.GetState().GetMyRole().String(), "ROOM_ROLE_"),
+					AllowedActions: slices.Clone(rm.GetState().GetAllowedActions()),
+					MyCommitRef:    rm.GetState().GetMyCommitRef(),
 				})
 			}
+			// 进行中的会议室在前，同组内按创建时间倒序
+			slices.SortStableFunc(snap.Rooms, func(a, b BoardRoomItem) int {
+				if a.Closed != b.Closed {
+					if a.Closed {
+						return 1
+					}
+					return -1
+				}
+				return strings.Compare(b.CreatedAt, a.CreatedAt)
+			})
 		}
 
 		if tErr == nil {
@@ -1153,12 +1219,115 @@ func (a *App) fetchBoardSnapshot(
 					AssigneeAgentID: tk.GetAssigneeAgentId(),
 					Channel:         tk.GetChannel(),
 					BlockedReason:   tk.GetBlockedReason(),
+					Body:            tk.GetBody(),
+					CreatedBy:       tk.GetCreatedBy(),
+					UpdatedAt:       unixNanoRFC3339(tk.GetUpdatedAtUnixNs()),
 				})
 			}
 		}
 	}
 
+	select {
+	case snap.ForumPosts = <-forumCh:
+	case <-time.After(boardForumGrace):
+	}
 	return snap, nil
+}
+
+// 论坛拉取自主刷新起点并行进行，独立计时；主刷新完成后最多再等 boardForumGrace，超时即放弃本次论坛数据。
+const (
+	boardForumTimeout = 2 * time.Second
+	boardForumGrace   = 200 * time.Millisecond
+)
+
+// boardForumLimit 单次拉取的论坛帖子上限（服务端按 seq 升序返回最早的 limit 条且不支持游标）。
+const boardForumLimit = 200
+
+// startForumFetch 与看板主刷新并行拉取公共论坛；论坛属可选能力，未启用或失败时返回 nil，绝不影响主快照。
+func startForumFetch(ctx context.Context, c *Clients) <-chan []BoardForumPostItem {
+	ch := make(chan []BoardForumPostItem, 1)
+	if c.GlobalForum == nil {
+		ch <- nil
+		return ch
+	}
+	go func() {
+		forumCtx, cancel := context.WithTimeout(ctx, boardForumTimeout)
+		defer cancel()
+		resp, err := c.GlobalForum.BrowseGlobalForum(forumCtx, connect.NewRequest(&nervv1alpha1.BrowseGlobalForumRequest{
+			Limit: boardForumLimit,
+		}))
+		if err != nil {
+			ch <- nil
+			return
+		}
+		ch <- forumPostsFromProto(resp.Msg.GetPosts())
+	}()
+	return ch
+}
+
+// forumPostsFromProto 转换论坛帖子并按 seq 倒序排列（最新在前）；即使无帖也返回非 nil 切片。
+func forumPostsFromProto(posts []*nervv1.BoardMessage) []BoardForumPostItem {
+	out := make([]BoardForumPostItem, 0, len(posts))
+	for _, p := range posts {
+		out = append(out, BoardForumPostItem{
+			Seq:       p.GetRef().GetSeq(),
+			EventURI:  p.GetEventUri(),
+			From:      p.GetFrom(),
+			Title:     p.GetTitle(),
+			Body:      p.GetBody(),
+			RefURIs:   slices.Clone(p.GetRefUris()),
+			CreatedAt: rfc3339OrEmpty(p.GetCreatedAt()),
+		})
+	}
+	slices.SortStableFunc(out, func(a, b BoardForumPostItem) int { return cmp.Compare(b.Seq, a.Seq) })
+	return out
+}
+
+func boardMessagesFromProto(msgs []*nervv1.BoardMessage) []BoardMessageItem {
+	out := make([]BoardMessageItem, 0, len(msgs))
+	for _, m := range msgs {
+		mentions := m.GetResolvedMentions()
+		if len(mentions) == 0 {
+			mentions = m.GetExplicitMentions()
+		}
+		out = append(out, BoardMessageItem{
+			Seq:       m.GetRef().GetSeq(),
+			EventURI:  m.GetEventUri(),
+			Channel:   m.GetChannel(),
+			From:      m.GetFrom(),
+			Intent:    shortEnumName(m.GetIntent().String(), "INTENT_KIND_"),
+			Done:      m.GetIntent() == nervv1.IntentKind_INTENT_KIND_DONE,
+			Title:     m.GetTitle(),
+			Body:      m.GetBody(),
+			Mentions:  mentions,
+			RefURIs:   slices.Clone(m.GetRefUris()),
+			Round:     m.GetRound(),
+			CreatedAt: rfc3339OrEmpty(m.GetCreatedAt()),
+		})
+	}
+	return out
+}
+
+func roomParticipantIDs(ps []*nervv1.RoomParticipant) []string {
+	ids := make([]string, 0, len(ps))
+	for _, p := range ps {
+		ids = append(ids, firstNonEmpty(p.GetParticipantId(), p.GetPrincipal().GetSubjectId()))
+	}
+	return ids
+}
+
+func rfc3339OrEmpty(ts *timestamppb.Timestamp) string {
+	if ts == nil || !ts.IsValid() {
+		return ""
+	}
+	return ts.AsTime().UTC().Format(time.RFC3339)
+}
+
+func unixNanoRFC3339(ns int64) string {
+	if ns <= 0 {
+		return ""
+	}
+	return time.Unix(0, ns).UTC().Format(time.RFC3339)
 }
 
 func buildBoardInboxCard(it *nervv1.InboxItem, now time.Time, tcbURL string) BoardInboxCard {
