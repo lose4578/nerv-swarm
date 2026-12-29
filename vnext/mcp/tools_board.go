@@ -431,6 +431,9 @@ func (e *Engine) handleWait(ctx context.Context, call CallContext, rawArgs json.
 	waitCtx, cancel := context.WithTimeout(ctx, e.waitTimeout)
 	defer cancel()
 
+	e.incWaitCount(swarm.ID, call.AgentName)
+	defer e.decWaitCount(swarm.ID, call.AgentName)
+
 	events, err := e.bus.Wait(waitCtx, core.WaitFilter{
 		SwarmID:      swarm.ID,
 		MemberName:   call.AgentName,

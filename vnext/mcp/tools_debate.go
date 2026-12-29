@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -73,26 +74,32 @@ func (e *Engine) handleDebate(ctx context.Context, call CallContext, rawArgs jso
 	if err := e.store.SaveDebate(ctx, debate); err != nil {
 		return nil, fmt.Errorf("保存异步辩论任务失败: %w", err)
 	}
+	busDebate := debate
+	busDebate.Participants = slices.Clone(debate.Participants)
+	busDebate.ContextRefs = slices.Clone(debate.ContextRefs)
 	e.bus.Publish(core.BusEvent{
 		Kind:        core.BusEventDebate,
 		SwarmID:     swarm.ID,
 		Channel:     debate.Channel,
 		Sender:      call.AgentName,
-		Debate:      &debate,
+		Debate:      &busDebate,
 		PublishedAt: now,
 	})
 
-	// 绑定引擎后台上下文异步执行，确保 MCP 调用在 <1s 内立即返回 running。
+	// 绑定引擎后台上下文异步执行（深拷贝切片隔离底层数组，避免与回包序列化竞争），确保 MCP 调用在 <1s 内立即返回 running。
+	asyncDebate := debate
+	asyncDebate.Participants = slices.Clone(debate.Participants)
+	asyncDebate.ContextRefs = slices.Clone(debate.ContextRefs)
 	e.bgWG.Add(1)
 	go func(d core.Debate, workDir string) {
 		defer e.bgWG.Done()
 		e.runDebateAsync(d, workDir)
-	}(debate, swarm.WorkDir)
+	}(asyncDebate, swarm.WorkDir)
 
 	return map[string]any{
 		"debate_id":    debate.ID,
 		"status":       debate.Status,
-		"participants": debate.Participants,
+		"participants": slices.Clone(debate.Participants),
 		"channel":      debate.Channel,
 		"blind":        debate.Blind,
 		"rounds":       debate.Rounds,
@@ -132,37 +139,196 @@ func (e *Engine) resolveDebateParticipants(ctx context.Context, specs []string) 
 		}
 	}
 
-	// 未指定参评者时自动从可用资源池抽取 2–3 个异构只读驱动。
+	// 未指定参评者时自动从可用资源池按真实模型家族去重抽取 2–3 个异构只读驱动，
+	// 过滤通用别名 acp 与未配置二进制的 sdk（仅在无其他真实驱动时才兜底），杜绝 acp + antigravity 伪异构。
 	if e.runner != nil {
 		if caps, err := e.runner.Harnesses(ctx); err == nil {
-			var out []core.DebateParticipant
-			for _, c := range caps {
-				if !c.Available || strings.TrimSpace(c.Name) == "" {
-					continue
+			selected, fallbackHarness := selectDebateHarnesses(caps, 3)
+			if len(selected) >= 2 {
+				out := make([]core.DebateParticipant, 0, len(selected))
+				for _, c := range selected {
+					model := ""
+					if len(c.Models) > 0 {
+						model = c.Models[0]
+					}
+					out = append(out, core.DebateParticipant{
+						Name:    strings.ToLower(strings.TrimSpace(c.Name)),
+						Harness: strings.TrimSpace(c.Name),
+						Model:   model,
+						NodeID:  e.localNodeID,
+					})
 				}
-				model := ""
-				if len(c.Models) > 0 {
-					model = c.Models[0]
-				}
-				out = append(out, core.DebateParticipant{
-					Name:    strings.ToLower(c.Name),
-					Harness: c.Name,
-					Model:   model,
-					NodeID:  e.localNodeID,
-				})
-				if len(out) == 3 {
-					break
-				}
-			}
-			if len(out) >= 2 {
 				return out
+			}
+			if fallbackHarness != "" {
+				return []core.DebateParticipant{
+					{Name: "critic-a", Harness: fallbackHarness, NodeID: e.localNodeID},
+					{Name: "critic-b", Harness: fallbackHarness, NodeID: e.localNodeID},
+				}
 			}
 		}
 	}
 
+	def := e.resolveDefaultHarness(ctx)
 	return []core.DebateParticipant{
-		{Name: "critic-a", Harness: e.resolveDefaultHarness(ctx), NodeID: e.localNodeID},
-		{Name: "critic-b", Harness: e.resolveDefaultHarness(ctx), NodeID: e.localNodeID},
+		{Name: "critic-a", Harness: def, NodeID: e.localNodeID},
+		{Name: "critic-b", Harness: def, NodeID: e.localNodeID},
+	}
+}
+
+// selectDebateHarnesses 从可用能力池中按真实模型家族去重选型（最多 maxCount 个）。
+// 若存在真实主驱动但去重后不足 2 个，绝不混入 acp 或未配置 sdk 凑数，而是返回单一最佳真实驱动名供退化双视角评审。
+func selectDebateHarnesses(caps []core.HarnessCapability, maxCount int) ([]core.HarnessCapability, string) {
+	primary, fallback := partitionAndRankHarnesses(caps)
+	if len(primary) >= 2 {
+		if maxCount > 0 && len(primary) > maxCount {
+			return primary[:maxCount], ""
+		}
+		return primary, ""
+	}
+	if len(primary) == 1 {
+		return nil, strings.TrimSpace(primary[0].Name)
+	}
+	if len(fallback) >= 2 {
+		if maxCount > 0 && len(fallback) > maxCount {
+			return fallback[:maxCount], ""
+		}
+		return fallback, ""
+	}
+	if len(fallback) == 1 {
+		return nil, strings.TrimSpace(fallback[0].Name)
+	}
+	return nil, ""
+}
+
+func selectBestDefaultHarness(caps []core.HarnessCapability) string {
+	primary, fallback := partitionAndRankHarnesses(caps)
+	if len(primary) > 0 {
+		return strings.TrimSpace(primary[0].Name)
+	}
+	if len(fallback) > 0 {
+		return strings.TrimSpace(fallback[0].Name)
+	}
+	return ""
+}
+
+func partitionAndRankHarnesses(caps []core.HarnessCapability) (primary []core.HarnessCapability, fallback []core.HarnessCapability) {
+	for _, c := range caps {
+		if !c.Available || strings.TrimSpace(c.Name) == "" {
+			continue
+		}
+		if isFallbackOnlyHarness(c) {
+			fallback = append(fallback, c)
+		} else {
+			primary = append(primary, c)
+		}
+	}
+	return dedupeAndRankByFamily(primary), dedupeAndRankByFamily(fallback)
+}
+
+func dedupeAndRankByFamily(caps []core.HarnessCapability) []core.HarnessCapability {
+	if len(caps) == 0 {
+		return nil
+	}
+	byFamily := make(map[string]core.HarnessCapability, len(caps))
+	order := make([]string, 0, len(caps))
+	for _, c := range caps {
+		fam := harnessFamily(c)
+		if existing, ok := byFamily[fam]; ok {
+			// 同家族优先保留驱动名与家族名一致的规范主驱动。
+			if strings.EqualFold(strings.TrimSpace(c.Name), fam) && !strings.EqualFold(strings.TrimSpace(existing.Name), fam) {
+				byFamily[fam] = c
+			}
+			continue
+		}
+		byFamily[fam] = c
+		order = append(order, fam)
+	}
+	out := make([]core.HarnessCapability, 0, len(order))
+	for _, fam := range order {
+		out = append(out, byFamily[fam])
+	}
+	slices.SortStableFunc(out, func(a, b core.HarnessCapability) int {
+		pa := harnessFamilyPriority(harnessFamily(a))
+		pb := harnessFamilyPriority(harnessFamily(b))
+		if pa < pb {
+			return -1
+		}
+		if pa > pb {
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+func isFallbackOnlyHarness(c core.HarnessCapability) bool {
+	name := strings.ToLower(strings.TrimSpace(c.Name))
+	if name == "acp" {
+		return true
+	}
+	if name == "sdk" {
+		bin := strings.TrimSpace(c.Binary)
+		if bin == "" {
+			return true
+		}
+		return strings.EqualFold(filepath.Base(bin), "nerv-sdk-worker")
+	}
+	return false
+}
+
+func harnessFamily(c core.HarnessCapability) string {
+	name := strings.ToLower(strings.TrimSpace(c.Name))
+	binBase := ""
+	if b := strings.TrimSpace(c.Binary); b != "" {
+		binBase = strings.ToLower(filepath.Base(b))
+	}
+	switch binBase {
+	case "agy", "antigravity":
+		return "antigravity"
+	case "claude":
+		return "claude"
+	case "codex":
+		return "codex"
+	case "opencode":
+		return "opencode"
+	case "pi":
+		return "pi"
+	case "dsh":
+		return "dsh"
+	}
+	switch name {
+	case "antigravity", "acp":
+		if binBase != "" && binBase != "agy" && binBase != "antigravity" {
+			return "bin:" + binBase
+		}
+		return "antigravity"
+	case "claude", "codex", "opencode", "pi", "dsh":
+		return name
+	default:
+		if binBase != "" {
+			return "bin:" + binBase
+		}
+		return name
+	}
+}
+
+func harnessFamilyPriority(family string) int {
+	switch family {
+	case "claude":
+		return 0
+	case "codex":
+		return 1
+	case "antigravity":
+		return 2
+	case "opencode":
+		return 3
+	case "pi":
+		return 4
+	case "dsh":
+		return 5
+	default:
+		return 10
 	}
 }
 

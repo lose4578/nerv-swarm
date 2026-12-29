@@ -1500,3 +1500,273 @@ func TestEngineLifecycleHelpersAndEvaluateDue(t *testing.T) {
 		t.Fatal("UntrackAgent 后不应再保留监测轨迹")
 	}
 }
+
+// TestArbiterEndpointFuncInjectionAndCleanup 验证 P0-1 白纸裁判动态归因端点注入、defer cleanup 释放与默认回退。
+func TestArbiterEndpointFuncInjectionAndCleanup(t *testing.T) {
+	t.Run("注入 ArbiterEndpointFunc 传递 /mcp/a/<tok>/arbiter 并在裁决结束后自动 cleanup", func(t *testing.T) {
+		ctx := context.Background()
+		clk := newFakeClock(time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC))
+		store := newMemStore()
+		bus, _ := core.NewMemoryBus(0)
+		_ = store.SaveSwarm(ctx, core.SwarmInfo{ID: "sw-arb-ep", Title: "裁判归因测试", WorkDir: t.TempDir(), OwnerID: "local", Status: core.SwarmStatusActive})
+		_ = store.SaveAgent(ctx, core.AgentInfo{ID: "ag-1", SwarmID: "sw-arb-ep", Name: "worker-1", Role: core.AgentRoleWorker, State: core.AgentStateWorking, Harness: "antigravity", Workspace: core.WorkspaceModeInherit, Brief: "slice-1"})
+
+		runner := newMockRunner(
+			core.HarnessCapability{Name: "antigravity", Available: true, Binary: "agy"},
+			core.HarnessCapability{Name: "claude", Available: true, Binary: "claude"},
+		)
+
+		var (
+			eng          *Engine
+			cleanupCount atomic.Int32
+			boundArbName string
+			boundURL     string
+		)
+		runner.onSendTurn = func(sendCtx context.Context, handle core.SessionHandle, _ core.TurnRequest, _ chan core.RunnerEvent) {
+			if !strings.HasPrefix(handle.AgentID, "arb-") {
+				return
+			}
+			// 模拟裁判进程经归因路径回调 verdict，ReceiveVerdict 精准匹配动态生成的 arbiterName。
+			_ = eng.ReceiveVerdict(sendCtx, "sw-arb-ep", boundArbName, core.ArbiterVerdict{
+				Decision: core.ArbiterDecisionContinue,
+				Reason:   "归因路径裁决闭环成功",
+			})
+		}
+
+		var err error
+		eng, err = NewEngine(Config{
+			Store:      store,
+			Runner:     runner,
+			Bus:        bus,
+			MCPBaseURL: "http://127.0.0.1:17620",
+			Now:        clk.Now,
+			ArbiterEndpointFunc: func(swarmID, arbiterName string) (string, func()) {
+				boundArbName = arbiterName
+				boundURL = fmt.Sprintf("http://127.0.0.1:17620/mcp/a/tok-%s/arbiter", arbiterName)
+				return boundURL, func() {
+					cleanupCount.Add(1)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("创建 Engine 失败: %v", err)
+		}
+
+		res, err := eng.HandleAlert(ctx, Alert{
+			SwarmID:    "sw-arb-ep",
+			SliceID:    "worker-1",
+			AgentID:    "ag-1",
+			AgentName:  "worker-1",
+			AgentRole:  core.AgentRoleWorker,
+			Harness:    "antigravity",
+			Hard:       true,
+			AgeTurns:   4,
+			StartedAt:  clk.Now().Add(-5 * time.Minute),
+			ObservedAt: clk.Now(),
+			Signals:    []Signal{{Layer: SignalLayerL2, Kind: SignalAbnormalExit, Detail: "SIGKILL"}},
+		})
+		if err != nil {
+			t.Fatalf("HandleAlert 失败: %v", err)
+		}
+		if res.Record == nil || res.Record.Status != RecordStatusApplied {
+			t.Fatalf("期望裁决成功 applied，实际: %+v", res)
+		}
+		if cleanupCount.Load() != 1 {
+			t.Fatalf("裁判结束后必须恰好调用 1 次 cleanup，实际 %d", cleanupCount.Load())
+		}
+
+		runner.mu.Lock()
+		if len(runner.spawned) != 1 {
+			runner.mu.Unlock()
+			t.Fatalf("期望 Spawn 1 次白纸裁判，实际 %d", len(runner.spawned))
+		}
+		gotURL := runner.spawned[0].MCPEndpointURL
+		runner.mu.Unlock()
+		if gotURL != boundURL || !strings.Contains(gotURL, "/mcp/a/") || !strings.HasSuffix(gotURL, "/arbiter") {
+			t.Fatalf("白纸裁判 SpawnRequest.MCPEndpointURL 应为动态归因 URL %q，实际 %q", boundURL, gotURL)
+		}
+	})
+
+	t.Run("裁判超时降级时仍保证调用 defer cleanup", func(t *testing.T) {
+		ctx := context.Background()
+		clk := newFakeClock(time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC))
+		store := newMemStore()
+		_ = store.SaveSwarm(ctx, core.SwarmInfo{ID: "sw-arb-to", Title: "超时清理测试", WorkDir: t.TempDir(), OwnerID: "local", Status: core.SwarmStatusActive})
+		_ = store.SaveAgent(ctx, core.AgentInfo{ID: "ag-1", SwarmID: "sw-arb-to", Name: "worker-1", Role: core.AgentRoleWorker, State: core.AgentStateWorking, Harness: "claude", Workspace: core.WorkspaceModeInherit})
+
+		runner := newMockRunner(core.HarnessCapability{Name: "codex", Available: true})
+		var cleanupCount atomic.Int32
+		eng, err := NewEngine(Config{
+			Store:       store,
+			Runner:      runner,
+			Now:         clk.Now,
+			GuardConfig: GuardConfig{ArbiterTimeout: 40 * time.Millisecond, Now: clk.Now},
+			ArbiterEndpointFunc: func(_, arbiterName string) (string, func()) {
+				return "http://127.0.0.1:17620/mcp/a/tok-timeout/arbiter", func() {
+					cleanupCount.Add(1)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("创建 Engine 失败: %v", err)
+		}
+
+		res, err := eng.HandleAlert(ctx, Alert{
+			SwarmID:    "sw-arb-to",
+			SliceID:    "worker-1",
+			AgentID:    "ag-1",
+			AgentName:  "worker-1",
+			AgentRole:  core.AgentRoleWorker,
+			Harness:    "claude",
+			Hard:       true,
+			StartedAt:  clk.Now().Add(-5 * time.Minute),
+			ObservedAt: clk.Now(),
+			Signals:    []Signal{{Layer: SignalLayerL2, Kind: SignalAbnormalExit, Detail: "exit 137"}},
+		})
+		if err != nil {
+			t.Fatalf("保守降级不应返回上层错误: %v", err)
+		}
+		if res.Record == nil || res.Record.Status != RecordStatusDegraded {
+			t.Fatalf("期望超时后保守降级为 degraded，实际: %+v", res)
+		}
+		if cleanupCount.Load() != 1 {
+			t.Fatalf("超时降级路径也必须调用 1 次 defer cleanup，实际 %d", cleanupCount.Load())
+		}
+	})
+
+	t.Run("未注入 ArbiterEndpointFunc 时默认回退 MCPBaseURL + /mcp/arbiter", func(t *testing.T) {
+		ctx := context.Background()
+		clk := newFakeClock(time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC))
+		store := newMemStore()
+		_ = store.SaveSwarm(ctx, core.SwarmInfo{ID: "sw-arb-fb", Title: "回退测试", WorkDir: t.TempDir(), OwnerID: "local", Status: core.SwarmStatusActive})
+		_ = store.SaveAgent(ctx, core.AgentInfo{ID: "ag-1", SwarmID: "sw-arb-fb", Name: "worker-1", Role: core.AgentRoleWorker, State: core.AgentStateWorking, Harness: "claude", Workspace: core.WorkspaceModeInherit})
+
+		runner := newMockRunner(core.HarnessCapability{Name: "codex", Available: true})
+		var eng *Engine
+		runner.onSendTurn = func(sendCtx context.Context, handle core.SessionHandle, _ core.TurnRequest, _ chan core.RunnerEvent) {
+			runner.mu.Lock()
+			var arbName string
+			for _, sp := range runner.spawned {
+				if sp.AgentID == handle.AgentID {
+					arbName = sp.AgentName
+				}
+			}
+			runner.mu.Unlock()
+			_ = eng.ReceiveVerdict(sendCtx, "sw-arb-fb", arbName, core.ArbiterVerdict{
+				Decision: core.ArbiterDecisionContinue,
+				Reason:   "ok",
+			})
+		}
+
+		var err error
+		eng, err = NewEngine(Config{
+			Store:      store,
+			Runner:     runner,
+			MCPBaseURL: "http://127.0.0.1:17620",
+			Now:        clk.Now,
+		})
+		if err != nil {
+			t.Fatalf("创建 Engine 失败: %v", err)
+		}
+
+		if _, err := eng.HandleAlert(ctx, Alert{
+			SwarmID:    "sw-arb-fb",
+			SliceID:    "worker-1",
+			AgentID:    "ag-1",
+			AgentName:  "worker-1",
+			AgentRole:  core.AgentRoleWorker,
+			Harness:    "claude",
+			Hard:       true,
+			StartedAt:  clk.Now().Add(-5 * time.Minute),
+			ObservedAt: clk.Now(),
+			Signals:    []Signal{{Layer: SignalLayerL2, Kind: SignalAbnormalExit, Detail: "exit 137"}},
+		}); err != nil {
+			t.Fatalf("HandleAlert 失败: %v", err)
+		}
+		runner.mu.Lock()
+		gotURL := runner.spawned[0].MCPEndpointURL
+		runner.mu.Unlock()
+		if gotURL != "http://127.0.0.1:17620/mcp/arbiter" {
+			t.Fatalf("未注入 ArbiterEndpointFunc 应默认回退 /mcp/arbiter，实际 %q", gotURL)
+		}
+	})
+}
+
+// TestSelectArbiterHarnessFamilyDeduplication 验证 P1-1c 裁判驱动按真实模型家族去重选型，
+// 过滤 acp 与未配置二进制的 sdk，杜绝 antigravity 选出 acp(同为 agy) 伪异构。
+func TestSelectArbiterHarnessFamilyDeduplication(t *testing.T) {
+	cases := []struct {
+		name          string
+		targetHarness string
+		caps          []core.HarnessCapability
+		want          string
+	}{
+		{
+			name:          "antigravity 被审时跳过 acp 和未配置 sdk 优先选 claude",
+			targetHarness: "antigravity",
+			caps: []core.HarnessCapability{
+				{Name: "acp", Available: true, Binary: "/usr/local/bin/agy"},
+				{Name: "antigravity", Available: true, Binary: "/usr/local/bin/agy"},
+				{Name: "claude", Available: true, Binary: "/usr/local/bin/claude"},
+				{Name: "codex", Available: true, Binary: "/usr/local/bin/codex"},
+				{Name: "sdk", Available: true, Binary: "nerv-sdk-worker"},
+			},
+			want: "claude",
+		},
+		{
+			name:          "claude 被审且仅剩 antigravity+acp+sdk 时选 antigravity",
+			targetHarness: "claude",
+			caps: []core.HarnessCapability{
+				{Name: "acp", Available: true, Binary: "agy"},
+				{Name: "antigravity", Available: true, Binary: "agy"},
+				{Name: "claude", Available: true},
+				{Name: "sdk", Available: true, Binary: ""},
+			},
+			want: "antigravity",
+		},
+		{
+			name:          "仅单一真实家族 antigravity+acp+sdk 时退化用 antigravity 绝不选 acp/sdk",
+			targetHarness: "antigravity",
+			caps: []core.HarnessCapability{
+				{Name: "acp", Available: true, Binary: "agy"},
+				{Name: "antigravity", Available: true, Binary: "agy"},
+				{Name: "sdk", Available: true, Binary: "nerv-sdk-worker"},
+			},
+			want: "antigravity",
+		},
+		{
+			name:          "配置了真实二进制的 sdk 可作为异构裁判",
+			targetHarness: "antigravity",
+			caps: []core.HarnessCapability{
+				{Name: "acp", Available: true, Binary: "agy"},
+				{Name: "antigravity", Available: true, Binary: "agy"},
+				{Name: "sdk", Available: true, Binary: "/opt/nerv/custom-sdk-worker"},
+			},
+			want: "sdk",
+		},
+		{
+			name:          "无任何真实驱动时才允许兜底使用 acp",
+			targetHarness: "antigravity",
+			caps: []core.HarnessCapability{
+				{Name: "acp", Available: true, Binary: "agy"},
+			},
+			want: "acp",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, err := NewEngine(Config{
+				Store:  newMemStore(),
+				Runner: newMockRunner(tc.caps...),
+			})
+			if err != nil {
+				t.Fatalf("创建 Engine 失败: %v", err)
+			}
+			got := eng.selectArbiterHarness(context.Background(), tc.targetHarness)
+			if got != tc.want {
+				t.Fatalf("selectArbiterHarness(%q) = %q, want %q", tc.targetHarness, got, tc.want)
+			}
+		})
+	}
+}

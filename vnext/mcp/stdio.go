@@ -8,14 +8,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/nerv-project/nerv/vnext/core"
 )
 
 // DefaultStdioMaxFrameBytes 为 Stdio JSON-RPC 单行帧上限（4 MiB，采用有界流读取，严禁使用 64KB 截断的 bufio.Scanner）。
 const DefaultStdioMaxFrameBytes = 4 * 1024 * 1024
+
+const maxProxyHTTPBodyBytes = 32 * 1024 * 1024
 
 // StdioClient 定义外部宿主 Stdio MCP 的可插拔后端（支持注入自定义 RPC 客户端或直连本机 *Engine）。
 type StdioClient interface {
@@ -33,6 +40,217 @@ type StdioOptions struct {
 	DefaultWorkDir string
 	InitialSwarmID string
 	MaxFrameBytes  int
+}
+
+// StdioProxyConfig 配置将外部宿主 Stdio MCP 实时代理至唯一运行中的 nerv-next serve 实例的参数。
+type StdioProxyConfig struct {
+	BaseURL       string       // 运行中的 nerv-next serve 基地址（如 http://127.0.0.1:7620）
+	AuthToken     string       // 可选 Bearer / X-Nerv-Token 访问令牌
+	WorkDir       string       // 默认项目工作目录（在 nerv(start) 未显式指定 work_dir 时自动透传）
+	SwarmID       string       // 可选初始已附着蜂群 ID（非空时直接解锁 6 工具）
+	AgentName     string       // 可选调用者名称（默认 coordinator）
+	HTTPClient    *http.Client // 可选自定义 HTTP 客户端（零值使用支持长阻塞 wait 且自动绕过回环代理的客户端）
+	MaxFrameBytes int          // 可选单行帧上限（零值使用 DefaultStdioMaxFrameBytes）
+}
+
+// ServeStdioProxy 启动外部宿主 Stdio MCP 代理循环：
+// 未启群前仅暴露冻结的 1 工具 nerv；通过唯一 nerv-next serve 的 /mcp/coordinator 执行 nerv(start|attach)
+// 获取 swarm_id 后推送 notifications/tools/list_changed 解锁 6 工具，后续全部工具调用实时透传至同一 serve 实例，
+// 彻底根除 nerv-next mcp 与 nerv-next serve 的双脑割裂。
+func ServeStdioProxy(ctx context.Context, r io.Reader, w io.Writer, cfg StdioProxyConfig) error {
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if baseURL == "" {
+		return fmt.Errorf("%w: ServeStdioProxy 必须提供非空 BaseURL", core.ErrInvalidArgument)
+	}
+	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
+		baseURL = "http://" + baseURL
+	}
+	endpointURL := baseURL
+	if !strings.HasSuffix(endpointURL, PathCoordinator) {
+		endpointURL = baseURL + PathCoordinator
+	}
+
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = newLoopbackSafeHTTPClient()
+	}
+
+	agentName := strings.TrimSpace(cfg.AgentName)
+	if agentName == "" {
+		agentName = "coordinator"
+	}
+
+	proxyClient := &stdioHTTPProxyClient{
+		endpointURL: endpointURL,
+		authToken:   strings.TrimSpace(cfg.AuthToken),
+		defaultDir:  strings.TrimSpace(cfg.WorkDir),
+		agentName:   agentName,
+		httpClient:  httpClient,
+	}
+
+	return ServeStdio(ctx, r, w, StdioOptions{
+		Client:         proxyClient,
+		AgentName:      agentName,
+		DefaultWorkDir: cfg.WorkDir,
+		InitialSwarmID: cfg.SwarmID,
+		MaxFrameBytes:  cfg.MaxFrameBytes,
+	})
+}
+
+type stdioHTTPProxyClient struct {
+	endpointURL string
+	authToken   string
+	defaultDir  string
+	agentName   string
+	httpClient  *http.Client
+	nextID      atomic.Int64
+}
+
+type proxyRPCResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+func (c *stdioHTTPProxyClient) InvokeTool(ctx context.Context, call CallContext, toolName string, rawArgs json.RawMessage) (any, error) {
+	forwardArgs := c.prepareForwardArgs(toolName, rawArgs)
+	paramsRaw, err := json.Marshal(mcpToolCallParams{
+		Name:      toolName,
+		Arguments: forwardArgs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("构造远端 tools/call 参数失败: %w", err)
+	}
+
+	reqBody, err := json.Marshal(rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(strconv.FormatInt(c.nextID.Add(1), 10)),
+		Method:  "tools/call",
+		Params:  paramsRaw,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("序列化远端 JSON-RPC 请求失败: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpointURL, bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, fmt.Errorf("创建远端 MCP HTTP 请求失败: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(HeaderRole, string(RoleCoordinator))
+	agentName := strings.TrimSpace(call.AgentName)
+	if agentName == "" {
+		agentName = c.agentName
+	}
+	req.Header.Set(HeaderAgent, agentName)
+	if sid := strings.TrimSpace(call.SwarmID); sid != "" {
+		req.Header.Set(HeaderSwarm, sid)
+	}
+	if c.authToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.authToken)
+		req.Header.Set(HeaderToken, c.authToken)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("转发 MCP 工具 %q 至 %s 失败: %w", toolName, c.endpointURL, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProxyHTTPBodyBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("读取远端 MCP 响应失败: %w", err)
+	}
+	if len(body) > maxProxyHTTPBodyBytes {
+		return nil, fmt.Errorf("远端 MCP 响应体超过 %d 字节上限", maxProxyHTTPBodyBytes)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("远端 MCP 端点返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var rpcResp proxyRPCResponse
+	if err := json.Unmarshal(body, &rpcResp); err != nil {
+		return nil, fmt.Errorf("解析远端 JSON-RPC 响应失败: %w", err)
+	}
+	if rpcResp.Error != nil {
+		return nil, fmt.Errorf("远端 MCP 错误 (%d): %s", rpcResp.Error.Code, rpcResp.Error.Message)
+	}
+
+	var toolRes mcpToolCallResult
+	if err := json.Unmarshal(rpcResp.Result, &toolRes); err != nil {
+		return nil, fmt.Errorf("解析远端工具结果失败: %w", err)
+	}
+
+	var textParts []string
+	for _, item := range toolRes.Content {
+		if item.Text != "" {
+			textParts = append(textParts, item.Text)
+		}
+	}
+	joined := strings.Join(textParts, "\n")
+	if toolRes.IsError {
+		if joined == "" {
+			joined = fmt.Sprintf("远端工具 %q 执行失败", toolName)
+		}
+		return nil, errors.New(joined)
+	}
+	if joined == "" {
+		return map[string]any{}, nil
+	}
+	if json.Valid([]byte(joined)) {
+		return json.RawMessage(joined), nil
+	}
+	return joined, nil
+}
+
+func (c *stdioHTTPProxyClient) prepareForwardArgs(toolName string, rawArgs json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(rawArgs)
+	if toolName != "nerv" || c.defaultDir == "" || len(trimmed) == 0 {
+		return rawArgs
+	}
+	var m map[string]any
+	if err := json.Unmarshal(trimmed, &m); err != nil || m == nil {
+		return rawArgs
+	}
+	act, _ := m["action"].(string)
+	if !strings.EqualFold(strings.TrimSpace(act), "start") {
+		return rawArgs
+	}
+	if wd, ok := m["work_dir"].(string); ok && strings.TrimSpace(wd) != "" {
+		return rawArgs
+	}
+	m["work_dir"] = c.defaultDir
+	encoded, err := json.Marshal(m)
+	if err != nil {
+		return rawArgs
+	}
+	return encoded
+}
+
+func newLoopbackSafeHTTPClient() *http.Client {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr := dt.Clone()
+		tr.Proxy = func(req *http.Request) (*url.URL, error) {
+			if isLoopbackHost(req.URL.Hostname()) {
+				return nil, nil
+			}
+			return http.ProxyFromEnvironment(req)
+		}
+		return &http.Client{Transport: tr}
+	}
+	return &http.Client{}
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 // ServeStdio 启动按行收发的 JSON-RPC 2.0 外部宿主 Stdio MCP 循环：
@@ -157,8 +375,7 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions
 				continue
 			}
 
-			allowed := IsToolAllowed(activeRole, params.Name) || (unlocked && params.Name == "nerv")
-			if !allowed {
+			if !isToolCallPermitted(activeRole, params.Name) {
 				msg := fmt.Sprintf("当前状态 %q 不允许调用工具 %q", activeRole, params.Name)
 				if !unlocked {
 					msg = fmt.Sprintf("蜂群尚未启动，请先调用 nerv(action=\"start\"|\"attach\") 再调用 %q", params.Name)

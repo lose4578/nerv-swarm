@@ -1409,3 +1409,188 @@ func TestAttachSizeLimitDebateSingleTurnAndPutArtifactError(t *testing.T) {
 		}
 	})
 }
+
+// TestEngineIsWaitingLifecycleAndConcurrency 验证 P0-3 原语 Engine.IsWaiting 在阻塞/唤醒/超时/取消与并发重入下的精确状态。
+func TestEngineIsWaitingLifecycleAndConcurrency(t *testing.T) {
+	env := newTestEnv(t, testEnvOpts{waitTimeout: 120 * time.Millisecond})
+	ctx := context.Background()
+
+	if env.eng.IsWaiting(env.swarmID, "w1") {
+		t.Fatal("未调用 wait 前 IsWaiting 必须为 false")
+	}
+
+	// 1. 正常阻塞 -> 唤醒退出。
+	w1Done := make(chan error, 1)
+	go func() {
+		_, err := env.eng.InvokeTool(ctx, env.workerCall("w1"), "wait", json.RawMessage(`{"since":0}`))
+		w1Done <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for !env.eng.IsWaiting(env.swarmID, "w1") && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !env.eng.IsWaiting(env.swarmID, "W1") {
+		t.Fatal("wait 阻塞期间 IsWaiting（不区分大小写）必须为 true")
+	}
+	if env.eng.IsWaiting(env.swarmID, "w2") || env.eng.IsWaiting("other-swarm", "w1") {
+		t.Fatal("其他成员或其他蜂群的 IsWaiting 必须保持 false")
+	}
+
+	if _, err := env.eng.InvokeTool(ctx, env.coordCall(), "post", json.RawMessage(`{"text":"@w1 立即唤醒"}`)); err != nil {
+		t.Fatalf("发帖唤醒 w1 失败: %v", err)
+	}
+	if err := <-w1Done; err != nil {
+		t.Fatalf("w1 wait 失败: %v", err)
+	}
+	if env.eng.IsWaiting(env.swarmID, "w1") {
+		t.Fatal("wait 被唤醒退出后 IsWaiting 必须归零为 false")
+	}
+
+	// 2. quiet 心跳超时退出后自动递减归零。
+	if _, err := env.eng.InvokeTool(ctx, env.workerCall("w-timeout"), "wait", json.RawMessage(`{"since":1}`)); err != nil {
+		t.Fatalf("quiet 超时不应报错: %v", err)
+	}
+	if env.eng.IsWaiting(env.swarmID, "w-timeout") {
+		t.Fatal("wait 超时退出后 IsWaiting 必须为 false")
+	}
+
+	// 3. 并发重叠 wait 与 context 取消：仅当全部等待者退出后 IsWaiting 才回到 false。
+	ctxA, cancelA := context.WithCancel(ctx)
+	ctxB, cancelB := context.WithCancel(ctx)
+	doneA := make(chan struct{})
+	doneB := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		_, _ = env.eng.InvokeTool(ctxA, env.workerCall("w-multi"), "wait", json.RawMessage(`{"since":1}`))
+	}()
+	go func() {
+		defer close(doneB)
+		_, _ = env.eng.InvokeTool(ctxB, env.workerCall("w-multi"), "wait", json.RawMessage(`{"since":1}`))
+	}()
+	time.Sleep(25 * time.Millisecond)
+	if !env.eng.IsWaiting(env.swarmID, "w-multi") {
+		t.Fatal("双并发 wait 阻塞期间 IsWaiting 必须为 true")
+	}
+	cancelA()
+	<-doneA
+	if !env.eng.IsWaiting(env.swarmID, "w-multi") {
+		t.Fatal("仅退出 1 个并发 wait 时另一个仍在阻塞，IsWaiting 仍应为 true")
+	}
+	cancelB()
+	<-doneB
+	if env.eng.IsWaiting(env.swarmID, "w-multi") {
+		t.Fatal("全部并发 wait 退出后 IsWaiting 必须归零为 false")
+	}
+}
+
+// TestDebateHeterogeneousFamilyDeduplication 验证 P1-1b 异构模型家族去重选型，
+// 过滤通用别名 acp 与未配置二进制的 sdk，杜绝把 acp + antigravity 误判为异构双模型。
+func TestDebateHeterogeneousFamilyDeduplication(t *testing.T) {
+	newPoolEnv := func(caps []core.HarnessCapability) *testEnv {
+		t.Helper()
+		env := newTestEnv(t, testEnvOpts{
+			debateRunner: func(_ context.Context, req mcp.DebateParticipantRequest) (mcp.DebateParticipantResult, error) {
+				return mcp.DebateParticipantResult{Position: "ok-" + req.Participant.Harness}, nil
+			},
+		})
+		env.runner.capabilities = caps
+		return env
+	}
+
+	t.Run("全量池优先选 claude/codex/antigravity 并过滤 acp 与未配置 sdk", func(t *testing.T) {
+		env := newPoolEnv([]core.HarnessCapability{
+			{Name: "acp", Available: true, Binary: "/usr/local/bin/agy"},
+			{Name: "antigravity", Available: true, Binary: "/usr/local/bin/agy"},
+			{Name: "claude", Available: true, Binary: "/usr/local/bin/claude"},
+			{Name: "codex", Available: true, Binary: "/usr/local/bin/codex"},
+			{Name: "opencode", Available: true, Binary: "/usr/local/bin/opencode"},
+			{Name: "sdk", Available: true, Binary: "nerv-sdk-worker"},
+		})
+		raw, err := env.eng.InvokeTool(context.Background(), env.coordCall(), "debate", json.RawMessage(`{"topic":"异构去重验证"}`))
+		if err != nil {
+			t.Fatalf("发起 debate 失败: %v", err)
+		}
+		parts := raw.(map[string]any)["participants"].([]core.DebateParticipant)
+		got := make([]string, len(parts))
+		for i, p := range parts {
+			got[i] = p.Harness
+		}
+		want := []string{"claude", "codex", "antigravity"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("自动异构选型不匹配: got=%v want=%v", got, want)
+		}
+	})
+
+	t.Run("仅含 acp+antigravity+claude+sdk 时绝不混入 acp 或未配置 sdk", func(t *testing.T) {
+		env := newPoolEnv([]core.HarnessCapability{
+			{Name: "acp", Available: true, Binary: "agy"},
+			{Name: "antigravity", Available: true, Binary: "agy"},
+			{Name: "claude", Available: true},
+			{Name: "sdk", Available: true, Binary: ""},
+		})
+		raw, err := env.eng.InvokeTool(context.Background(), env.coordCall(), "debate", json.RawMessage(`{"topic":"双家族验证"}`))
+		if err != nil {
+			t.Fatalf("发起 debate 失败: %v", err)
+		}
+		parts := raw.(map[string]any)["participants"].([]core.DebateParticipant)
+		got := make([]string, len(parts))
+		for i, p := range parts {
+			got[i] = p.Harness
+		}
+		want := []string{"claude", "antigravity"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("应仅选 claude + antigravity，绝不包含 acp/sdk: got=%v want=%v", got, want)
+		}
+	})
+
+	t.Run("仅单一真实家族 antigravity+acp+sdk 时绝不把 acp+antigravity 当异构双模型", func(t *testing.T) {
+		env := newPoolEnv([]core.HarnessCapability{
+			{Name: "acp", Available: true, Binary: "agy"},
+			{Name: "antigravity", Available: true, Binary: "agy"},
+			{Name: "sdk", Available: true, Binary: "nerv-sdk-worker"},
+		})
+		raw, err := env.eng.InvokeTool(context.Background(), env.coordCall(), "debate", json.RawMessage(`{"topic":"单家族防伪异构"}`))
+		if err != nil {
+			t.Fatalf("发起 debate 失败: %v", err)
+		}
+		parts := raw.(map[string]any)["participants"].([]core.DebateParticipant)
+		if len(parts) != 2 || parts[0].Harness != "antigravity" || parts[1].Harness != "antigravity" {
+			t.Fatalf("单真实家族应退化为双 critic(antigravity)，严禁拉 acp/sdk 凑数，实际: %+v", parts)
+		}
+	})
+
+	t.Run("显式配置真实二进制的 sdk 可参与异构选型且仍过滤 acp", func(t *testing.T) {
+		env := newPoolEnv([]core.HarnessCapability{
+			{Name: "acp", Available: true, Binary: "agy"},
+			{Name: "antigravity", Available: true, Binary: "agy"},
+			{Name: "sdk", Available: true, Binary: "/opt/nerv/custom-sdk-worker"},
+		})
+		raw, err := env.eng.InvokeTool(context.Background(), env.coordCall(), "debate", json.RawMessage(`{"topic":"已配置 sdk 参评"}`))
+		if err != nil {
+			t.Fatalf("发起 debate 失败: %v", err)
+		}
+		parts := raw.(map[string]any)["participants"].([]core.DebateParticipant)
+		got := make([]string, len(parts))
+		for i, p := range parts {
+			got[i] = p.Harness
+		}
+		want := []string{"antigravity", "sdk"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("已配置二进制的 sdk 应与 antigravity 组成双参评，实际: got=%v want=%v", got, want)
+		}
+	})
+
+	t.Run("无任何其他真实驱动时才允许兜底使用 acp", func(t *testing.T) {
+		env := newPoolEnv([]core.HarnessCapability{
+			{Name: "acp", Available: true, Binary: "agy"},
+		})
+		raw, err := env.eng.InvokeTool(context.Background(), env.coordCall(), "debate", json.RawMessage(`{"topic":"仅 acp 兜底"}`))
+		if err != nil {
+			t.Fatalf("发起 debate 失败: %v", err)
+		}
+		parts := raw.(map[string]any)["participants"].([]core.DebateParticipant)
+		if len(parts) != 2 || parts[0].Harness != "acp" || parts[1].Harness != "acp" {
+			t.Fatalf("无真实驱动时应兜底回退至 acp，实际: %+v", parts)
+		}
+	})
+}

@@ -34,6 +34,8 @@ const (
 	PathWorker      = "/mcp/worker"
 	PathCoordinator = "/mcp/coordinator"
 	PathArbiter     = "/mcp/arbiter"
+	// PathAttributedPrefix 为带会话归因令牌的受管静态 HTTP MCP 路径前缀（/mcp/a/{token}/{role}）。
+	PathAttributedPrefix = "/mcp/a/"
 
 	// L1 静态 MCP Schema 估算 Token 硬预算上限。
 	MaxPreSwarmTokens    = 250
@@ -148,6 +150,11 @@ func RoleForHTTPPath(path string) (EndpointRole, bool) {
 	default:
 		return "", false
 	}
+}
+
+// AttributedHTTPPath 构造携带会话归因令牌的受管静态 HTTP 端点路径（/mcp/a/{token}/{role}）。
+func AttributedHTTPPath(token string, role EndpointRole) string {
+	return PathAttributedPrefix + token + "/" + string(role)
 }
 
 // ToolsForRole 返回指定角色冻结工具定义的防御性拷贝。

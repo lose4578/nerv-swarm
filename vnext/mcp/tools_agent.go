@@ -143,10 +143,6 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 	}
 
 	workerCard, _ := skills.Get("worker")
-	mcpURL := ""
-	if e.mcpBaseURL != "" {
-		mcpURL = e.mcpBaseURL + PathWorker
-	}
 
 	now := e.now().UTC()
 	spawned := make([]map[string]any, 0, len(targets))
@@ -185,6 +181,18 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 			swarm.ID, t.name, targetRole, childDepth, actualWorkDir, actualWorkspace, t.brief,
 		)
 
+		mcpURL := ""
+		sessionToken := ""
+		if e.mcpBaseURL != "" {
+			sessionToken = e.RegisterSessionToken(SessionBinding{
+				SwarmID:   swarm.ID,
+				AgentName: t.name,
+				Role:      targetRole,
+				OwnerID:   call.Actor.OwnerID,
+			})
+			mcpURL = e.mcpBaseURL + AttributedHTTPPath(sessionToken, RoleWorker)
+		}
+
 		spawnReq := core.SpawnRequest{
 			SwarmID:        swarm.ID,
 			AgentID:        agentID,
@@ -213,6 +221,7 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 					HandoffBrief: buildGroundTruthHandoffBrief(*forkSource, t.brief),
 				})
 				if forkErr != nil {
+					e.RevokeSessionToken(sessionToken)
 					e.cleanupCreatedWorktree(ctx, swarm.WorkDir, actualWorkspace, actualWorkDir, worktreeBranch)
 					return nil, fmt.Errorf("分叉派生 %q 失败: %w", t.name, forkErr)
 				}
@@ -231,6 +240,7 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 			var spawnErr error
 			handle, spawnErr = e.runner.Spawn(ctx, spawnReq)
 			if spawnErr != nil {
+				e.RevokeSessionToken(sessionToken)
 				e.cleanupCreatedWorktree(ctx, swarm.WorkDir, actualWorkspace, actualWorkDir, worktreeBranch)
 				return nil, fmt.Errorf("启动成员 %q 失败: %w", t.name, spawnErr)
 			}
@@ -268,6 +278,7 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 			info.ForkFrom = forkSource.Name
 		}
 		if err := e.store.SaveAgent(ctx, info); err != nil {
+			e.RevokeSessionToken(sessionToken)
 			return nil, fmt.Errorf("保存成员 %q 状态失败: %w", t.name, err)
 		}
 		e.bus.Publish(core.BusEvent{
@@ -502,6 +513,7 @@ func (e *Engine) handleAgentKill(ctx context.Context, call CallContext, args age
 	} else {
 		e.popSession(swarm.ID, target.Name)
 	}
+	e.revokeAgentTokens(swarm.ID, target.Name)
 
 	worktreeCleaned := false
 	worktreeRetainedReason := ""

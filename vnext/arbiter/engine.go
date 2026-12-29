@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -114,6 +115,8 @@ type Config struct {
 	MonitorConfig             MonitorConfig
 	GuardConfig               GuardConfig
 	MCPBaseURL                string
+	ArbiterEndpointFunc       func(swarmID, arbiterName string) (endpointURL string, cleanup func())
+	WorkerEndpointFunc        func(swarmID, agentName string, role core.AgentRole, ownerID string) (endpointURL string, cleanup func())
 	DefaultArbiterHarness     string
 	ArbiterModel              string
 	ArbiterEffort             string
@@ -133,6 +136,8 @@ type Engine struct {
 	monitor                   *Monitor
 	guard                     *Guard
 	mcpBaseURL                string
+	arbiterEndpointFunc       func(swarmID, arbiterName string) (endpointURL string, cleanup func())
+	workerEndpointFunc        func(swarmID, agentName string, role core.AgentRole, ownerID string) (endpointURL string, cleanup func())
 	defaultArbiterHarness     string
 	arbiterModel              string
 	arbiterEffort             string
@@ -217,6 +222,8 @@ func NewEngine(cfg Config) (*Engine, error) {
 		monitor:                   mon,
 		guard:                     grd,
 		mcpBaseURL:                strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
+		arbiterEndpointFunc:       cfg.ArbiterEndpointFunc,
+		workerEndpointFunc:        cfg.WorkerEndpointFunc,
 		defaultArbiterHarness:     strings.TrimSpace(cfg.DefaultArbiterHarness),
 		arbiterModel:              strings.TrimSpace(cfg.ArbiterModel),
 		arbiterEffort:             strings.TrimSpace(cfg.ArbiterEffort),
@@ -763,25 +770,158 @@ func (e *Engine) selectArbiterHarness(ctx context.Context, targetHarness string)
 	target := strings.TrimSpace(targetHarness)
 	if e.runner != nil {
 		if caps, err := e.runner.Harnesses(ctx); err == nil {
-			var fallback string
-			for _, c := range caps {
-				name := strings.TrimSpace(c.Name)
-				if !c.Available || name == "" {
-					continue
-				}
-				if fallback == "" {
-					fallback = name
-				}
-				if target == "" || !strings.EqualFold(name, target) {
-					return name
+			targetFamily := resolveTargetHarnessFamily(caps, target)
+			primary, fallback := partitionAndRankArbiterHarnesses(caps)
+			for _, c := range primary {
+				if targetFamily == "" || arbiterHarnessFamily(c) != targetFamily {
+					return strings.TrimSpace(c.Name)
 				}
 			}
-			if fallback != "" {
-				return fallback
+			if len(primary) > 0 {
+				return strings.TrimSpace(primary[0].Name)
+			}
+			for _, c := range fallback {
+				if targetFamily == "" || arbiterHarnessFamily(c) != targetFamily {
+					return strings.TrimSpace(c.Name)
+				}
+			}
+			if len(fallback) > 0 {
+				return strings.TrimSpace(fallback[0].Name)
 			}
 		}
 	}
 	return firstNonEmpty(e.defaultArbiterHarness, target, "codex")
+}
+
+func resolveTargetHarnessFamily(caps []core.HarnessCapability, target string) string {
+	if target == "" {
+		return ""
+	}
+	for _, c := range caps {
+		if strings.EqualFold(strings.TrimSpace(c.Name), target) {
+			return arbiterHarnessFamily(c)
+		}
+	}
+	return arbiterHarnessFamily(core.HarnessCapability{Name: target})
+}
+
+func partitionAndRankArbiterHarnesses(caps []core.HarnessCapability) (primary []core.HarnessCapability, fallback []core.HarnessCapability) {
+	for _, c := range caps {
+		if !c.Available || strings.TrimSpace(c.Name) == "" {
+			continue
+		}
+		if isArbiterFallbackOnlyHarness(c) {
+			fallback = append(fallback, c)
+		} else {
+			primary = append(primary, c)
+		}
+	}
+	return dedupeAndRankArbiterByFamily(primary), dedupeAndRankArbiterByFamily(fallback)
+}
+
+func dedupeAndRankArbiterByFamily(caps []core.HarnessCapability) []core.HarnessCapability {
+	if len(caps) == 0 {
+		return nil
+	}
+	byFamily := make(map[string]core.HarnessCapability, len(caps))
+	order := make([]string, 0, len(caps))
+	for _, c := range caps {
+		fam := arbiterHarnessFamily(c)
+		if existing, ok := byFamily[fam]; ok {
+			if strings.EqualFold(strings.TrimSpace(c.Name), fam) && !strings.EqualFold(strings.TrimSpace(existing.Name), fam) {
+				byFamily[fam] = c
+			}
+			continue
+		}
+		byFamily[fam] = c
+		order = append(order, fam)
+	}
+	out := make([]core.HarnessCapability, 0, len(order))
+	for _, fam := range order {
+		out = append(out, byFamily[fam])
+	}
+	slices.SortStableFunc(out, func(a, b core.HarnessCapability) int {
+		pa := arbiterFamilyPriority(arbiterHarnessFamily(a))
+		pb := arbiterFamilyPriority(arbiterHarnessFamily(b))
+		if pa < pb {
+			return -1
+		}
+		if pa > pb {
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+func isArbiterFallbackOnlyHarness(c core.HarnessCapability) bool {
+	name := strings.ToLower(strings.TrimSpace(c.Name))
+	if name == "acp" {
+		return true
+	}
+	if name == "sdk" {
+		bin := strings.TrimSpace(c.Binary)
+		if bin == "" {
+			return true
+		}
+		return strings.EqualFold(filepath.Base(bin), "nerv-sdk-worker")
+	}
+	return false
+}
+
+func arbiterHarnessFamily(c core.HarnessCapability) string {
+	name := strings.ToLower(strings.TrimSpace(c.Name))
+	binBase := ""
+	if b := strings.TrimSpace(c.Binary); b != "" {
+		binBase = strings.ToLower(filepath.Base(b))
+	}
+	switch binBase {
+	case "agy", "antigravity":
+		return "antigravity"
+	case "claude":
+		return "claude"
+	case "codex":
+		return "codex"
+	case "opencode":
+		return "opencode"
+	case "pi":
+		return "pi"
+	case "dsh":
+		return "dsh"
+	}
+	switch name {
+	case "antigravity", "acp":
+		if binBase != "" && binBase != "agy" && binBase != "antigravity" {
+			return "bin:" + binBase
+		}
+		return "antigravity"
+	case "claude", "codex", "opencode", "pi", "dsh":
+		return name
+	default:
+		if binBase != "" {
+			return "bin:" + binBase
+		}
+		return name
+	}
+}
+
+func arbiterFamilyPriority(family string) int {
+	switch family {
+	case "claude":
+		return 0
+	case "codex":
+		return 1
+	case "antigravity":
+		return 2
+	case "opencode":
+		return 3
+	case "pi":
+		return 4
+	case "dsh":
+		return 5
+	default:
+		return 10
+	}
 }
 
 func (e *Engine) invokeArbiter(ctx context.Context, req ArbiterRequest) (core.ArbiterVerdict, error) {
@@ -807,6 +947,17 @@ func (e *Engine) runArbiterViaRunner(ctx context.Context, req ArbiterRequest) (c
 		e.mu.Unlock()
 	}()
 
+	mcpEndpoint := req.MCPEndpoint
+	if e.arbiterEndpointFunc != nil {
+		dynamicURL, cleanup := e.arbiterEndpointFunc(req.SwarmID, req.ArbiterName)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if trimmed := strings.TrimSpace(dynamicURL); trimmed != "" {
+			mcpEndpoint = trimmed
+		}
+	}
+
 	// 置空 InitialPrompt，先完成 Events 订阅再由下方 SendTurn 单次下发地面真相包，避免重复提交首回合。
 	handle, err := e.runner.Spawn(ctx, core.SpawnRequest{
 		SwarmID:        req.SwarmID,
@@ -817,7 +968,7 @@ func (e *Engine) runArbiterViaRunner(ctx context.Context, req ArbiterRequest) (c
 		Model:          req.Model,
 		Effort:         req.Effort,
 		WorkDir:        req.WorkDir,
-		MCPEndpointURL: req.MCPEndpoint,
+		MCPEndpointURL: mcpEndpoint,
 		SystemPrompt:   req.SystemPrompt,
 		UseHolder:      false,
 		ReadOnly:       true,
@@ -1088,8 +1239,17 @@ func (e *Engine) executeReplaceWithGroundTruth(
 	})
 
 	workerCard, _ := skills.Get("worker")
+	ownerID := firstNonEmpty(oldAgent.OwnerID, swarm.OwnerID, core.DefaultOwnerID)
 	workerMCPURL := ""
-	if e.mcpBaseURL != "" {
+	var cleanupWorkerEndpoint func()
+	if e.workerEndpointFunc != nil {
+		url, cleanup := e.workerEndpointFunc(pack.SwarmID, newName, oldAgent.Role, ownerID)
+		cleanupWorkerEndpoint = cleanup
+		if trimmed := strings.TrimSpace(url); trimmed != "" {
+			workerMCPURL = trimmed
+		}
+	}
+	if workerMCPURL == "" && e.mcpBaseURL != "" {
 		workerMCPURL = e.mcpBaseURL + PathWorkerMCP
 	}
 
@@ -1134,6 +1294,9 @@ func (e *Engine) executeReplaceWithGroundTruth(
 			ReadOnly:       oldAgent.Role == core.AgentRoleVerifier,
 		})
 		if spawnErr != nil {
+			if cleanupWorkerEndpoint != nil {
+				cleanupWorkerEndpoint()
+			}
 			e.monitor.UnregisterAgent(pack.SwarmID, newName)
 			if newWorkspace == core.WorkspaceModeWorktree && e.worktree != nil && newWorkDir != "" && newBranch != "" {
 				_ = e.worktree.Cleanup(ctx, repoDir, newWorkDir, newBranch, true)
@@ -1151,7 +1314,7 @@ func (e *Engine) executeReplaceWithGroundTruth(
 		State:          core.AgentStateWorking,
 		ParentName:     oldAgent.ParentName,
 		Depth:          oldAgent.Depth,
-		OwnerID:        firstNonEmpty(oldAgent.OwnerID, swarm.OwnerID, core.DefaultOwnerID),
+		OwnerID:        ownerID,
 		NodeID:         firstNonEmpty(newHandle.NodeID, oldAgent.NodeID),
 		Harness:        oldAgent.Harness,
 		Model:          oldAgent.Model,
@@ -1168,6 +1331,9 @@ func (e *Engine) executeReplaceWithGroundTruth(
 		UpdatedAt:      now,
 	}
 	if err := e.store.SaveAgent(ctx, newAgent); err != nil {
+		if cleanupWorkerEndpoint != nil {
+			cleanupWorkerEndpoint()
+		}
 		e.monitor.UnregisterAgent(pack.SwarmID, newName)
 		if e.runner != nil && (newHandle.AgentID != "" || newHandle.SessionID != "") {
 			e.deleteSession(pack.SwarmID, newName)

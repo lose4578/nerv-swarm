@@ -85,6 +85,14 @@ type Config struct {
 	Now                func() time.Time
 }
 
+// SessionBinding 描述受管静态 HTTP MCP 归因令牌绑定的会话身份。
+type SessionBinding struct {
+	SwarmID   string
+	AgentName string
+	Role      core.AgentRole
+	OwnerID   string
+}
+
 // CallContext 承载单次工具调用的归因身份与作用域上下文。
 type CallContext struct {
 	SwarmID   string
@@ -119,8 +127,12 @@ type Engine struct {
 	debateRoundTimeout time.Duration
 	now                func() time.Time
 
-	mu       sync.RWMutex
-	sessions map[string]core.SessionHandle
+	mu            sync.RWMutex
+	sessions      map[string]core.SessionHandle
+	sessionTokens map[string]SessionBinding
+
+	waitMu     sync.RWMutex
+	waitCounts map[string]int
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
@@ -209,6 +221,8 @@ func NewEngine(cfg Config) (*Engine, error) {
 		debateRoundTimeout: debateTimeout,
 		now:                nowFn,
 		sessions:           make(map[string]core.SessionHandle),
+		sessionTokens:      make(map[string]SessionBinding),
+		waitCounts:         make(map[string]int),
 		bgCtx:              bgCtx,
 		bgCancel:           bgCancel,
 	}, nil
@@ -233,6 +247,105 @@ func (e *Engine) Authenticator() core.Authenticator { return e.auth }
 // Authorizer 返回引擎绑定的可插拔授权器。
 func (e *Engine) Authorizer() core.Authorizer { return e.authz }
 
+// RegisterSessionToken 为受管会话登记随机短十六进制归因令牌（并发安全，零密码学开销）。
+func (e *Engine) RegisterSessionToken(binding SessionBinding) string {
+	b := SessionBinding{
+		SwarmID:   strings.TrimSpace(binding.SwarmID),
+		AgentName: strings.TrimSpace(binding.AgentName),
+		Role:      binding.Role,
+		OwnerID:   strings.TrimSpace(binding.OwnerID),
+	}
+	if b.OwnerID == "" {
+		b.OwnerID = core.DefaultOwnerID
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for {
+		var buf [12]byte
+		_, _ = rand.Read(buf[:])
+		tok := hex.EncodeToString(buf[:])
+		if _, dup := e.sessionTokens[tok]; !dup {
+			e.sessionTokens[tok] = b
+			return tok
+		}
+	}
+}
+
+// RevokeSessionToken 吊销指定归因令牌（幂等）。
+func (e *Engine) RevokeSessionToken(token string) {
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return
+	}
+	e.mu.Lock()
+	delete(e.sessionTokens, tok)
+	e.mu.Unlock()
+}
+
+func (e *Engine) lookupSessionToken(token string) (SessionBinding, bool) {
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return SessionBinding{}, false
+	}
+	e.mu.RLock()
+	b, ok := e.sessionTokens[tok]
+	e.mu.RUnlock()
+	return b, ok
+}
+
+func (e *Engine) revokeAgentTokens(swarmID, agentName string) {
+	sid := strings.TrimSpace(swarmID)
+	name := strings.TrimSpace(agentName)
+	if sid == "" || name == "" {
+		return
+	}
+	e.mu.Lock()
+	for tok, b := range e.sessionTokens {
+		if b.SwarmID == sid && strings.EqualFold(b.AgentName, name) && b.Role != core.AgentRoleArbiter {
+			delete(e.sessionTokens, tok)
+		}
+	}
+	e.mu.Unlock()
+}
+
+// IsWaiting 报告指定成员当前是否正阻塞在 MCP wait 调用内，供上层投递调度器避免重复 SendTurn。
+func (e *Engine) IsWaiting(swarmID, agentName string) bool {
+	sid := strings.TrimSpace(swarmID)
+	name := strings.TrimSpace(agentName)
+	if sid == "" || name == "" {
+		return false
+	}
+	e.waitMu.RLock()
+	n := e.waitCounts[sessionKey(sid, name)]
+	e.waitMu.RUnlock()
+	return n > 0
+}
+
+func (e *Engine) incWaitCount(swarmID, agentName string) {
+	k := sessionKey(swarmID, agentName)
+	e.waitMu.Lock()
+	e.waitCounts[k]++
+	e.waitMu.Unlock()
+}
+
+func (e *Engine) decWaitCount(swarmID, agentName string) {
+	k := sessionKey(swarmID, agentName)
+	e.waitMu.Lock()
+	if n := e.waitCounts[k]; n <= 1 {
+		delete(e.waitCounts, k)
+	} else {
+		e.waitCounts[k] = n - 1
+	}
+	e.waitMu.Unlock()
+}
+
+// isToolCallPermitted 统一裁决端点角色是否允许调用指定工具：
+// 除角色静态工具集外，允许 Coordinator 端点继续调用 nerv(start|attach|status|stop)，不改变静态 tools/list Schema。
+func isToolCallPermitted(role EndpointRole, toolName string) bool {
+	return IsToolAllowed(role, toolName) || (role == RoleCoordinator && toolName == "nerv")
+}
+
 // ProjectIDForWorkDir 基于规范化工作目录推导确定性项目隔离 ID，使同仓库多蜂群共享项目活记忆。
 func ProjectIDForWorkDir(workDir string) string {
 	cleaned := filepath.Clean(strings.TrimSpace(workDir))
@@ -248,9 +361,8 @@ func (e *Engine) InvokeTool(ctx context.Context, call CallContext, toolName stri
 	if !call.Role.Valid() {
 		return nil, fmt.Errorf("%w: 非法端点角色 %q", core.ErrInvalidArgument, call.Role)
 	}
-	// 允许外部宿主在已解锁 Coordinator 态继续调用 nerv(stop/status)，其余工具严格受角色静态工具集约束。
-	allowed := IsToolAllowed(call.Role, toolName) || (call.Role == RoleCoordinator && toolName == "nerv")
-	if !allowed {
+	// 允许 Coordinator 端点调用 nerv(start|attach|status|stop)，其余工具严格受角色静态工具集约束。
+	if !isToolCallPermitted(call.Role, toolName) {
 		return nil, fmt.Errorf("%w: 端点角色 %q 不允许调用工具 %q", core.ErrUnauthorized, call.Role, toolName)
 	}
 
@@ -485,6 +597,7 @@ func (e *Engine) handleNervStop(ctx context.Context, call CallContext, args nerv
 		if handle, ok := e.popSession(swarm.ID, a.Name); ok && e.runner != nil {
 			_ = e.runner.Kill(ctx, handle)
 		}
+		e.revokeAgentTokens(swarm.ID, a.Name)
 		a.State = core.AgentStateStopped
 		a.UpdatedAt = now
 		if err := e.store.SaveAgent(ctx, a); err != nil {
@@ -570,10 +683,8 @@ func (e *Engine) resolveDefaultHarness(ctx context.Context) string {
 	}
 	if e.runner != nil {
 		if caps, err := e.runner.Harnesses(ctx); err == nil {
-			for _, c := range caps {
-				if c.Available && c.Name != "" {
-					return c.Name
-				}
+			if best := selectBestDefaultHarness(caps); best != "" {
+				return best
 			}
 		}
 	}
@@ -589,7 +700,7 @@ func (e *Engine) requireSwarm(ctx context.Context, swarmID string) (core.SwarmIn
 }
 
 func sessionKey(swarmID, agentName string) string {
-	return swarmID + "\x00" + strings.ToLower(strings.TrimSpace(agentName))
+	return strings.TrimSpace(swarmID) + "\x00" + strings.ToLower(strings.TrimSpace(agentName))
 }
 
 func (e *Engine) setSession(swarmID, agentName string, handle core.SessionHandle) {

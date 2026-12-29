@@ -72,7 +72,8 @@ type mcpToolCallResult struct {
 	IsError bool             `json:"isError,omitempty"`
 }
 
-// HTTPHandler 在单个 HTTP 处理器中挂载 /mcp/worker、/mcp/coordinator 与 /mcp/arbiter 静态端点池，
+// HTTPHandler 在单个 HTTP 处理器中挂载 /mcp/{worker,coordinator,arbiter}
+// 以及零头依赖的路径归因路由 /mcp/a/{token}/{worker,coordinator,arbiter}，
 // 双栈支持无状态直调与 initialize 握手，所有工具逻辑 100% 委派给共享 Engine。
 type HTTPHandler struct {
 	engine *Engine
@@ -83,9 +84,9 @@ func NewHTTPHandler(engine *Engine) *HTTPHandler {
 	return &HTTPHandler{engine: engine}
 }
 
-// ServeHTTP 处理 /mcp/{worker,coordinator,arbiter} 的 JSON-RPC 2.0 请求。
+// ServeHTTP 处理 /mcp/{worker,coordinator,arbiter} 与 /mcp/a/{token}/{worker,coordinator,arbiter} 的 JSON-RPC 2.0 请求。
 func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	endpointRole, ok := RoleForHTTPPath(r.URL.Path)
+	endpointRole, pathToken, attributed, ok := parseHTTPMCPPath(r.URL.Path)
 	if !ok {
 		http.Error(w, "未知 MCP 端点路径", http.StatusNotFound)
 		return
@@ -96,7 +97,16 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	callCtx, statusCode, err := h.authenticateHTTP(r, endpointRole)
+	var (
+		callCtx    CallContext
+		statusCode int
+		err        error
+	)
+	if attributed {
+		callCtx, statusCode, err = h.authenticateAttributedHTTP(endpointRole, pathToken)
+	} else {
+		callCtx, statusCode, err = h.authenticateHTTP(r, endpointRole)
+	}
 	if err != nil {
 		http.Error(w, err.Error(), statusCode)
 		return
@@ -130,6 +140,85 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp := h.dispatchStaticRPC(r.Context(), callCtx, req)
 	writeHTTPJSON(w, http.StatusOK, resp)
+}
+
+func parseHTTPMCPPath(path string) (role EndpointRole, token string, attributed bool, ok bool) {
+	if r, matched := RoleForHTTPPath(path); matched {
+		return r, "", false, true
+	}
+	if !strings.HasPrefix(path, PathAttributedPrefix) {
+		return "", "", false, false
+	}
+	rest := strings.TrimPrefix(path, PathAttributedPrefix)
+	tok, roleSeg, hasSlash := strings.Cut(rest, "/")
+	if !hasSlash || tok == "" || roleSeg == "" || strings.Contains(roleSeg, "/") {
+		return "", "", false, false
+	}
+	r, matched := RoleForHTTPPath("/mcp/" + roleSeg)
+	if !matched {
+		return "", "", false, false
+	}
+	return r, tok, true, true
+}
+
+// authenticateAttributedHTTP 校验路径归因令牌存在且绑定角色与端点路径严格一致（越权或失效硬拒 HTTP 403），
+// 彻底摆脱对各 CLI 自定义 HTTP Header 透传能力的依赖。
+func (h *HTTPHandler) authenticateAttributedHTTP(endpointRole EndpointRole, pathToken string) (CallContext, int, error) {
+	binding, ok := h.engine.lookupSessionToken(pathToken)
+	if !ok {
+		return CallContext{}, http.StatusForbidden, fmt.Errorf("%w: 无效或已吊销的 MCP 归因令牌", core.ErrUnauthorized)
+	}
+	if err := verifyBindingRoleForEndpoint(endpointRole, binding.Role); err != nil {
+		return CallContext{}, http.StatusForbidden, err
+	}
+
+	ownerID := strings.TrimSpace(binding.OwnerID)
+	if ownerID == "" {
+		ownerID = core.DefaultOwnerID
+	}
+	agentName := strings.TrimSpace(binding.AgentName)
+	actorID := agentName
+	if actorID == "" {
+		actorID = string(endpointRole)
+	}
+	actorKind := core.ActorKindAgent
+	switch endpointRole {
+	case RoleArbiter:
+		actorKind = core.ActorKindArbiter
+	case RoleCoordinator:
+		actorKind = core.ActorKindHuman
+	}
+
+	return CallContext{
+		SwarmID:   binding.SwarmID,
+		AgentName: agentName,
+		Role:      endpointRole,
+		AgentRole: binding.Role,
+		Actor: core.Actor{
+			ID:      actorID,
+			Kind:    actorKind,
+			OwnerID: ownerID,
+			Name:    actorID,
+		},
+	}, http.StatusOK, nil
+}
+
+func verifyBindingRoleForEndpoint(endpointRole EndpointRole, boundRole core.AgentRole) error {
+	switch endpointRole {
+	case RoleWorker:
+		if boundRole == core.AgentRoleWorker || boundRole == core.AgentRoleVerifier {
+			return nil
+		}
+	case RoleCoordinator:
+		if boundRole == core.AgentRoleCoordinator {
+			return nil
+		}
+	case RoleArbiter:
+		if boundRole == core.AgentRoleArbiter {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: 归因令牌绑定角色 %q 与端点 %q 不匹配", core.ErrUnauthorized, boundRole, endpointRole)
 }
 
 func (h *HTTPHandler) authenticateHTTP(r *http.Request, endpointRole EndpointRole) (CallContext, int, error) {
@@ -223,7 +312,7 @@ func (h *HTTPHandler) dispatchStaticRPC(ctx context.Context, call CallContext, r
 		if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.Name) == "" {
 			return rpcErrorResponse(req.ID, rpcCodeInvalidParams, "tools/call 缺少有效工具名 name")
 		}
-		if !IsToolAllowed(call.Role, params.Name) {
+		if !isToolCallPermitted(call.Role, params.Name) {
 			return rpcErrorResponse(req.ID, rpcCodeForbidden, fmt.Sprintf("端点 %q 不允许调用工具 %q", call.Role, params.Name))
 		}
 		result, err := h.engine.InvokeTool(ctx, call, params.Name, params.Arguments)
