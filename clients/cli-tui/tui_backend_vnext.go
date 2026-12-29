@@ -288,10 +288,10 @@ type vnextFootprintWire struct {
 }
 
 type vnextWorktreeDiffWire struct {
-	ChangedFiles int  `json:"changed_files"`
-	Insertions   int  `json:"insertions"`
-	Deletions    int  `json:"deletions"`
-	Dirty        bool `json:"dirty"`
+	ChangedFiles []string `json:"changed_files"`
+	Insertions   int      `json:"insertions"`
+	Deletions    int      `json:"deletions"`
+	Dirty        bool     `json:"dirty"`
 }
 
 type vnextAgentWire struct {
@@ -1083,7 +1083,8 @@ func mapVNextAgent(ag vnextAgentWire) BoardAgentItem {
 	}
 	if ag.WorktreeDiff != nil {
 		item.WorktreeDiff = &BoardWorktreeDiff{
-			ChangedFiles: ag.WorktreeDiff.ChangedFiles,
+			ChangedFiles: len(ag.WorktreeDiff.ChangedFiles),
+			Files:        slices.Clone(ag.WorktreeDiff.ChangedFiles),
 			Insertions:   ag.WorktreeDiff.Insertions,
 			Deletions:    ag.WorktreeDiff.Deletions,
 			Dirty:        ag.WorktreeDiff.Dirty,
@@ -1290,6 +1291,7 @@ type vnextStreamManager struct {
 	mu            sync.Mutex
 	globalLive    bool
 	swarmLive     bool
+	swarmGen      uint64
 	lastLive      bool
 	lastEmitAt    time.Time
 	trailingTimer *time.Timer
@@ -1334,6 +1336,8 @@ func (sm *vnextStreamManager) SwitchTarget(swarmID string) {
 		return
 	}
 	prevCancel := sm.swarmCancel
+	sm.swarmGen++
+	gen := sm.swarmGen
 	sm.activeSwarmID = sid
 	sm.swarmLive = false
 	var sCtx context.Context
@@ -1351,7 +1355,7 @@ func (sm *vnextStreamManager) SwitchTarget(swarmID string) {
 		defer sm.swarmWG.Done()
 		sm.publishLiveState()
 		if sid != "" {
-			sm.runSwarmSSELoop(sCtx, sid)
+			sm.runSwarmSSELoop(sCtx, gen, sid)
 		}
 	}()
 }
@@ -1383,8 +1387,12 @@ func (sm *vnextStreamManager) setGlobalLive(live bool) {
 	sm.publishLiveState()
 }
 
-func (sm *vnextStreamManager) setSwarmLive(live bool) {
+func (sm *vnextStreamManager) setSwarmLive(gen uint64, live bool) {
 	sm.mu.Lock()
+	if sm.swarmGen != gen {
+		sm.mu.Unlock()
+		return
+	}
 	sm.swarmLive = live
 	sm.mu.Unlock()
 	sm.publishLiveState()
@@ -1449,9 +1457,11 @@ func (sm *vnextStreamManager) runGlobalSSELoop() {
 	sm.runSSEEndpoint(sm.rootCtx, "/v1/events", "", "vnext_global", sm.setGlobalLive)
 }
 
-func (sm *vnextStreamManager) runSwarmSSELoop(ctx context.Context, swarmID string) {
+func (sm *vnextStreamManager) runSwarmSSELoop(ctx context.Context, gen uint64, swarmID string) {
 	path := "/v1/swarms/" + url.PathEscape(swarmID) + "/events"
-	sm.runSSEEndpoint(ctx, path, swarmID, "vnext_swarm", sm.setSwarmLive)
+	sm.runSSEEndpoint(ctx, path, swarmID, "vnext_swarm", func(live bool) {
+		sm.setSwarmLive(gen, live)
+	})
 }
 
 func (sm *vnextStreamManager) getLastEventID(key string) string {

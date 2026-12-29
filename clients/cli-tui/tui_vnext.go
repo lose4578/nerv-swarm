@@ -1024,7 +1024,12 @@ func (m *BoardTUIModel) vnextDescribeDelivery(d *docBuilder, deliv BoardDelivery
 		d.kvStyled("增删行", fmt.Sprintf("+%d / -%d", ag.WorktreeDiff.Insertions, ag.WorktreeDiff.Deletions), d.t.fg(toneInfo))
 		d.kvStyled("干净度", dirty, d.t.strong(tn))
 	}
-	if ag.Footprint != nil && len(ag.Footprint.TouchedPaths) > 0 {
+	if ag.WorktreeDiff != nil && len(ag.WorktreeDiff.Files) > 0 {
+		d.section("变更文件", fmt.Sprint(len(ag.WorktreeDiff.Files)))
+		for _, p := range ag.WorktreeDiff.Files[:min(8, len(ag.WorktreeDiff.Files))] {
+			d.text(p, d.t.text)
+		}
+	} else if ag.Footprint != nil && len(ag.Footprint.TouchedPaths) > 0 {
 		d.section("触达文件", fmt.Sprint(len(ag.Footprint.TouchedPaths)))
 		for _, p := range ag.Footprint.TouchedPaths[:min(8, len(ag.Footprint.TouchedPaths))] {
 			d.text(p, d.t.text)

@@ -54,10 +54,11 @@ type BoardContextFootprint struct {
 
 // BoardWorktreeDiff 描述成员托管工作树的实时 Git 变更统计摘要。
 type BoardWorktreeDiff struct {
-	ChangedFiles int  `json:"changed_files"`
-	Insertions   int  `json:"insertions"`
-	Deletions    int  `json:"deletions"`
-	Dirty        bool `json:"dirty"`
+	ChangedFiles int      `json:"changed_files"`
+	Files        []string `json:"files,omitempty"`
+	Insertions   int      `json:"insertions"`
+	Deletions    int      `json:"deletions"`
+	Dirty        bool     `json:"dirty"`
 }
 
 // BoardWorktreePatch 描述只读 Unified Diff 接口返回的工作树补丁详情。

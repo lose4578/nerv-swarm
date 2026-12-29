@@ -190,10 +190,14 @@ func newVNextAPIStub(token, workDirMain, workDirSide string) *vnextAPIStub {
 						"badge":                  "STALE",
 					},
 					"worktree_diff": map[string]any{
-						"changed_files": 3,
-						"insertions":    120,
-						"deletions":     14,
-						"dirty":         true,
+						"changed_files": []string{
+							"clients/cli-tui/tui_backend.go",
+							"clients/cli-tui/tui_backend_vnext.go",
+							"clients/cli-tui/tui_vnext.go",
+						},
+						"insertions": 120,
+						"deletions":  14,
+						"dirty":      true,
 					},
 					"created_at": now.Add(-15 * time.Minute).Format(time.RFC3339),
 					"updated_at": now.Format(time.RFC3339),
@@ -577,9 +581,13 @@ func (s *vnextAPIStub) handler() http.Handler {
 		s.stopCalls = append(s.stopCalls, sid)
 		if sw, ok := s.swarms[sid]; ok {
 			sw["status"] = "stopped"
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"swarm": sw})
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]string{"code": "not_found", "error": "swarm not found"})
 	})
 
 	mux.HandleFunc("GET /v1/swarms/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -959,7 +967,7 @@ func TestVNextBackendRESTAndLoopbackProxyBypass(t *testing.T) {
 	if coord == nil || coord.Footprint == nil || coord.Footprint.FillRatio != nil || coord.Footprint.CompactCount != nil {
 		t.Fatalf("coordinator 的 FillRatio 与 CompactCount 必须保持诚实 nil: %+v", coord)
 	}
-	if worker == nil || worker.WorktreeDiff == nil || worker.WorktreeDiff.Insertions != 120 || !worker.WorktreeDiff.Dirty {
+	if worker == nil || worker.WorktreeDiff == nil || worker.WorktreeDiff.ChangedFiles != 3 || len(worker.WorktreeDiff.Files) != 3 || worker.WorktreeDiff.Insertions != 120 || !worker.WorktreeDiff.Dirty {
 		t.Fatalf("worker-r1 的 WorktreeDiff 映射错误: %+v", worker)
 	}
 	if len(snap.Debates) != 1 || len(snap.ArbiterRecords) != 1 || len(snap.Escalations) != 1 {
@@ -1647,4 +1655,196 @@ func stripANSIForTest(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// TestVNextWorktreeDiffArrayContract 回归验证 GET /v1/swarms/{id} 返回的真实
+// core.WorktreeDiff（changed_files 为 []string 或空省略）能被 VNextBackend 准确解码。
+func TestVNextWorktreeDiffArrayContract(t *testing.T) {
+	workDir := filepath.Join(t.TempDir(), "repo-wt-contract")
+	now := time.Date(2026, 12, 29, 23, 0, 0, 0, time.UTC).Format(time.RFC3339)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"node_id": "local", "nodes": []any{}, "swarms": []any{}})
+	})
+	mux.HandleFunc("GET /v1/swarms", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"swarms": []map[string]any{{
+				"id": "sw-wt", "title": "WT Contract", "work_dir": workDir,
+				"project_id": "project.wt", "owner_id": "local", "status": "active",
+				"active_agents": 2, "working_agents": 1, "waiting_agents": 1, "pending_escalations": 0,
+				"head": 0, "updated_at": now,
+			}},
+			"agents": []map[string]any{},
+		})
+	})
+	mux.HandleFunc("GET /v1/swarms/sw-wt", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"swarm": map[string]any{"id": "sw-wt", "work_dir": workDir, "status": "active"},
+			"agents": []map[string]any{
+				{
+					"id": "ag-dirty", "swarm_id": "sw-wt", "name": "dirty-w", "role": "worker",
+					"state": "working", "workspace": "worktree", "work_dir": workDir,
+					"worktree_branch": "nerv-next/sw-wt/dirty-w",
+					"worktree_diff": map[string]any{
+						"changed_files": []string{"a.go", "sub/b.go"},
+						"insertions":    18,
+						"deletions":     4,
+						"dirty":         true,
+					},
+				},
+				{
+					"id": "ag-clean", "swarm_id": "sw-wt", "name": "clean-w", "role": "worker",
+					"state": "waiting", "workspace": "worktree", "work_dir": workDir,
+					"worktree_branch": "nerv-next/sw-wt/clean-w",
+					"worktree_diff": map[string]any{
+						"insertions": 0,
+						"deletions":  0,
+						"dirty":      false,
+					},
+				},
+			},
+			"debates":         []any{},
+			"arbiter_records": []any{},
+			"escalations":     []any{},
+			"head":            0,
+		})
+	})
+	mux.HandleFunc("GET /v1/swarms/sw-wt/messages", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"messages": []any{}, "head": 0, "truncated": false})
+	})
+	mux.HandleFunc("GET /v1/memory", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"project_id": "project.wt", "entries": []any{}})
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	backend := clitui.NewVNextBackend(clitui.VNextBackendConfig{BaseURL: ts.URL})
+	snap, err := backend.FetchSnapshot(context.Background(), "sw-wt", workDir)
+	if err != nil {
+		t.Fatalf("解码真实 worktree_diff.changed_files 数组失败: %v", err)
+	}
+	var dirtyAg, cleanAg *clitui.BoardAgentItem
+	for i := range snap.Agents {
+		switch snap.Agents[i].Name {
+		case "dirty-w":
+			dirtyAg = &snap.Agents[i]
+		case "clean-w":
+			cleanAg = &snap.Agents[i]
+		}
+	}
+	if dirtyAg == nil || dirtyAg.WorktreeDiff == nil || dirtyAg.WorktreeDiff.ChangedFiles != 2 || len(dirtyAg.WorktreeDiff.Files) != 2 || dirtyAg.WorktreeDiff.Files[1] != "sub/b.go" {
+		t.Fatalf("dirty-w 的 WorktreeDiff 解析错误: %+v", dirtyAg)
+	}
+	if cleanAg == nil || cleanAg.WorktreeDiff == nil || cleanAg.WorktreeDiff.ChangedFiles != 0 || cleanAg.WorktreeDiff.Dirty {
+		t.Fatalf("clean-w 的 WorktreeDiff 解析错误: %+v", cleanAg)
+	}
+}
+
+// TestVNextSSESwitchTargetDoesNotClobberLive 回归验证切换单群 SSE 时，
+// 旧流延迟退出不得用 setSwarmLive(false) 覆写新流已经建立的 LIVE 状态。
+func TestVNextSSESwitchTargetDoesNotClobberLive(t *testing.T) {
+	oldConnected := make(chan struct{}, 1)
+	newConnected := make(chan struct{}, 1)
+
+	mux := http.NewServeMux()
+	// 让 /v1/events 返回 404，使 LIVE 状态完全由单群 SSE 决定。
+	mux.HandleFunc("GET /v1/events", func(w http.ResponseWriter, _ *http.Request) {
+		http.NotFound(w, nil)
+	})
+	mux.HandleFunc("GET /v1/swarms/{id}/events", func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "no flusher", http.StatusInternalServerError)
+			return
+		}
+		sid := r.PathValue("id")
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, ": ping\n\n")
+		flusher.Flush()
+		if sid == "sw-old" {
+			select {
+			case oldConnected <- struct{}{}:
+			default:
+			}
+		} else if sid == "sw-new" {
+			select {
+			case newConnected <- struct{}{}:
+			default:
+			}
+		}
+		<-r.Context().Done()
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	var (
+		mu         sync.Mutex
+		liveStates []bool
+	)
+	backend := clitui.NewVNextBackend(clitui.VNextBackendConfig{BaseURL: ts.URL})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stream := backend.StartStream(ctx, func(msg any) {
+		s := fmt.Sprintf("%#v", msg)
+		if strings.Contains(s, "live:true") {
+			mu.Lock()
+			liveStates = append(liveStates, true)
+			mu.Unlock()
+		} else if strings.Contains(s, "live:false") {
+			mu.Lock()
+			liveStates = append(liveStates, false)
+			mu.Unlock()
+		}
+	})
+	stream.Start("sw-old")
+	defer stream.Close()
+
+	select {
+	case <-oldConnected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("旧单群 SSE 未连接")
+	}
+
+	stream.SwitchTarget("sw-new")
+	select {
+	case <-newConnected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("新单群 SSE 未连接")
+	}
+
+	// 等待一小段时间确保旧流完全退出，验证最新状态必须稳定保持 live=true。
+	deadline := time.After(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(liveStates)
+		last := false
+		if n > 0 {
+			last = liveStates[n-1]
+		}
+		mu.Unlock()
+		if n >= 1 && last {
+			time.Sleep(80 * time.Millisecond)
+			mu.Lock()
+			stillLive := len(liveStates) > 0 && liveStates[len(liveStates)-1]
+			snapStates := append([]bool(nil), liveStates...)
+			mu.Unlock()
+			if !stillLive {
+				t.Fatalf("旧流退出覆写了新流的 LIVE 状态: states=%v", snapStates)
+			}
+			return
+		}
+		select {
+		case <-deadline:
+			mu.Lock()
+			snapStates := append([]bool(nil), liveStates...)
+			mu.Unlock()
+			t.Fatalf("切群后未能稳定处于 LIVE 状态: states=%v", snapStates)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
