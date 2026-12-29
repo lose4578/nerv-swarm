@@ -1,0 +1,215 @@
+package mcp_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/nerv-project/nerv/vnext/mcp"
+)
+
+// TestSchemaBudgetsToolCountsAndDeterminism 验证 1→5/6/2 工具数、L1 Token 预算、确定性字节序与 Golden SHA-256。
+func TestSchemaBudgetsToolCountsAndDeterminism(t *testing.T) {
+	want := map[mcp.EndpointRole]struct {
+		tools     []string
+		maxTokens int
+	}{
+		mcp.RolePreSwarm: {
+			tools:     []string{"nerv"},
+			maxTokens: mcp.MaxPreSwarmTokens,
+		},
+		mcp.RoleWorker: {
+			tools:     []string{"agent", "post", "read", "wait", "recall"},
+			maxTokens: mcp.MaxWorkerTokens,
+		},
+		mcp.RoleCoordinator: {
+			tools:     []string{"agent", "post", "read", "wait", "recall", "debate"},
+			maxTokens: mcp.MaxCoordinatorTokens,
+		},
+		mcp.RoleArbiter: {
+			tools:     []string{"recall", "verdict"},
+			maxTokens: mcp.MaxArbiterTokens,
+		},
+	}
+
+	roles := mcp.AllEndpointRoles()
+	if len(roles) != 4 {
+		t.Fatalf("端点角色数应为 4，实际 %d: %v", len(roles), roles)
+	}
+
+	digests := make(map[mcp.EndpointRole]string, len(roles))
+	for _, role := range roles {
+		spec := want[role]
+		tools, err := mcp.ToolsForRole(role)
+		if err != nil {
+			t.Fatalf("ToolsForRole(%s) 失败: %v", role, err)
+		}
+		gotNames := make([]string, len(tools))
+		for i, tool := range tools {
+			gotNames[i] = tool.Name
+		}
+		if !slices.Equal(gotNames, spec.tools) {
+			t.Fatalf("角色 %s 工具集不匹配: got=%v want=%v", role, gotNames, spec.tools)
+		}
+
+		raw1, err := mcp.CanonicalToolsListJSON(role)
+		if err != nil {
+			t.Fatalf("CanonicalToolsListJSON(%s) 失败: %v", role, err)
+		}
+		raw2, err := mcp.CanonicalToolsListJSON(role)
+		if err != nil {
+			t.Fatalf("二次 CanonicalToolsListJSON(%s) 失败: %v", role, err)
+		}
+		if !bytes.Equal(raw1, raw2) {
+			t.Fatalf("角色 %s tools/list JSON 不具备确定性字节序", role)
+		}
+		if !json.Valid(raw1) {
+			t.Fatalf("角色 %s tools/list 输出非法 JSON: %s", role, raw1)
+		}
+
+		// 验证防御性拷贝：修改返回字节切片不得影响内部冻结副本。
+		raw1[0] = 'X'
+		raw3, _ := mcp.CanonicalToolsListJSON(role)
+		if raw3[0] == 'X' {
+			t.Fatalf("CanonicalToolsListJSON(%s) 未返回防御性拷贝", role)
+		}
+
+		// 验证 Golden SHA-256 与规范 JSON 字节严格一致。
+		sum := sha256.Sum256(raw3)
+		wantDigest := hex.EncodeToString(sum[:])
+		gotDigest, err := mcp.EndpointGoldenDigest(role)
+		if err != nil {
+			t.Fatalf("EndpointGoldenDigest(%s) 失败: %v", role, err)
+		}
+		if len(gotDigest) != 64 || gotDigest != wantDigest {
+			t.Fatalf("角色 %s Golden SHA-256 不一致: got=%s want=%s", role, gotDigest, wantDigest)
+		}
+		digests[role] = gotDigest
+
+		estTokens, err := mcp.EstimateRoleSchemaTokens(role)
+		if err != nil {
+			t.Fatalf("EstimateRoleSchemaTokens(%s) 失败: %v", role, err)
+		}
+		maxTokens, err := mcp.MaxTokensForRole(role)
+		if err != nil || maxTokens != spec.maxTokens {
+			t.Fatalf("MaxTokensForRole(%s) 不匹配: got=%d err=%v want=%d", role, maxTokens, err, spec.maxTokens)
+		}
+		if estTokens > spec.maxTokens {
+			t.Fatalf("角色 %s L1 Schema 估算 Token=%d 超出硬预算上限 %d (bytes=%d)", role, estTokens, spec.maxTokens, len(raw3))
+		}
+		t.Logf("端点 %-11s | 工具数=%d | bytes=%4d | est_tokens=%3d / %4d | sha256=%s",
+			role, len(tools), len(raw3), estTokens, spec.maxTokens, gotDigest[:16])
+	}
+
+	// 4 个角色的 Golden SHA-256 必须两两不同。
+	seen := make(map[string]mcp.EndpointRole, len(digests))
+	for r, d := range digests {
+		if prev, dup := seen[d]; dup {
+			t.Fatalf("角色 %s 与 %s 的 Golden SHA-256 发生意外碰撞: %s", prev, r, d)
+		}
+		seen[d] = r
+	}
+}
+
+// TestSchemaBannedLegacyFieldsAndStrictActions 严禁任何端点出现已砍掉的字段或非法 agent.action 枚举。
+func TestSchemaBannedLegacyFieldsAndStrictActions(t *testing.T) {
+	bannedSubstrings := []string{
+		"ask_human",
+		"capsule",
+		"room_ctl",
+		"swarm_ctl",
+		"board_post",
+		"nerv_skill",
+	}
+
+	for _, role := range mcp.AllEndpointRoles() {
+		raw, err := mcp.CanonicalToolsListJSON(role)
+		if err != nil {
+			t.Fatalf("读取角色 %s Schema 失败: %v", role, err)
+		}
+		text := string(raw)
+		for _, banned := range bannedSubstrings {
+			if strings.Contains(text, banned) {
+				t.Fatalf("角色 %s Schema 不得包含已废弃词条 %q", role, banned)
+			}
+		}
+	}
+
+	// 严格核查 agent.action 枚举仅为 spawn|status|cancel|kill|pool|title，无 fork/stop，且 fork_from 独立存在。
+	coordTools, err := mcp.ToolsForRole(mcp.RoleCoordinator)
+	if err != nil {
+		t.Fatalf("ToolsForRole(coordinator) 失败: %v", err)
+	}
+	var agentSpec *mcp.ToolSpec
+	var postSpec *mcp.ToolSpec
+	for i := range coordTools {
+		switch coordTools[i].Name {
+		case "agent":
+			agentSpec = &coordTools[i]
+		case "post":
+			postSpec = &coordTools[i]
+		}
+	}
+	if agentSpec == nil || postSpec == nil {
+		t.Fatal("coordinator 端点缺少 agent 或 post 工具")
+	}
+
+	wantActions := []string{"spawn", "status", "cancel", "kill", "pool", "title"}
+	foundAction := false
+	foundForkFrom := false
+	for _, prop := range agentSpec.Properties {
+		if prop.Name == "action" {
+			foundAction = true
+			if !slices.Equal(prop.Enum, wantActions) {
+				t.Fatalf("agent.action 枚举不匹配: got=%v want=%v", prop.Enum, wantActions)
+			}
+		}
+		if prop.Name == "fork_from" {
+			foundForkFrom = true
+		}
+	}
+	if !foundAction || !foundForkFrom {
+		t.Fatalf("agent Schema 缺少 action(%v) 或 fork_from(%v)", foundAction, foundForkFrom)
+	}
+
+	foundMemoryNote := false
+	for _, prop := range postSpec.Properties {
+		if prop.Name == "memory_note" && prop.Type == "string" {
+			foundMemoryNote = true
+		}
+		if prop.Name == "ask_human" || prop.Name == "capsule" {
+			t.Fatalf("post Schema 不得包含已砍字段 %q", prop.Name)
+		}
+	}
+	if !foundMemoryNote {
+		t.Fatal("post Schema 缺少单字符串 memory_note 字段")
+	}
+
+	// 运行时严禁通过未知字段绕道传入已砍字段 ask_human / capsule。
+	env := newTestEnv(t, testEnvOpts{})
+	_, err = env.eng.InvokeTool(context.Background(), env.coordCall(), "post",
+		json.RawMessage(`{"text":"hi","ask_human":true}`))
+	if err == nil {
+		t.Fatal("传入已砍字段 ask_human 必须报错拒绝")
+	}
+	_, err = env.eng.InvokeTool(context.Background(), env.coordCall(), "post",
+		json.RawMessage(`{"text":"hi","capsule":{"k":"v"}}`))
+	if err == nil {
+		t.Fatal("传入已砍字段 capsule 必须报错拒绝")
+	}
+	_, err = env.eng.InvokeTool(context.Background(), env.coordCall(), "agent",
+		json.RawMessage(`{"action":"fork","name":"w1"}`))
+	if err == nil {
+		t.Fatal("agent.action=fork 已移除，调用必须报错拒绝")
+	}
+	_, err = env.eng.InvokeTool(context.Background(), env.coordCall(), "agent",
+		json.RawMessage(`{"action":"stop","name":"w1"}`))
+	if err == nil {
+		t.Fatal("agent.action=stop 已移除，调用必须报错拒绝")
+	}
+}

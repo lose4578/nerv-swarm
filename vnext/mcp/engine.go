@@ -1,0 +1,646 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nerv-project/nerv/vnext/core"
+)
+
+const (
+	// ProtocolVersion 为 MCP JSON-RPC 2.0 握手协议版本。
+	ProtocolVersion = "2025-03-26"
+	// DefaultWaitTimeout 为 wait 默认心跳超时（适配 60s MCP 传输上限）。
+	DefaultWaitTimeout = 45 * time.Second
+	// DefaultDebateRoundTimeout 为异步盲评单轮硬超时。
+	DefaultDebateRoundTimeout = 120 * time.Second
+	// MaxAgentDepth 为 Worker 派生 Helper 的最大递归深度（Coordinator=0, Worker=1, Helper=2）。
+	MaxAgentDepth = 2
+)
+
+// DebateParticipantRequest 描述异步盲评/辩论中下发给单名只读参评者的输入。
+type DebateParticipantRequest struct {
+	DebateID        string
+	SwarmID         string
+	Topic           string
+	Round           int
+	Blind           bool
+	Participant     core.DebateParticipant
+	ContextRefs     []string
+	PreviousSummary string // 第 2 轮或非盲评可见的前序齐揭立场
+}
+
+// DebateParticipantResult 描述单名参评者产出的本轮立场。
+type DebateParticipantResult struct {
+	Position string
+	Harness  string
+	Model    string
+}
+
+// DebateRunner 执行单个只读参评者的一轮立场产出（可注入单测桩或真实 Runner 回调）。
+type DebateRunner func(ctx context.Context, req DebateParticipantRequest) (DebateParticipantResult, error)
+
+// VerdictHandler 在 Fresh Arbiter 提交合法裁决后触发（供上层 Arbiter 控制器接管）。
+type VerdictHandler func(ctx context.Context, call CallContext, verdict core.ArbiterVerdict) error
+
+// PoolProvider 返回全集群节点与异构驱动能力快照；未注入时自动由本地 Runner 构造。
+type PoolProvider func(ctx context.Context) ([]core.PoolNode, error)
+
+// Config 配置单一 MCP 执行内核 Engine。
+type Config struct {
+	Store              core.Store
+	Runner             core.Runner
+	Bus                core.EventBus
+	Worktree           core.WorktreeManager
+	Authenticator      core.Authenticator
+	Authorizer         core.Authorizer
+	DebateRunner       DebateRunner
+	VerdictHandler     VerdictHandler
+	PoolProvider       PoolProvider
+	MCPBaseURL         string
+	LocalNodeID        string
+	DefaultHarness     string
+	DefaultModel       string
+	DefaultEffort      string
+	DefaultWorkDir     string
+	TempDir            string // 可选覆盖受限 attach_paths 临时目录（空则用 os.TempDir()）
+	SpillThreshold     int
+	WaitTimeout        time.Duration
+	DebateRoundTimeout time.Duration
+	Now                func() time.Time
+}
+
+// CallContext 承载单次工具调用的归因身份与作用域上下文。
+type CallContext struct {
+	SwarmID   string
+	AgentName string
+	Role      EndpointRole
+	AgentRole core.AgentRole
+	Actor     core.Actor
+	WorkDir   string
+}
+
+// Engine 是受管静态 HTTP 端点池与外部宿主 Stdio 共用的唯一 MCP 执行内核。
+type Engine struct {
+	store              core.Store
+	runner             core.Runner
+	bus                core.EventBus
+	worktree           core.WorktreeManager
+	auth               core.Authenticator
+	authz              core.Authorizer
+	debateRunner       DebateRunner
+	verdictHandler     VerdictHandler
+	poolProvider       PoolProvider
+	mcpBaseURL         string
+	localNodeID        string
+	defaultHarness     string
+	defaultModel       string
+	defaultEffort      string
+	defaultWorkDir     string
+	tempDir            string
+	spillThreshold     int
+	waitTimeout        time.Duration
+	debateRoundTimeout time.Duration
+	now                func() time.Time
+
+	mu       sync.RWMutex
+	sessions map[string]core.SessionHandle
+
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
+}
+
+// NewEngine 创建单一 MCP 执行内核；Store 不能为空，Bus/Authenticator/Authorizer 为空时使用默认实现。
+func NewEngine(cfg Config) (*Engine, error) {
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("%w: Engine 必须提供非空 core.Store", core.ErrInvalidArgument)
+	}
+	bus := cfg.Bus
+	if bus == nil {
+		var err error
+		bus, err = core.NewMemoryBus(0)
+		if err != nil {
+			return nil, err
+		}
+	}
+	auth := cfg.Authenticator
+	if auth == nil {
+		auth = core.NoopAuth{}
+	}
+	authz := cfg.Authorizer
+	if authz == nil {
+		authz = core.NoopAuth{}
+	}
+	localNode := strings.TrimSpace(cfg.LocalNodeID)
+	if localNode == "" {
+		localNode = "local"
+	}
+	spillThreshold := cfg.SpillThreshold
+	if spillThreshold < 0 {
+		return nil, fmt.Errorf("%w: SpillThreshold 不能为负数 (%d)", core.ErrInvalidArgument, spillThreshold)
+	}
+	if spillThreshold == 0 {
+		spillThreshold = core.DefaultSpillThresholdBytes
+	}
+	waitTimeout := cfg.WaitTimeout
+	if waitTimeout < 0 {
+		return nil, fmt.Errorf("%w: WaitTimeout 不能为负数", core.ErrInvalidArgument)
+	}
+	if waitTimeout == 0 {
+		waitTimeout = DefaultWaitTimeout
+	}
+	debateTimeout := cfg.DebateRoundTimeout
+	if debateTimeout < 0 {
+		return nil, fmt.Errorf("%w: DebateRoundTimeout 不能为负数", core.ErrInvalidArgument)
+	}
+	if debateTimeout == 0 {
+		debateTimeout = DefaultDebateRoundTimeout
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	return &Engine{
+		store:              cfg.Store,
+		runner:             cfg.Runner,
+		bus:                bus,
+		worktree:           cfg.Worktree,
+		auth:               auth,
+		authz:              authz,
+		debateRunner:       cfg.DebateRunner,
+		verdictHandler:     cfg.VerdictHandler,
+		poolProvider:       cfg.PoolProvider,
+		mcpBaseURL:         strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
+		localNodeID:        localNode,
+		defaultHarness:     strings.TrimSpace(cfg.DefaultHarness),
+		defaultModel:       strings.TrimSpace(cfg.DefaultModel),
+		defaultEffort:      strings.TrimSpace(cfg.DefaultEffort),
+		defaultWorkDir:     strings.TrimSpace(cfg.DefaultWorkDir),
+		tempDir:            strings.TrimSpace(cfg.TempDir),
+		spillThreshold:     spillThreshold,
+		waitTimeout:        waitTimeout,
+		debateRoundTimeout: debateTimeout,
+		now:                nowFn,
+		sessions:           make(map[string]core.SessionHandle),
+		bgCtx:              bgCtx,
+		bgCancel:           bgCancel,
+	}, nil
+}
+
+// Close 取消并等待全部后台异步辩论协程退出。
+func (e *Engine) Close() error {
+	e.bgCancel()
+	e.bgWG.Wait()
+	return nil
+}
+
+// Store 返回引擎绑定的底层存储接口。
+func (e *Engine) Store() core.Store { return e.store }
+
+// Bus 返回引擎绑定的零轮询事件总线。
+func (e *Engine) Bus() core.EventBus { return e.bus }
+
+// Authenticator 返回引擎绑定的可插拔认证器。
+func (e *Engine) Authenticator() core.Authenticator { return e.auth }
+
+// Authorizer 返回引擎绑定的可插拔授权器。
+func (e *Engine) Authorizer() core.Authorizer { return e.authz }
+
+// ProjectIDForWorkDir 基于规范化工作目录推导确定性项目隔离 ID，使同仓库多蜂群共享项目活记忆。
+func ProjectIDForWorkDir(workDir string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(workDir))
+	if cleaned == "" || cleaned == "." {
+		return "project.default"
+	}
+	sum := sha256.Sum256([]byte(cleaned))
+	return "project." + hex.EncodeToString(sum[:8])
+}
+
+// InvokeTool 统一校验端点权限与可插拔授权，并派发至对应工具实现（HTTP 与 Stdio 100% 共用）。
+func (e *Engine) InvokeTool(ctx context.Context, call CallContext, toolName string, rawArgs json.RawMessage) (any, error) {
+	if !call.Role.Valid() {
+		return nil, fmt.Errorf("%w: 非法端点角色 %q", core.ErrInvalidArgument, call.Role)
+	}
+	// 允许外部宿主在已解锁 Coordinator 态继续调用 nerv(stop/status)，其余工具严格受角色静态工具集约束。
+	allowed := IsToolAllowed(call.Role, toolName) || (call.Role == RoleCoordinator && toolName == "nerv")
+	if !allowed {
+		return nil, fmt.Errorf("%w: 端点角色 %q 不允许调用工具 %q", core.ErrUnauthorized, call.Role, toolName)
+	}
+
+	call = e.normalizeCallContext(call)
+	resource := call.SwarmID
+	if resource == "" {
+		resource = string(call.Role)
+	}
+	if err := e.authz.Authorize(ctx, call.Actor, "mcp.tool:"+toolName, resource); err != nil {
+		return nil, err
+	}
+
+	switch toolName {
+	case "nerv":
+		return e.handleNerv(ctx, call, rawArgs)
+	case "agent":
+		return e.handleAgent(ctx, call, rawArgs)
+	case "post":
+		return e.handlePost(ctx, call, rawArgs)
+	case "read":
+		return e.handleRead(ctx, call, rawArgs)
+	case "wait":
+		return e.handleWait(ctx, call, rawArgs)
+	case "recall":
+		return e.handleRecall(ctx, call, rawArgs)
+	case "debate":
+		return e.handleDebate(ctx, call, rawArgs)
+	case "verdict":
+		return e.handleVerdict(ctx, call, rawArgs)
+	default:
+		return nil, fmt.Errorf("%w: 未知工具 %q", core.ErrInvalidArgument, toolName)
+	}
+}
+
+func (e *Engine) normalizeCallContext(call CallContext) CallContext {
+	if strings.TrimSpace(call.Actor.OwnerID) == "" {
+		call.Actor.OwnerID = core.DefaultOwnerID
+	}
+	if strings.TrimSpace(call.AgentName) == "" {
+		switch call.Role {
+		case RoleCoordinator, RolePreSwarm:
+			call.AgentName = "coordinator"
+		case RoleArbiter:
+			call.AgentName = "arbiter"
+		default:
+			if call.Actor.Name != "" {
+				call.AgentName = call.Actor.Name
+			} else {
+				call.AgentName = "worker"
+			}
+		}
+	}
+	if strings.TrimSpace(call.Actor.ID) == "" {
+		call.Actor.ID = call.AgentName
+	}
+	if strings.TrimSpace(call.Actor.Name) == "" {
+		call.Actor.Name = call.AgentName
+	}
+	if !call.Actor.Kind.Valid() {
+		switch call.Role {
+		case RoleArbiter:
+			call.Actor.Kind = core.ActorKindArbiter
+		case RoleWorker:
+			call.Actor.Kind = core.ActorKindAgent
+		default:
+			call.Actor.Kind = core.ActorKindHuman
+		}
+	}
+	if !call.AgentRole.Valid() {
+		switch call.Role {
+		case RoleCoordinator, RolePreSwarm:
+			call.AgentRole = core.AgentRoleCoordinator
+		case RoleArbiter:
+			call.AgentRole = core.AgentRoleArbiter
+		default:
+			call.AgentRole = core.AgentRoleWorker
+		}
+	}
+	return call
+}
+
+type nervArgs struct {
+	Action  string `json:"action"`
+	Title   string `json:"title,omitempty"`
+	WorkDir string `json:"work_dir,omitempty"`
+	SwarmID string `json:"swarm_id,omitempty"`
+}
+
+func (e *Engine) handleNerv(ctx context.Context, call CallContext, rawArgs json.RawMessage) (any, error) {
+	var args nervArgs
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	switch strings.ToLower(strings.TrimSpace(args.Action)) {
+	case "start":
+		return e.handleNervStart(ctx, call, args)
+	case "attach":
+		return e.handleNervAttach(ctx, call, args)
+	case "status":
+		return e.handleNervStatus(ctx, call, args)
+	case "stop":
+		return e.handleNervStop(ctx, call, args)
+	default:
+		return nil, fmt.Errorf("%w: nerv.action 仅支持 start|attach|status|stop，收到 %q", core.ErrInvalidArgument, args.Action)
+	}
+}
+
+func (e *Engine) handleNervStart(ctx context.Context, call CallContext, args nervArgs) (any, error) {
+	workDir, err := e.resolveStartWorkDir(args.WorkDir, call.WorkDir)
+	if err != nil {
+		return nil, err
+	}
+	now := e.now().UTC()
+	swarm := core.SwarmInfo{
+		ID:        newRandomID("swarm"),
+		Title:     strings.TrimSpace(args.Title),
+		WorkDir:   workDir,
+		OwnerID:   call.Actor.OwnerID,
+		Status:    core.SwarmStatusActive,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := e.store.SaveSwarm(ctx, swarm); err != nil {
+		return nil, fmt.Errorf("保存新建蜂群失败: %w", err)
+	}
+
+	coord := core.AgentInfo{
+		ID:        newRandomID("agent"),
+		SwarmID:   swarm.ID,
+		Name:      "coordinator",
+		Role:      core.AgentRoleCoordinator,
+		State:     core.AgentStateWorking,
+		Depth:     0,
+		OwnerID:   call.Actor.OwnerID,
+		NodeID:    e.localNodeID,
+		Harness:   e.resolveDefaultHarness(ctx),
+		Model:     e.defaultModel,
+		Effort:    e.defaultEffort,
+		Workspace: core.WorkspaceModeInherit,
+		WorkDir:   workDir,
+		Footprint: &core.ContextFootprint{Badge: core.HealthBadgeFresh},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := e.store.SaveAgent(ctx, coord); err != nil {
+		return nil, fmt.Errorf("注册主控成员失败: %w", err)
+	}
+
+	return map[string]any{
+		"swarm_id":       swarm.ID,
+		"title":          swarm.Title,
+		"work_dir":       swarm.WorkDir,
+		"status":         swarm.Status,
+		"unlocked_tools": []string{"agent", "post", "read", "wait", "recall", "debate"},
+	}, nil
+}
+
+func (e *Engine) handleNervAttach(ctx context.Context, call CallContext, args nervArgs) (any, error) {
+	swarm, err := e.findTargetSwarm(ctx, call.SwarmID, args, true)
+	if err != nil {
+		return nil, err
+	}
+	head, err := e.store.HeadSeq(ctx, swarm.ID)
+	if err != nil {
+		return nil, err
+	}
+	agents, err := e.store.ListAgents(ctx, swarm.ID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"swarm_id":       swarm.ID,
+		"title":          swarm.Title,
+		"work_dir":       swarm.WorkDir,
+		"status":         swarm.Status,
+		"head":           head,
+		"members_count":  len(agents),
+		"unlocked_tools": []string{"agent", "post", "read", "wait", "recall", "debate"},
+	}, nil
+}
+
+func (e *Engine) handleNervStatus(ctx context.Context, call CallContext, args nervArgs) (any, error) {
+	targetID := strings.TrimSpace(args.SwarmID)
+	if targetID == "" {
+		targetID = strings.TrimSpace(call.SwarmID)
+	}
+	if targetID != "" {
+		swarm, err := e.store.GetSwarm(ctx, targetID)
+		if err != nil {
+			return nil, err
+		}
+		head, err := e.store.HeadSeq(ctx, swarm.ID)
+		if err != nil {
+			return nil, err
+		}
+		agents, err := e.store.ListAgents(ctx, swarm.ID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"swarm":         swarm,
+			"head":          head,
+			"members_count": len(agents),
+		}, nil
+	}
+	swarms, err := e.store.ListSwarms(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if swarms == nil {
+		swarms = []core.SwarmInfo{}
+	}
+	return map[string]any{
+		"swarms": swarms,
+	}, nil
+}
+
+func (e *Engine) handleNervStop(ctx context.Context, call CallContext, args nervArgs) (any, error) {
+	swarm, err := e.findTargetSwarm(ctx, call.SwarmID, args, true)
+	if err != nil {
+		return nil, err
+	}
+	now := e.now().UTC()
+	agents, err := e.store.ListAgents(ctx, swarm.ID)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range agents {
+		if a.Name == "coordinator" || a.State == core.AgentStateKilled || a.State == core.AgentStateStopped {
+			continue
+		}
+		if handle, ok := e.popSession(swarm.ID, a.Name); ok && e.runner != nil {
+			_ = e.runner.Kill(ctx, handle)
+		}
+		a.State = core.AgentStateStopped
+		a.UpdatedAt = now
+		if err := e.store.SaveAgent(ctx, a); err != nil {
+			return nil, err
+		}
+	}
+	swarm.Status = core.SwarmStatusStopped
+	swarm.UpdatedAt = now
+	if err := e.store.SaveSwarm(ctx, swarm); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"swarm_id": swarm.ID,
+		"status":   swarm.Status,
+	}, nil
+}
+
+func (e *Engine) findTargetSwarm(ctx context.Context, callSwarmID string, args nervArgs, activeOnly bool) (core.SwarmInfo, error) {
+	if id := strings.TrimSpace(args.SwarmID); id != "" {
+		return e.store.GetSwarm(ctx, id)
+	}
+	if id := strings.TrimSpace(callSwarmID); id != "" && strings.TrimSpace(args.Title) == "" && strings.TrimSpace(args.WorkDir) == "" {
+		return e.store.GetSwarm(ctx, id)
+	}
+	swarms, err := e.store.ListSwarms(ctx)
+	if err != nil {
+		return core.SwarmInfo{}, err
+	}
+	wantTitle := strings.TrimSpace(args.Title)
+	wantDir := ""
+	if strings.TrimSpace(args.WorkDir) != "" {
+		wantDir = filepath.Clean(strings.TrimSpace(args.WorkDir))
+	}
+
+	var matched *core.SwarmInfo
+	for i := range swarms {
+		s := swarms[i]
+		if activeOnly && s.Status != core.SwarmStatusActive {
+			continue
+		}
+		if wantTitle != "" && s.ID != wantTitle && s.Title != wantTitle {
+			continue
+		}
+		if wantDir != "" && filepath.Clean(s.WorkDir) != wantDir {
+			continue
+		}
+		if matched == nil || s.UpdatedAt.After(matched.UpdatedAt) {
+			cp := s
+			matched = &cp
+		}
+	}
+	if matched == nil {
+		return core.SwarmInfo{}, fmt.Errorf("%w: 未找到匹配的活跃蜂群", core.ErrNotFound)
+	}
+	return *matched, nil
+}
+
+func (e *Engine) resolveStartWorkDir(argDir, callDir string) (string, error) {
+	dir := strings.TrimSpace(argDir)
+	if dir == "" {
+		dir = strings.TrimSpace(callDir)
+	}
+	if dir == "" {
+		dir = e.defaultWorkDir
+	}
+	if dir == "" {
+		var err error
+		dir, err = os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("获取当前工作目录失败: %w", err)
+		}
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("解析工作目录失败: %w", err)
+	}
+	return filepath.Clean(abs), nil
+}
+
+func (e *Engine) resolveDefaultHarness(ctx context.Context) string {
+	if e.defaultHarness != "" {
+		return e.defaultHarness
+	}
+	if e.runner != nil {
+		if caps, err := e.runner.Harnesses(ctx); err == nil {
+			for _, c := range caps {
+				if c.Available && c.Name != "" {
+					return c.Name
+				}
+			}
+		}
+	}
+	return "codex"
+}
+
+func (e *Engine) requireSwarm(ctx context.Context, swarmID string) (core.SwarmInfo, error) {
+	id := strings.TrimSpace(swarmID)
+	if id == "" {
+		return core.SwarmInfo{}, fmt.Errorf("%w: 缺少蜂群标识 swarm_id", core.ErrInvalidArgument)
+	}
+	return e.store.GetSwarm(ctx, id)
+}
+
+func sessionKey(swarmID, agentName string) string {
+	return swarmID + "\x00" + strings.ToLower(strings.TrimSpace(agentName))
+}
+
+func (e *Engine) setSession(swarmID, agentName string, handle core.SessionHandle) {
+	e.mu.Lock()
+	e.sessions[sessionKey(swarmID, agentName)] = handle
+	e.mu.Unlock()
+}
+
+func (e *Engine) getSession(swarmID, agentName string) (core.SessionHandle, bool) {
+	e.mu.RLock()
+	h, ok := e.sessions[sessionKey(swarmID, agentName)]
+	e.mu.RUnlock()
+	return h, ok
+}
+
+func (e *Engine) popSession(swarmID, agentName string) (core.SessionHandle, bool) {
+	e.mu.Lock()
+	k := sessionKey(swarmID, agentName)
+	h, ok := e.sessions[k]
+	delete(e.sessions, k)
+	e.mu.Unlock()
+	return h, ok
+}
+
+func decodeStrictArgs(raw json.RawMessage, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("%w: 参数解析失败: %v", core.ErrInvalidArgument, err)
+	}
+	// 确认尾部无多余 JSON 令牌。
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: 参数包含多余尾随内容", core.ErrInvalidArgument)
+	}
+	return nil
+}
+
+func newRandomID(prefix string) string {
+	var buf [8]byte
+	_, _ = rand.Read(buf[:])
+	return prefix + "-" + hex.EncodeToString(buf[:])
+}
+
+func dedupeStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, s := range items {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
