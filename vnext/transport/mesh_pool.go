@@ -418,7 +418,8 @@ func (p *MeshPool) resetAfterStartFail() {
 	p.mu.Unlock()
 }
 
-// Close 优雅退出：发送离线通知、停止心跳与 RPC 协程、清理事件流、关闭 NATS 连接并等待嵌入式服务完全停机。
+// Close 优雅退出：先停止心跳与托管会话并将本机 ActiveAgents 归零，再发送离线通告，
+// 最后关闭 NATS 连接并等待嵌入式服务完全停机。
 func (p *MeshPool) Close() error {
 	p.mu.Lock()
 	if p.closed {
@@ -435,12 +436,6 @@ func (p *MeshPool) Close() error {
 	p.subs = nil
 	p.mu.Unlock()
 
-	if wasStarted && conn != nil && !conn.IsClosed() {
-		// 尽力广播下线通知，让对端节点秒级感知 Offline 而无需苦等 TTL。
-		_ = p.publishAnnounceWithConn(conn, false)
-		_ = conn.FlushTimeout(200 * time.Millisecond)
-	}
-
 	if stopCancel != nil {
 		stopCancel()
 	}
@@ -450,6 +445,13 @@ func (p *MeshPool) Close() error {
 		_ = sub.Unsubscribe()
 	}
 	p.pooled.close()
+
+	if wasStarted && conn != nil && !conn.IsClosed() {
+		// 此时心跳与托管会话均已停止且本机 ActiveAgents 已归零，再尽力广播下线通知，
+		// 让对端节点秒级感知 Online=false 且 ActiveAgents=0，且不会被并发心跳覆写。
+		_ = p.publishAnnounceWithConn(conn, false)
+		_ = conn.FlushTimeout(200 * time.Millisecond)
+	}
 
 	if conn != nil {
 		conn.Close()
@@ -837,6 +839,10 @@ func (p *MeshPool) handleDiscoverMsg(msg *nats.Msg) {
 }
 
 func (p *MeshPool) buildLocalPoolNodeLocked(now time.Time, online bool) core.PoolNode {
+	activeAgents := p.pooled.localActiveCount()
+	if !online {
+		activeAgents = 0
+	}
 	return core.PoolNode{
 		NodeID:       p.cfg.NodeID,
 		Name:         p.cfg.Name,
@@ -845,7 +851,7 @@ func (p *MeshPool) buildLocalPoolNodeLocked(now time.Time, online bool) core.Poo
 		OS:           runtime.GOOS,
 		Arch:         runtime.GOARCH,
 		Harnesses:    cloneCapabilities(p.cachedHarnesses),
-		ActiveAgents: p.pooled.localActiveCount(),
+		ActiveAgents: activeAgents,
 		MaxAgents:    p.cfg.MaxAgents,
 		LastSeenAt:   now,
 	}

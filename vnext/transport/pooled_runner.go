@@ -1146,6 +1146,7 @@ func (r *PooledRunner) close() {
 		hosted = append(hosted, hs)
 		delete(r.hosted, k)
 	}
+	clear(r.localActive)
 	r.mu.Unlock()
 
 	for _, hs := range hosted {

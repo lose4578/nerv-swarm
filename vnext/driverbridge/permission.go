@@ -14,29 +14,30 @@ type parsedPermissionMeta struct {
 	method     string
 	serverName string
 	summary    string
+	command    parsedCommandInput
 }
 
 var readOnlyToolNames = map[string]struct{}{
-	"read":                     {},
-	"read_file":                {},
-	"view_file":                {},
-	"view_file_outline":        {},
-	"view_code_item":           {},
-	"glob":                     {},
-	"grep":                     {},
-	"grep_search":              {},
-	"find_by_name":             {},
-	"find_files":               {},
-	"list_dir":                 {},
-	"ls":                       {},
-	"search_files":             {},
-	"codebase_search":          {},
-	"toolsearch":               {},
-	"list_resources":           {},
-	"read_resource":            {},
-	"listmcpresources":         {},
-	"readmcpresource":          {},
-	"list":                     {},
+	"read":              {},
+	"read_file":         {},
+	"view_file":         {},
+	"view_file_outline": {},
+	"view_code_item":    {},
+	"glob":              {},
+	"grep":              {},
+	"grep_search":       {},
+	"find_by_name":      {},
+	"find_files":        {},
+	"list_dir":          {},
+	"ls":                {},
+	"search_files":      {},
+	"codebase_search":   {},
+	"toolsearch":        {},
+	"list_resources":    {},
+	"read_resource":     {},
+	"listmcpresources":  {},
+	"readmcpresource":   {},
+	"list":              {},
 }
 
 var mutatingToolNames = map[string]struct{}{
@@ -58,10 +59,11 @@ var mutatingToolNames = map[string]struct{}{
 }
 
 // decideHeadlessPermission 为 vNext 无头受管会话给出确定性权限裁决，根治权限回调挂起死锁：
-// 1. 人工提问类（BLOCKED_KIND_QUESTION / AskUserQuestion）直接拒绝并提示自主推进；
-// 2. NERV 自身 MCP 工具或纯只读类工具一律立即批准（优先会话级 ALLOW_ALWAYS，其次 ALLOW_ONCE）；
-// 3. ReadOnly=true 会话对其余写文件/执行命令请求立即回 DENY，让模型毫秒级降级；
-// 4. ReadOnly=false 可写工作区 Worker 自动批准工作区工具调用。
+//  1. 人工提问类（BLOCKED_KIND_QUESTION / AskUserQuestion）直接拒绝并提示自主推进；
+//  2. NERV 自身 MCP 工具或纯只读类工具一律立即批准（优先会话级 ALLOW_ALWAYS，其次 ALLOW_ONCE）；
+//  3. ReadOnly=true 会话仅对白名单内的只读查验与测试命令（如 git diff/status/log、pytest、go test、node --test 等）
+//     批准单次 ALLOW_ONCE（绝不提升为会话级放行），其余写文件、破坏/未知命令或外部写工具立即回 DENY；
+//  4. ReadOnly=false 可写工作区 Worker 自动批准工作区工具调用。
 func decideHeadlessPermission(readOnly bool, pending *spi.PendingNativeRequest) spi.PermissionDecision {
 	if pending == nil {
 		return spi.PermissionDecision{
@@ -81,7 +83,10 @@ func decideHeadlessPermission(readOnly bool, pending *spi.PendingNativeRequest) 
 	}
 
 	if readOnly {
-		return selectDenyDecision(pending.Options, "只读受管会话禁止写文件、执行命令或调用非 NERV 外部写工具，请仅使用只读方式完成分析")
+		if isCommandExecutionPermission(meta) && isSafeReadOnlyCommandInput(meta.command) {
+			return selectAllowOnceDecision(pending.Options)
+		}
+		return selectDenyDecision(pending.Options, "只读受管会话禁止写文件、写/危险命令或调用非 NERV 外部写工具，请仅使用只读查验与测试命令完成核验")
 	}
 
 	return selectAllowDecision(pending.Options)
@@ -104,8 +109,9 @@ func extractPermissionMeta(pending *spi.PendingNativeRequest) parsedPermissionMe
 			Input    json.RawMessage `json:"input"`
 		} `json:"request"`
 		Params *struct {
-			ServerName string `json:"serverName"`
-			Server     string `json:"server"`
+			ServerName string          `json:"serverName"`
+			Server     string          `json:"server"`
+			Command    json.RawMessage `json:"command"`
 			ToolCall   *struct {
 				Name     string          `json:"name"`
 				Title    string          `json:"title"`
@@ -122,6 +128,7 @@ func extractPermissionMeta(pending *spi.PendingNativeRequest) parsedPermissionMe
 
 	meta.method = strings.TrimSpace(envelope.Method)
 	var rawInputs []json.RawMessage
+	var directCmd json.RawMessage
 
 	if envelope.Request != nil && strings.TrimSpace(envelope.Request.ToolName) != "" {
 		meta.toolName = strings.TrimSpace(envelope.Request.ToolName)
@@ -132,6 +139,9 @@ func extractPermissionMeta(pending *spi.PendingNativeRequest) parsedPermissionMe
 	if envelope.Params != nil {
 		if srv := firstNonEmpty(envelope.Params.ServerName, envelope.Params.Server); srv != "" {
 			meta.serverName = srv
+		}
+		if len(envelope.Params.Command) > 0 {
+			directCmd = envelope.Params.Command
 		}
 		if tc := envelope.Params.ToolCall; tc != nil {
 			if meta.toolName == "" {
@@ -156,6 +166,7 @@ func extractPermissionMeta(pending *spi.PendingNativeRequest) parsedPermissionMe
 	if meta.serverName == "" {
 		meta.serverName = extractServerNameFromRawInputs(rawInputs...)
 	}
+	meta.command = extractCommandFromRawInputs(directCmd, rawInputs...)
 	return meta
 }
 
@@ -236,6 +247,21 @@ func selectAllowDecision(options []*nervv1.PermissionOption) spi.PermissionDecis
 					OptionID: strings.TrimSpace(opt.GetOptionId()),
 					Scope:    wantScope,
 				}
+			}
+		}
+	}
+	return spi.PermissionDecision{
+		OptionID: "allow_once",
+		Scope:    nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_ONCE,
+	}
+}
+
+func selectAllowOnceDecision(options []*nervv1.PermissionOption) spi.PermissionDecision {
+	for _, opt := range options {
+		if opt != nil && opt.GetScope() == nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_ONCE && strings.TrimSpace(opt.GetOptionId()) != "" {
+			return spi.PermissionDecision{
+				OptionID: strings.TrimSpace(opt.GetOptionId()),
+				Scope:    nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_ONCE,
 			}
 		}
 	}

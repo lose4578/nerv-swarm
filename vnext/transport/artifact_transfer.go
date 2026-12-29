@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -186,7 +188,7 @@ func NewPeerArtifactClient(cfg PeerArtifactClientConfig) (*PeerArtifactClient, e
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: timeout}
+		hc = newLoopbackSafeHTTPClient(timeout)
 	}
 	return &PeerArtifactClient{
 		maxBytes:  maxBytes,
@@ -194,6 +196,56 @@ func NewPeerArtifactClient(cfg PeerArtifactClientConfig) (*PeerArtifactClient, e
 		actorHint: strings.TrimSpace(cfg.ActorHint),
 		client:    hc,
 	}, nil
+}
+
+// newLoopbackSafeHTTPClient 构造对回环地址强制直连绕过代理的 HTTP 客户端，
+// 防止宿主设置 http_proxy=socks5://... 且缺少 NO_PROXY 时劫持同机/隧道回环对象拉取。
+func newLoopbackSafeHTTPClient(timeout time.Duration) *http.Client {
+	return newLoopbackSafeHTTPClientWithFallbackProxy(timeout, http.ProxyFromEnvironment)
+}
+
+func newLoopbackSafeHTTPClientWithFallbackProxy(timeout time.Duration, fallback func(*http.Request) (*url.URL, error)) *http.Client {
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.Proxy = newLoopbackBypassProxy(fallback)
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
+}
+
+func newLoopbackBypassProxy(fallback func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
+	if fallback == nil {
+		fallback = http.ProxyFromEnvironment
+	}
+	return func(req *http.Request) (*url.URL, error) {
+		if req != nil && req.URL != nil && isLoopbackHost(req.URL.Hostname()) {
+			return nil, nil
+		}
+		return fallback(req)
+	}
+}
+
+func loopbackBypassProxy(req *http.Request) (*url.URL, error) {
+	if req != nil && req.URL != nil && isLoopbackHost(req.URL.Hostname()) {
+		return nil, nil
+	}
+	return http.ProxyFromEnvironment(req)
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 // Fetch 从指定对端基地址按内容寻址拉取对象，执行有界读取并强制重算 SHA-256。

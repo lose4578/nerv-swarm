@@ -319,6 +319,10 @@ func (d *Driver) startSession(ctx context.Context, key *nervv1.OpKey, digest []b
 	// 3. thread/start 或 thread/resume
 	method := "thread/start"
 	params := map[string]any{}
+	effectiveWorkDir := strings.TrimSpace(spec.WorkDir)
+	if effectiveWorkDir == "" && spec.HolderSpec != nil {
+		effectiveWorkDir = strings.TrimSpace(spec.HolderSpec.GetWorkDir())
+	}
 	if spec.WorkDir != "" {
 		params["cwd"] = spec.WorkDir
 	}
@@ -329,11 +333,18 @@ func (d *Driver) startSession(ctx context.Context, key *nervv1.OpKey, digest []b
 		params["sandbox"] = sandbox
 		params["approvalPolicy"] = approval
 	}
+	threadConfig := map[string]any{}
 	effort := strings.TrimSpace(spec.Effort)
 	if effort != "" {
-		params["config"] = map[string]any{
-			"model_reasoning_effort": effort,
+		threadConfig["model_reasoning_effort"] = effort
+	}
+	if writableRoots := codexWorkspaceWritableRoots(spec.PermissionMode, effectiveWorkDir); len(writableRoots) > 0 {
+		threadConfig["sandbox_workspace_write"] = map[string]any{
+			"writable_roots": writableRoots,
 		}
+	}
+	if len(threadConfig) > 0 {
+		params["config"] = threadConfig
 	}
 	if resumeThreadID != "" {
 		method = "thread/resume"
@@ -1084,6 +1095,11 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64) *holderv1.HolderS
 		env["NERV_AGENT_UDS"] = spec.AgentUDS
 	}
 
+	workDir := spec.WorkDir
+	if workDir == "" && spec.HolderSpec != nil {
+		workDir = spec.HolderSpec.GetWorkDir()
+	}
+
 	var args []string
 	if spec.HolderSpec != nil && len(spec.HolderSpec.GetArgs()) > 0 {
 		args = append(args, spec.HolderSpec.GetArgs()...)
@@ -1103,6 +1119,11 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64) *holderv1.HolderS
 			// 实证确认官方配置项 default_tools_approval_mode="approve" 仅放行受管 nerv_agent 控制面 MCP，保持工作区沙箱不变。
 			args = append(args, "-c", fmt.Sprintf(`mcp_servers.%s.default_tools_approval_mode="approve"`, managedMCPServerKey))
 		}
+	}
+	if writableRoots := codexWorkspaceWritableRoots(spec.PermissionMode, workDir); len(writableRoots) > 0 {
+		// Codex 0.180.0 workspace-write 沙箱会将 linked git worktree 的 gitdir 只读挂载；
+		// 通过启动参数与线程配置同步注入 writable_roots=[gitdir, commondir]，确保在受管 worktree 内可直接 git add/commit。
+		args = append(args, "-c", fmt.Sprintf("sandbox_workspace_write.writable_roots=%s", formatTOMLStringArray(writableRoots)))
 	}
 
 	var connEpoch uint64 = 1
@@ -1127,11 +1148,6 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64) *holderv1.HolderS
 		}
 		orphanPolicy = hs.GetOrphanGracePolicy()
 		orphanGraceMs = hs.GetOrphanGraceMs()
-	}
-
-	workDir := spec.WorkDir
-	if workDir == "" && spec.HolderSpec != nil {
-		workDir = spec.HolderSpec.GetWorkDir()
 	}
 
 	return &holderv1.HolderSpawnSpec{

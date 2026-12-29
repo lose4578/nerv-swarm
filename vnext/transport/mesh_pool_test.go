@@ -744,6 +744,97 @@ func TestMeshPoolConfigValidationAndEphemeralPortAndLeafTLS(t *testing.T) {
 	})
 }
 
+// TestMeshPoolCloseResetsActiveAgentsInOfflineAnnouncement 验证 R2-5b：
+// 当 Leaf 节点仍托管着活跃 Agent 时直接调用 Close() 优雅退出，广播给 Hub 的离线通告中
+// 必须已将 ActiveAgents 归零（Online=false, ActiveAgents=0），彻底消除离线快照残留 active_agents: 1。
+func TestMeshPoolCloseResetsActiveAgentsInOfflineAnnouncement(t *testing.T) {
+	ctx := context.Background()
+
+	hubRunner := newTestMockRunner([]core.HarnessCapability{{Name: "claude", Available: true}}, nil)
+	leafRunner := newTestMockRunner([]core.HarnessCapability{{Name: "codex", Available: true}}, nil)
+
+	hub, err := NewMeshPool(MeshConfig{
+		Mode:             ModeHub,
+		NodeID:           "offline-hub",
+		ClientListenAddr: "127.0.0.1:0",
+		LeafListenAddr:   "127.0.0.1:0",
+		LocalRunner:      hubRunner,
+		AnnounceInterval: 100 * time.Millisecond,
+		NodeTTL:          2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("构造 offline-hub 失败: %v", err)
+	}
+	if err := hub.Start(ctx); err != nil {
+		t.Fatalf("启动 offline-hub 失败: %v", err)
+	}
+	defer func() { _ = hub.Close() }()
+
+	leaf, err := NewMeshPool(MeshConfig{
+		Mode:               ModeLeaf,
+		NodeID:             "offline-leaf",
+		ClientListenAddr:   "127.0.0.1:0",
+		HubURL:             hub.LeafURL(),
+		LocalRunner:        leafRunner,
+		AnnounceInterval:   100 * time.Millisecond,
+		NodeTTL:            2 * time.Second,
+		LeafConnectTimeout: 3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("构造 offline-leaf 失败: %v", err)
+	}
+	if err := leaf.Start(ctx); err != nil {
+		t.Fatalf("启动 offline-leaf 失败: %v", err)
+	}
+
+	waitUntil(t, 3*time.Second, "offline-hub 发现 offline-leaf 在线", func() bool {
+		_, ok := hub.isPeerOnline("offline-leaf")
+		return ok
+	})
+
+	// 在 offline-leaf 上启动 1 个活跃会话且不提前 Kill，复现优雅退出窗口
+	if _, err := hub.PooledRunner().SpawnOnNode(ctx, "offline-leaf", core.SpawnRequest{
+		SwarmID:   "sw-close",
+		AgentID:   "active-on-leaf",
+		AgentName: "bridge-fixer",
+		Role:      core.AgentRoleWorker,
+		Harness:   "codex",
+	}); err != nil {
+		t.Fatalf("在 offline-leaf 启动活跃会话失败: %v", err)
+	}
+
+	waitUntil(t, 2*time.Second, "offline-hub 观察到 offline-leaf active_agents=1", func() bool {
+		p, ok := hub.isPeerOnline("offline-leaf")
+		return ok && p.ActiveAgents == 1
+	})
+
+	// 直接关闭 leaf：必须先停止本机 runner/心跳并清零 ActiveAgents，再发离线通告
+	if err := leaf.Close(); err != nil {
+		t.Fatalf("关闭 offline-leaf 失败: %v", err)
+	}
+	if got := leaf.PooledRunner().localActiveCount(); got != 0 {
+		t.Fatalf("leaf.Close() 后本机 localActiveCount 必须归零，实际: %d", got)
+	}
+
+	// Hub 应秒级收到离线通告（远早于 2s TTL），且快照 ActiveAgents 严格为 0
+	waitUntil(t, 1*time.Second, "offline-hub 收到 offline-leaf 离线通告且 ActiveAgents=0", func() bool {
+		for _, peer := range hub.PeerNodes() {
+			if peer.NodeID == "offline-leaf" {
+				return !peer.Online && peer.ActiveAgents == 0
+			}
+		}
+		return false
+	})
+
+	for _, n := range hub.ListNodes() {
+		if n.NodeID == "offline-leaf" {
+			if n.Online || n.ActiveAgents != 0 {
+				t.Fatalf("Hub ListNodes 中离线节点快照异常: Online=%v ActiveAgents=%d", n.Online, n.ActiveAgents)
+			}
+		}
+	}
+}
+
 func newTestSelfSignedTLS(t *testing.T) (*tls.Config, *tls.Config) {
 	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

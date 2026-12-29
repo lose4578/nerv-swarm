@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"runtime"
 	"strings"
 	"testing"
@@ -304,5 +305,112 @@ func TestTransparentStoreLocalCacheAndPeerFallbackAndTamper(t *testing.T) {
 	}
 	if _, err := localStore.GetArtifact(ctx, wantSHA); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("被篡改的对象严禁落盘至本地缓存，实际本机查询结果: %v", err)
+	}
+}
+
+// TestPeerArtifactClientBypassesProxyForLoopback 验证 R2-5b：
+// 即使宿主配置了不可达的 socks5 代理且未设置 NO_PROXY，NewPeerArtifactClient 构造的默认客户端
+// 对 127.0.0.1 / localhost / ::1 回环地址仍强制直连绕过代理，而非回环地址继续遵循环境变量代理。
+func TestPeerArtifactClientBypassesProxyForLoopback(t *testing.T) {
+	deadProxyURL, err := url.Parse("socks5://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alwaysDeadProxy := func(*http.Request) (*url.URL, error) {
+		return deadProxyURL, nil
+	}
+	bypassWithDeadProxy := newLoopbackBypassProxy(alwaysDeadProxy)
+
+	// 1. 验证回环地址全部绕过代理，非回环地址委托给 fallback / http.ProxyFromEnvironment
+	for _, loopbackURL := range []string{
+		"http://127.0.0.1:19623/v1/internal/artifacts/abc",
+		"http://localhost:19623/v1/internal/artifacts/abc",
+		"http://[::1]:19623/v1/internal/artifacts/abc",
+		"http://sub.localhost:19623/v1/internal/artifacts/abc",
+	} {
+		u, err := url.Parse(loopbackURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p, err := bypassWithDeadProxy(&http.Request{URL: u}); err != nil || p != nil {
+			t.Fatalf("回环地址 %s 必须绕过坏代理返回 (nil, nil)，实际: proxy=%v err=%v", loopbackURL, p, err)
+		}
+		if p, err := loopbackBypassProxy(&http.Request{URL: u}); err != nil || p != nil {
+			t.Fatalf("默认 loopbackBypassProxy 对回环地址 %s 必须返回 (nil, nil)，实际: proxy=%v err=%v", loopbackURL, p, err)
+		}
+	}
+	for _, remoteURL := range []string{
+		"http://100.64.0.1:19623/v1/internal/artifacts/abc",
+		"http://example.com:8080/v1/internal/artifacts/abc",
+	} {
+		u, err := url.Parse(remoteURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := &http.Request{URL: u}
+		if p, err := bypassWithDeadProxy(req); err != nil || p == nil || p.String() != deadProxyURL.String() {
+			t.Fatalf("非回环地址 %s 应委托给代理 %s，实际: proxy=%v err=%v", remoteURL, deadProxyURL, p, err)
+		}
+		wantEnv, wantErr := http.ProxyFromEnvironment(req)
+		gotEnv, gotErr := loopbackBypassProxy(req)
+		if (gotErr != nil) != (wantErr != nil) || fmt.Sprint(gotEnv) != fmt.Sprint(wantEnv) {
+			t.Fatalf("非回环地址 %s 默认路由应与 http.ProxyFromEnvironment 一致: got=(%v,%v) want=(%v,%v)",
+				remoteURL, gotEnv, gotErr, wantEnv, wantErr)
+		}
+	}
+
+	// 2. 端到端通过 127.0.0.1 与 localhost 真实拉取对象，绝不被坏 socks5://127.0.0.1:1 代理劫持
+	ctx := context.Background()
+	remoteStore := newTestMemStore()
+	payload := []byte("回环免代理跨机对象拉取回归验证载荷")
+	saved, err := remoteStore.PutArtifact(ctx, core.Artifact{
+		SwarmID:     "sw-proxy",
+		ContentType: "text/plain",
+		Data:        payload,
+	})
+	if err != nil {
+		t.Fatalf("写入测试对象失败: %v", err)
+	}
+
+	srv := startTestArtifactServer(t, remoteStore, nil, nil)
+	defaultClient, err := NewPeerArtifactClient(PeerArtifactClientConfig{})
+	if err != nil {
+		t.Fatalf("构造默认 PeerArtifactClient 失败: %v", err)
+	}
+	defer defaultClient.CloseIdleConnections()
+
+	// 验证默认客户端确实挂载了自定义 Transport.Proxy
+	tr, ok := defaultClient.client.Transport.(*http.Transport)
+	if !ok || tr.Proxy == nil {
+		t.Fatalf("默认 PeerArtifactClient 必须使用带回环免代理 Proxy 函数的自定义 http.Transport")
+	}
+
+	deadProxyClient, err := NewPeerArtifactClient(PeerArtifactClientConfig{
+		HTTPClient: newLoopbackSafeHTTPClientWithFallbackProxy(DefaultArtifactTimeout, alwaysDeadProxy),
+	})
+	if err != nil {
+		t.Fatalf("构造带坏环境代理回退的客户端失败: %v", err)
+	}
+	defer deadProxyClient.CloseIdleConnections()
+
+	for _, tc := range []struct {
+		name   string
+		client *PeerArtifactClient
+		base   string
+	}{
+		{"default_127.0.0.1", defaultClient, srv.URL},
+		{"default_localhost", defaultClient, strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)},
+		{"dead_socks5_127.0.0.1", deadProxyClient, srv.URL},
+		{"dead_socks5_localhost", deadProxyClient, strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.client.Fetch(ctx, tc.base, saved.URI)
+			if err != nil {
+				t.Fatalf("回环拉取 (%s) 失败: %v", tc.base, err)
+			}
+			if !bytes.Equal(got.Data, payload) {
+				t.Fatalf("回环拉取 (%s) 内容不符", tc.base)
+			}
+		})
 	}
 }

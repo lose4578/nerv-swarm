@@ -1393,7 +1393,7 @@ func TestBridgeRunnerHeadlessPermissionAutoReply(t *testing.T) {
 		t.Fatalf("无头会话 AskUserQuestion 必须 DENY，实际: %+v", r4.decision)
 	}
 
-	// 2. ACP/Antigravity ReadOnly=true：run_command 与外部 MCP 必须回精确 acp_reject_once_id；list_resources(nerv) 回 acp_allow_once_id
+	// 2. ACP/Antigravity ReadOnly=true：安全只读命令（ls -la）放行 acp_allow_once_id；危险命令与外部 MCP 回精确 acp_reject_once_id；list_resources(nerv) 回 acp_allow_once_id
 	agyStub.mu.Lock()
 	fbAgyRO := agyStub.facts[hAgyRO.AgentID]
 	agyStub.mu.Unlock()
@@ -1402,23 +1402,39 @@ func TestBridgeRunnerHeadlessPermissionAutoReply(t *testing.T) {
 		Kind:       spi.FactNativeRequestPending,
 		InstanceID: hAgyRO.AgentID,
 		PendingRequest: &spi.PendingNativeRequest{
-			RequestKey: &nervv1.RequestKey{InstanceId: hAgyRO.AgentID, NativeRequestId: "acp-exec-1", RequestGeneration: 1},
+			RequestKey: &nervv1.RequestKey{InstanceId: hAgyRO.AgentID, NativeRequestId: "acp-exec-safe", RequestGeneration: 1},
 			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
 			Summary:    "ls -la",
-			RawPayload: []byte(`{"jsonrpc":"2.0","id":"acp-exec-1","method":"session/request_permission","params":{"toolCall":{"name":"run_command","kind":"execute","rawInput":{"command":"ls -la"}}}}`),
+			RawPayload: []byte(`{"jsonrpc":"2.0","id":"acp-exec-safe","method":"session/request_permission","params":{"toolCall":{"name":"run_command","kind":"execute","rawInput":{"command":"ls -la"}}}}`),
 			Options:    acpOpts,
 		},
 	})
-	rAgyExec := waitReply(agyStub.permReplyCh, "acp-exec-1")
-	if rAgyExec.decision.OptionID != "acp_reject_once_id" || rAgyExec.decision.Scope != nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_DENY {
-		t.Fatalf("ACP ReadOnly 下 run_command 必须回精确 reject_once OptionID，实际: %+v", rAgyExec.decision)
+	rAgyExecSafe := waitReply(agyStub.permReplyCh, "acp-exec-safe")
+	if rAgyExecSafe.decision.OptionID != "acp_allow_once_id" || rAgyExecSafe.decision.Scope != nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_ONCE {
+		t.Fatalf("ACP ReadOnly 下安全只读 run_command(ls -la) 应放行 allow_once，实际: %+v", rAgyExecSafe.decision)
 	}
 
 	fbAgyRO.Emit(spi.DriverFact{
 		Kind:       spi.FactNativeRequestPending,
 		InstanceID: hAgyRO.AgentID,
 		PendingRequest: &spi.PendingNativeRequest{
-			RequestKey: &nervv1.RequestKey{InstanceId: hAgyRO.AgentID, NativeRequestId: "acp-ext-mcp", RequestGeneration: 2},
+			RequestKey: &nervv1.RequestKey{InstanceId: hAgyRO.AgentID, NativeRequestId: "acp-exec-deny", RequestGeneration: 2},
+			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
+			Summary:    "rm -rf /tmp/x",
+			RawPayload: []byte(`{"jsonrpc":"2.0","id":"acp-exec-deny","method":"session/request_permission","params":{"toolCall":{"name":"run_command","kind":"execute","rawInput":{"CommandLine":"rm -rf /tmp/x"}}}}`),
+			Options:    acpOpts,
+		},
+	})
+	rAgyExecDeny := waitReply(agyStub.permReplyCh, "acp-exec-deny")
+	if rAgyExecDeny.decision.OptionID != "acp_reject_once_id" || rAgyExecDeny.decision.Scope != nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_DENY {
+		t.Fatalf("ACP ReadOnly 下危险 run_command 必须回精确 reject_once OptionID，实际: %+v", rAgyExecDeny.decision)
+	}
+
+	fbAgyRO.Emit(spi.DriverFact{
+		Kind:       spi.FactNativeRequestPending,
+		InstanceID: hAgyRO.AgentID,
+		PendingRequest: &spi.PendingNativeRequest{
+			RequestKey: &nervv1.RequestKey{InstanceId: hAgyRO.AgentID, NativeRequestId: "acp-ext-mcp", RequestGeneration: 3},
 			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
 			Summary:    "MCP Tool drop_db",
 			RawPayload: []byte(`{"jsonrpc":"2.0","id":"acp-ext-mcp","method":"session/request_permission","params":{"toolCall":{"name":"call_mcp_tool","kind":"execute","args":{"ServerName":"external","ToolName":"drop_db"}}}}`),
@@ -1434,7 +1450,7 @@ func TestBridgeRunnerHeadlessPermissionAutoReply(t *testing.T) {
 		Kind:       spi.FactNativeRequestPending,
 		InstanceID: hAgyRO.AgentID,
 		PendingRequest: &spi.PendingNativeRequest{
-			RequestKey: &nervv1.RequestKey{InstanceId: hAgyRO.AgentID, NativeRequestId: "acp-nerv-list", RequestGeneration: 3},
+			RequestKey: &nervv1.RequestKey{InstanceId: hAgyRO.AgentID, NativeRequestId: "acp-nerv-list", RequestGeneration: 4},
 			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
 			Summary:    "list_resources(nerv)",
 			RawPayload: []byte(`{"jsonrpc":"2.0","id":"acp-nerv-list","method":"session/request_permission","params":{"toolCall":{"name":"list_resources","kind":"other","args":{"ServerName":"nerv"}}}}`),
