@@ -21,6 +21,7 @@ func (m *BoardTUIModel) openMap() {
 func (m *BoardTUIModel) openForum() {
 	m.lists[listForum] = listState{}
 	m.forum = forumSearch{gen: m.forum.gen + 1}
+	m.memoryHits = nil
 	m.openCard(&overlayLayer{kind: layerForum, tone: toneMauve})
 }
 
@@ -72,8 +73,14 @@ func (m *BoardTUIModel) layerCrumb(ly *overlayLayer) string {
 	case layerMap:
 		return home + crumbSep + "全局总览图"
 	case layerForum:
+		if m.isVNext() {
+			return home + crumbSep + "项目活记忆"
+		}
 		return home + crumbSep + "广场论坛"
 	case layerInbox:
+		if m.isVNext() {
+			return home + crumbSep + "待人工介入"
+		}
 		return home + crumbSep + "待审批中心"
 	case layerPalette:
 		return home + crumbSep + "操作菜单"
@@ -84,6 +91,21 @@ func (m *BoardTUIModel) layerCrumb(ly *overlayLayer) string {
 	case layerRoom:
 		rm := ly.subject.(BoardRoomItem)
 		return m.workspaceName() + crumbSep + "讨论室：" + firstNonEmpty(rm.Topic, rm.RoomScopeRef)
+	case layerDebate:
+		db := ly.subject.(BoardDebate)
+		return m.workspaceName() + crumbSep + "异构盲评：" + firstNonEmpty(db.Topic, db.ID)
+	case layerArtifact:
+		uri := ""
+		if ly.artifact != nil {
+			uri = ly.artifact.uri
+		}
+		return m.workspaceName() + crumbSep + "归档原文：" + firstNonEmpty(uri, "artifact")
+	case layerDiff:
+		name := ""
+		if ly.diff != nil {
+			name = ly.diff.agentName
+		}
+		return m.workspaceName() + crumbSep + "交付 Diff：" + firstNonEmpty(name, "worktree")
 	case layerExplain:
 		return m.workspaceName() + crumbSep + "查卡顿原因：" + ly.subject.(BoardAgentItem).Name
 	case layerDetail:
@@ -164,7 +186,11 @@ func (m *BoardTUIModel) listPane(ly *overlayLayer, r uiRect, titled bool) ([]str
 	items := m.items(id)
 	var out []string
 	if titled {
-		title := map[listID]string{listMap: "节点 → 项目 → 蜂群 → 成员", listNodes: "全部节点", listForum: "帖子", listStar: "成员"}[id]
+		forumTitle := "帖子"
+		if m.isVNext() {
+			forumTitle = "活记忆"
+		}
+		title := map[listID]string{listMap: "节点 → 项目 → 蜂群 → 成员", listNodes: "全部节点", listForum: forumTitle, listStar: "成员"}[id]
 		count := "0"
 		if len(items) > 0 {
 			count = fmt.Sprintf("%d/%d", m.lists[id].cursor+1, len(items))
@@ -222,6 +248,18 @@ func (m *BoardTUIModel) listCardHead(ly *overlayLayer, w int) []string {
 		}
 		return []string{spread(line, t.subtle.Render("←→ 切换"), w)}
 	case layerForum:
+		if m.isVNext() {
+			switch {
+			case m.forum.loading:
+				return []string{t.pill("正在 FTS5 检索「"+truncateDisplayWidth(m.forum.query, w/2)+"」…", toneInfo)}
+			case m.forum.err != nil:
+				return []string{t.pill("检索失败", toneDanger) + " " + t.fg(toneDanger).Render(oneLine(m.forum.err.Error()))}
+			case m.forum.query != "":
+				return []string{t.pill(fmt.Sprintf("「%s」命中 %d 条活记忆", truncateDisplayWidth(m.forum.query, w/2), len(m.memoryHits)), toneOK) + t.muted.Render(" 按 / 改关键词，留空恢复全部")}
+			default:
+				return []string{t.muted.Render(truncateDisplayWidth("项目共享活记忆（CJK FTS5）· 按 / 全文搜索 · 按 v 展开溯源引用", w))}
+			}
+		}
 		switch {
 		case m.forum.loading:
 			return []string{t.pill("正在检索「"+truncateDisplayWidth(m.forum.query, w/2)+"」…", toneInfo)}
@@ -251,11 +289,25 @@ func (m *BoardTUIModel) listCardActions(ly *overlayLayer) []keyAction {
 		}
 		actions = []keyAction{actEnter(label), {key: "right", hint: "←→", label: "切子视图"}, act("/", "筛选")}
 	case layerForum:
-		actions = []keyAction{act("n", "发帖"), actEnter("读全文"), act("/", "搜索")}
+		if m.isVNext() {
+			actions = []keyAction{actEnter("读全文"), act("/", "搜索")}
+			if findArtifactURIForSubject(m.layerSubject(ly)) != "" {
+				actions = append(actions, act("v", "展开引用"))
+			}
+		} else {
+			actions = []keyAction{act("n", "发帖"), actEnter("读全文"), act("/", "搜索")}
+		}
 	default:
-		actions = []keyAction{act("m", "发消息"), act("n", "添加成员")}
-		if _, ok := m.layerSubject(ly).(BoardAgentItem); ok {
-			actions, _ = m.agentActions()
+		if m.isVNext() {
+			actions = []keyAction{act("m", "主对话"), actEnter("放大")}
+			if ag, ok := m.layerSubject(ly).(BoardAgentItem); ok && agentHasWorktree(ag) {
+				actions = append(actions, act("d", "交付Diff"))
+			}
+		} else {
+			actions = []keyAction{act("m", "发消息"), act("n", "添加成员")}
+			if _, ok := m.layerSubject(ly).(BoardAgentItem); ok {
+				actions, _ = m.agentActions()
+			}
 		}
 	}
 	if m.tier() == layoutWide {
@@ -300,9 +352,11 @@ func (m *BoardTUIModel) listCardKey(ly *overlayLayer, ks string) tea.Cmd {
 		return cmd
 	}
 	switch {
+	case m.isVNext() && ly.kind == layerForum && ks == "v":
+		return m.openVNextArtifactForSubject(m.layerSubject(ly))
 	case ks == "o" || ks == "w" || ly.kind == layerStar:
 		return m.actionKey(ks, m.layerSubject(ly))
-	case ly.kind == layerForum && (ks == "n" || ks == "m"):
+	case !m.isVNext() && ly.kind == layerForum && (ks == "n" || ks == "m"):
 		return m.openForumPostForm()
 	}
 	return nil
@@ -347,6 +401,9 @@ func (m *BoardTUIModel) jumpTo(key, agentKey string) tea.Cmd {
 // ---------- 待审批中心 ----------
 
 func (m *BoardTUIModel) renderInboxCard(ly *overlayLayer) string {
+	if m.isVNext() {
+		return m.renderVNextInboxCard(ly)
+	}
 	t, w := m.theme, ly.rect.w-4
 	cards := m.items(listCards)
 	if len(cards) == 0 {
@@ -371,6 +428,9 @@ func (m *BoardTUIModel) renderInboxCard(ly *overlayLayer) string {
 }
 
 func (m *BoardTUIModel) inboxKey(ly *overlayLayer, ks string) tea.Cmd {
+	if m.isVNext() {
+		return m.vnextInboxKey(ly, ks)
+	}
 	card, _ := m.listSubject(listCards).(BoardInboxCard)
 	step := 0
 	switch ks {
@@ -447,11 +507,11 @@ func (m *BoardTUIModel) readerActions(ly *overlayLayer) []keyAction {
 		actions, more := m.agentActions()
 		return slices.DeleteFunc(append(actions, more...), func(a keyAction) bool { return a.key == "e" })
 	case layerDetail:
-		v := m.describe(ly.subject, 40)
+		v := m.describeOpts(ly.subject, 40, true)
 		if _, ok := ly.subject.(BoardForumPostItem); ok {
 			return []keyAction{act("n", "发帖")}
 		}
-		return slices.DeleteFunc(append(v.actions, v.more...), func(a keyAction) bool { return a.key == "enter" })
+		return slices.DeleteFunc(append(v.actions, v.more...), func(a keyAction) bool { return a.key == "enter" && a.label != "回复主控" })
 	default:
 		return nil
 	}
@@ -463,11 +523,15 @@ func (m *BoardTUIModel) renderReaderLayer(ly *overlayLayer) string {
 	var head []string
 	switch ly.kind {
 	case layerHelp:
-		m.helpBody(d)
+		if m.isVNext() {
+			m.vnextHelpBody(d)
+		} else {
+			m.helpBody(d)
+		}
 	case layerExplain:
 		m.explainBody(d, ly)
 	default:
-		v := m.describe(ly.subject, w)
+		v := m.describeOpts(ly.subject, w, true)
 		head = []string{m.headingLine(v, w), t.inactiveBorder.Render(strings.Repeat("─", w))}
 		d.lines = v.lines
 	}
@@ -487,6 +551,23 @@ func (m *BoardTUIModel) readerKey(ly *overlayLayer, ks string) tea.Cmd {
 	}
 	if cmd, ok := m.globalKey(ks); ok {
 		return cmd
+	}
+	if m.isVNext() && ly.kind != layerArtifact && ly.kind != layerDiff && ly.kind != layerHelp {
+		switch ks {
+		case "v":
+			return m.openVNextArtifactForSubject(ly.subject)
+		case "d":
+			if _, ok := ly.subject.(BoardAgentItem); ok {
+				return m.openVNextDiffForSubject(ly.subject)
+			}
+			if _, ok := ly.subject.(BoardDeliveryItem); ok {
+				return m.openVNextDiffForSubject(ly.subject)
+			}
+		case "enter":
+			if esc, ok := ly.subject.(BoardArbiterEscalation); ok {
+				return m.openVNextEscalationReplyForm(esc)
+			}
+		}
 	}
 	if rm, ok := ly.subject.(BoardRoomItem); ok { // 不允许的操作由表单入口说明原因
 		switch ks {

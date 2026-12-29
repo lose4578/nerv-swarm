@@ -169,6 +169,12 @@ type BoardTUIModel struct {
 	forum        forumSearch
 	detail       detailLoader
 
+	// vNext 玻璃观察窗专属状态（旧 ConnectRPC 模式为零值，零开销）。
+	vnextMode   bool
+	memoryHits  []BoardMemoryEntry
+	artifactGen uint64
+	diffGen     uint64
+
 	streamLive       bool
 	refreshInFlight  bool
 	refreshGen       uint64
@@ -220,11 +226,13 @@ func NewBoardTUIModelWithConfig(ctx context.Context, cfg BoardTUIConfig) *BoardT
 	fi := newConfiguredTextInput("输入关键词，Enter 确认，Esc 清除", 80, true)
 	fi.Prompt = "/ "
 
+	vnext := cfg.VNextMode || (cfg.Backend != nil && cfg.Backend.Mode() == "vnext")
 	return &BoardTUIModel{
 		ctx:              ctx,
 		cfg:              cfg,
 		theme:            newTUITheme(true),
 		isDark:           true,
+		vnextMode:        vnext,
 		Host:             cfg.Host,
 		SelectedSwarm:    strings.TrimSpace(cfg.InitialSwarm),
 		width:            w,
@@ -310,6 +318,8 @@ func (m *BoardTUIModel) findSubject(key string) any {
 	for _, group := range [][]any{
 		anySlice(s.Projects), anySlice(s.Swarms), anySlice(s.Agents), anySlice(s.Nodes), anySlice(s.Messages),
 		anySlice(s.Rooms), anySlice(s.Tasks), anySlice(s.InboxCards), anySlice(s.ForumPosts),
+		anySlice(s.Debates), anySlice(s.ArbiterRecords), anySlice(s.Escalations), anySlice(s.MemoryEntries),
+		anySlice(m.vnextDeliveries()),
 	} {
 		if i := indexOfSubject(group, key); i >= 0 {
 			return group[i]
@@ -457,6 +467,31 @@ func (m *BoardTUIModel) handleMsg(msg tea.Msg) tea.Cmd {
 			m.clampCursors()
 		}
 
+	case memorySearchMsg:
+		if msg.gen == m.forum.gen {
+			m.forum.loading = false
+			m.memoryHits, m.forum.err = msg.entries, msg.err
+			m.clampCursors()
+		}
+
+	case artifactLoadedMsg:
+		for _, ly := range m.layers {
+			if ly.kind == layerArtifact && ly.artifact != nil && ly.artifact.gen == msg.gen {
+				ly.artifact.loading = false
+				ly.artifact.content = msg.content
+				ly.artifact.err = msg.err
+			}
+		}
+
+	case diffLoadedMsg:
+		for _, ly := range m.layers {
+			if ly.kind == layerDiff && ly.diff != nil && ly.diff.gen == msg.gen {
+				ly.diff.loading = false
+				ly.diff.patch = msg.patch
+				ly.diff.err = msg.err
+			}
+		}
+
 	case actionDoneMsg:
 		return m.applyActionDone(msg)
 
@@ -594,11 +629,12 @@ func (m *BoardTUIModel) clearFilter(id listID) {
 	m.lists[id].filter = ""
 	if id == listForum {
 		m.forum = forumSearch{gen: m.forum.gen + 1}
+		m.memoryHits = nil
 	}
 	m.clampCursors()
 }
 
-// submitForumSearch 将论坛卡的本地筛选词提交为服务端 CJK FTS5 检索；空词等价于恢复全量列表。
+// submitForumSearch 将论坛/活记忆卡的本地筛选词提交为服务端 CJK FTS5 检索；空词等价于恢复全量列表。
 func (m *BoardTUIModel) submitForumSearch() tea.Cmd {
 	query := m.lists[listForum].filter
 	if query == "" {
@@ -607,6 +643,10 @@ func (m *BoardTUIModel) submitForumSearch() tea.Cmd {
 	}
 	m.lists[listForum] = listState{}
 	m.forum = forumSearch{query: query, gen: m.forum.gen + 1, loading: true}
+	if m.isVNext() {
+		m.memoryHits = nil
+		return cmdVNextSearchMemory(m.ctx, m.cfg.Backend, m.currentMemoryProjectID(), query, m.forum.gen)
+	}
 	return cmdSearchForum(m.ctx, m.cfg.Clients, query, m.forum.gen)
 }
 
@@ -692,7 +732,17 @@ func (m *BoardTUIModel) handleKey(ks string) tea.Cmd {
 		m.cycleChannel(-1)
 	case ".", ">":
 		m.cycleChannel(1)
+	case "v":
+		if m.isVNext() {
+			return m.openVNextArtifactForSubject(m.currentSubject())
+		}
 	case "a", "d":
+		if m.isVNext() {
+			if ks == "d" {
+				return m.openVNextDiffForSubject(m.currentSubject())
+			}
+			return nil
+		}
 		return m.decideCard(m.actionableCard(), ks == "a")
 	default:
 		if delta, ok := cursorDelta(ks); ok {
@@ -727,6 +777,31 @@ func cursorDelta(ks string) (int, bool) {
 
 // actionKey 执行针对对象的动作键；底层工作台与悬浮卡共用，subject 即界面正在展示的对象。
 func (m *BoardTUIModel) actionKey(ks string, subject any) tea.Cmd {
+	if m.isVNext() {
+		switch ks {
+		case "m":
+			if esc, ok := subject.(BoardArbiterEscalation); ok {
+				return m.openVNextEscalationReplyForm(esc)
+			}
+			return m.openVNextChatForm(m.SelectedSwarm, "")
+		case "d":
+			return m.openVNextDiffForSubject(subject)
+		case "v":
+			return m.openVNextArtifactForSubject(subject)
+		case "f":
+			ag, ok := subject.(BoardAgentItem)
+			if !ok {
+				return m.showToast(toastWarn, "请先选中一个成员")
+			}
+			if m.cfg.OnFocusAgentPane == nil {
+				return m.showToast(toastInfo, "当前终端不支持跳转，请在 herdr 中使用")
+			}
+			return cmdFocusAgentPane(m.cfg.OnFocusAgentPane, ag)
+		case "X":
+			return m.openVNextStopSwarmConfirm(m.SelectedSwarm)
+		}
+		return nil
+	}
 	switch ks {
 	case "o", "w":
 		return m.openInBrowser(ks, subject)
@@ -882,6 +957,12 @@ func (m *BoardTUIModel) handleEnterKey() tea.Cmd {
 		m.openInbox(subjectKey(s))
 	case BoardRoomItem:
 		m.openRoom(s)
+	case BoardArbiterEscalation:
+		return m.openVNextEscalationReplyForm(s)
+	case BoardDeliveryItem:
+		return m.openVNextDiff(s.Agent)
+	case BoardDebate:
+		m.openVNextDebateCard(s)
 	default:
 		m.openDetail(s)
 	}
@@ -1027,6 +1108,16 @@ func subjectKey(item any) string {
 		return "room:" + s.RoomScopeRef
 	case BoardForumPostItem:
 		return fmt.Sprintf("post:%d", s.Seq)
+	case BoardArbiterEscalation:
+		return "esc:" + s.ID
+	case BoardDeliveryItem:
+		return "deliv:" + s.Agent.AgentID
+	case BoardArbiterRecord:
+		return "arb:" + s.ID
+	case BoardDebate:
+		return "debate:" + s.ID
+	case BoardMemoryEntry:
+		return "mem:" + firstNonEmpty(s.ID, s.URI)
 	default:
 		return ""
 	}
@@ -1099,8 +1190,14 @@ func (m *BoardTUIModel) items(id listID) []any {
 				matches(q, msg.From, m.displayName(msg.From), msg.Channel, msg.Intent, msg.Title, msg.Body, strings.Join(msg.Mentions, " "))
 		})
 	case tabInbox:
+		if m.isVNext() {
+			return m.vnextInboxItems(q)
+		}
 		return append(m.cardItems(q), m.taskItems(q)...)
 	case tabRooms:
+		if m.isVNext() {
+			return m.vnextDebateItems(q)
+		}
 		if !m.swarmDataReady() {
 			return nil
 		}
@@ -1114,12 +1211,18 @@ func (m *BoardTUIModel) items(id listID) []any {
 	case listStar:
 		return anySlice(m.starItems())
 	case listForum:
+		if m.isVNext() {
+			return m.vnextMemoryItems(q)
+		}
 		posts := m.Snapshot.ForumPosts
 		if m.forum.query != "" {
 			posts = m.forum.hits
 		}
 		return pick(posts, func(p BoardForumPostItem) bool { return matches(q, p.Title, p.Body, p.From) })
 	case listCards:
+		if m.isVNext() {
+			return anySlice(m.vnextUnresolvedEscalations())
+		}
 		return m.cardItems("")
 	default:
 		return nil

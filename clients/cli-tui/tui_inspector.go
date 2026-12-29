@@ -118,17 +118,38 @@ type docView struct {
 }
 
 func (m *BoardTUIModel) describe(subject any, w int) docView {
+	return m.describeOpts(subject, w, false)
+}
+
+func (m *BoardTUIModel) describeOpts(subject any, w int, expanded bool) docView {
 	d := &docBuilder{t: m.theme, w: w}
 	var v docView
+	vnext := m.isVNext()
 	switch s := subject.(type) {
 	case BoardProjectItem:
-		v = m.describeProject(d, s)
+		if vnext {
+			v = m.vnextDescribeProject(d, s)
+		} else {
+			v = m.describeProject(d, s)
+		}
 	case BoardSwarmItem:
-		v = m.describeSwarm(d, s)
+		if vnext {
+			v = m.vnextDescribeSwarm(d, s)
+		} else {
+			v = m.describeSwarm(d, s)
+		}
 	case BoardAgentItem:
-		v = m.describeAgent(d, s)
+		if vnext {
+			v = m.vnextDescribeAgent(d, s, expanded)
+		} else {
+			v = m.describeAgent(d, s)
+		}
 	case BoardMessageItem:
-		v = m.describeMessage(d, s)
+		if vnext {
+			v = m.vnextDescribeMessage(d, s)
+		} else {
+			v = m.describeMessage(d, s)
+		}
 	case BoardInboxCard:
 		v = m.describeCard(d, s)
 	case BoardTaskItem:
@@ -138,9 +159,27 @@ func (m *BoardTUIModel) describe(subject any, w int) docView {
 	case BoardForumPostItem:
 		v = m.describePost(d, s)
 	case BoardNodeItem:
-		v = m.describeNode(d, s)
+		if vnext {
+			v = m.vnextDescribeNode(d, s)
+		} else {
+			v = m.describeNode(d, s)
+		}
 	case topoHub:
-		v = m.describeHub(d)
+		if vnext {
+			v = m.vnextDescribeHub(d)
+		} else {
+			v = m.describeHub(d)
+		}
+	case BoardArbiterEscalation:
+		v = m.vnextDescribeEscalation(d, s)
+	case BoardDeliveryItem:
+		v = m.vnextDescribeDelivery(d, s)
+	case BoardArbiterRecord:
+		v = m.vnextDescribeArbiterRecord(d, s)
+	case BoardDebate:
+		v = m.vnextDescribeDebate(d, s)
+	case BoardMemoryEntry:
+		v = m.vnextDescribeMemory(d, s)
 	}
 	v.lines = d.lines
 	return v

@@ -35,6 +35,9 @@ const (
 )
 
 func (m *BoardTUIModel) openWizard(mode wizardMode) tea.Cmd {
+	if m.isVNext() {
+		return m.openVNextNewSwarmForm()
+	}
 	choice := 0
 	if mode == wizardProject || mode == wizardAuto && len(m.Snapshot.Projects) == 0 {
 		choice = 1

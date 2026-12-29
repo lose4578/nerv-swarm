@@ -297,7 +297,10 @@ func (m *BoardTUIModel) workspaceName() string {
 
 // ---------- 左栏渲染 ----------
 
-const newWorkspaceEntry = "+ [N] 新建项目 / 发起蜂群"
+const (
+	newWorkspaceEntry      = "+ [N] 新建项目 / 发起蜂群"
+	vnextNewWorkspaceEntry = "+ [N] 发起新蜂群"
+)
 
 func (m *BoardTUIModel) renderSidebar(r uiRect) string {
 	t, innerW := m.theme, r.w-2
@@ -310,12 +313,20 @@ func (m *BoardTUIModel) renderSidebar(r uiRect) string {
 		doc.add(i, m.treeLine(row, innerW, rowStateOf(row.key() == m.treeKey, focused)))
 	}
 	if len(rows) == 0 {
-		doc.note(t.muted.Render(" 还没有项目"), t.muted.Render(" 按 N 创建第一个项目"))
+		if m.isVNext() {
+			doc.note(t.muted.Render(" 还没有蜂群"), t.muted.Render(" 按 N 发起第一个蜂群"))
+		} else {
+			doc.note(t.muted.Render(" 还没有项目"), t.muted.Render(" 按 N 创建第一个项目"))
+		}
 	}
 	lines, hits, scroll := doc.window(&m.lists[listTree].scroll, cursor, uiRect{r.x + 1, r.y + 1, innerW, listH})
 	m.sidebarHits = hits
 	lines = append(lines, make([]string, listH-len(lines))...)
-	lines = append(lines, t.inactiveBorder.Render(strings.Repeat("─", innerW)), " "+t.strong(toneAccent).Render(newWorkspaceEntry))
+	entry := newWorkspaceEntry
+	if m.isVNext() {
+		entry = vnextNewWorkspaceEntry
+	}
+	lines = append(lines, t.inactiveBorder.Render(strings.Repeat("─", innerW)), " "+t.strong(toneAccent).Render(entry))
 	m.actionHits = append(m.actionHits, keyHit{uiRect{r.x + 1, r.y + r.h - 2, innerW, 1}, "N"})
 	return renderPanelBox(t, panelBoxOpts{
 		title: "项目与蜂群", badge: fmt.Sprintf("%d 个项目", len(m.Snapshot.Projects)), lines: lines,
@@ -446,7 +457,11 @@ func (m *BoardTUIModel) projectHead(w int) []string {
 	if more := len(p.RepoPaths) - maxRepos; more > 0 {
 		d.kv(kvPair{"", fmt.Sprintf("另有 %d 个目录，Enter 查看项目详情", more)})
 	}
-	d.kv(kvPair{"项目论坛", p.ForumScopeRef})
+	if m.isVNext() {
+		d.kv(kvPair{"项目活记忆", fmt.Sprintf("%d 条 · 按 F 查看活记忆", p.MemoryCount)})
+	} else {
+		d.kv(kvPair{"项目论坛", p.ForumScopeRef})
+	}
 	out := make([]string, 0, len(d.lines)+2)
 	for _, ln := range d.lines {
 		out = append(out, " "+ln)
@@ -467,9 +482,15 @@ func (m *BoardTUIModel) projectFoot(w int) ([]string, []keyHit) {
 		out = append(out, t.muted.Render(truncateDisplayWidth(fmt.Sprintf(" 另有 %d 个已结束的蜂群，收在左栏「已结束」分组里", n), w)))
 	}
 	out = append(out, t.sectionLine("接下来可以", "", toneAccent, w))
-	lines, hits := flowButtons([]keyAction{
+	buttons := []keyAction{
 		act("N", "在此项目发起新蜂群"), actEnter("展开蜂群"), act("M", "打开全局总览图"), act("F", "打开广场论坛"),
-	}, w-2, func(a keyAction, _ int) string { return t.tones[toneAccent].soft.Render("[" + a.hint + "] " + a.label) })
+	}
+	if m.isVNext() {
+		buttons = []keyAction{
+			act("N", "发起新蜂群"), actEnter("展开蜂群"), act("M", "打开全局总览图"), act("F", "查看活记忆"),
+		}
+	}
+	lines, hits := flowButtons(buttons, w-2, func(a keyAction, _ int) string { return t.tones[toneAccent].soft.Render("[" + a.hint + "] " + a.label) })
 	for i := range hits {
 		hits[i].x++
 		hits[i].y += len(out)

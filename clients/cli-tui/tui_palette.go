@@ -58,6 +58,17 @@ var commandText = map[string][2]string{
 	"发起新蜂群": {"发起新蜂群", "在项目里组建一组 AI 成员"},
 	"全局总览":  {"打开全局总览图", "所有节点、项目、蜂群一眼看全"},
 	"广场论坛":  {"打开广场论坛", "看帖、搜索、发帖"},
+
+	// vNext 玻璃观察窗专属命令文案。
+	"项目活记忆":  {"打开项目活记忆", "查看并全文检索项目沉淀的活记忆"},
+	"主对话":    {"发主对话消息", "直发当前蜂群 @coordinator 并自动消解旧升级红点"},
+	"交付Diff": {"查看交付 Diff", "查看该成员工作树相对基线的着色代码变更"},
+	"展开原文":   {"展开归档原文", "拉取并阅读 artifact:// 完整内容"},
+	"展开引用":   {"展开溯源引用", "拉取并阅读关联 artifact:// 完整内容"},
+	"归档原文":   {"展开归档原文", "拉取并阅读辩论完整归档原文"},
+	"对比大卡":   {"打开盲评对比大卡", "分段对比异构模型独立立场与耗时"},
+	"回复主控":   {"回复待介入升级", "通过唯一主对话答复并消解升级红点"},
+	"停止蜂群":   {"停止当前蜂群", "蜂群级安全阀：停止本群全部成员（需二次确认）"},
 }
 
 func (m *BoardTUIModel) openPalette() tea.Cmd {
@@ -69,6 +80,9 @@ func (m *BoardTUIModel) openPalette() tea.Cmd {
 
 // commonCommands 随底层当前对象动态生成最相关的动作，与右栏按钮同源。
 func (m *BoardTUIModel) commonCommands() []command {
+	if m.isVNext() {
+		return m.vnextCommonCommands()
+	}
 	subject := m.currentSubject()
 	if subject == nil {
 		return nil
@@ -92,6 +106,9 @@ func (m *BoardTUIModel) commonCommands() []command {
 }
 
 func (m *BoardTUIModel) globalCommands() []command {
+	if m.isVNext() {
+		return m.vnextGlobalCommands()
+	}
 	press := func(key string) func() tea.Cmd { return func() tea.Cmd { return m.handleKey(key) } }
 	webKey := "o"
 	if _, ok := m.currentSubject().(BoardInboxCard); ok {
@@ -201,10 +218,10 @@ func isSubsequence(q, s string) bool {
 var pinyinTable = func() map[rune]rune {
 	table := map[rune]rune{}
 	for initial, chars := range map[rune]string{
-		'b': "本帮", 'c': "查重成处沉除场创出", 'd': "顿到端大答淀打待", 'f': "发放蜂", 'g': "改广", 'h': "回会",
-		'j': "进拒绝交紧急解加建局捷键", 'k': "卡看开快控", 'l': "令轮浏览理论聊", 'm': "盲目", 'p': "评批",
-		'q': "启情全群器签起", 'r': "入任", 's': "室审刷", 't': "停跳同提讨坛天添图台退态", 'w': "文问务网",
-		'x': "详消息新星项心", 'y': "原因员用意验议言页", 'z': "指终止字状在总中制助",
+		'b': "本帮比辩", 'c': "查重成处沉除场创出", 'd': "顿到端大答淀打待对档当", 'f': "发放蜂付复", 'g': "改广归工", 'h': "回会话活",
+		'j': "进拒绝交紧急解加建局捷键记介级", 'k': "卡看开快控", 'l': "令轮浏览理论聊", 'm': "盲目", 'p': "评批",
+		'q': "启情全群器签起前", 'r': "入任人", 's': "室审刷溯升", 't': "停跳同提讨坛天添图台退态", 'w': "文问务网",
+		'x': "详消息新星项心", 'y': "原因员用意验议言页忆引源", 'z': "指终止字状在总中制助主展",
 	} {
 		for _, r := range chars {
 			table[r] = initial
