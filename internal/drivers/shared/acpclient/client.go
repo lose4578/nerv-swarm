@@ -79,9 +79,11 @@ type acpSession struct {
 
 	facts *shared.FactBroadcaster
 
-	turnMu        sync.Mutex
-	currentTurnID spi.TurnID
-	turnOpen      bool
+	turnMu             sync.Mutex
+	currentTurnID      spi.TurnID
+	turnOpen           bool
+	turnHeadBuf        strings.Builder // 仅缓存在途回合开头文本，用于检测 agy 致命错误前缀
+	turnSawUsageUpdate bool            // 本回合是否已收到权威 usage_update，避免被累计 result.usage 覆写
 
 	closeOnce sync.Once
 }
@@ -596,24 +598,42 @@ func (e *Engine) SubmitTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey
 	}
 	raw = append(raw, '\n')
 
+	// 在 WriteUpstream 之前初始化本回合状态，防止快速子进程在 WriteUpstream 返回前先下发
+	// usage_update 或 agent_message_chunk 时被后置 Reset 擦除或拿不到正确的 TurnID。
+	sess.turnMu.Lock()
+	sess.currentTurnID = turnID
+	sess.turnOpen = true
+	sess.turnHeadBuf.Reset()
+	sess.turnSawUsageUpdate = false
+	sess.turnMu.Unlock()
+
 	writeResp, err := sess.client.WriteUpstream(ctx, key, raw)
 	if err != nil {
 		sess.unregisterRPC(reqID)
+		sess.turnMu.Lock()
+		if sess.currentTurnID == turnID {
+			sess.turnOpen = false
+			sess.turnHeadBuf.Reset()
+			sess.turnSawUsageUpdate = false
+		}
+		sess.turnMu.Unlock()
 		res := shared.NewUnknownResult(key, fmt.Sprintf("经 holder 写入 ACP session/prompt 异常: %v", err))
 		e.ops.Record(key, digest, res)
 		return res, nil
 	}
 	if writeResp.GetState() != holderv1.UpstreamWriteState_UPSTREAM_WRITE_STATE_WRITTEN {
 		sess.unregisterRPC(reqID)
+		sess.turnMu.Lock()
+		if sess.currentTurnID == turnID {
+			sess.turnOpen = false
+			sess.turnHeadBuf.Reset()
+			sess.turnSawUsageUpdate = false
+		}
+		sess.turnMu.Unlock()
 		res := shared.NewUnknownResult(key, fmt.Sprintf("holder 上行写状态非 WRITTEN: %v (%s)", writeResp.GetState(), writeResp.GetErrorMessage()))
 		e.ops.Record(key, digest, res)
 		return res, nil
 	}
-
-	sess.turnMu.Lock()
-	sess.currentTurnID = turnID
-	sess.turnOpen = true
-	sess.turnMu.Unlock()
 
 	sess.emitFact(spi.DriverFact{
 		Kind:       spi.FactTurnOpened,
@@ -629,16 +649,19 @@ func (e *Engine) SubmitTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey
 		resp, ok := <-ch
 		reason := nervv1.TurnCloseReason_TURN_CLOSE_REASON_UNKNOWN
 		var errDetail string
+		var fallbackUsage *acpPromptResultUsage
 		if ok {
 			if resp.Error != nil {
 				reason = nervv1.TurnCloseReason_TURN_CLOSE_REASON_ABORTED
 				errDetail = formatACPRPCError(resp.Error)
 			} else {
 				var r struct {
-					StopReason string `json:"stopReason"`
-					Error      string `json:"error,omitempty"`
+					StopReason string                 `json:"stopReason"`
+					Error      string                 `json:"error,omitempty"`
+					Usage      *acpPromptResultUsage  `json:"usage,omitempty"`
 				}
 				_ = json.Unmarshal(resp.Result, &r)
+				fallbackUsage = r.Usage
 				reason = mapACPStopReason(r.StopReason)
 				if reason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED {
 					if msg := strings.TrimSpace(r.Error); msg != "" {
@@ -653,10 +676,29 @@ func (e *Engine) SubmitTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey
 			errDetail = "ACP 连接中断或子进程异常退出"
 		}
 		sess.turnMu.Lock()
+		turnHead := sess.turnHeadBuf.String()
+		sawUsageUpdate := sess.turnSawUsageUpdate
 		if sess.currentTurnID == turnID {
 			sess.turnOpen = false
+			sess.turnHeadBuf.Reset()
+			sess.turnSawUsageUpdate = false
 		}
 		sess.turnMu.Unlock()
+
+		// 检测 agy 输出致命错误前缀（如 "⚠ failed to construct executor: ..."），
+		// 即使对端以 stopReason=end_turn 返回，也必须标记为失败而非静默成功。
+		if fatalMsg, isFatal := detectACPFatalOutputPrefix(turnHead); isFatal {
+			if reason == nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED || reason == nervv1.TurnCloseReason_TURN_CLOSE_REASON_CRASHED {
+				reason = nervv1.TurnCloseReason_TURN_CLOSE_REASON_CRASHED
+				errDetail = fatalMsg
+			}
+		}
+
+		// 若本回合未收到权威 usage_update 且 result.usage 含有效用量，则按实回退发射一次 DriverFactUsage。
+		if !sawUsageUpdate && fallbackUsage != nil {
+			sess.emitFallbackResultUsage(turnID, fallbackUsage)
+		}
+
 		sess.clearPendingPerms()
 		sess.clearToolCalls()
 		sess.emitFact(spi.DriverFact{
@@ -1266,6 +1308,10 @@ func (s *acpSession) handleSessionUpdate(offset uint64, params json.RawMessage) 
 			Output        string          `json:"output"`
 			Text          string          `json:"text"`
 			Delta         string          `json:"delta"`
+			Used          int64           `json:"used"`
+			Size          int64           `json:"size"`
+			InputTokens   int64           `json:"inputTokens"`
+			OutputTokens  int64           `json:"outputTokens"`
 			RawInput      json.RawMessage `json:"rawInput"`
 			Args          json.RawMessage `json:"args"`
 			RawOutput     json.RawMessage `json:"rawOutput"`
@@ -1280,6 +1326,9 @@ func (s *acpSession) handleSessionUpdate(offset uint64, params json.RawMessage) 
 	var rawPayload []byte
 	var act *spi.ActivityEvent
 	switch p.Update.SessionUpdate {
+	case "usage_update":
+		s.handleUsageUpdate(offset, p.Update.Used, p.Update.Size, p.Update.InputTokens, p.Update.OutputTokens)
+		return
 	case "tool_call", "tool_call_update":
 		act = s.processACPToolUpdate(
 			p.Update.SessionUpdate,
@@ -1326,12 +1375,14 @@ func (s *acpSession) handleSessionUpdate(offset uint64, params json.RawMessage) 
 		if p.Update.Content.Text == "" {
 			return
 		}
+		s.recordTurnHeadText(p.Update.Content.Text)
 		chunkKind = "token_delta"
 		rawPayload = []byte(p.Update.Content.Text)
 	case "":
 		if p.Update.Content.Text == "" {
 			return
 		}
+		s.recordTurnHeadText(p.Update.Content.Text)
 		chunkKind = "token_delta"
 		rawPayload = []byte(p.Update.Content.Text)
 	default:
@@ -1792,6 +1843,133 @@ func (s *acpSession) handlePermissionRequest(ownerID, nodeID string, offset uint
 
 func (s *acpSession) emitFact(fact spi.DriverFact) {
 	s.facts.Emit(fact)
+}
+
+const maxACPTurnHeadBytes = 512
+
+type acpPromptResultUsage struct {
+	Used              int64 `json:"used"`
+	Size              int64 `json:"size"`
+	InputTokens       int64 `json:"inputTokens"`
+	OutputTokens      int64 `json:"outputTokens"`
+	CachedReadTokens  int64 `json:"cachedReadTokens"`
+	CachedWriteTokens int64 `json:"cachedWriteTokens"`
+	ContextWindow     int64 `json:"contextWindow"`
+}
+
+func (s *acpSession) recordTurnHeadText(chunk string) {
+	if chunk == "" {
+		return
+	}
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	rem := maxACPTurnHeadBytes - s.turnHeadBuf.Len()
+	if rem <= 0 {
+		return
+	}
+	if len(chunk) > rem {
+		chunk = chunk[:rem]
+	}
+	s.turnHeadBuf.WriteString(chunk)
+}
+
+func (s *acpSession) handleUsageUpdate(offset uint64, used, size, inputTokens, outputTokens int64) {
+	inTokens := used
+	if inTokens == 0 && inputTokens > 0 {
+		inTokens = inputTokens
+	}
+	if inTokens < 0 || outputTokens < 0 || size < 0 {
+		return
+	}
+	if inTokens == 0 && outputTokens == 0 {
+		return
+	}
+	s.turnMu.Lock()
+	turnID := s.currentTurnID
+	s.turnSawUsageUpdate = true
+	s.turnMu.Unlock()
+
+	s.emitFact(spi.DriverFact{
+		Offset:        spi.EventOffset(offset),
+		Kind:          spi.DriverFactUsage,
+		InstanceID:    s.handle.InstanceID,
+		RunEpoch:      s.handle.RunEpoch,
+		ConnEpoch:     s.handle.ConnEpoch,
+		TurnID:        turnID,
+		InputTokens:   inTokens,
+		OutputTokens:  outputTokens,
+		ContextWindow: size,
+		ObservedAt:    time.Now(),
+	})
+}
+
+func (s *acpSession) emitFallbackResultUsage(turnID spi.TurnID, u *acpPromptResultUsage) {
+	if u == nil {
+		return
+	}
+	if u.Used < 0 || u.Size < 0 || u.InputTokens < 0 || u.OutputTokens < 0 || u.CachedReadTokens < 0 || u.CachedWriteTokens < 0 || u.ContextWindow < 0 {
+		return
+	}
+	inTokens := u.Used
+	if inTokens == 0 {
+		inTokens = u.InputTokens + u.CachedReadTokens + u.CachedWriteTokens
+	}
+	ctxWindow := u.Size
+	if ctxWindow == 0 {
+		ctxWindow = u.ContextWindow
+	}
+	if inTokens == 0 && u.OutputTokens == 0 {
+		return
+	}
+	s.emitFact(spi.DriverFact{
+		Kind:          spi.DriverFactUsage,
+		InstanceID:    s.handle.InstanceID,
+		RunEpoch:      s.handle.RunEpoch,
+		ConnEpoch:     s.handle.ConnEpoch,
+		TurnID:        turnID,
+		InputTokens:   inTokens,
+		OutputTokens:  u.OutputTokens,
+		ContextWindow: ctxWindow,
+		ObservedAt:    time.Now(),
+	})
+}
+
+// detectACPFatalOutputPrefix 识别 agy 等 ACP 服务端以正文警告形式吐出的致命执行器构造错误，
+// 防止因对端随后返回 stopReason=end_turn 而被上层误判为回合成功。
+func detectACPFatalOutputPrefix(head string) (string, bool) {
+	trimmed := strings.TrimSpace(head)
+	if trimmed == "" {
+		return "", false
+	}
+	hasWarnGlyph := false
+	body := trimmed
+	switch {
+	case strings.HasPrefix(body, "⚠️"):
+		hasWarnGlyph = true
+		body = strings.TrimSpace(strings.TrimPrefix(body, "⚠️"))
+	case strings.HasPrefix(body, "⚠"):
+		hasWarnGlyph = true
+		body = strings.TrimSpace(strings.TrimPrefix(body, "⚠"))
+	}
+	lower := strings.ToLower(body)
+	matched := strings.HasPrefix(lower, "failed to construct executor:")
+	if !matched && hasWarnGlyph {
+		matched = strings.HasPrefix(lower, "failed to initialize executor:") ||
+			strings.HasPrefix(lower, "failed to create executor:") ||
+			strings.HasPrefix(lower, "executor error:") ||
+			strings.HasPrefix(lower, "fatal error:")
+	}
+	if !matched {
+		return "", false
+	}
+	line := trimmed
+	if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	if runes := []rune(line); len(runes) > 256 {
+		line = string(runes[:256]) + "..."
+	}
+	return line, true
 }
 
 func (s *acpSession) subscribe(after spi.EventOffset) spi.DriverFactsStream {

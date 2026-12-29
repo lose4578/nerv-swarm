@@ -82,13 +82,21 @@ func TestClaudeHelperProcess(t *testing.T) {
 		}
 	}
 
-	// 输出首条 system/init 帧
-	emit(map[string]any{
-		"type":       "system",
-		"subtype":    "init",
-		"session_id": sessionID,
-		"model":      "claude-haiku-5-5",
-	})
+	// 若设置 MOCK_CLAUDE_DELAY_INIT_SESSION_ID，模拟真实 claude 2.1.x：
+	// 启动时仅回复 control_response(initialize)，直到首回合 user 帧到达后才输出携带真实 UUID 的 system/init。
+	delayedInitSID := os.Getenv("MOCK_CLAUDE_DELAY_INIT_SESSION_ID")
+	emittedDelayedInit := false
+	if delayedInitSID != "" {
+		sessionID = delayedInitSID
+	} else {
+		// 输出首条 system/init 帧
+		emit(map[string]any{
+			"type":       "system",
+			"subtype":    "init",
+			"session_id": sessionID,
+			"model":      "claude-haiku-5-5",
+		})
+	}
 
 	fr := shared.NewFrameReader(os.Stdin, holderv1.FramingMode_FRAMING_MODE_NDJSON, 4*1024*1024)
 	var bgCmd *exec.Cmd
@@ -181,6 +189,15 @@ func TestClaudeHelperProcess(t *testing.T) {
 			}
 
 		case "user":
+			if delayedInitSID != "" && !emittedDelayedInit {
+				emittedDelayedInit = true
+				emit(map[string]any{
+					"type":       "system",
+					"subtype":    "init",
+					"session_id": delayedInitSID,
+					"model":      "claude-sonnet-4-6",
+				})
+			}
 			var msg struct {
 				Content string `json:"content"`
 			}
@@ -715,4 +732,49 @@ func waitFact(t *testing.T, stream spi.DriverFactsStream, wantKind spi.DriverFac
 func waitFactKind(t *testing.T, stream spi.DriverFactsStream, wantKind spi.DriverFactKind) spi.DriverFact {
 	t.Helper()
 	return waitFact(t, stream, wantKind, nervv1.TurnCloseReason_TURN_CLOSE_REASON_UNSPECIFIED)
+}
+
+// TestClaudeDriver_DelayedSystemInitUpdatesNativeSessionID 端到端模拟真实 claude 2.1.x：
+// 启动期先回复 control_response(initialize)，首回合才吐出真实 UUID system/init，
+// 验证 NativeSessionID 与持久化 reattach 元数据均更新为真实 UUID。
+func TestClaudeDriver_DelayedSystemInitUpdatesNativeSessionID(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	realUUID := "f926ecf7-55ba-4c14-b3f4-4a892ae7b1ce"
+	stateDir := t.TempDir()
+	drv := claude.New(claude.WithStateRootDir(stateDir), claude.WithOwnerNode("owner-p13", "node-p13"))
+
+	h, spawnOp, err := drv.Spawn(ctx, makeOpKey("op-delay-init-spawn"), helperSpawnSpec("claude-delay-init", map[string]string{
+		"MOCK_CLAUDE_DELAY_INIT_SESSION_ID": realUUID,
+	}))
+	if err != nil || spawnOp.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("Spawn 失败: op=%+v err=%v", spawnOp, err)
+	}
+	t.Cleanup(func() {
+		_, _ = drv.Close(context.Background(), h, makeOpKey("op-delay-init-close"), spi.CloseTerminateOwned)
+	})
+
+	stream, err := drv.StreamEvents(ctx, h, 0)
+	if err != nil {
+		t.Fatalf("StreamEvents 失败: %v", err)
+	}
+	defer stream.Close()
+
+	if res, err := drv.SubmitTurn(ctx, h, makeOpKey("op-delay-init-t1"), makeFrame("d-delay-1", "hello")); err != nil || res.GetStatus() != nervv1.OutcomeStatus_OUTCOME_STATUS_ACCEPTED {
+		t.Fatalf("SubmitTurn 失败: res=%+v err=%v", res, err)
+	}
+	waitFact(t, stream, spi.FactTurnClosed, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED)
+
+	if got := drv.NativeSessionID("claude-delay-init"); got != realUUID {
+		t.Fatalf("首回合 system/init 到达后 NativeSessionID 必须为真实 UUID %q，实际 %q", realUUID, got)
+	}
+
+	rawMeta, err := os.ReadFile(filepath.Join(stateDir, "reattach-claude-delay-init-1.json"))
+	if err != nil {
+		t.Fatalf("读取 reattach 元数据失败: %v", err)
+	}
+	if !strings.Contains(string(rawMeta), realUUID) {
+		t.Fatalf("reattach 元数据未更新为真实 UUID %q，实际内容: %s", realUUID, string(rawMeta))
+	}
 }

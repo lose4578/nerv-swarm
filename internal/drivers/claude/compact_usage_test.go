@@ -183,9 +183,10 @@ func TestClaudeCompactBoundaryAndUsageExtraction(t *testing.T) {
 	if facts[2].Kind != spi.DriverFactContextCompacted || facts[2].TurnID != "turn-1" || facts[2].CompactCount != 1 {
 		t.Fatalf("f[2] 第 1 次 compact_boundary 不符合预期: %+v", facts[2])
 	}
-	// f[3]: result usage (含 modelUsage.contextWindow)
+	// f[3]: result 阶段拿到 modelUsage.contextWindow 后，优先复用本回合最后一次单请求 assistant.usage（20000/240）
+	// 而非整回合累计 result.usage（23526/13），避免多步工具回合 fill_ratio 虚高。
 	if facts[3].Kind != spi.DriverFactUsage || facts[3].TurnID != "turn-1" ||
-		facts[3].InputTokens != 23526 || facts[3].OutputTokens != 13 || facts[3].ContextWindow != 200000 {
+		facts[3].InputTokens != 20000 || facts[3].OutputTokens != 240 || facts[3].ContextWindow != 200000 {
 		t.Fatalf("f[3] result usage 解析不符合预期: %+v", facts[3])
 	}
 	// f[4]: TurnClosed
@@ -271,5 +272,161 @@ func TestClaudeResultFallbackToModelUsageWhenUsageOmitted(t *testing.T) {
 	}
 	if facts[1].Kind != spi.FactTurnClosed {
 		t.Fatalf("第 2 条应为 FactTurnClosed，实际: %+v", facts[1])
+	}
+}
+
+// TestClaudeMultiStepToolTurnUsesLastAssistantUsageNotCumulativeResult 验证多步工具调用回合中：
+// result.usage 为累计计费口径（可能虚高 2-30 倍），handleResultUsage 必须优先采用本轮最后一次单请求 assistant.usage
+// 搭配 modelUsage.contextWindow，仅当本轮无 assistant usage 时才回退 result.usage。
+func TestClaudeMultiStepToolTurnUsesLastAssistantUsageNotCumulativeResult(t *testing.T) {
+	sess := newTestClaudeSession("turn-multi")
+	stream := sess.subscribe(0)
+	defer func() { _ = stream.Close() }()
+
+	pushClaudeFrame(t, sess, 1, map[string]any{
+		"type":       "system",
+		"subtype":    "init",
+		"session_id": "f926ecf7-55ba-4c14-b3f4-4a892ae7b1ce",
+		"model":      "claude-sonnet-4-6",
+	})
+	// 第 1 次 API 请求：单次上下文 18,000
+	pushClaudeFrame(t, sess, 2, map[string]any{
+		"type": "assistant",
+		"message": map[string]any{
+			"model": "claude-sonnet-4-6",
+			"usage": map[string]any{
+				"input_tokens":                500,
+				"cache_creation_input_tokens": 500,
+				"cache_read_input_tokens":     17000,
+				"output_tokens":               100,
+			},
+		},
+	})
+	// 第 2 次 API 请求：单次上下文 25,572（本轮最后一次单请求占用）
+	pushClaudeFrame(t, sess, 3, map[string]any{
+		"type": "assistant",
+		"message": map[string]any{
+			"model": "claude-sonnet-4-6",
+			"usage": map[string]any{
+				"input_tokens":                572,
+				"cache_creation_input_tokens": 1000,
+				"cache_read_input_tokens":     24000,
+				"output_tokens":               220,
+			},
+		},
+	})
+	// result.usage 累计了多次 API 调用达到 50,887（虚高约 2 倍）
+	pushClaudeFrame(t, sess, 4, map[string]any{
+		"type":       "result",
+		"subtype":    "success",
+		"is_error":   false,
+		"session_id": "f926ecf7-55ba-4c14-b3f4-4a892ae7b1ce",
+		"usage": map[string]any{
+			"input_tokens":                1072,
+			"cache_creation_input_tokens": 1500,
+			"cache_read_input_tokens":     48315,
+			"output_tokens":               320,
+		},
+		"modelUsage": map[string]any{
+			"claude-sonnet-4-6": map[string]any{
+				"inputTokens":              1072,
+				"cacheCreationInputTokens": 1500,
+				"cacheReadInputTokens":     48315,
+				"outputTokens":             320,
+				"contextWindow":            1000000,
+			},
+		},
+	})
+
+	// 第 2 回合无 assistant usage 时，应正常回退 result.usage
+	sess.stateMu.Lock()
+	sess.activeTurnID = "turn-fallback"
+	sess.stateMu.Unlock()
+	pushClaudeFrame(t, sess, 5, map[string]any{
+		"type":     "result",
+		"subtype":  "success",
+		"is_error": false,
+		"usage": map[string]any{
+			"input_tokens":  3000,
+			"output_tokens": 90,
+		},
+		"modelUsage": map[string]any{
+			"claude-sonnet-4-6": map[string]any{
+				"contextWindow": 1000000,
+			},
+		},
+	})
+
+	facts := drainClaudeFacts(t, stream, 6)
+	// f[0]: assistant#1 (contextWindow 尚未知)
+	if facts[0].Kind != spi.DriverFactUsage || facts[0].InputTokens != 18000 || facts[0].ContextWindow != 0 {
+		t.Fatalf("f[0] assistant#1 用量不符: %+v", facts[0])
+	}
+	// f[1]: assistant#2 (contextWindow 尚未知)
+	if facts[1].Kind != spi.DriverFactUsage || facts[1].InputTokens != 25572 || facts[1].ContextWindow != 0 {
+		t.Fatalf("f[1] assistant#2 用量不符: %+v", facts[1])
+	}
+	// f[2]: result 阶段必须使用最后一次单请求 assistant#2（25572/220）+ contextWindow=1000000，绝非累计 50887
+	if facts[2].Kind != spi.DriverFactUsage || facts[2].InputTokens != 25572 || facts[2].OutputTokens != 220 || facts[2].ContextWindow != 1000000 {
+		t.Fatalf("f[2] 多步回合 result 用量不得被累计口径覆写，期望 InputTokens=25572 OutputTokens=220 ContextWindow=1000000，实际: %+v", facts[2])
+	}
+	if facts[3].Kind != spi.FactTurnClosed {
+		t.Fatalf("f[3] 应为 TurnClosed，实际: %+v", facts[3])
+	}
+	// f[4]: 无 assistant usage 回合回退 result.usage
+	if facts[4].Kind != spi.DriverFactUsage || facts[4].TurnID != "turn-fallback" || facts[4].InputTokens != 3000 || facts[4].OutputTokens != 90 || facts[4].ContextWindow != 1000000 {
+		t.Fatalf("f[4] 无 assistant usage 回合未正确回退 result.usage: %+v", facts[4])
+	}
+	if facts[5].Kind != spi.FactTurnClosed {
+		t.Fatalf("f[5] 应为 TurnClosed，实际: %+v", facts[5])
+	}
+}
+
+// TestClaudeLateSystemInitUpdatesRealSessionIDAndReattachMeta 验证 P1-3：
+// 当 control_response(initialize) 先以 instanceID 占位解除 init 等待，后续首回合才到达真实 system/init UUID 时，
+// 会话 sessionID、Driver.NativeSessionID 与持久化 reattach-*.json 必须全部刷新为真实 UUID。
+func TestClaudeLateSystemInitUpdatesRealSessionIDAndReattachMeta(t *testing.T) {
+	stateRoot := t.TempDir()
+	drv := New(WithStateRootDir(stateRoot), WithOwnerNode("owner-p13", "node-p13"))
+
+	sess := newTestClaudeSession("")
+	sess.instanceID = "agent-a270234c3123b5f4"
+	sess.runEpoch = 1
+	sess.sessionID = ""
+
+	// 1. 模拟 control_response(initialize) 抢先解除 init，使用 instanceID 临时占位
+	sess.resolveInit(initOutcome{sessionID: sess.instanceID})
+
+	drv.mu.Lock()
+	drv.sessions[sess.instanceID] = sess
+	drv.mu.Unlock()
+	drv.saveReattachMeta(sess.instanceID, sess.runEpoch, claudeReattachMeta{
+		SessionID: sess.instanceID,
+	})
+
+	if got := drv.NativeSessionID(sess.instanceID); got != sess.instanceID {
+		t.Fatalf("收到真实 system/init 前应返回占位 session_id %q，实际 %q", sess.instanceID, got)
+	}
+
+	// 2. 首回合到达真实 system/init（携带真实 UUID）
+	realUUID := "f926ecf7-55ba-4c14-b3f4-4a892ae7b1ce"
+	pushClaudeFrame(t, sess, 10, map[string]any{
+		"type":       "system",
+		"subtype":    "init",
+		"session_id": realUUID,
+		"model":      "claude-sonnet-4-6",
+	})
+
+	if got := drv.NativeSessionID(sess.instanceID); got != realUUID {
+		t.Fatalf("收到 system/init 后 NativeSessionID 必须更新为真实 UUID %q，实际 %q", realUUID, got)
+	}
+
+	// 3. 验证持久化 reattach 元数据也已同步更新为真实 UUID
+	meta, err := drv.loadReattachMeta(sess.instanceID, sess.runEpoch)
+	if err != nil {
+		t.Fatalf("读取刷新后的 reattach 元数据失败: %v", err)
+	}
+	if meta.SessionID != realUUID {
+		t.Fatalf("reattach 元数据中的 session_id 应更新为真实 UUID %q，实际 %q", realUUID, meta.SessionID)
 	}
 }
