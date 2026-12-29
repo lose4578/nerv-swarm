@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	// BaselineRev 为 vNext Skill 基线的规范修订号，任何规范正文变更须递增。
-	BaselineRev = 1
+	// BaselineRev 为 nerv-swarm Skill 基线的规范修订号，任何规范正文变更须递增。
+	BaselineRev = 2
 
 	// L2 / L3 / L4 严格篇幅与 Token 估算硬预算（由 CI 单测死守，防止 Prompt 膨胀）。
 	MinCoreLines      = 110

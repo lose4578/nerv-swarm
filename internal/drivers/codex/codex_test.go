@@ -20,7 +20,7 @@ import (
 	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	"github.com/nerv-project/nerv/pkg/spi"
-	"github.com/nerv-project/nerv/testkit/compliance"
+	"github.com/nerv-project/nerv/internal/drivers/shared/compliance"
 )
 
 // TestCodexHelperProcess 作为确定性 mock codex app-server --stdio 子进程运行（仅在 GO_WANT_CODEX_HELPER=1 时激活）。

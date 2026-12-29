@@ -202,7 +202,7 @@ func NewBridgeRunner(cfg Config) (*BridgeRunner, error) {
 	}
 	stateDir := strings.TrimSpace(cfg.StateDir)
 	if stateDir == "" {
-		stateDir = filepath.Join(os.TempDir(), "nerv-next-drivers")
+		stateDir = filepath.Join(os.TempDir(), "nerv-swarm-drivers")
 	}
 	driverRoot := filepath.Join(stateDir, "drivers")
 	if err := os.MkdirAll(driverRoot, 0o700); err != nil {

@@ -39,7 +39,7 @@ func TestArbiterRecordsPersistenceOrderUpsertAndValidation(t *testing.T) {
 		SnapshotCommit:    "1111aaaa",
 		SnapshotArtifact:  "artifact://" + strings.Repeat("ab", 32),
 		ReplacementAgent:  "worker-1-r1",
-		ReplacementBranch: "nerv-next/sw-a/worker-1-r1-00112233",
+		ReplacementBranch: "nerv-swarm/sw-a/worker-1-r1-00112233",
 		EscalatedTo:       "coordinator",
 		DurationMs:        2450,
 		Error:             "",

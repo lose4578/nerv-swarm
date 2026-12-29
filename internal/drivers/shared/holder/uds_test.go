@@ -26,7 +26,7 @@ func TestRuntimeUDSPathAndLegacyFallback(t *testing.T) {
 	}
 
 	// 短于 100 字节且位于模拟 FUSE /data 路径的 stateDir 也必须迁移至本地运行期目录，绝不落盘在 data_dir 内
-	fuseStateDir := "/data/dev2/ccwang/.local/state/nerv/node-aws/drivers/claude/inst-1"
+	fuseStateDir := "/data/work/demo/.local/state/nerv-swarm/node-1/drivers/claude/inst-1"
 	gotUDS := HolderUDSPath(fuseStateDir)
 	if filepath.Dir(gotUDS) != wantDir {
 		t.Fatalf("HolderUDSPath 必须落在运行期目录 %q，实际 %q", wantDir, gotUDS)

@@ -426,7 +426,7 @@ func (w *realGitWorktree) BranchFrom(ctx context.Context, repoDir, baseRef, swar
 		return core.WorktreeInfo{}, err
 	}
 	baseCommit = strings.TrimSpace(baseCommit)
-	branch := fmt.Sprintf("nerv-next/%s/%s-%d", swarmID, agentName, w.seq)
+	branch := fmt.Sprintf("nerv-swarm/%s/%s-%d", swarmID, agentName, w.seq)
 	wtDir := filepath.Join(w.baseDir, swarmID, fmt.Sprintf("%s-%d", agentName, w.seq))
 	if err := os.MkdirAll(filepath.Dir(wtDir), 0o755); err != nil {
 		return core.WorktreeInfo{}, err

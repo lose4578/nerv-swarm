@@ -20,7 +20,7 @@ import (
 	"github.com/nerv-project/nerv/internal/drivers/shared"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	"github.com/nerv-project/nerv/pkg/spi"
-	"github.com/nerv-project/nerv/testkit/compliance"
+	"github.com/nerv-project/nerv/internal/drivers/shared/compliance"
 )
 
 // mockOpenCodeServer 忠实模拟 opencode serve 1.1.51 的 HTTP 路由与多客户端 SSE 流。

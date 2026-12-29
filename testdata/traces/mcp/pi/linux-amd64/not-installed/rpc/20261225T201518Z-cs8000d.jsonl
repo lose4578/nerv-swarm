@@ -1,3 +1,0 @@
-{"kind": "trace_header", "domain": "mcp", "component": "pi", "binary_version": "not-installed", "os": "linux/amd64", "mode": "rpc", "bridge": "none", "security_profile": "open", "run_id": "20261225T201518Z-cs8000d", "scrubbed": true, "recorded_at": "2026-12-25T20:19:25Z"}
-{"kind": "frame", "seq": 1, "ts_ms": 0, "dir": "obs", "op": "BinaryInventory", "payload": {"binary": "pi", "local_found": false, "remote_found": false}}
-{"kind": "verdict", "ts_ms": 0, "op": "MCPClient", "outcome": "UNVERIFIED", "notes": "pi 未安装，无法执行探针 11 MCP 客户端实测，诚实标为 UNVERIFIED", "evidence": {"binary_installed": false}}

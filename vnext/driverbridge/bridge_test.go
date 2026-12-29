@@ -1492,7 +1492,7 @@ func TestBridgeRunnerHeadlessPermissionAutoReply(t *testing.T) {
 // TestHarnessEnvFileAndIsolationWithLoopbackNoProxy 验证 P0-4：
 // 1. LoadHarnessEnvFile 对缺失文件返回空 map+nil，对非法 JSON 明确报错，对合法 JSON 正确归一化；
 // 2. Spawn/Fork 按 Harness 精准施加 Unset 与 Set，且强制合并 NO_PROXY/no_proxy 包含 127.0.0.1,localhost,::1；
-// 3. 经独立 nerv-next holder 启动真实子进程时，Unset 的父进程代理/密钥变量被真正 os.Unsetenv 移除且无 marker 泄漏。
+// 3. 经独立 nerv-swarm holder 启动真实子进程时，Unset 的父进程代理/密钥变量被真正 os.Unsetenv 移除且无 marker 泄漏。
 func TestHarnessEnvFileAndIsolationWithLoopbackNoProxy(t *testing.T) {
 	// 1. LoadHarnessEnvFile 缺失/非法/合法三态校验
 	missingMap, err := LoadHarnessEnvFile(filepath.Join(t.TempDir(), "not-exists.json"))

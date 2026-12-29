@@ -801,7 +801,7 @@ func TestAllJSONEndpointsAndErrorCases(t *testing.T) {
 	srv, err := NewServer(Deps{
 		Store:          store,
 		Bus:            bus,
-		Version:        "v0.1.0-vnext",
+		Version:        "v0.1.0",
 		NodeID:         "node-main",
 		DefaultWorkDir: "/repo/default",
 		Now:            func() time.Time { return fixedNow },

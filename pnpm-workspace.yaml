@@ -1,8 +1,0 @@
-packages:
-  - "sdk/ts"
-  - "clients/packages/*"
-  - "clients/web-console"
-  - "clients/plugin-*"
-  - "clients/app-tauri"
-allowBuilds:
-  esbuild: set this to true or false

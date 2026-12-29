@@ -13,12 +13,11 @@ import (
 	"time"
 
 	"github.com/nerv-project/nerv/internal/drivers/sdk"
+	"github.com/nerv-project/nerv/internal/drivers/shared/compliance"
 	"github.com/nerv-project/nerv/internal/drivers/shared/holder"
 	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	"github.com/nerv-project/nerv/pkg/spi"
-	"github.com/nerv-project/nerv/testkit/compliance"
-	fakedriver "github.com/nerv-project/nerv/testkit/fakes/driver"
 )
 
 const envWorkerHelper = "NERV_SDK_TEST_WORKER_HELPER"
@@ -63,7 +62,7 @@ func testWorkerSpawnSpec(t *testing.T, id string) spi.SpawnSpec {
 	}
 }
 
-func TestSDKDriver_ComplianceSuiteAndFakeEquivalence(t *testing.T) {
+func TestSDKDriver_ComplianceSuite(t *testing.T) {
 	// 1. 真实受管子进程 SDK 驱动（NativeSteer=true）通过黑盒合规套件
 	compliance.RunHarnessDriverComplianceSuite(t, func(t *testing.T) (spi.HarnessDriver, compliance.DriverComplianceConfig) {
 		drv := sdk.New(sdk.WithStateRootDir(t.TempDir()), sdk.WithNativeSteer(true))
@@ -75,28 +74,12 @@ func TestSDKDriver_ComplianceSuiteAndFakeEquivalence(t *testing.T) {
 		}
 	})
 
-	// 2. 与 FakeDriver 跑同一套合规断言，验证 Fake–Real 零偏差
+	// 2. 真实受管子进程 SDK 驱动（NativeSteer=false）通过黑盒合规套件
 	compliance.RunHarnessDriverComplianceSuite(t, func(t *testing.T) (spi.HarnessDriver, compliance.DriverComplianceConfig) {
 		drv := sdk.New(sdk.WithStateRootDir(t.TempDir()), sdk.WithNativeSteer(false))
 		return drv, compliance.DriverComplianceConfig{
 			ProbeSpec:          spi.ProbeSpec{Binary: "nerv-sdk-worker", Mode: "sdk-stdio"},
 			SpawnSpec:          testWorkerSpawnSpec(t, "sdk-comp-nosteer"),
-			SupportsSteer:      false,
-			SupportsPermission: true,
-		}
-	})
-	compliance.RunHarnessDriverComplianceSuite(t, func(t *testing.T) (spi.HarnessDriver, compliance.DriverComplianceConfig) {
-		fd := fakedriver.NewFakeDriver(fakedriver.Config{
-			DriverName:        "fake",
-			Binary:            "nerv-sdk-worker",
-			Mode:              "sdk-stdio",
-			SupportsSteer:     false,
-			SupportsPerm:      true,
-			AutoCompleteTurns: true,
-		})
-		return fd, compliance.DriverComplianceConfig{
-			ProbeSpec:          spi.ProbeSpec{Binary: "nerv-sdk-worker", Mode: "sdk-stdio"},
-			SpawnSpec:          spi.SpawnSpec{InstanceID: "fake-comp-nosteer", RunEpoch: 1},
 			SupportsSteer:      false,
 			SupportsPermission: true,
 		}

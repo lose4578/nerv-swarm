@@ -242,7 +242,7 @@ func TestObservableDomainTypesJSON(t *testing.T) {
 		SnapshotCommit:    "abc1234",
 		SnapshotArtifact:  "artifact://" + strings.Repeat("aa", 32),
 		ReplacementAgent:  "worker-1-fresh",
-		ReplacementBranch: "nerv-next/sw-1/worker-1-fresh-deadbeef",
+		ReplacementBranch: "nerv-swarm/sw-1/worker-1-fresh-deadbeef",
 		EscalatedTo:       "coordinator",
 		DurationMs:        1850,
 		Error:             "",

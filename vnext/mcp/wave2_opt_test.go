@@ -263,7 +263,7 @@ func TestWave2SpawnAndStatusObjectiveWorktreeMetadata(t *testing.T) {
 	firstLine, _, _ := strings.Cut(env.runner.spawned[0].InitialPrompt, "\n")
 	env.runner.mu.Unlock()
 	if !strings.Contains(firstLine, "work_dir=") ||
-		!strings.Contains(firstLine, "worktree_branch=nerv-next/") ||
+		!strings.Contains(firstLine, "worktree_branch=nerv-swarm/") ||
 		!strings.Contains(firstLine, "base_commit=deadbeef") {
 		t.Fatalf("InitialPrompt 单行 [self ...] 缺少客观 worktree 元数据: %q", firstLine)
 	}
@@ -305,7 +305,7 @@ func TestWave2SpawnAndStatusObjectiveWorktreeMetadata(t *testing.T) {
 	_ = env.store.SaveAgent(ctx, core.AgentInfo{
 		ID: "ag-disk", SwarmID: env.swarmID, Name: "coder-disk", Role: core.AgentRoleWorker,
 		State: core.AgentStateWorking, Workspace: core.WorkspaceModeWorktree,
-		WorkDir: diskWTDir, WorktreeBranch: "nerv-next/test/disk",
+		WorkDir: diskWTDir, WorktreeBranch: "nerv-swarm/test/disk",
 	})
 	statusAfterRaw, err := env.eng.InvokeTool(ctx, env.coordCall(), "agent", json.RawMessage(`{"action":"status"}`))
 	if err != nil {

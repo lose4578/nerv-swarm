@@ -108,7 +108,7 @@ func isHolderSocketLive(path string) bool {
 	return true
 }
 
-// RunHolderCLI 复用现仓 nerv-holder OS 级跨重启保活入口，供 cmd/nerv-next 首行分流直接调用。
+// RunHolderCLI 复用现仓 nerv-holder OS 级跨重启保活入口，供 cmd/nerv-swarm 首行分流直接调用。
 // 在拉起受管子进程前先消费 HarnessEnv.Unset 清单并真正执行 os.Unsetenv，避免空值残留或继承父进程代理/密钥。
 func RunHolderCLI(args []string) error {
 	applyHolderUnsetEnvFromArgs(args)
@@ -178,7 +178,7 @@ func resolveHolderBinary(explicit string) string {
 	if exe, err := os.Executable(); err == nil {
 		base := filepath.Base(exe)
 		switch base {
-		case "nerv-next", "nerv-next.exe", "nervd", "nervd.exe":
+		case "nerv-swarm", "nerv-swarm.exe":
 			return exe
 		}
 	}

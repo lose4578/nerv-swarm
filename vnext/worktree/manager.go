@@ -23,14 +23,14 @@ import (
 )
 
 const (
-	// BranchPrefix 是 NERV vNext 托管隔离分支的统一前缀。
-	BranchPrefix = "nerv-next/"
+	// BranchPrefix 是 nerv-swarm 托管隔离分支的统一前缀。
+	BranchPrefix = "nerv-swarm/"
 
 	// DefaultDiffPatchMaxBytes 为 DiffPatch 默认最大输出字节上限（256 KiB）。
 	DefaultDiffPatchMaxBytes = 256 * 1024
 
-	defaultWorktreesRelDir = ".nerv-next/worktrees"
-	defaultExcludePattern  = "/.nerv-next/"
+	defaultWorktreesRelDir = ".nerv-swarm/worktrees"
+	defaultExcludePattern  = "/.nerv-swarm/"
 	baseCommitMetaFile     = "nerv-base-commit"
 	binaryProbeBytes       = 8000
 )
@@ -47,7 +47,7 @@ var (
 type Info struct {
 	RepoRoot    string // 主仓库根目录绝对路径
 	WorktreeDir string // 独立 worktree 目录绝对路径
-	Branch      string // 隔离分支名：nerv-next/<swarm>/<agent>-<shortid>
+	Branch      string // 隔离分支名：nerv-swarm/<swarm>/<agent>-<shortid>
 	BaseCommit  string // 创建时基于的完整 commit SHA
 }
 
@@ -78,10 +78,10 @@ type PatchResult struct {
 	Dirty      bool   // 工作树是否存在未提交或未追踪改动
 }
 
-// Manager 管理 NERV vNext 隔离 Git worktree 的全生命周期。
-// 零值即可用：BaseDir 为空时默认将工作树放在 <repoRoot>/.nerv-next/worktrees/ 下。
+// Manager 管理 nerv-swarm 隔离 Git worktree 的全生命周期。
+// 零值即可用：BaseDir 为空时默认将工作树放在 <repoRoot>/.nerv-swarm/worktrees/ 下。
 type Manager struct {
-	// BaseDir 为可选的 worktree 根存放目录；为空时默认使用 <repoRoot>/.nerv-next/worktrees。
+	// BaseDir 为可选的 worktree 根存放目录；为空时默认使用 <repoRoot>/.nerv-swarm/worktrees。
 	BaseDir string
 
 	// mu 串行化同一仓库 .git/worktrees 与 .git/info/exclude 的写操作，
@@ -112,7 +112,7 @@ func (m *Manager) Create(ctx context.Context, repoDir, swarmID, agentName string
 }
 
 // BranchFrom 从指定提交引用（如 HEAD、snapshot SHA 或 base_commit）创建全新隔离 worktree 分支。
-// 分支命名为 nerv-next/<swarm>/<agent>-<shortid>。
+// 分支命名为 nerv-swarm/<swarm>/<agent>-<shortid>。
 func (m *Manager) BranchFrom(ctx context.Context, repoDir, baseRef, swarmID, agentName string) (Info, error) {
 	ref := strings.TrimSpace(baseRef)
 	if ref == "" {
@@ -437,7 +437,7 @@ func (m *Manager) SnapshotDirty(ctx context.Context, worktreeDir, agentName stri
 
 // Cleanup 清理指定的托管隔离 worktree。
 // 默认（force=false）仅清理干净工作树：若检测到未提交/未追踪改动则保留现场并返回 ErrDirtyWorktree；
-// 当 force=true 时强制移除工作树并强删对应的 nerv-next/* 托管分支；
+// 当 force=true 时强制移除工作树并强删对应的 nerv-swarm/* 托管分支；
 // 任何情况下均严禁误删主仓库根目录。
 func (m *Manager) Cleanup(ctx context.Context, repoDir, worktreeDir, branch string, force bool) error {
 	cleanWT := strings.TrimSpace(worktreeDir)
@@ -539,7 +539,7 @@ func (m *Manager) resolveBaseRoot(repoRoot string) (baseRoot string, usingDefaul
 	return filepath.Join(repoRoot, filepath.FromSlash(defaultWorktreesRelDir)), true, nil
 }
 
-// ensureLocalExcludeLocked 在持有 m.mu 且使用默认 <repo>/.nerv-next/worktrees 目录时，
+// ensureLocalExcludeLocked 在持有 m.mu 且使用默认 <repo>/.nerv-swarm/worktrees 目录时，
 // 幂等写入 .git/info/exclude，避免托管目录污染主仓库工作树状态。
 func (m *Manager) ensureLocalExcludeLocked(ctx context.Context, repoRoot string) error {
 	commonDir, err := resolveGitCommonDir(ctx, repoRoot)

@@ -383,7 +383,7 @@ func (w *fakeWorktree) Create(_ context.Context, repoDir, swarmID, agentName str
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return core.WorktreeInfo{}, err
 	}
-	branch := fmt.Sprintf("nerv-next/%s/%s", swarmID, agentName)
+	branch := fmt.Sprintf("nerv-swarm/%s/%s", swarmID, agentName)
 	w.created = append(w.created, branch)
 	return core.WorktreeInfo{
 		RepoDir:    repoDir,

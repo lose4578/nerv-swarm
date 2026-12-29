@@ -344,8 +344,8 @@ func buildInitializeResult(rawParams json.RawMessage, listChanged bool) map[stri
 			},
 		},
 		"serverInfo": map[string]any{
-			"name":    "nerv-next",
-			"version": "vnext",
+			"name":    "nerv-swarm",
+			"version": "0.1.0",
 		},
 	}
 }

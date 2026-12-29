@@ -21,7 +21,7 @@ import (
 	holderv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/holder/v1"
 	nervv1 "github.com/nerv-project/nerv/pkg/nervpb/nerv/v1"
 	"github.com/nerv-project/nerv/pkg/spi"
-	"github.com/nerv-project/nerv/testkit/compliance"
+	"github.com/nerv-project/nerv/internal/drivers/shared/compliance"
 )
 
 func TestMain(m *testing.M) {

@@ -1,30 +1,11 @@
-# Gate W1+ tracks generated SDK outputs (sdk/go/ and sdk/ts/src/gen/) for buf breaking / zero-drift verification.
-# Never commit raw unredacted probe traces or local DBs
+# Local DBs & runtime state
 *.db
 *.db-wal
 *.db-shm
 
 # Build artifacts & local caches
 /bin/
-dist/
-dist-tcb/
-node_modules/
-.pnpm-store/
 coverage.out
 *.test
 *.out
 .DS_Store
-
-# 内嵌隔离前端构建产物（仅追踪 .gitkeep 占位）
-internal/gateway/webembed/console/*
-!internal/gateway/webembed/console/.gitkeep
-internal/gateway/webembed/tcb/*
-!internal/gateway/webembed/tcb/.gitkeep
-
-# Tauri Rust 本地构建与生成目录
-clients/app-tauri/src-tauri/target/
-clients/app-tauri/src-tauri/gen/
-
-# Web E2E 浏览器测试运行产物
-tests/web-e2e/test-results/
-tests/web-e2e/playwright-report/

@@ -39,7 +39,7 @@ func TestReadOnlySafeCommandAllowlist(t *testing.T) {
 		"pytest",
 		"pytest -q",
 		"pytest -q -p no:cacheprovider tests/data_quality",
-		"PYTHONPATH=$PWD/src /home/ccwang/miniforge3/envs/concertina/bin/pytest -q -p no:cacheprovider tests/data_quality",
+		"PYTHONPATH=$PWD/src /opt/conda/envs/demo/bin/pytest -q -p no:cacheprovider tests/data_quality",
 		"python -m pytest -v tests/",
 		`python3 -m pytest -k "foo or bar"`,
 		"python3.12 -B -m unittest discover -s tests",

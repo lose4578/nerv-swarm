@@ -31,8 +31,8 @@ import (
 	"github.com/nerv-project/nerv/vnext/worktree"
 )
 
-// Version 为 NERV vNext 单二进制与 Headless 运行时版本号。
-const Version = "v0.1.0-vnext"
+// Version 为 nerv-swarm 单二进制与 Headless 运行时版本号。
+const Version = "v0.1.0"
 
 const defaultArbiterEvalInterval = 30 * time.Second
 
@@ -103,13 +103,26 @@ type StatusResponse struct {
 	Swarms       []SwarmStatusView `json:"swarms"`
 }
 
-// DefaultDataDir 返回默认单机状态目录（~/.nerv-next）。
+// DefaultDataDir 返回默认单机状态目录：优先读取 NERV_SWARM_DATA_DIR，
+// 其次回退 NERV_DATA_DIR，均未设置时使用 ~/.nerv-swarm。
 func DefaultDataDir() (string, error) {
+	for _, envKey := range []string{"NERV_SWARM_DATA_DIR", "NERV_DATA_DIR"} {
+		if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" {
+			if strings.HasPrefix(raw, "~/") {
+				home, err := os.UserHomeDir()
+				if err != nil {
+					return "", fmt.Errorf("解析用户主目录失败: %w", err)
+				}
+				return filepath.Join(home, raw[2:]), nil
+			}
+			return raw, nil
+		}
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("解析用户主目录失败: %w", err)
 	}
-	return filepath.Join(home, ".nerv-next"), nil
+	return filepath.Join(home, ".nerv-swarm"), nil
 }
 
 // Runtime 是 NERV vNext 纯 Headless 运行时的极薄组合根，统一装配存储、事件总线、

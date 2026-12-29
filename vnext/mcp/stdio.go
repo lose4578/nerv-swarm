@@ -42,9 +42,9 @@ type StdioOptions struct {
 	MaxFrameBytes  int
 }
 
-// StdioProxyConfig 配置将外部宿主 Stdio MCP 实时代理至唯一运行中的 nerv-next serve 实例的参数。
+// StdioProxyConfig 配置将外部宿主 Stdio MCP 实时代理至唯一运行中的 nerv-swarm serve 实例的参数。
 type StdioProxyConfig struct {
-	BaseURL       string       // 运行中的 nerv-next serve 基地址（如 http://127.0.0.1:7620）
+	BaseURL       string       // 运行中的 nerv-swarm serve 基地址（如 http://127.0.0.1:7620）
 	AuthToken     string       // 可选 Bearer / X-Nerv-Token 访问令牌
 	WorkDir       string       // 默认项目工作目录（在 nerv(start) 未显式指定 work_dir 时自动透传）
 	SwarmID       string       // 可选初始已附着蜂群 ID（非空时直接解锁 6 工具）
@@ -54,9 +54,9 @@ type StdioProxyConfig struct {
 }
 
 // ServeStdioProxy 启动外部宿主 Stdio MCP 代理循环：
-// 未启群前仅暴露冻结的 1 工具 nerv；通过唯一 nerv-next serve 的 /mcp/coordinator 执行 nerv(start|attach)
+// 未启群前仅暴露冻结的 1 工具 nerv；通过唯一 nerv-swarm serve 的 /mcp/coordinator 执行 nerv(start|attach)
 // 获取 swarm_id 后推送 notifications/tools/list_changed 解锁 6 工具，后续全部工具调用实时透传至同一 serve 实例，
-// 彻底根除 nerv-next mcp 与 nerv-next serve 的双脑割裂。
+// 彻底根除 nerv-swarm mcp 与 nerv-swarm serve 的双脑割裂。
 func ServeStdioProxy(ctx context.Context, r io.Reader, w io.Writer, cfg StdioProxyConfig) error {
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if baseURL == "" {

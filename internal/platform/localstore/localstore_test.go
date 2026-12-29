@@ -667,15 +667,12 @@ func TestS1P102_TriggerStopAtEpochAtomicMonotonicAlignment(t *testing.T) {
 }
 
 func TestZeroBusinessImports(t *testing.T) {
-	// Rule G6 静态守卫：internal/platform/localstore 严禁导入任何业务模块。
+	// 零业务反向隔离守卫：internal/platform/localstore 严禁导入任何业务模块或驱动。
 	forbidden := []string{
-		"internal/mesh",
-		"internal/policy",
-		"internal/collab",
-		"internal/runtime",
 		"internal/drivers",
-		"internal/gateway",
-		"internal/app",
+		"vnext/",
+		"clients/",
+		"cmd/",
 	}
 	entries, err := os.ReadDir(".")
 	if err != nil {

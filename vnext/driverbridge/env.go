@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-// envUnsetKeysMarker 为传递给独立 nerv-next holder 的内部环境变量清理清单键；
+// envUnsetKeysMarker 为传递给独立 nerv-swarm holder 的内部环境变量清理清单键；
 // RunHolderCLI 会在拉起实际受管子进程前将其消费并从进程环境与 spec 中彻底移除。
 const envUnsetKeysMarker = "NERV_BRIDGE_UNSET_ENV"
 
@@ -99,7 +99,7 @@ func composeSpawnEnv(
 			continue
 		}
 		// 写入空值确保即使在进程内 holder 或 opencode 等仅追加覆盖路径下，也绝不继承父进程旧值；
-		// 同时记入 unsetSet，由独立 nerv-next holder 在拉起子进程前真正 os.Unsetenv 移除该键。
+		// 同时记入 unsetSet，由独立 nerv-swarm holder 在拉起子进程前真正 os.Unsetenv 移除该键。
 		env[key] = ""
 		unsetSet[key] = struct{}{}
 	}

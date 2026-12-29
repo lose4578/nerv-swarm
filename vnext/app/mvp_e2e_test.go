@@ -327,7 +327,7 @@ func initTempGitRepo(t *testing.T) string {
 	runGit("init", "-b", "main")
 	runGit("config", "user.name", "nerv-test")
 	runGit("config", "user.email", "test@nerv.local")
-	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# nerv-next MVP\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# nerv-swarm MVP\n"), 0o644); err != nil {
 		t.Fatalf("写入初始文件失败: %v", err)
 	}
 	runGit("add", "README.md")

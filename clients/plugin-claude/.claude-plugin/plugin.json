@@ -1,9 +1,0 @@
-{
-  "name": "nerv-board",
-  "version": "0.1.0",
-  "description": "NERV 实时集群监控侧边栏与顶部状态带（Claude Code ≥2.1.287 原生 Mod，薄壳消费 nervctl board --json --watch）",
-  "author": {
-    "name": "NERV"
-  },
-  "license": "MIT"
-}

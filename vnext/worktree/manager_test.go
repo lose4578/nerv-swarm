@@ -86,17 +86,17 @@ func TestIsGitRepoAndCreateFallback(t *testing.T) {
 	if info.BaseCommit != headSHA {
 		t.Fatalf("BaseCommit 不匹配: got=%q want=%q", info.BaseCommit, headSHA)
 	}
-	if !strings.HasPrefix(info.Branch, "nerv-next/swarm-01/api-worker-") {
+	if !strings.HasPrefix(info.Branch, "nerv-swarm/swarm-01/api-worker-") {
 		t.Fatalf("隔离分支命名不符合规范: got=%q", info.Branch)
 	}
-	if !strings.HasPrefix(info.WorktreeDir, filepath.Join(repoDir, ".nerv-next", "worktrees")) {
-		t.Fatalf("默认 worktree 应位于 <repo>/.nerv-next/worktrees 下，实际: %q", info.WorktreeDir)
+	if !strings.HasPrefix(info.WorktreeDir, filepath.Join(repoDir, ".nerv-swarm", "worktrees")) {
+		t.Fatalf("默认 worktree 应位于 <repo>/.nerv-swarm/worktrees 下，实际: %q", info.WorktreeDir)
 	}
 	if _, err := os.Stat(filepath.Join(info.WorktreeDir, "README.md")); err != nil {
 		t.Fatalf("worktree 中缺少初始文件 README.md: %v", err)
 	}
 
-	// 验证默认 .nerv-next 目录已加入 .git/info/exclude，主仓库依然保持干净。
+	// 验证默认 .nerv-swarm 目录已加入 .git/info/exclude，主仓库依然保持干净。
 	mainDiff, err := mgr.DiffStat(ctx, repoDir)
 	if err != nil {
 		t.Fatalf("检查主仓库 DiffStat 失败: %v", err)

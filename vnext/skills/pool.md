@@ -28,4 +28,4 @@ disable-slash-command: true
 | **原生会话 `fork_from`** | 仅 **`claude`**（`--fork-session`）与 **`opencode`**（`/session/{id}/fork`）同驱动原生支持 `native_session` | 其余 6 驱动（`codex`/`acp`/`antigravity`/`dsh`/`pi`/`sdk`）或跨驱动调用自动退化为 `ground_truth_handoff`；务必以回包 `fork_mode` 为准，勿假定全历史克隆 |
 | **回合中断与改向** | 8 套驱动全量支持 `cancel`；部分驱动不支持中途 `steer` | 跨驱动统一用 `agent(action="cancel")` 终止当前回合，再用 `@name` 下发新指令，绝不依赖 `steer` |
 | **Compact / Token 用量遥测** | `claude`/`codex` 增量上报原生遥测；其余驱动返回 `unknown` | 旁路腐化监测对全部 8 驱动通用（依赖 `age_turns`/同指纹 `error_streak`/diff 停滞），`unknown` 属正常诚实上报 |
-| **跨重启保活** | 全驱动复用 `nerv-next holder` OS 级保活 | 守护进程重启后直接 `agent(status)` 查看状态并 `@name` 唤醒 `stopped`/`waiting` 成员 |
+| **跨重启保活** | 全驱动复用 `nerv-swarm holder` OS 级保活 | 守护进程重启后直接 `agent(status)` 查看状态并 `@name` 唤醒 `stopped`/`waiting` 成员 |

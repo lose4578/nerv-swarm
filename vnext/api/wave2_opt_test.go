@@ -66,7 +66,7 @@ func TestWave2SwarmSummaryIncludeAgentsEscalationsAndChatResolve(t *testing.T) {
 	_ = store.SaveSwarm(ctx, core.SwarmInfo{ID: "sw-a", Title: "群A", WorkDir: "/repo/a", OwnerID: "local", Status: core.SwarmStatusActive, CreatedAt: t0, UpdatedAt: t0})
 	_ = store.SaveSwarm(ctx, core.SwarmInfo{ID: "sw-b", Title: "群B", WorkDir: "/repo/b", OwnerID: "local", Status: core.SwarmStatusActive, CreatedAt: t0, UpdatedAt: t0})
 	_ = store.SaveAgent(ctx, core.AgentInfo{ID: "ag-a1", SwarmID: "sw-a", Name: "coordinator", Role: core.AgentRoleCoordinator, State: core.AgentStateWaiting, WorkDir: "/repo/a"})
-	_ = store.SaveAgent(ctx, core.AgentInfo{ID: "ag-a2", SwarmID: "sw-a", Name: "w1", Role: core.AgentRoleWorker, State: core.AgentStateWorking, Workspace: core.WorkspaceModeWorktree, WorkDir: "/repo/a/.wt/w1", WorktreeBranch: "nerv-next/sw-a/w1"})
+	_ = store.SaveAgent(ctx, core.AgentInfo{ID: "ag-a2", SwarmID: "sw-a", Name: "w1", Role: core.AgentRoleWorker, State: core.AgentStateWorking, Workspace: core.WorkspaceModeWorktree, WorkDir: "/repo/a/.wt/w1", WorktreeBranch: "nerv-swarm/sw-a/w1"})
 	_ = store.SaveAgent(ctx, core.AgentInfo{ID: "ag-a3", SwarmID: "sw-a", Name: "w2", Role: core.AgentRoleWorker, State: core.AgentStateStopped, WorkDir: "/repo/a"})
 	_ = store.SaveAgent(ctx, core.AgentInfo{ID: "ag-b1", SwarmID: "sw-b", Name: "coordinator", Role: core.AgentRoleCoordinator, State: core.AgentStateWaiting, WorkDir: "/repo/b"})
 
