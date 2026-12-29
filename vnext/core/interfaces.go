@@ -131,6 +131,12 @@ type Store interface {
 	GetDebate(ctx context.Context, debateID string) (Debate, error)
 	ListDebates(ctx context.Context, swarmID string) ([]Debate, error)
 
+	SaveArbiterRecord(ctx context.Context, rec ArbiterRecord) error
+	ListArbiterRecords(ctx context.Context, swarmID string) ([]ArbiterRecord, error)
+	SaveEscalation(ctx context.Context, esc ArbiterEscalation) error
+	ListEscalations(ctx context.Context, swarmID string, includeResolved bool) ([]ArbiterEscalation, error)
+	ResolveEscalationsBefore(ctx context.Context, swarmID string, before time.Time) (int, error)
+
 	Close() error
 }
 
@@ -157,13 +163,23 @@ type WorktreeSnapshot struct {
 	Dirty     bool   `json:"dirty"`
 }
 
-// WorktreeManager 定义隔离 Git worktree 创建、差异检测、脏快照保护与安全回收接口。
+// WorktreePatch 描述工作树相对基线提交的只读 unified diff 导出结果（供观察窗与 TUI 浮层预览）。
+type WorktreePatch struct {
+	BaseCommit string `json:"base_commit,omitempty"`
+	File       string `json:"file,omitempty"`
+	Patch      string `json:"patch"`
+	Truncated  bool   `json:"truncated,omitempty"`
+	Dirty      bool   `json:"dirty"`
+}
+
+// WorktreeManager 定义隔离 Git worktree 创建、差异检测、只读 patch 导出、脏快照保护与安全回收接口。
 type WorktreeManager interface {
 	IsGitRepo(dir string) bool
 	Create(ctx context.Context, repoDir, swarmID, agentName string) (WorktreeInfo, error)
 	BranchFrom(ctx context.Context, repoDir, baseRef, swarmID, agentName string) (WorktreeInfo, error)
 	DiffStat(ctx context.Context, worktreeDir string) (WorktreeDiff, error)
 	DiffStatAgainstBase(ctx context.Context, worktreeDir, baseCommit string) (WorktreeDiff, error)
+	DiffPatch(ctx context.Context, worktreeDir, baseRef, file string, maxBytes int) (WorktreePatch, error)
 	SnapshotDirty(ctx context.Context, worktreeDir, agentName string) (WorktreeSnapshot, error)
 	Cleanup(ctx context.Context, repoDir, worktreeDir, branch string, force bool) error
 }

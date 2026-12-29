@@ -188,6 +188,54 @@ CREATE INDEX IF NOT EXISTS idx_vnext_debates_swarm_created
 	ON vnext_debates (swarm_id, created_at DESC, id ASC);
 `,
 		},
+		{
+			Scope:   "vnext",
+			Version: 2,
+			SQL: `
+CREATE TABLE IF NOT EXISTS vnext_arbiter_records (
+	id TEXT PRIMARY KEY,
+	swarm_id TEXT NOT NULL,
+	slice_id TEXT NOT NULL DEFAULT '',
+	target_agent TEXT NOT NULL,
+	arbiter_name TEXT NOT NULL DEFAULT '',
+	arbiter_harness TEXT NOT NULL DEFAULT '',
+	trigger_layer TEXT NOT NULL DEFAULT '',
+	trigger_kind TEXT NOT NULL DEFAULT '',
+	trigger_reason TEXT NOT NULL DEFAULT '',
+	decision TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL DEFAULT '',
+	replace_base TEXT NOT NULL DEFAULT '',
+	snapshot_commit TEXT NOT NULL DEFAULT '',
+	snapshot_artifact TEXT NOT NULL DEFAULT '',
+	replacement_agent TEXT NOT NULL DEFAULT '',
+	replacement_branch TEXT NOT NULL DEFAULT '',
+	escalated_to TEXT NOT NULL DEFAULT '',
+	duration_ms INTEGER NOT NULL DEFAULT 0,
+	error TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_vnext_arbiter_records_swarm_created
+	ON vnext_arbiter_records (swarm_id, created_at ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS vnext_escalations (
+	id TEXT PRIMARY KEY,
+	swarm_id TEXT NOT NULL,
+	slice_id TEXT NOT NULL DEFAULT '',
+	target_agent TEXT NOT NULL,
+	escalated_to TEXT NOT NULL DEFAULT '',
+	question TEXT NOT NULL,
+	reason TEXT NOT NULL DEFAULT '',
+	artifact_refs_json TEXT NOT NULL DEFAULT '[]',
+	resolved INTEGER NOT NULL DEFAULT 0,
+	resolved_at INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_vnext_escalations_swarm_resolved_created
+	ON vnext_escalations (swarm_id, resolved, created_at ASC, id ASC);
+`,
+		},
 	}
 }
 
