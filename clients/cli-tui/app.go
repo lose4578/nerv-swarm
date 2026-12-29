@@ -308,7 +308,7 @@ func (a *App) printHelp() {
 
 协作与高级/脚本命令:
   [看板、配置与日志]
-    ui / board [--popup|--split|--tab|--bg]  打开看板 TUI、拉起宿主面板或输出 --json [--watch]
+    ui / board [--overlay|--popup|--split|--tab|--bg]  打开看板 TUI、拉起宿主面板或输出 --json [--watch]
     logs [-n N] [-f]                         查看或实时追踪守护进程日志（~/.nerv/logs/nervd.log）
     init                                     交互或参数化生成 nervd.toml 声明式配置
     install [<target>]                       单目标细粒度配置（无参等价 nervctl setup）

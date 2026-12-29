@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -199,6 +200,7 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 	var (
 		swarmID     string
 		cwd         string
+		overlay     bool
 		popup       bool
 		splitDir    string
 		tab         bool
@@ -209,13 +211,14 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 	)
 	fs.StringVar(&swarmID, "swarm", strings.TrimSpace(os.Getenv("NERV_BOARD_SWARM")), "默认选中的 Swarm ID")
 	fs.StringVar(&cwd, "cwd", strings.TrimSpace(os.Getenv("NERV_BOARD_CWD")), "工作目录（用于按项目路径置顶匹配 Swarm 与面板启动目录）")
+	fs.BoolVar(&overlay, "overlay", false, "在宿主 Overlay 浮层中打开看板（herdr 原生 overlay / tmux 85% 浮窗）")
 	fs.BoolVar(&popup, "popup", false, "在宿主模态浮窗中打开看板（herdr 插件弹窗 / tmux display-popup）")
 	fs.StringVar(&splitDir, "split", "", "在宿主分屏中打开看板（可选方向: auto|right|down，省略取值默认 auto）")
 	fs.BoolVar(&tab, "tab", false, "在宿主新标签页/窗口中打开看板（herdr tab / tmux window）")
 	fs.BoolVar(&bg, "bg", false, "在 herdr-core (hc) 持久化后台终端中托管运行看板")
 	fs.StringVar(&hostRaw, "host", string(TermHostAuto), "终端宿主覆写: auto|herdr|hc|tmux|plain")
 	fs.BoolVar(&watch, "watch", false, "持续刷新并流式输出 NDJSON 快照（与 --json 或管道联用）")
-	fs.StringVar(&intervalRaw, "interval", "2s", "自动刷新周期（如 2s、500ms）")
+	fs.StringVar(&intervalRaw, "interval", firstNonEmpty(os.Getenv("NERV_BOARD_INTERVAL"), "2s"), "自动刷新周期（如 2s、500ms）")
 
 	pos, err := parseFlagsInterleaved(fs, normArgs)
 	if err != nil {
@@ -226,7 +229,7 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 			ExitInvalidArgument,
 			"invalid_argument",
 			fmt.Sprintf("board 不接受额外位置参数: %s", strings.Join(pos, " ")),
-			"用法: nervctl board [--swarm <id>] [--cwd <dir>] [--popup|--split [auto|right|down]|--tab|--bg] [--host auto|herdr|hc|tmux|plain] [--json] [--watch] [--interval 2s]",
+			"用法: nervctl board [--swarm <id>] [--cwd <dir>] [--overlay|--popup|--split [auto|right|down]|--tab|--bg] [--host auto|herdr|hc|tmux|plain] [--json] [--watch] [--interval 2s]",
 			"",
 		)
 	}
@@ -263,6 +266,10 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 	// 校验布局模式互斥性
 	layoutModes := 0
 	var launchMode BoardLaunchMode
+	if overlay {
+		layoutModes++
+		launchMode = BoardLaunchOverlay
+	}
 	if popup {
 		layoutModes++
 		launchMode = BoardLaunchPopup
@@ -288,8 +295,8 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 		return NewCLIError(
 			ExitInvalidArgument,
 			"invalid_argument",
-			"--popup、--split、--tab、--bg 互斥，每次只能指定一种布局模式",
-			"示例: nervctl board --split right 或 nervctl board --popup",
+			"--overlay、--popup、--split、--tab、--bg 互斥，每次只能指定一种布局模式",
+			"示例: nervctl board --overlay 或 nervctl board --split right",
 			"",
 		)
 	}
@@ -297,7 +304,7 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 		return NewCLIError(
 			ExitInvalidArgument,
 			"invalid_argument",
-			"--json / --watch 仅用于前景数据输出，不能与 --popup/--split/--tab/--bg 同时使用",
+			"--json / --watch 仅用于前景数据输出，不能与 --overlay/--popup/--split/--tab/--bg 同时使用",
 			"请去掉布局参数直接运行 nervctl board --json [--watch]",
 			"",
 		)
@@ -360,8 +367,34 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 		return err
 	}
 
+	swarmID = strings.TrimSpace(swarmID)
+	swarmPinned := swarmID != ""
+
+	var (
+		snapMu        sync.RWMutex
+		latestSnap    BoardSnapshot
+		snapReadyOnce sync.Once
+		snapReadyCh   = make(chan struct{})
+	)
+	setLatestSnap := func(s BoardSnapshot) {
+		snapMu.Lock()
+		latestSnap = s
+		snapMu.Unlock()
+		snapReadyOnce.Do(func() { close(snapReadyCh) })
+	}
+	getLatestSnap := func() BoardSnapshot {
+		snapMu.RLock()
+		s := latestSnap
+		snapMu.RUnlock()
+		return s
+	}
+
 	fetchFn := func(fCtx context.Context, activeSwarm string) (BoardSnapshot, error) {
-		return a.fetchBoardSnapshot(fCtx, clients, *g, activeSwarm, cwd)
+		snap, fErr := a.fetchBoardSnapshot(fCtx, clients, *g, activeSwarm, cwd)
+		if fErr == nil {
+			setLatestSnap(snap)
+		}
+		return snap, fErr
 	}
 
 	// 3. 结构化 JSON / NDJSON 流模式（显式 --json 或非 TTY 管道模式）
@@ -376,45 +409,141 @@ func (a *App) runBoard(ctx context.Context, g *GlobalConfig, args []string) erro
 		return a.runBoardJSONWatch(sigCtx, fetchFn, swarmID, interval, g.Endpoint)
 	}
 
-	// 4. 交互式全屏纯 Go TUI（默认前景模式，支持在 herdr popup / tmux popup / herdr-app 分屏内直接渲染）
-	var prevPending uint32
-	hasPrevPending := false
+	// 4. 交互式全屏纯 Go TUI（默认前景模式，支持在 herdr overlay/popup / tmux popup / 分屏内直接渲染）
+	// 派生受 TUI 生命周期管理的子上下文，确保无论是按键 q 正常退出还是 SIGINT/SIGTERM，后台宿主事件监听均即刻关闭零泄漏。
+	tuiCtx, tuiCancel := context.WithCancel(sigCtx)
+	var watchWG sync.WaitGroup
+	defer func() {
+		tuiCancel()
+		watchWG.Wait()
+	}()
+
+	var (
+		pendingMu      sync.Mutex
+		prevPending    uint32
+		hasPrevPending bool
+		herdrReportMu  sync.Mutex
+		herdrReportSeq atomic.Uint64
+	)
 	onSnapshot := func(snap BoardSnapshot) {
+		setLatestSnap(snap)
 		if hostInfo.Kind != TermHostHerdr {
 			return
 		}
-		summary := formatHerdrTokenSummary(snap)
+		normalSummary := formatHerdrTokenSummary(snap)
+		alertSummary := formatHerdrAlertSummary(snap)
 		pending := snap.Summary.PendingCards
+		notifyDetail := ""
+		if len(snap.InboxCards) > 0 {
+			notifyDetail = firstNonEmpty(snap.InboxCards[0].ShortCode, snap.InboxCards[0].ActionType)
+		}
+
+		pendingMu.Lock()
 		shouldNotify := hasPrevPending && pending > prevPending
 		prevPending = pending
 		hasPrevPending = true
+		pendingMu.Unlock()
 
+		seq := herdrReportSeq.Add(1)
 		runner := a.TermRunner
 		go func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 			defer cancel()
-			_ = ReportHerdrWorkspaceToken(bgCtx, runner, hostInfo, summary)
+			herdrReportMu.Lock()
+			defer herdrReportMu.Unlock()
+			// 仅当本条仍是最新快照时上报双色 Token，避免并发乱序导致旧告警覆盖新清除态。
+			if seq == herdrReportSeq.Load() {
+				_ = ReportHerdrWorkspaceStatus(bgCtx, runner, hostInfo, normalSummary, alertSummary)
+			}
 			if shouldNotify {
-				detail := ""
-				if len(snap.InboxCards) > 0 {
-					detail = firstNonEmpty(snap.InboxCards[0].ShortCode, snap.InboxCards[0].ActionType)
-				}
-				_ = NotifyHerdrPendingCards(bgCtx, runner, hostInfo, pending, detail)
+				_ = NotifyHerdrPendingCards(bgCtx, runner, hostInfo, pending, notifyDetail)
 			}
 		}()
 	}
 
-	return RunBoardTUI(sigCtx, BoardTUIConfig{
-		IO:           a.IO,
-		Host:         hostInfo,
-		Clients:      clients,
-		Global:       *g,
-		InitialSwarm: swarmID,
-		Cwd:          cwd,
-		Interval:     interval,
-		FetchFn:      fetchFn,
-		OnSnapshot:   onSnapshot,
-		NowFn:        a.nowTime,
+	var (
+		onFocusAgentPane func(BoardAgentItem) error
+		externalSwarmCh  <-chan string
+	)
+	if hostInfo.Kind == TermHostHerdr {
+		socketCall := a.HerdrSocketCall
+		onFocusAgentPane = func(agent BoardAgentItem) error {
+			dir := resolveAgentFocusWorkDir(agent, getLatestSnap())
+			if dir == "" {
+				return fmt.Errorf("Agent %s 及其所属 Swarm 未绑定可跳转的工作目录", firstNonEmpty(agent.Name, agent.AgentID))
+			}
+			focusCtx, cancel := context.WithTimeout(tuiCtx, 2*time.Second)
+			defer cancel()
+			_, focusErr := FocusHerdrPaneByWorkDir(focusCtx, socketCall, hostInfo, dir)
+			return focusErr
+		}
+
+		// 仅当用户未显式指定 --swarm 时启用焦点 workspace 自动跟随切群。
+		if !swarmPinned {
+			if cwdCh, watchErr := WatchHerdrFocusedWorkspaceCwd(tuiCtx, hostInfo); watchErr == nil {
+				extCh := make(chan string, 4)
+				externalSwarmCh = extCh
+				watchWG.Add(1)
+				go func() {
+					defer watchWG.Done()
+					defer close(extCh)
+					// 等待首帧快照就绪后再消费焦点事件，防止启动瞬间的事件因 Swarms 尚未加载而被丢弃。
+					select {
+					case <-tuiCtx.Done():
+						return
+					case <-snapReadyCh:
+					}
+					var lastPushed string
+					for {
+						select {
+						case <-tuiCtx.Done():
+							return
+						case focusedCwd, ok := <-cwdCh:
+							if !ok {
+								return
+							}
+							snap := getLatestSnap()
+							matched := matchSwarmIDByWorkDir(snap.Swarms, focusedCwd)
+							if matched == "" {
+								continue
+							}
+							if matched == lastPushed && matched == snap.SelectedSwarmID {
+								continue
+							}
+							lastPushed = matched
+							// 非阻塞推送：通道满时丢弃较旧待切换项并写入最新焦点 Swarm，避免阻塞 UDS 事件循环。
+							select {
+							case extCh <- matched:
+							default:
+								select {
+								case <-extCh:
+								default:
+								}
+								select {
+								case extCh <- matched:
+								default:
+								}
+							}
+						}
+					}
+				}()
+			}
+		}
+	}
+
+	return RunBoardTUI(tuiCtx, BoardTUIConfig{
+		IO:               a.IO,
+		Host:             hostInfo,
+		Clients:          clients,
+		Global:           *g,
+		InitialSwarm:     swarmID,
+		Cwd:              cwd,
+		Interval:         interval,
+		FetchFn:          fetchFn,
+		OnSnapshot:       onSnapshot,
+		NowFn:            a.nowTime,
+		OnFocusAgentPane: onFocusAgentPane,
+		ExternalSwarmCh:  externalSwarmCh,
 	})
 }
 
@@ -535,6 +664,7 @@ func buildBoardForwardParams(g GlobalConfig, swarmID, cwd string, cwdExplicit bo
 	}
 	if intervalRaw != "" && intervalRaw != "2s" {
 		args = append(args, "--interval", intervalRaw)
+		env["NERV_BOARD_INTERVAL"] = intervalRaw
 	}
 	return args, env
 }
@@ -784,6 +914,9 @@ func (a *App) fetchBoardSnapshot(
 				agg.paths = append(agg.paths, wt)
 			}
 		}
+		if wtPath := strings.TrimSpace(ag.GetDisplayMeta().GetTokens()["worktree_path"]); wtPath != "" && filepath.IsAbs(wtPath) {
+			agg.paths = append(agg.paths, wtPath)
+		}
 	}
 
 	normCWD := normalizeMatchPath(cwd)
@@ -873,6 +1006,10 @@ func (a *App) fetchBoardSnapshot(
 		if wb != nil {
 			worktree = wb.GetWorktreeId()
 			repoID = wb.GetRepoId()
+		}
+		// 优先使用托管 worktree 的真实目录路径，便于本机终端焦点跳转（f 键）直达对应工作树。
+		if wtPath := strings.TrimSpace(ag.GetDisplayMeta().GetTokens()["worktree_path"]); wtPath != "" {
+			worktree = wtPath
 		}
 		snap.Agents = append(snap.Agents, BoardAgentItem{
 			AgentID:       ag.GetAgentId(),
@@ -1241,12 +1378,98 @@ func pathMatchesCWD(normCWD, rawCandidate string) bool {
 }
 
 func formatHerdrTokenSummary(snap BoardSnapshot) string {
-	s := fmt.Sprintf("sw:%d ag:%d", snap.Summary.SwarmsTotal, snap.Summary.LiveAgents)
+	return fmt.Sprintf("sw:%d ag:%d", snap.Summary.SwarmsTotal, snap.Summary.LiveAgents)
+}
+
+func formatHerdrAlertSummary(snap BoardSnapshot) string {
+	var parts []string
 	if snap.Summary.PendingCards > 0 {
-		s += fmt.Sprintf(" !%d", snap.Summary.PendingCards)
+		parts = append(parts, fmt.Sprintf("%s%d", tuiIconBlocked, snap.Summary.PendingCards))
 	}
 	if snap.Summary.BlockedAgents > 0 {
-		s += fmt.Sprintf(" blk:%d", snap.Summary.BlockedAgents)
+		parts = append(parts, fmt.Sprintf("blk:%d", snap.Summary.BlockedAgents))
 	}
-	return s
+	return strings.Join(parts, " ")
+}
+
+func normalizeCanonicalDirPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "-" {
+		return ""
+	}
+	if s == "~" || strings.HasPrefix(s, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if s == "~" {
+				s = home
+			} else {
+				s = filepath.Join(home, s[2:])
+			}
+		}
+	}
+	if !filepath.IsAbs(s) {
+		return ""
+	}
+	clean := filepath.Clean(s)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return clean
+}
+
+// resolveAgentFocusWorkDir 按优先级为 `f` 键焦点跳转解析目标工作目录：
+// 1. agent.Worktree（合法绝对/家目录路径优先）；
+// 2. agent.RepoID 或所属 Swarm 的 RepoPaths[0]；
+// 3. 若均无绝对路径但 Worktree 非空，仍回退原值交由宿主匹配报错。
+func resolveAgentFocusWorkDir(agent BoardAgentItem, snap BoardSnapshot) string {
+	if p := normalizeCanonicalDirPath(agent.Worktree); p != "" {
+		return p
+	}
+	if p := normalizeCanonicalDirPath(agent.RepoID); p != "" {
+		return p
+	}
+	for _, sw := range snap.Swarms {
+		if sw.SwarmID != agent.SwarmID {
+			continue
+		}
+		for _, rp := range sw.RepoPaths {
+			if p := normalizeCanonicalDirPath(rp); p != "" {
+				return p
+			}
+		}
+		if len(sw.RepoPaths) > 0 {
+			if raw := strings.TrimSpace(sw.RepoPaths[0]); raw != "" {
+				return raw
+			}
+		}
+		break
+	}
+	if wt := strings.TrimSpace(agent.Worktree); wt != "" && wt != "-" {
+		return wt
+	}
+	return ""
+}
+
+// matchSwarmIDByWorkDir 按最新快照中各 Swarm 的 RepoPaths 最长路径前缀匹配焦点目录所属 SwarmID。
+func matchSwarmIDByWorkDir(swarms []BoardSwarmItem, focusedCwd string) string {
+	target := normalizeCanonicalDirPath(focusedCwd)
+	if target == "" {
+		return ""
+	}
+	bestSwarmID := ""
+	bestPrefixLen := -1
+	for _, sw := range swarms {
+		for _, rp := range sw.RepoPaths {
+			cand := normalizeCanonicalDirPath(rp)
+			if cand == "" {
+				continue
+			}
+			if cand == target || isHerdrSubpath(target, cand) {
+				if len(cand) > bestPrefixLen {
+					bestPrefixLen = len(cand)
+					bestSwarmID = sw.SwarmID
+				}
+			}
+		}
+	}
+	return bestSwarmID
 }

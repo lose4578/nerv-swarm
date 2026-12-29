@@ -341,7 +341,15 @@ func (m *BoardTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.SelectedSwarm = sid
-		m.syncSwarmCursor()
+		for i, sw := range m.Snapshot.Swarms {
+			if sw.SwarmID == sid {
+				m.SwarmCursor = i
+				if m.focus != paneSidebar || m.sidebarCursor < len(m.Snapshot.Swarms) {
+					m.sidebarCursor = i
+				}
+				break
+			}
+		}
 		m.mainCursor = [3]int{}
 		m.mainScroll = [3]int{}
 		m.detailScroll = 0
@@ -524,9 +532,15 @@ func (m *BoardTUIModel) handleKeyPress(msg tea.KeyPressMsg) tea.Cmd {
 	case "o":
 		return m.handleOpenTCB()
 	case "m":
+		if m.SelectedSwarm == "" {
+			return m.showToast(toastWarn, "当前无可用 Swarm，无法发消息")
+		}
 		m.openPostMessageModal()
 		return nil
 	case "n":
+		if m.SelectedSwarm == "" {
+			return m.showToast(toastWarn, "请先选择一个 Swarm")
+		}
 		m.openSpawnAgentModal()
 		return nil
 	case "s":
@@ -565,9 +579,11 @@ func (m *BoardTUIModel) handleKeyPress(msg tea.KeyPressMsg) tea.Cmd {
 		return m.openExplainModal(ag)
 	case "f":
 		if m.cfg.OnFocusAgentPane != nil {
-			if ag, ok := m.selectedAgent(); ok {
-				return cmdFocusAgentPane(m.cfg.OnFocusAgentPane, ag)
+			ag, ok := m.selectedAgent()
+			if !ok {
+				return m.showToast(toastWarn, "请先选中一个 Agent")
 			}
+			return cmdFocusAgentPane(m.cfg.OnFocusAgentPane, ag)
 		}
 		return nil
 	case "X":
@@ -595,6 +611,7 @@ func (m *BoardTUIModel) cycleFocus(delta int) {
 		// 窄屏下 Tab 切主视图，兼顾老肌肉记忆
 		m.ActiveTab = (m.ActiveTab + delta + 3) % 3
 		m.focus = paneMain
+		m.detailScroll = 0
 	case layoutMedium:
 		order := []focusPane{paneSidebar, paneMain}
 		idx := 0
@@ -2149,7 +2166,11 @@ func (m *BoardTUIModel) renderFooterBar(w int) string {
 	case w < 64:
 		switch m.ActiveTab {
 		case 0:
-			items = []hk{{"1-3", "视图"}, {"[/]", "群"}, {"n", "拉起"}, {"s/x", "控"}, {"?", "帮"}, {"q", "退"}}
+			items = []hk{{"1-3", "视图"}, {"[/]", "群"}, {"n", "拉起"}, {"s/x", "控"}}
+			if m.cfg.OnFocusAgentPane != nil {
+				items = append(items, hk{"f", "聚"})
+			}
+			items = append(items, hk{"?", "帮"}, hk{"q", "退"})
 		case 1:
 			items = []hk{{"1-3", "视图"}, {"[/]", "群"}, {"m", "发信"}, {"/", "筛"}, {"?", "帮"}, {"q", "退"}}
 		default:
@@ -2163,8 +2184,12 @@ func (m *BoardTUIModel) renderFooterBar(w int) string {
 	case m.ActiveTab == 0:
 		items = []hk{
 			{"↑↓/jk", "选人"}, {"Tab", "切栏"}, {"1-3", "视图"},
-			{"n", "拉起"}, {"s", "引导"}, {"c/x/R", "停杀拉"}, {"e", "归因"}, {"/", "筛选"}, {"w", "网页"}, {"?", "帮助"}, {"q", "退出"},
+			{"n", "拉起"}, {"s", "引导"}, {"c/x/R", "停杀拉"}, {"e", "归因"},
 		}
+		if m.cfg.OnFocusAgentPane != nil {
+			items = append(items, hk{"f", "聚焦"})
+		}
+		items = append(items, hk{"/", "筛选"}, hk{"w", "网页"}, hk{"?", "帮助"}, hk{"q", "退出"})
 	case m.ActiveTab == 1:
 		items = []hk{
 			{"↑↓/jk", "移动"}, {"Tab", "切栏"}, {"1-3", "视图"},

@@ -1,14 +1,18 @@
 package clitui_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -36,8 +40,12 @@ type boardTestStub struct {
 	mu              sync.Mutex
 	repoA           string
 	repoB           string
+	repoSub         string
+	worktreeA2      string
 	pendingCards    uint32
+	unblockAgents   bool
 	listSwarmsCalls int
+	readScopes      []string
 	rpcDelay        time.Duration
 	afterFirstDelay time.Duration
 	now             time.Time
@@ -138,11 +146,15 @@ func (s *boardTestStub) ListProjects(ctx context.Context, _ *connect.Request[ner
 	if err := s.sleepRPC(ctx, false); err != nil {
 		return nil, err
 	}
+	projs := []*nervv1.Project{
+		{ProjectId: "proj-alpha", Name: "Alpha", RepoIds: []string{s.repoA}},
+		{ProjectId: "proj-beta", Name: "Beta", RepoIds: []string{s.repoB}},
+	}
+	if s.repoSub != "" {
+		projs = append(projs, &nervv1.Project{ProjectId: "proj-sub", Name: "AlphaSub", RepoIds: []string{s.repoSub}})
+	}
 	return connect.NewResponse(&nervv1.ListProjectsResponse{
-		Projects: []*nervv1.Project{
-			{ProjectId: "proj-alpha", Name: "Alpha", RepoIds: []string{s.repoA}},
-			{ProjectId: "proj-beta", Name: "Beta", RepoIds: []string{s.repoB}},
-		},
+		Projects: projs,
 	}), nil
 }
 
@@ -153,25 +165,36 @@ func (s *boardTestStub) ListSwarms(ctx context.Context, _ *connect.Request[nervv
 	s.mu.Lock()
 	s.listSwarmsCalls++
 	s.mu.Unlock()
-	return connect.NewResponse(&nervv1.ListSwarmsResponse{
-		Swarms: []*nervv1.Swarm{
-			{
-				SwarmId:     "sw-alpha",
-				ProjectId:   "proj-alpha",
-				AuthorityId: "hub-local",
-				HomeStream:  &nervv1.StreamKey{AuthorityId: "hub-local", ScopeKind: nervv1.ScopeKind_SCOPE_KIND_SWARM, ScopeId: "sw-alpha", HomeEpoch: 1},
-				Brief:       &nervv1.SwarmBrief{Title: "Alpha 并发重构"},
-				TrustMode:   nervv1.TrustMode_TRUST_MODE_OPEN,
-			},
-			{
-				SwarmId:     "sw-beta",
-				ProjectId:   "proj-beta",
-				AuthorityId: "hub-local",
-				HomeStream:  &nervv1.StreamKey{AuthorityId: "hub-local", ScopeKind: nervv1.ScopeKind_SCOPE_KIND_SWARM, ScopeId: "sw-beta", HomeEpoch: 1},
-				Brief:       &nervv1.SwarmBrief{Title: "Beta 前端联调"},
-				TrustMode:   nervv1.TrustMode_TRUST_MODE_OPEN,
-			},
+	swarms := []*nervv1.Swarm{
+		{
+			SwarmId:     "sw-alpha",
+			ProjectId:   "proj-alpha",
+			AuthorityId: "hub-local",
+			HomeStream:  &nervv1.StreamKey{AuthorityId: "hub-local", ScopeKind: nervv1.ScopeKind_SCOPE_KIND_SWARM, ScopeId: "sw-alpha", HomeEpoch: 1},
+			Brief:       &nervv1.SwarmBrief{Title: "Alpha 并发重构"},
+			TrustMode:   nervv1.TrustMode_TRUST_MODE_OPEN,
 		},
+		{
+			SwarmId:     "sw-beta",
+			ProjectId:   "proj-beta",
+			AuthorityId: "hub-local",
+			HomeStream:  &nervv1.StreamKey{AuthorityId: "hub-local", ScopeKind: nervv1.ScopeKind_SCOPE_KIND_SWARM, ScopeId: "sw-beta", HomeEpoch: 1},
+			Brief:       &nervv1.SwarmBrief{Title: "Beta 前端联调"},
+			TrustMode:   nervv1.TrustMode_TRUST_MODE_OPEN,
+		},
+	}
+	if s.repoSub != "" {
+		swarms = append(swarms, &nervv1.Swarm{
+			SwarmId:     "sw-sub",
+			ProjectId:   "proj-sub",
+			AuthorityId: "hub-local",
+			HomeStream:  &nervv1.StreamKey{AuthorityId: "hub-local", ScopeKind: nervv1.ScopeKind_SCOPE_KIND_SWARM, ScopeId: "sw-sub", HomeEpoch: 1},
+			Brief:       &nervv1.SwarmBrief{Title: "Alpha 子模块"},
+			TrustMode:   nervv1.TrustMode_TRUST_MODE_OPEN,
+		})
+	}
+	return connect.NewResponse(&nervv1.ListSwarmsResponse{
+		Swarms: swarms,
 	}), nil
 }
 
@@ -196,6 +219,23 @@ func (s *boardTestStub) ListAgents(ctx context.Context, _ *connect.Request[nervv
 	if err := s.sleepRPC(ctx, false); err != nil {
 		return nil, err
 	}
+	s.mu.Lock()
+	unblock := s.unblockAgents
+	wtA2 := s.worktreeA2
+	s.mu.Unlock()
+
+	builderState := nervv1.RuntimeState_RUNTIME_STATE_BLOCKED
+	builderBlkKind := nervv1.BlockedKind_BLOCKED_KIND_PERMISSION
+	builderBlkReason := "等待文件写入权限签字"
+	if unblock {
+		builderState = nervv1.RuntimeState_RUNTIME_STATE_WORKING
+		builderBlkKind = nervv1.BlockedKind_BLOCKED_KIND_UNSPECIFIED
+		builderBlkReason = ""
+	}
+	var builderMeta *nervv1.AgentDisplayMeta
+	if wtA2 != "" {
+		builderMeta = &nervv1.AgentDisplayMeta{Tokens: map[string]string{"worktree_path": wtA2}}
+	}
 	return connect.NewResponse(&nervv1.ListAgentsResponse{
 		Agents: []*nervv1.Agent{
 			{
@@ -215,10 +255,11 @@ func (s *boardTestStub) ListAgents(ctx context.Context, _ *connect.Request[nervv
 				Role:             "worker",
 				Harness:          "codex",
 				Model:            "gpt-5.4",
-				RuntimeState:     nervv1.RuntimeState_RUNTIME_STATE_BLOCKED,
-				BlockedKind:      nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
-				BlockedReason:    "等待文件写入权限签字",
+				RuntimeState:     builderState,
+				BlockedKind:      builderBlkKind,
+				BlockedReason:    builderBlkReason,
 				WorkspaceBinding: &nervv1.WorkspaceBinding{RepoId: s.repoA, WorktreeId: "feat/tui"},
+				DisplayMeta:      builderMeta,
 			},
 			{
 				AgentId:      "ag-a3",
@@ -253,6 +294,9 @@ func (s *boardTestStub) ReadMessages(ctx context.Context, req *connect.Request[n
 	if err := s.sleepRPC(ctx, false); err != nil {
 		return nil, err
 	}
+	s.mu.Lock()
+	s.readScopes = append(s.readScopes, req.Msg.GetScopeRef())
+	s.mu.Unlock()
 	return connect.NewResponse(&nervv1.ReadMessagesResponse{
 		Messages: []*nervv1.BoardMessage{
 			{
@@ -449,12 +493,15 @@ func TestBoardInteractiveTUIViewsKeysAndHerdrSidebarHook(t *testing.T) {
 		}
 	}
 
-	// 等待异步 herdr workspace report-metadata 上报完成
+	// 等待异步 herdr workspace report-metadata 双色 Token 上报完成（$nerv + $nerv_alert）
 	deadline := time.Now().Add(1 * time.Second)
 	foundMeta := false
 	for time.Now().Before(deadline) {
 		for _, c := range runner.snapshotCalls() {
-			if c.Name == "/bin/herdr" && len(c.Args) >= 4 && c.Args[0] == "workspace" && c.Args[1] == "report-metadata" && c.Args[2] == "wA" && c.Args[3] == "--source" {
+			if c.Name == "/bin/herdr" && len(c.Args) >= 8 &&
+				c.Args[0] == "workspace" && c.Args[1] == "report-metadata" && c.Args[2] == "wA" &&
+				slices.Contains(c.Args, "nerv=sw:2 ag:4") &&
+				slices.Contains(c.Args, "nerv_alert=▲1 blk:1") {
 				foundMeta = true
 				break
 			}
@@ -465,7 +512,7 @@ func TestBoardInteractiveTUIViewsKeysAndHerdrSidebarHook(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if !foundMeta {
-		t.Fatalf("在 HERDR_ENV=1 下交互看板应按 <WORKSPACE_ID> 前置顺序上报 herdr workspace report-metadata，实际调用: %+v", runner.snapshotCalls())
+		t.Fatalf("在 HERDR_ENV=1 下交互看板应按双色 Token 上报 herdr workspace report-metadata（nerv + nerv_alert），实际调用: %+v", runner.snapshotCalls())
 	}
 }
 
@@ -476,21 +523,101 @@ func TestBoardHelpAndFlagValidation(t *testing.T) {
 	if code != clitui.ExitOK || errOut != "" {
 		t.Fatalf("board --help 失败: code=%d err=%s", code, errOut)
 	}
-	for _, flagName := range []string{"--swarm", "--cwd", "--popup", "--split", "--tab", "--bg", "--host", "--json", "--watch", "--interval"} {
+	for _, flagName := range []string{"--swarm", "--cwd", "--overlay", "--popup", "--split", "--tab", "--bg", "--host", "--json", "--watch", "--interval"} {
 		if !strings.Contains(out, flagName) {
 			t.Fatalf("board --help 缺少 %s:\n%s", flagName, out)
 		}
 	}
 
-	// 互斥布局参数拦截
-	code, _, _ = runCLI(app, "board", "--popup", "--split")
-	if code != clitui.ExitInvalidArgument {
-		t.Fatalf("--popup 与 --split 互斥应返回退出码 2，实际 %d", code)
+	// 互斥布局参数拦截（含 --overlay）
+	for _, conflict := range [][]string{
+		{"board", "--popup", "--split"},
+		{"board", "--overlay", "--popup"},
+		{"board", "--overlay", "--split"},
+		{"board", "--overlay", "--tab"},
+		{"board", "--overlay", "--bg"},
+		{"board", "--split", "right", "--json"},
+		{"board", "--overlay", "--json"},
+		{"board", "--overlay", "--watch"},
+	} {
+		code, _, errOut = runCLI(app, conflict...)
+		if code != clitui.ExitInvalidArgument {
+			t.Fatalf("冲突参数 %v 应返回退出码 2，实际 %d err=%s", conflict, code, errOut)
+		}
 	}
-	// --json 与布局参数互斥
-	code, _, _ = runCLI(app, "board", "--split", "right", "--json")
-	if code != clitui.ExitInvalidArgument {
-		t.Fatalf("--split 与 --json 同时使用应返回退出码 2，实际 %d", code)
+
+	// --overlay 在 herdr 宿主下走 UDS plugin.pane.open (board_overlay) 并透传环境参数
+	var gotOverlayReq map[string]any
+	herdrProbe := fakeProbe(
+		map[string]string{
+			"HERDR_ENV":         "1",
+			"HERDR_SOCKET_PATH": "/tmp/mock-herdr-overlay.sock",
+			"HERDR_PANE_ID":     "w1:p1",
+		},
+		map[string]string{"herdr": "/bin/herdr"},
+		t.TempDir(),
+	)
+	app.TermProbe = &herdrProbe
+	app.HerdrSocketCall = func(_ context.Context, _ string, req map[string]any) ([]byte, error) {
+		gotOverlayReq = req
+		return []byte(`{"ok":true,"result":{"pane_id":"w1:overlay-9"}}`), nil
+	}
+	code, overlayOut, errOut := runCLI(app, "--endpoint", "http://127.0.0.1:7420", "--token", "tok-secret", "board", "--overlay", "--swarm", "sw-alpha", "--cwd", "/work/alpha", "--interval", "500ms", "--table")
+	if code != clitui.ExitOK {
+		t.Fatalf("board --overlay (herdr) 失败: code=%d err=%s", code, errOut)
+	}
+	if !strings.Contains(overlayOut, "herdr_plugin_overlay") || !strings.Contains(overlayOut, "w1:overlay-9") {
+		t.Fatalf("board --overlay (herdr) 输出不符:\n%s", overlayOut)
+	}
+	params, _ := gotOverlayReq["params"].(map[string]any)
+	envMap, _ := params["env"].(map[string]string)
+	if gotOverlayReq["method"] != "plugin.pane.open" ||
+		params["plugin_id"] != "nerv" ||
+		params["entrypoint"] != "board_overlay" ||
+		params["placement"] != "overlay" ||
+		params["cwd"] != "/work/alpha" ||
+		envMap["NERV_ENDPOINT"] != "http://127.0.0.1:7420" ||
+		envMap["NERV_TOKEN"] != "tok-secret" ||
+		envMap["NERV_BOARD_SWARM"] != "sw-alpha" ||
+		envMap["NERV_BOARD_CWD"] != "/work/alpha" ||
+		envMap["NERV_BOARD_INTERVAL"] != "500ms" {
+		t.Fatalf("board --overlay (herdr) UDS 请求与环境透传不符: %+v", gotOverlayReq)
+	}
+	if _, badWS := params["workspace_id"]; badWS {
+		t.Fatalf("overlay 严禁传 workspace_id: %+v", params)
+	}
+	if _, badTarget := params["target_pane_id"]; badTarget {
+		t.Fatalf("overlay 严禁传 target_pane_id: %+v", params)
+	}
+
+	// --overlay 在 tmux 宿主下映射为 85%x85% display-popup
+	tmuxRunner := &mockTermRunner{}
+	tmuxProbe := fakeProbe(
+		map[string]string{"TMUX": "/tmp/tmux-1000/default,123,0"},
+		map[string]string{"tmux": "/usr/bin/tmux"},
+		t.TempDir(),
+	)
+	app.TermRunner = tmuxRunner
+	app.TermProbe = &tmuxProbe
+	code, tmuxOut, errOut := runCLI(app, "board", "--overlay", "--table")
+	if code != clitui.ExitOK || !strings.Contains(tmuxOut, "tmux_popup") {
+		t.Fatalf("board --overlay (tmux) 失败: code=%d out=%s err=%s", code, tmuxOut, errOut)
+	}
+	tmuxCalls := tmuxRunner.snapshotCalls()
+	if len(tmuxCalls) != 1 || tmuxCalls[0].Args[0] != "display-popup" || !slices.Contains(tmuxCalls[0].Args, "85%") {
+		t.Fatalf("board --overlay (tmux) 调用不符: %+v", tmuxCalls)
+	}
+
+	// --overlay 在 plain / hc 下应明确报错 ExitPreconditionFailed
+	plainProbe := fakeProbe(map[string]string{}, map[string]string{}, t.TempDir())
+	app.TermProbe = &plainProbe
+	if code, _, _ = runCLI(app, "board", "--overlay"); code != clitui.ExitPreconditionFailed {
+		t.Fatalf("plain 宿主下 --overlay 应返回 ExitPreconditionFailed，实际 %d", code)
+	}
+	hcProbe := fakeProbe(map[string]string{"HC_TERMINAL_ID": "hc-1"}, map[string]string{"hc": "/bin/hc"}, t.TempDir())
+	app.TermProbe = &hcProbe
+	if code, _, _ = runCLI(app, "board", "--overlay"); code != clitui.ExitPreconditionFailed {
+		t.Fatalf("hc 宿主下 --overlay 应返回 ExitPreconditionFailed，实际 %d", code)
 	}
 	// --split 缺省参数自动归一化为 auto 并转发至 mock runner
 	runner := &mockTermRunner{
@@ -895,5 +1022,490 @@ func TestBoardConcurrentFetchAndNonBlockingKeys(t *testing.T) {
 	}
 	if !strings.Contains(outBuf.String(), "sw-beta") {
 		t.Fatalf("按 j 后应立即从缓存快照重绘出选中 sw-beta")
+	}
+}
+
+// TestBoardHerdrDualColorTokensClearAndFocusPane 验证 Wave 2：
+// 1. herdr 双色侧栏 Token（$nerv + $nerv_alert）及告警归零时自动 --clear-token nerv_alert；
+// 2. TUI 按 f 键优先跳转 agent.Worktree（含 worktree_path），为空回退 Swarm RepoPaths[0]，无匹配在 Toast 报中文错误。
+func TestBoardHerdrDualColorTokensClearAndFocusPane(t *testing.T) {
+	now := time.Unix(1760000000, 0)
+	root := t.TempDir()
+	repoA := filepath.Join(root, "repo-alpha")
+	wtBuilder := filepath.Join(root, "wt-builder")
+	repoB := filepath.Join(root, "repo-beta")
+	for _, d := range []string{repoA, wtBuilder, repoB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stub := &boardTestStub{
+		repoA:        repoA,
+		repoB:        repoB,
+		worktreeA2:   wtBuilder,
+		pendingCards: 2,
+		now:          now,
+	}
+	ts := httptest.NewServer(stub.handler())
+	defer ts.Close()
+
+	runner := &mockTermRunner{}
+	var sockMu sync.Mutex
+	var focusedPaneIDs []string
+	mockSock := func(_ context.Context, _ string, req map[string]any) ([]byte, error) {
+		switch req["method"] {
+		case "pane.list":
+			return json.Marshal(map[string]any{
+				"id": "nerv-pane-list",
+				"result": map[string]any{
+					"type": "pane_list",
+					"panes": []map[string]any{
+						{"pane_id": "wA:board", "workspace_id": "wA", "cwd": repoA, "foreground_cwd": repoA},
+						{"pane_id": "wA:p-builder", "workspace_id": "wA", "cwd": wtBuilder, "foreground_cwd": wtBuilder},
+						{"pane_id": "wA:p-repo", "workspace_id": "wA", "cwd": repoA, "foreground_cwd": repoA},
+					},
+				},
+			})
+		case "pane.focus":
+			p := req["params"].(map[string]any)
+			pid := p["pane_id"].(string)
+			sockMu.Lock()
+			focusedPaneIDs = append(focusedPaneIDs, pid)
+			sockMu.Unlock()
+			return []byte(`{"id":"nerv-pane-focus","result":{"type":"pane_info","pane":{"pane_id":"` + pid + `"}}}`), nil
+		default:
+			return []byte(`{"error":{"code":"unknown_method","message":"unexpected"}}`), nil
+		}
+	}
+
+	probe := fakeProbe(
+		map[string]string{
+			"HERDR_ENV":          "1",
+			"HERDR_WORKSPACE_ID": "wA",
+			"HERDR_PANE_ID":      "wA:board",
+			"HERDR_SOCKET_PATH":  filepath.Join(root, "nonexistent-watch.sock"),
+		},
+		map[string]string{"herdr": "/bin/herdr"},
+		root,
+	)
+
+	pr, pw := io.Pipe()
+	app := newTestApp(ts, true)
+	app.NowUnix = func() int64 { return now.Unix() }
+	app.TermRunner = runner
+	app.TermProbe = &probe
+	app.HerdrSocketCall = mockSock
+	app.IO.In = pr
+
+	doneCh := make(chan int, 1)
+	var outBuf, errBuf bytes.Buffer
+	app.IO.Out = &outBuf
+	app.IO.Err = &errBuf
+	go func() {
+		doneCh <- app.Run(context.Background(), []string{"--endpoint", ts.URL, "board", "--swarm", "sw-alpha", "--interval", "5s"})
+	}()
+
+	// 1. 等待首次上报双色告警 Token（▲2 blk:1）
+	waitForCall := func(pred func([]string) bool, desc string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, c := range runner.snapshotCalls() {
+				if c.Name == "/bin/herdr" && pred(c.Args) {
+					return
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("等待 %s 超时，实际调用: %+v", desc, runner.snapshotCalls())
+	}
+
+	waitForCall(func(args []string) bool {
+		return slices.Contains(args, "nerv=sw:2 ag:4") && slices.Contains(args, "nerv_alert=▲2 blk:1")
+	}, "双色告警 Token (▲2 blk:1)")
+
+	// 2. 告警全部清零后按 r 刷新，必须触发 --clear-token nerv_alert
+	stub.mu.Lock()
+	stub.pendingCards = 0
+	stub.unblockAgents = true
+	stub.mu.Unlock()
+	_, _ = pw.Write([]byte("r"))
+
+	waitForCall(func(args []string) bool {
+		return slices.Contains(args, "nerv=sw:2 ag:4") && slices.Contains(args, "--clear-token") && slices.Contains(args, "nerv_alert")
+	}, "清除陈旧 nerv_alert Token")
+
+	// 3. 在 Agents 列表（按 Name 排序: builder[0], coordinator[1], verifier[2]）
+	// - builder (index 0) 具备 worktree_path=wtBuilder，按 f 应跳进 wA:p-builder
+	// - verifier (index 2) 无 Worktree/RepoID，回退至所属 Swarm RepoPaths[0]=repoA，按 f 应跳进 wA:p-repo
+	_, _ = pw.Write([]byte("f"))
+	time.Sleep(60 * time.Millisecond)
+	_, _ = pw.Write([]byte("jjf"))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sockMu.Lock()
+		n := len(focusedPaneIDs)
+		sockMu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	_, _ = pw.Write([]byte("q"))
+	_ = pw.Close()
+
+	if code := <-doneCh; code != clitui.ExitOK {
+		t.Fatalf("board TUI 退出异常: code=%d err=%s", code, errBuf.String())
+	}
+
+	sockMu.Lock()
+	gotFocus := append([]string(nil), focusedPaneIDs...)
+	sockMu.Unlock()
+	if !slices.Equal(gotFocus, []string{"wA:p-builder", "wA:p-repo"}) {
+		t.Fatalf("f 键聚焦顺序不符预期（应先跳 worktree 再回退 Swarm RepoPaths[0]）: got=%v", gotFocus)
+	}
+	if !strings.Contains(outBuf.String(), "f 聚焦") {
+		t.Fatalf("herdr 宿主下底栏应展示 f 聚焦 提示")
+	}
+
+	// 4. 验证找不到匹配目录/面板时返回明确中文错误给 TUI Toast
+	noPaneSock := func(_ context.Context, _ string, req map[string]any) ([]byte, error) {
+		if req["method"] == "pane.list" {
+			return []byte(`{"id":"nerv-pane-list","result":{"type":"pane_list","panes":[]}}`), nil
+		}
+		return []byte(`{"ok":true}`), nil
+	}
+	pr2, pw2 := io.Pipe()
+	app2 := newTestApp(ts, true)
+	app2.NowUnix = func() int64 { return now.Unix() }
+	app2.TermRunner = &mockTermRunner{}
+	app2.TermProbe = &probe
+	app2.HerdrSocketCall = noPaneSock
+	app2.IO.In = pr2
+	go func() {
+		defer pw2.Close()
+		time.Sleep(60 * time.Millisecond)
+		_, _ = pw2.Write([]byte("f"))
+		time.Sleep(120 * time.Millisecond)
+		_, _ = pw2.Write([]byte("q"))
+	}()
+	code2, out2, errOut2 := runCLI(app2, "--endpoint", ts.URL, "board", "--swarm", "sw-alpha", "--interval", "5s")
+	if code2 != clitui.ExitOK {
+		t.Fatalf("无匹配面板场景应正常退出: code=%d err=%s", code2, errOut2)
+	}
+	if !strings.Contains(out2, "聚焦面板失败") || !strings.Contains(out2, "未在 herdr 中找到匹配工作目录") {
+		t.Fatalf("无匹配面板时 Toast 未展示明确中文错误:\n%s", out2)
+	}
+}
+
+// TestBoardHerdrAutoFollowLongestPrefixAndPinnedSwarm 验证 Wave 2 herdr UDS 自动跟随切群：
+// 1. 未显式指定 --swarm 时订阅焦点事件，按 RepoPaths 最长路径前缀自动切换 Swarm（含子仓库与同前缀边界隔离）；
+// 2. 显式指定 --swarm 时禁用自动跟随，不订阅 UDS 事件且保持锁定目标 Swarm；
+// 3. 按 q 正常退出后 UDS 连接与桥接 goroutine 全部干净回收，零泄漏。
+func TestBoardHerdrAutoFollowLongestPrefixAndPinnedSwarm(t *testing.T) {
+	now := time.Unix(1760000000, 0)
+	root := t.TempDir()
+	repoMono := filepath.Join(root, "mono")
+	repoSub := filepath.Join(root, "mono", "services", "api")
+	repoSibling := filepath.Join(root, "mono-v2")
+	for _, d := range []string{repoMono, repoSub, repoSibling} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stub := &boardTestStub{
+		repoA:   repoMono,
+		repoB:   repoSibling,
+		repoSub: repoSub,
+		now:     now,
+	}
+	ts := httptest.NewServer(stub.handler())
+	defer ts.Close()
+
+	// 启动模拟 herdr UDS 服务，支持 events.subscribe 与 pane.get
+	sockPath := filepath.Join(root, "herdr-follow.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("监听测试 herdr UDS 失败: %v", err)
+	}
+
+	var subMu sync.Mutex
+	subCount := 0
+	pushEvents := make(chan string, 16)
+	serverClosed := make(chan struct{})
+	var srvWG sync.WaitGroup
+
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			srvWG.Add(1)
+			go func(c net.Conn) {
+				defer srvWG.Done()
+				defer c.Close()
+				line, rErr := bufio.NewReader(c).ReadBytes('\n')
+				if rErr != nil {
+					return
+				}
+				var req map[string]any
+				if err := json.Unmarshal(line, &req); err != nil {
+					return
+				}
+				switch req["method"] {
+				case "events.subscribe":
+					subMu.Lock()
+					subCount++
+					subMu.Unlock()
+					_, _ = c.Write([]byte(`{"id":"nerv-watch-focus","result":{"type":"subscription_started"}}` + "\n"))
+					for {
+						select {
+						case ev, ok := <-pushEvents:
+							if !ok {
+								return
+							}
+							if _, wErr := c.Write([]byte(ev + "\n")); wErr != nil {
+								return
+							}
+						case <-serverClosed:
+							return
+						}
+					}
+				case "pane.get":
+					params, _ := req["params"].(map[string]any)
+					pid, _ := params["pane_id"].(string)
+					cwdByPane := map[string]string{
+						"wSub:p1": filepath.Join(repoSub, "cmd"),
+						"wSib:p1": filepath.Join(repoSibling, "src"),
+					}
+					cwdVal := cwdByPane[pid]
+					resp, _ := json.Marshal(map[string]any{
+						"id": "nerv-pane-get",
+						"result": map[string]any{
+							"type": "pane_info",
+							"pane": map[string]any{
+								"pane_id":        pid,
+								"focused":        true,
+								"cwd":            cwdVal,
+								"foreground_cwd": cwdVal,
+							},
+						},
+					})
+					_, _ = c.Write(append(resp, '\n'))
+				}
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		close(serverClosed)
+		_ = ln.Close()
+		srvWG.Wait()
+	})
+
+	probe := fakeProbe(
+		map[string]string{
+			"HERDR_ENV":          "1",
+			"HERDR_WORKSPACE_ID": "wA",
+			"HERDR_PANE_ID":      "wA:board",
+			"HERDR_SOCKET_PATH":  sockPath,
+		},
+		map[string]string{"herdr": "/bin/herdr"},
+		root,
+	)
+
+	// 1. 未显式传 --swarm：应自动订阅焦点事件，并按最长路径前缀先后切至 sw-sub -> sw-beta
+	pr, pw := io.Pipe()
+	app := newTestApp(ts, true)
+	app.NowUnix = func() int64 { return now.Unix() }
+	app.TermRunner = &mockTermRunner{}
+	app.TermProbe = &probe
+	app.IO.In = pr
+
+	doneCh := make(chan int, 1)
+	var outBuf, errBuf bytes.Buffer
+	app.IO.Out = &outBuf
+	app.IO.Err = &errBuf
+	go func() {
+		doneCh <- app.Run(context.Background(), []string{"--endpoint", ts.URL, "board", "--cwd", repoMono, "--interval", "5s"})
+	}()
+
+	// 等待订阅建立
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		subMu.Lock()
+		n := subCount
+		subMu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	subMu.Lock()
+	gotSubs := subCount
+	subMu.Unlock()
+	if gotSubs != 1 {
+		t.Fatalf("未传 --swarm 时应建立 1 次 events.subscribe，实际 %d", gotSubs)
+	}
+
+	waitForReadScope := func(substr string) {
+		t.Helper()
+		dl := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) {
+			stub.mu.Lock()
+			matched := false
+			for _, sc := range stub.readScopes {
+				if strings.Contains(sc, substr) {
+					matched = true
+					break
+				}
+			}
+			stub.mu.Unlock()
+			if matched {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		stub.mu.Lock()
+		got := append([]string(nil), stub.readScopes...)
+		stub.mu.Unlock()
+		t.Fatalf("等待自动跟随切群并拉取 %q 超时，实际 ReadMessages 作用域序列: %v", substr, got)
+	}
+
+	// 焦点切入 mono/services/api/cmd -> 最长前缀必须命中 sw-sub（而非父目录 sw-alpha）
+	pushEvents <- `{"event":"pane_focused","data":{"type":"pane_focused","workspace_id":"wSub","pane_id":"wSub:p1"}}`
+	waitForReadScope("/sw-sub/")
+	time.Sleep(40 * time.Millisecond)
+
+	// 焦点切入 mono-v2/src -> 必须命中 sw-beta（不得被 mono 误前缀匹配）
+	pushEvents <- `{"event":"pane_focused","data":{"type":"pane_focused","workspace_id":"wSib","pane_id":"wSib:p1"}}`
+	waitForReadScope("/sw-beta/")
+	time.Sleep(40 * time.Millisecond)
+
+	_, _ = pw.Write([]byte("q"))
+	_ = pw.Close()
+
+	if code := <-doneCh; code != clitui.ExitOK {
+		t.Fatalf("自动跟随模式退出异常: code=%d err=%s", code, errBuf.String())
+	}
+	rendered := stripANSISeq(outBuf.String())
+	if !strings.Contains(rendered, "sw-sub") || !strings.Contains(rendered, "已跟随宿主切换至 Swarm sw-beta") {
+		t.Fatalf("自动跟随未按最长路径前缀依次切群 (sw-sub -> sw-beta):\n%s", rendered)
+	}
+
+	// 校验 UDS 焦点订阅、桥接协程、RunBoardTUI 与实时流协程在按 q 退出后全部彻底回收，零泄漏
+	ts.Client().CloseIdleConnections()
+	ts.CloseClientConnections()
+	leakDeadline := time.Now().Add(2 * time.Second)
+	var leakedStacks string
+	for time.Now().Before(leakDeadline) {
+		stackBuf := make([]byte, 1<<20)
+		n := runtime.Stack(stackBuf, true)
+		stacks := string(stackBuf[:n])
+		if !strings.Contains(stacks, "WatchHerdrFocusedWorkspaceCwd") &&
+			!strings.Contains(stacks, "runBoard") &&
+			!strings.Contains(stacks, "RunBoardTUI") &&
+			!strings.Contains(stacks, "tuiStreamManager") {
+			leakedStacks = ""
+			break
+		}
+		leakedStacks = stacks
+		time.Sleep(20 * time.Millisecond)
+	}
+	if leakedStacks != "" {
+		t.Fatalf("TUI 退出后仍残留后台协程（疑似泄漏）:\n%s", leakedStacks)
+	}
+
+	// 2. 显式传 --swarm sw-alpha：不得订阅 events.subscribe，锁定不跟随切群
+	pr2, pw2 := io.Pipe()
+	app2 := newTestApp(ts, true)
+	app2.NowUnix = func() int64 { return now.Unix() }
+	app2.TermRunner = &mockTermRunner{}
+	app2.TermProbe = &probe
+	app2.IO.In = pr2
+	go func() {
+		defer pw2.Close()
+		time.Sleep(80 * time.Millisecond)
+		_, _ = pw2.Write([]byte("q"))
+	}()
+	code2, out2, errOut2 := runCLI(app2, "--endpoint", ts.URL, "board", "--swarm", "sw-alpha", "--interval", "5s")
+	if code2 != clitui.ExitOK {
+		t.Fatalf("--swarm 锁定模式退出异常: code=%d err=%s", code2, errOut2)
+	}
+	subMu.Lock()
+	afterPinnedSubs := subCount
+	subMu.Unlock()
+	if afterPinnedSubs != 1 {
+		t.Fatalf("显式指定 --swarm 时严禁订阅 herdr 焦点事件，实际订阅计数由 1 增至 %d", afterPinnedSubs)
+	}
+	if strings.Contains(out2, "已跟随宿主切换") {
+		t.Fatalf("显式指定 --swarm 时不应触发自动跟随切群")
+	}
+}
+
+// TestSetupHerdrIncludesDualColorSidebarAndOverlayPluginV020 端到端核验 nervctl setup 调用 herdr 安装链路
+// 已天然包含最新的 [ui.sidebar.spaces] 双色槽位与 herdr-plugin.toml v0.2.0（含 --overlay 命令动作），且可干净卸载。
+func TestSetupHerdrIncludesDualColorSidebarAndOverlayPluginV020(t *testing.T) {
+	home := t.TempDir()
+	binDir := t.TempDir()
+	nervctlPath := createFakeNervctl(t, binDir)
+	probe := fakeProbe(map[string]string{}, map[string]string{"herdr": "/usr/local/bin/herdr"}, home)
+
+	app := newTestApp(nil, false)
+	app.TermProbe = &probe
+
+	code, _, errOut := runCLI(app, "setup", "--home", home, "--nervctl", nervctlPath)
+	if code != clitui.ExitOK {
+		t.Fatalf("nervctl setup (herdr) 失败: code=%d err=%s", code, errOut)
+	}
+
+	cfgBytes, err := os.ReadFile(filepath.Join(home, ".config", "herdr", "config.toml"))
+	if err != nil {
+		t.Fatalf("读取 herdr config.toml 失败: %v", err)
+	}
+	cfgStr := string(cfgBytes)
+	for _, want := range []string{
+		"[ui.sidebar.spaces]",
+		`{ token = "$nerv", fg = "#89dceb" }`,
+		`{ token = "$nerv_alert", fg = "#f38ba8", bold = true }`,
+	} {
+		if !strings.Contains(cfgStr, want) {
+			t.Fatalf("nervctl setup 生成的 herdr config.toml 缺少 %q:\n%s", want, cfgStr)
+		}
+	}
+
+	pluginBytes, err := os.ReadFile(filepath.Join(home, ".config", "nerv", "herdr-plugin", "herdr-plugin.toml"))
+	if err != nil {
+		t.Fatalf("读取 herdr-plugin.toml 失败: %v", err)
+	}
+	pluginStr := string(pluginBytes)
+	for _, want := range []string{
+		`version = "0.2.0"`,
+		`id = "board_overlay"`,
+		`placement = "overlay"`,
+		`"board", "--overlay"`,
+	} {
+		if !strings.Contains(pluginStr, want) {
+			t.Fatalf("nervctl setup 生成的 herdr-plugin.toml 缺少 %q:\n%s", want, pluginStr)
+		}
+	}
+
+	// 卸载零残留
+	code, _, errOut = runCLI(app, "setup", "--uninstall", "--home", home)
+	if code != clitui.ExitOK {
+		t.Fatalf("nervctl setup --uninstall (herdr) 失败: code=%d err=%s", code, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".config", "nerv", "herdr-plugin", "herdr-plugin.toml")); !os.IsNotExist(err) {
+		t.Fatal("setup --uninstall 后仍残留 herdr-plugin.toml")
+	}
+	afterCfg, _ := os.ReadFile(filepath.Join(home, ".config", "herdr", "config.toml"))
+	if strings.Contains(string(afterCfg), "# nerv:managed") || strings.Contains(string(afterCfg), "$nerv_alert") {
+		t.Fatalf("setup --uninstall 后 herdr config.toml 仍残留托管项:\n%s", string(afterCfg))
 	}
 }

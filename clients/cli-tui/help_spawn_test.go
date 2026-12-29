@@ -78,7 +78,7 @@ func TestTopLevelLayeredHelpAndSetupHooksHelp(t *testing.T) {
 		"doctor",
 		"stop / resume",
 		"协作与高级/脚本命令",
-		"ui / board",
+		"ui / board [--overlay|--popup|--split|--tab|--bg]",
 		"高级/可选 Hook 工具",
 	} {
 		if !strings.Contains(out, want) {

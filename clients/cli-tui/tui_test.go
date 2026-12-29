@@ -992,3 +992,39 @@ func TestTUIStreamFallbackToPollAndOpenURLToast(t *testing.T) {
 		t.Fatalf("流不可用时顶栏应标示 POLL")
 	}
 }
+
+// TestTUIEmptySwarmToastTimerAndFocusKeyHints 验证空 Swarm 按 m/n 返回定时清除命令、无 Agent 按 f 报中文提示及底栏 f 聚焦提示与零折行。
+func TestTUIEmptySwarmToastTimerAndFocusKeyHints(t *testing.T) {
+	m := clitui.NewBoardTUIModelWithConfig(context.Background(), clitui.BoardTUIConfig{
+		Host: clitui.TermHostInfo{Kind: clitui.TermHostHerdr},
+		OnFocusAgentPane: func(clitui.BoardAgentItem) error {
+			return nil
+		},
+	})
+	_ = m.Render(120, 30)
+
+	// 1. 无 Swarm 时按 m / n 必须返回非 nil 的 Toast 自动清除命令，避免永久残留
+	if cmd := sendKey(m, 'm'); cmd == nil {
+		t.Fatal("空 Swarm 按 m 应返回 toast 自动清除 Cmd")
+	}
+	if cmd := sendKey(m, 'n'); cmd == nil {
+		t.Fatal("空 Swarm 按 n 应返回 toast 自动清除 Cmd")
+	}
+
+	// 2. 无 Agent 时按 f 应返回提示 Toast 且底栏在宽/窄屏均不超宽
+	if cmd := sendKey(m, 'f'); cmd == nil {
+		t.Fatal("无选中 Agent 时按 f 应返回警告 Toast Cmd")
+	}
+	wideFrame := stripANSISeq(m.Render(130, 30))
+	if !strings.Contains(wideFrame, "请先选中一个 Agent") || !strings.Contains(wideFrame, "f 聚焦") {
+		t.Fatalf("宽屏未展示 f 聚焦或无选中 Agent 提示:\n%s", wideFrame)
+	}
+	for _, dim := range [][2]int{{58, 24}, {48, 20}, {40, 14}} {
+		narrowFrame := m.Render(dim[0], dim[1])
+		for idx, row := range strings.Split(narrowFrame, "\n") {
+			if cols := testVisibleCols(row); cols > dim[0] {
+				t.Fatalf("带 f 聚焦提示的窄屏 (%dx%d) 第 %d 行超宽 %d > %d: %q", dim[0], dim[1], idx, cols, dim[0], row)
+			}
+		}
+	}
+}
