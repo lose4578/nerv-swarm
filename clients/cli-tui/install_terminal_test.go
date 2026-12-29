@@ -32,13 +32,13 @@ func verifyRealHerdrConfigCheck(t *testing.T, cfgPath string) {
 	cmd := exec.Command(herdrBin, "config", "check")
 	cmd.Env = append(os.Environ(), "HERDR_CONFIG_PATH="+cfgPath)
 	out, err := cmd.CombinedOutput()
-	if err != nil {
+	if err != nil || !strings.Contains(string(out), "config: ok") {
 		raw, _ := os.ReadFile(cfgPath)
-		t.Fatalf("真实 herdr config check 失败: %v\n输出: %s\n文件内容:\n%s", err, string(out), string(raw))
+		t.Fatalf("真实 herdr config check 失败: err=%v\n输出: %s\n文件内容:\n%s", err, string(out), string(raw))
 	}
 }
 
-// verifyRealHerdrPluginManifest 若宿主机安装了 herdr，则在完全隔离的临时 HOME 中执行 herdr plugin link/list 验证零告警。
+// verifyRealHerdrPluginManifest 若宿主机安装了 herdr，则在完全隔离的临时 HOME 中执行 herdr plugin link/list 验证零告警与完整声明。
 func verifyRealHerdrPluginManifest(t *testing.T, pluginDir string) {
 	t.Helper()
 	herdrBin, err := exec.LookPath("herdr")
@@ -66,6 +66,62 @@ func verifyRealHerdrPluginManifest(t *testing.T, pluginDir string) {
 	listStr := string(out)
 	if !strings.Contains(listStr, "nerv (NERV Board)") || strings.Contains(strings.ToLower(listStr), "warning") {
 		t.Fatalf("真实 herdr plugin list 存在告警或未识别插件:\n%s", listStr)
+	}
+
+	jsonCmd := exec.Command(herdrBin, "plugin", "list", "--json")
+	jsonCmd.Env = isoEnv
+	jsonOut, err := jsonCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("真实 herdr plugin list --json 失败: %v\n输出: %s", err, string(jsonOut))
+	}
+	var parsed struct {
+		Result struct {
+			Plugins []struct {
+				PluginID     string   `json:"plugin_id"`
+				Warnings     []string `json:"warnings"`
+				Panes        []struct {
+					ID        string `json:"id"`
+					Placement string `json:"placement"`
+				} `json:"panes"`
+				Actions []struct {
+					ID string `json:"id"`
+				} `json:"actions"`
+				LinkHandlers []struct {
+					ID      string `json:"id"`
+					Pattern string `json:"pattern"`
+					Action  string `json:"action"`
+				} `json:"link_handlers"`
+			} `json:"plugins"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(jsonOut, &parsed); err != nil {
+		t.Fatalf("解析 herdr plugin list --json 失败: %v\n%s", err, string(jsonOut))
+	}
+	if len(parsed.Result.Plugins) != 1 || parsed.Result.Plugins[0].PluginID != "nerv" {
+		t.Fatalf("herdr plugin list --json 未包含 nerv 插件: %s", string(jsonOut))
+	}
+	p := parsed.Result.Plugins[0]
+	if len(p.Warnings) > 0 {
+		t.Fatalf("herdr plugin 存在告警: %v", p.Warnings)
+	}
+	panePlacement := map[string]string{}
+	for _, pane := range p.Panes {
+		panePlacement[pane.ID] = pane.Placement
+	}
+	if panePlacement["board"] != "popup" || panePlacement["board_overlay"] != "overlay" {
+		t.Fatalf("herdr plugin panes 声明不符: %+v", panePlacement)
+	}
+	actionIDs := map[string]bool{}
+	for _, act := range p.Actions {
+		actionIDs[act.ID] = true
+	}
+	for _, wantAct := range []string{"open_board_overlay", "open_board_split", "show_status"} {
+		if !actionIDs[wantAct] {
+			t.Fatalf("herdr plugin 缺少预期 action %q: %+v", wantAct, p.Actions)
+		}
+	}
+	if len(p.LinkHandlers) != 1 || p.LinkHandlers[0].ID != "nerv_uri" || p.LinkHandlers[0].Action != "open_board_overlay" || !strings.HasPrefix(p.LinkHandlers[0].Pattern, "nerv://") {
+		t.Fatalf("herdr plugin link_handlers 声明不符: %+v", p.LinkHandlers)
 	}
 }
 
@@ -123,6 +179,43 @@ tab_bar_right = [{ type = "command", command = "hostname", interval_seconds = 60
 `,
 			wantKeepSubstr: []string{"hostname"},
 		},
+		{
+			name: "已有[ui.sidebar.spaces]仅设置row_gap无rows",
+			origTOML: `[ui.sidebar.spaces]
+row_gap = 1
+`,
+			wantKeepSubstr: []string{"[ui.sidebar.spaces]", "row_gap = 1"},
+			wantExactBack:  true,
+		},
+		{
+			name: "已有[ui.sidebar.spaces]多行自定义rows且末元素无逗号",
+			origTOML: `[ui.sidebar.spaces]
+row_gap = 1
+rows = [
+  ["state_icon", "workspace"],
+  ["branch", "git_status", "$jj_status"] # 用户自定义行
+]
+`,
+			wantKeepSubstr: []string{"row_gap = 1", `"$jj_status"`, "# 用户自定义行"},
+		},
+		{
+			name: "已有[ui.sidebar.spaces]单行自定义rows",
+			origTOML: `[ui.sidebar.spaces]
+rows = [["state_icon", "workspace"], ["branch", "$custom_meta"]]
+`,
+			wantKeepSubstr: []string{`"$custom_meta"`},
+		},
+		{
+			name: "已有[ui.sidebar.spaces]用户手动配置双token不重复追加",
+			origTOML: `[ui.sidebar.spaces]
+rows = [
+  ["state_icon", "workspace"],
+  [{ token = "$nerv", fg = "#89dceb" }, { token = "$nerv_alert", fg = "#f38ba8", bold = true }],
+]
+`,
+			wantKeepSubstr: []string{`token = "$nerv"`, `token = "$nerv_alert"`},
+			wantExactBack:  true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -158,10 +251,16 @@ tab_bar_right = [{ type = "command", command = "hostname", interval_seconds = 60
 				}
 			}
 			if !strings.Contains(installedStr, nervctlPath+" status --oneline") ||
+				!strings.Contains(installedStr, "[ui.sidebar.spaces]") ||
+				!strings.Contains(installedStr, `token = "$nerv"`) ||
+				!strings.Contains(installedStr, `{ token = "$nerv_alert", fg = "#f38ba8", bold = true }`) ||
 				!strings.Contains(installedStr, `key = "prefix+alt+n"`) ||
 				!strings.Contains(installedStr, `key = "prefix+shift+b"`) ||
 				!strings.Contains(installedStr, "# nerv:managed") {
 				t.Fatalf("安装缺少预期 NERV 配置段:\n%s", installedStr)
+			}
+			if strings.Count(installedStr, `token = "$nerv"`) != 1 || strings.Count(installedStr, `token = "$nerv_alert"`) != 1 {
+				t.Fatalf("侧栏双色 Token 出现重复或缺失:\n%s", installedStr)
 			}
 
 			// 验证生成文件通过宿主机真实 `herdr config check`

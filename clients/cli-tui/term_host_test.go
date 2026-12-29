@@ -7,11 +7,14 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	clitui "github.com/nerv-project/nerv/clients/cli-tui"
 )
@@ -426,5 +429,597 @@ func TestLaunchBoardInHCAndTmuxAndPlain(t *testing.T) {
 	plainHost := clitui.TermHostInfo{Kind: clitui.TermHostPlain}
 	if _, err := clitui.LaunchBoardInHost(ctx, clitui.BoardLaunchOptions{Host: plainHost, Mode: clitui.BoardLaunchSplit}); err == nil {
 		t.Fatal("plain 宿主调用 --split 应明确报错")
+	}
+}
+
+func TestLaunchBoardOverlayHerdrTmuxHCAndPlain(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+
+	// 1. herdr 宿主：通过真实 UDS 调用 plugin.pane.open（placement=overlay，entrypoint=board_overlay，严禁传 workspace_id/target_pane_id）
+	sockPath := filepath.Join(t.TempDir(), "herdr-overlay.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("监听测试 UDS 失败: %v", err)
+	}
+	defer ln.Close()
+
+	var gotReq map[string]any
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		defer conn.Close()
+		line, _ := bufio.NewReader(conn).ReadBytes('\n')
+		_ = json.Unmarshal(line, &gotReq)
+		_, _ = conn.Write([]byte(`{"id":"nerv-board-overlay","result":{"type":"plugin_pane_opened","plugin_pane":{"plugin_id":"nerv","entrypoint":"board_overlay","pane":{"pane_id":"w1:ov9"}}}}` + "\n"))
+	}()
+
+	host := clitui.TermHostInfo{
+		Kind:             clitui.TermHostHerdr,
+		HerdrBin:         "/bin/herdr",
+		HerdrSocketPath:  sockPath,
+		HerdrWorkspaceID: "w1",
+		HerdrPaneID:      "w1:p1",
+	}
+	res, err := clitui.LaunchBoardInHost(ctx, clitui.BoardLaunchOptions{
+		Host:       host,
+		Mode:       clitui.BoardLaunchOverlay,
+		Cwd:        "/work/repo",
+		NervctlBin: "/usr/local/bin/nervctl",
+		ForwardEnv: map[string]string{"NERV_ENDPOINT": "http://127.0.0.1:7420"},
+		HomeDir:    home,
+		Probe:      fakeProbe(nil, nil, home),
+	})
+	<-srvDone
+	if err != nil || res.Mode != "overlay" || res.ActualAction != "herdr_plugin_overlay" || res.PaneID != "w1:ov9" {
+		t.Fatalf("herdr overlay 拉起结果不符: res=%+v err=%v", res, err)
+	}
+	if gotReq["method"] != "plugin.pane.open" {
+		t.Fatalf("herdr overlay RPC method 不符: %+v", gotReq)
+	}
+	params := gotReq["params"].(map[string]any)
+	if params["plugin_id"] != "nerv" || params["entrypoint"] != "board_overlay" || params["placement"] != "overlay" || params["focus"] != true || params["cwd"] != "/work/repo" {
+		t.Fatalf("herdr overlay 参数不符: %+v", params)
+	}
+	if _, hasWS := params["workspace_id"]; hasWS {
+		t.Fatalf("placement=overlay 严禁传 workspace_id: %+v", params)
+	}
+	if _, hasPane := params["target_pane_id"]; hasPane {
+		t.Fatalf("placement=overlay 严禁传 target_pane_id: %+v", params)
+	}
+
+	// 2. herdr overlay 收到服务端 RPC 错误时自动降级到 popup，同时保留原 RPC 错误提示且仍禁传 workspace_id/target_pane_id
+	var rpcCalls []map[string]any
+	res, err = clitui.LaunchBoardInHost(ctx, clitui.BoardLaunchOptions{
+		Host:       host,
+		Mode:       clitui.BoardLaunchOverlay,
+		Cwd:        "/work/repo",
+		NervctlBin: "/usr/local/bin/nervctl",
+		HerdrSocketCall: func(_ context.Context, _ string, req map[string]any) ([]byte, error) {
+			rpcCalls = append(rpcCalls, req)
+			p := req["params"].(map[string]any)
+			if _, hasWS := p["workspace_id"]; hasWS {
+				t.Errorf("plugin.pane.open 严禁传 workspace_id: %+v", p)
+			}
+			if _, hasPane := p["target_pane_id"]; hasPane {
+				t.Errorf("plugin.pane.open 严禁传 target_pane_id: %+v", p)
+			}
+			if p["placement"] == "overlay" {
+				return []byte(`{"id":"nerv-board-overlay","error":{"code":"entrypoint_not_found","message":"pane board_overlay not declared"}}`), nil
+			}
+			return []byte(`{"id":"nerv-board-overlay-popup-fallback","result":{"type":"plugin_pane_opened","plugin_pane":{"plugin_id":"nerv","entrypoint":"board","pane":{"pane_id":"w1:pop2"}}}}`), nil
+		},
+	})
+	if err != nil || res.Mode != "overlay" || res.ActualAction != "herdr_plugin_popup_fallback" || res.PaneID != "w1:pop2" {
+		t.Fatalf("overlay 降级 popup 失败: res=%+v err=%v", res, err)
+	}
+	if len(rpcCalls) != 2 || !strings.Contains(res.Notice, "entrypoint_not_found") || !strings.Contains(res.Notice, "board_overlay") {
+		t.Fatalf("降级 popup 提示未透出原 RPC 错误: calls=%d notice=%q", len(rpcCalls), res.Notice)
+	}
+
+	// 3. herdr overlay 与降级 popup 均返回 RPC 错误时直接报错并透出原始 RPC 错误
+	_, err = clitui.LaunchBoardInHost(ctx, clitui.BoardLaunchOptions{
+		Host:       host,
+		Mode:       clitui.BoardLaunchOverlay,
+		Cwd:        "/work/repo",
+		NervctlBin: "/usr/local/bin/nervctl",
+		HerdrSocketCall: func(_ context.Context, _ string, _ map[string]any) ([]byte, error) {
+			return []byte(`{"id":"x","error":{"code":"plugin_not_found","message":"plugin nerv is not linked"}}`), nil
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "plugin_not_found") || !strings.Contains(err.Error(), "plugin nerv is not linked") {
+		t.Fatalf("overlay 全部失败应透出原始 RPC 错误，实际: %v", err)
+	}
+
+	// 4. tmux 宿主：BoardLaunchOverlay 映射为 85%x85% display-popup
+	tmuxHost := clitui.TermHostInfo{Kind: clitui.TermHostTmux, TmuxBin: "/usr/bin/tmux", TmuxEnv: "/tmp/tmux,1,0"}
+	tmuxRunner := &mockTermRunner{}
+	res, err = clitui.LaunchBoardInHost(ctx, clitui.BoardLaunchOptions{
+		Host:       tmuxHost,
+		Mode:       clitui.BoardLaunchOverlay,
+		NervctlBin: "/usr/local/bin/nervctl",
+		Runner:     tmuxRunner,
+	})
+	if err != nil || res.Mode != "overlay" || res.ActualAction != "tmux_popup" {
+		t.Fatalf("tmux overlay 映射 display-popup 失败: res=%+v err=%v", res, err)
+	}
+	wantTmux := []string{"display-popup", "-E", "-w", "85%", "-h", "85%", "-d", "#{pane_current_path}", "-T", " NERV Board ", "/usr/local/bin/nervctl board"}
+	if calls := tmuxRunner.snapshotCalls(); len(calls) != 1 || !reflect.DeepEqual(calls[0].Args, wantTmux) {
+		t.Fatalf("tmux overlay 参数不符:\n got=%+v\nwant=%v", calls, wantTmux)
+	}
+
+	// 5. hc 与 plain 宿主明确报错不支持 overlay
+	for _, h := range []clitui.TermHostInfo{
+		{Kind: clitui.TermHostHC, HCBin: "/bin/hc", HCTerminalID: "t1m"},
+		{Kind: clitui.TermHostPlain},
+	} {
+		if _, err := clitui.LaunchBoardInHost(ctx, clitui.BoardLaunchOptions{Host: h, Mode: clitui.BoardLaunchOverlay}); err == nil || !strings.Contains(err.Error(), "overlay") {
+			t.Fatalf("宿主 %s 不支持 overlay 应清晰报错，实际: %v", h.Kind, err)
+		}
+	}
+}
+
+func TestReportHerdrWorkspaceStatusDualTokensAndClear(t *testing.T) {
+	ctx := context.Background()
+	host := clitui.TermHostInfo{
+		Kind:             clitui.TermHostHerdr,
+		HerdrBin:         "/bin/herdr",
+		HerdrWorkspaceID: "w7",
+	}
+	runner := &mockTermRunner{}
+
+	// 1. 常规态 + 告警态双 Token 同时上报
+	if err := clitui.ReportHerdrWorkspaceStatus(ctx, runner, host, "sw:2 ag:5", "!2"); err != nil {
+		t.Fatalf("双 Token 上报失败: %v", err)
+	}
+	// 2. 无告警时清除 nerv_alert 避免陈旧告警残留
+	if err := clitui.ReportHerdrWorkspaceStatus(ctx, runner, host, "sw:2 ag:5", ""); err != nil {
+		t.Fatalf("清除告警 Token 失败: %v", err)
+	}
+	// 3. 均为空时同时清除两个 Token
+	if err := clitui.ReportHerdrWorkspaceStatus(ctx, runner, host, "", ""); err != nil {
+		t.Fatalf("清空双 Token 失败: %v", err)
+	}
+	// 4. 非 herdr 宿主或缺少 workspace_id 时静默跳过
+	if err := clitui.ReportHerdrWorkspaceStatus(ctx, runner, clitui.TermHostInfo{Kind: clitui.TermHostTmux}, "x", "y"); err != nil {
+		t.Fatalf("非 herdr 宿主不应报错: %v", err)
+	}
+
+	calls := runner.snapshotCalls()
+	if len(calls) != 3 {
+		t.Fatalf("预期 3 次 herdr 调用，实际 %d: %+v", len(calls), calls)
+	}
+	want0 := []string{"workspace", "report-metadata", "w7", "--source", "nerv", "--token", "nerv=sw:2 ag:5", "--token", "nerv_alert=!2", "--ttl-ms", "30000"}
+	want1 := []string{"workspace", "report-metadata", "w7", "--source", "nerv", "--token", "nerv=sw:2 ag:5", "--clear-token", "nerv_alert", "--ttl-ms", "30000"}
+	want2 := []string{"workspace", "report-metadata", "w7", "--source", "nerv", "--clear-token", "nerv", "--clear-token", "nerv_alert", "--ttl-ms", "30000"}
+	if !reflect.DeepEqual(calls[0].Args, want0) {
+		t.Fatalf("调用 0 参数不符:\n got=%v\nwant=%v", calls[0].Args, want0)
+	}
+	if !reflect.DeepEqual(calls[1].Args, want1) {
+		t.Fatalf("调用 1 参数不符:\n got=%v\nwant=%v", calls[1].Args, want1)
+	}
+	if !reflect.DeepEqual(calls[2].Args, want2) {
+		t.Fatalf("调用 2 参数不符:\n got=%v\nwant=%v", calls[2].Args, want2)
+	}
+}
+
+func TestFocusHerdrPaneByWorkDir(t *testing.T) {
+	ctx := context.Background()
+	realRoot := t.TempDir()
+	realRepo := filepath.Join(realRoot, "repo-real")
+	if err := os.MkdirAll(realRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkRepo := filepath.Join(realRoot, "repo-link")
+	if err := os.Symlink(realRepo, linkRepo); err != nil {
+		t.Fatal(err)
+	}
+
+	host := clitui.TermHostInfo{
+		Kind:             clitui.TermHostHerdr,
+		HerdrSocketPath:  "/tmp/fake-herdr.sock",
+		HerdrWorkspaceID: "w1",
+		HerdrPaneID:      "w1:board",
+	}
+
+	panesPayload, err := json.Marshal(map[string]any{
+		"id": "nerv-pane-list",
+		"result": map[string]any{
+			"type": "pane_list",
+			"panes": []map[string]any{
+				{"pane_id": "w1:board", "workspace_id": "w1", "tab_id": "w1:t1", "focused": true, "cwd": "/work/repo", "foreground_cwd": "/work/repo"},
+				{"pane_id": "w1:p2", "workspace_id": "w1", "tab_id": "w1:t1", "focused": false, "cwd": "/work/repo2", "foreground_cwd": "/work/repo2"},
+				{"pane_id": "w1:p3", "workspace_id": "w1", "tab_id": "w1:t1", "focused": false, "cwd": "/work/repo", "foreground_cwd": "/work/repo"},
+				{"pane_id": "w2:p1", "workspace_id": "w2", "tab_id": "w2:t1", "focused": false, "cwd": "/work/other", "foreground_cwd": "/work/other/sub"},
+				{"pane_id": "w3:p1", "workspace_id": "w3", "tab_id": "w3:t1", "focused": false, "cwd": realRepo, "foreground_cwd": realRepo},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var focusedIDs []string
+	mockSock := func(_ context.Context, _ string, req map[string]any) ([]byte, error) {
+		switch req["method"] {
+		case "pane.list":
+			return panesPayload, nil
+		case "pane.focus":
+			p := req["params"].(map[string]any)
+			pid := p["pane_id"].(string)
+			focusedIDs = append(focusedIDs, pid)
+			return []byte(`{"id":"nerv-pane-focus","result":{"type":"pane_info","pane":{"pane_id":"` + pid + `"}}}`), nil
+		default:
+			t.Fatalf("意外 RPC method: %v", req["method"])
+			return nil, nil
+		}
+	}
+
+	// 1. 精确匹配同目录时应跳过看板自身 w1:board，跳到代理终端 w1:p3（且不被 /work/repo2 误匹配）
+	pid, err := clitui.FocusHerdrPaneByWorkDir(ctx, mockSock, host, "/work/repo/")
+	if err != nil || pid != "w1:p3" {
+		t.Fatalf("精确匹配应优先非自身面板 w1:p3，实际 pid=%q err=%v", pid, err)
+	}
+
+	// 2. 子目录匹配：目标 /work/other 命中 foreground_cwd=/work/other/sub
+	pid, err = clitui.FocusHerdrPaneByWorkDir(ctx, mockSock, host, "/work/other")
+	if err != nil || pid != "w2:p1" {
+		t.Fatalf("子目录匹配应命中 w2:p1，实际 pid=%q err=%v", pid, err)
+	}
+
+	// 3. 符号链接归一化匹配
+	pid, err = clitui.FocusHerdrPaneByWorkDir(ctx, mockSock, host, linkRepo)
+	if err != nil || pid != "w3:p1" {
+		t.Fatalf("符号链接匹配应命中 w3:p1，实际 pid=%q err=%v", pid, err)
+	}
+
+	if !reflect.DeepEqual(focusedIDs, []string{"w1:p3", "w2:p1", "w3:p1"}) {
+		t.Fatalf("pane.focus 调用序列不符: %v", focusedIDs)
+	}
+
+	// 4. 无匹配目录清晰报错且不触发 pane.focus
+	if _, err := clitui.FocusHerdrPaneByWorkDir(ctx, mockSock, host, "/work/nonexistent"); err == nil || !strings.Contains(err.Error(), "/work/nonexistent") {
+		t.Fatalf("无匹配面板应报错，实际: %v", err)
+	}
+
+	// 5. 非 herdr 宿主报错
+	if _, err := clitui.FocusHerdrPaneByWorkDir(ctx, mockSock, clitui.TermHostInfo{Kind: clitui.TermHostTmux}, "/work/repo"); err == nil {
+		t.Fatal("非 herdr 宿主应报错")
+	}
+}
+
+func TestWatchHerdrFocusedWorkspaceCwdAndCleanCancel(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "watch.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("监听测试 UDS 失败: %v", err)
+	}
+	defer ln.Close()
+
+	var subMu sync.Mutex
+	var gotSubReq map[string]any
+	pushEvents := make(chan string, 16)
+	serverClosed := make(chan struct{})
+	var srvWG sync.WaitGroup
+
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			srvWG.Add(1)
+			go func(c net.Conn) {
+				defer srvWG.Done()
+				defer c.Close()
+				line, rErr := bufio.NewReader(c).ReadBytes('\n')
+				if rErr != nil {
+					return
+				}
+				var req map[string]any
+				if err := json.Unmarshal(line, &req); err != nil {
+					return
+				}
+				switch req["method"] {
+				case "events.subscribe":
+					subMu.Lock()
+					gotSubReq = req
+					subMu.Unlock()
+					_, _ = c.Write([]byte(`{"id":"nerv-watch-focus","result":{"type":"subscription_started"}}` + "\n"))
+					for {
+						select {
+						case ev, ok := <-pushEvents:
+							if !ok {
+								return
+							}
+							if _, wErr := c.Write([]byte(ev + "\n")); wErr != nil {
+								return
+							}
+						case <-serverClosed:
+							return
+						}
+					}
+				case "pane.list":
+					params, _ := req["params"].(map[string]any)
+					if params["workspace_id"] == "w2" {
+						_, _ = c.Write([]byte(`{"id":"nerv-ws-panes","result":{"type":"pane_list","panes":[{"pane_id":"w2:p1","workspace_id":"w2","tab_id":"w2:t1","focused":true,"cwd":"/work/repo-b","foreground_cwd":"/work/repo-b"}]}}` + "\n"))
+					} else {
+						_, _ = c.Write([]byte(`{"id":"nerv-ws-panes","result":{"type":"pane_list","panes":[]}}` + "\n"))
+					}
+				case "pane.get":
+					params, _ := req["params"].(map[string]any)
+					switch params["pane_id"] {
+					case "w2:p1":
+						_, _ = c.Write([]byte(`{"id":"nerv-pane-get","result":{"type":"pane_info","pane":{"pane_id":"w2:p1","workspace_id":"w2","tab_id":"w2:t1","focused":true,"cwd":"/work/repo-b","foreground_cwd":"/work/repo-b"}}}` + "\n"))
+					case "w1:p1":
+						_, _ = c.Write([]byte(`{"id":"nerv-pane-get","result":{"type":"pane_info","pane":{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"w1:t1","focused":true,"cwd":"/work/repo-a","foreground_cwd":"/work/repo-a"}}}` + "\n"))
+					}
+				}
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		close(serverClosed)
+		_ = ln.Close()
+		srvWG.Wait()
+	})
+
+	host := clitui.TermHostInfo{
+		Kind:            clitui.TermHostHerdr,
+		HerdrSocketPath: sockPath,
+		HerdrPaneID:     "w1:board",
+	}
+
+	baseGoroutines := runtime.NumGoroutine()
+	watchCtx, cancel := context.WithCancel(context.Background())
+	ch, err := clitui.WatchHerdrFocusedWorkspaceCwd(watchCtx, host)
+	if err != nil {
+		t.Fatalf("WatchHerdrFocusedWorkspaceCwd 失败: %v", err)
+	}
+
+	// 验证精确订阅参数
+	subMu.Lock()
+	subReqCopy := gotSubReq
+	subMu.Unlock()
+	if subReqCopy["method"] != "events.subscribe" {
+		t.Fatalf("订阅 method 不符: %+v", subReqCopy)
+	}
+	subParams := subReqCopy["params"].(map[string]any)
+	subs := subParams["subscriptions"].([]any)
+	if len(subs) != 2 || subs[0].(map[string]any)["type"] != "workspace.focused" || subs[1].(map[string]any)["type"] != "pane.focused" {
+		t.Fatalf("events.subscribe 订阅项不符: %+v", subs)
+	}
+
+	// 依次推送：workspace_focused(w2) -> 重复 pane_focused(w2:p1) 应去重 -> pane_focused(w1:board) 自身应忽略 -> pane_focused(w1:p1) 应切换
+	pushEvents <- `{"event":"workspace_focused","data":{"type":"workspace_focused","workspace_id":"w2"}}`
+	pushEvents <- `{"event":"pane_focused","data":{"type":"pane_focused","workspace_id":"w2","pane_id":"w2:p1"}}`
+	pushEvents <- `{"event":"pane_focused","data":{"type":"pane_focused","workspace_id":"w1","pane_id":"w1:board"}}`
+	pushEvents <- `{"event":"pane_focused","data":{"type":"pane_focused","workspace_id":"w1","pane_id":"w1:p1"}}`
+
+	readNext := func() string {
+		t.Helper()
+		select {
+		case v, ok := <-ch:
+			if !ok {
+				t.Fatal("焦点 cwd 通道意外提前关闭")
+			}
+			return v
+		case <-time.After(2 * time.Second):
+			t.Fatal("等待焦点 cwd 推送超时")
+			return ""
+		}
+	}
+
+	if got1 := readNext(); got1 != "/work/repo-b" {
+		t.Fatalf("第 1 次焦点目录不符: got=%q want=/work/repo-b", got1)
+	}
+	if got2 := readNext(); got2 != "/work/repo-a" {
+		t.Fatalf("第 2 次焦点目录不符（应去重 w2:p1 并忽略自身 w1:board）: got=%q want=/work/repo-a", got2)
+	}
+
+	// 取消 ctx 后通道应立即关闭且无 goroutine 泄漏
+	cancel()
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatal("cancel 后通道不应继续产出数据")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel 后通道未及时关闭")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= baseGoroutines+1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if cur := runtime.NumGoroutine(); cur > baseGoroutines+2 {
+		t.Fatalf("WatchHerdrFocusedWorkspaceCwd 存在疑似 goroutine 泄漏: base=%d cur=%d", baseGoroutines, cur)
+	}
+}
+
+// TestRealHerdrServerBridgeEndToEnd 在本机安装了 herdr 时，于完全隔离的临时目录启动真实 headless herdr server，
+// 端到端验真 ReportHerdrWorkspaceStatus / FocusHerdrPaneByWorkDir / WatchHerdrFocusedWorkspaceCwd / BoardLaunchOverlay。
+func TestRealHerdrServerBridgeEndToEnd(t *testing.T) {
+	herdrBin, err := exec.LookPath("herdr")
+	if err != nil {
+		t.Skip("本机未安装 herdr，跳过真实 herdr server 端到端验证")
+	}
+
+	isoHome := t.TempDir()
+	cfgDir := filepath.Join(isoHome, ".config", "herdr")
+	pluginDir := filepath.Join(isoHome, ".config", "nerv", "herdr-plugin")
+	repo1 := filepath.Join(isoHome, "repo-alpha")
+	repo2 := filepath.Join(isoHome, "repo-beta")
+	for _, d := range []string{cfgDir, pluginDir, repo1, repo2} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	sockPath := filepath.Join(isoHome, "herdr.sock")
+	if err := os.WriteFile(cfgPath, []byte("onboarding = false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	manifest := `id = "nerv"
+name = "NERV Board"
+version = "0.2.0"
+min_herdr_version = "0.9.0"
+platforms = ["linux", "macos"]
+
+[[panes]]
+id = "board"
+title = "NERV Board"
+command = ["/bin/sh", "-c", "sleep 2"]
+placement = "popup"
+width = "85%"
+height = "85%"
+
+[[panes]]
+id = "board_overlay"
+title = "NERV Board (Overlay)"
+command = ["/bin/sh", "-c", "sleep 2"]
+placement = "overlay"
+`
+	if err := os.WriteFile(filepath.Join(pluginDir, "herdr-plugin.toml"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	isoEnv := append(os.Environ(),
+		"HOME="+isoHome,
+		"XDG_CONFIG_HOME="+filepath.Join(isoHome, ".config"),
+		"HERDR_CONFIG_PATH="+cfgPath,
+		"HERDR_SOCKET_PATH="+sockPath,
+	)
+	runHerdr := func(args ...string) []byte {
+		t.Helper()
+		cmd := exec.Command(herdrBin, args...)
+		cmd.Env = isoEnv
+		out, rErr := cmd.CombinedOutput()
+		if rErr != nil {
+			t.Fatalf("herdr %v 失败: %v\n输出: %s", args, rErr, string(out))
+		}
+		return out
+	}
+
+	runHerdr("plugin", "link", pluginDir)
+
+	srvCtx, stopSrv := context.WithCancel(context.Background())
+	srvCmd := exec.CommandContext(srvCtx, herdrBin, "server")
+	srvCmd.Env = isoEnv
+	if err := srvCmd.Start(); err != nil {
+		stopSrv()
+		t.Fatalf("启动隔离 herdr server 失败: %v", err)
+	}
+	t.Cleanup(func() {
+		stopSrv()
+		_ = srvCmd.Wait()
+	})
+
+	ready := false
+	for i := 0; i < 50; i++ {
+		if info, sErr := os.Stat(sockPath); sErr == nil && info.Mode()&os.ModeSocket != 0 {
+			ready = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("隔离 herdr server 未在预期时间内就绪: %s", sockPath)
+	}
+
+	// 创建两个不同工作目录的 workspace
+	ws1Raw := runHerdr("workspace", "create", "--cwd", repo1, "--focus")
+	var wsCreated struct {
+		Result struct {
+			Workspace struct {
+				WorkspaceID string `json:"workspace_id"`
+			} `json:"workspace"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(ws1Raw, &wsCreated); err != nil || wsCreated.Result.Workspace.WorkspaceID == "" {
+		t.Fatalf("解析 workspace create 失败: %v (%s)", err, string(ws1Raw))
+	}
+	ws1ID := wsCreated.Result.Workspace.WorkspaceID
+	runHerdr("workspace", "create", "--cwd", repo2, "--focus")
+
+	isoRunner := clitui.TermCommandRunnerFunc(func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, name, args...)
+		cmd.Env = isoEnv
+		return cmd.CombinedOutput()
+	})
+	host := clitui.TermHostInfo{
+		Kind:             clitui.TermHostHerdr,
+		HerdrBin:         herdrBin,
+		HerdrSocketPath:  sockPath,
+		HerdrWorkspaceID: ws1ID,
+	}
+
+	ctx := context.Background()
+	// 1. ReportHerdrWorkspaceStatus 上报双 Token 并清除告警 Token
+	if err := clitui.ReportHerdrWorkspaceStatus(ctx, isoRunner, host, "sw:1 ag:3", "!1"); err != nil {
+		t.Fatalf("真实 herdr 上报双 Token 失败: %v", err)
+	}
+	if wsList := string(runHerdr("workspace", "list")); !strings.Contains(wsList, `"nerv":"sw:1 ag:3"`) || !strings.Contains(wsList, `"nerv_alert":"!1"`) {
+		t.Fatalf("真实 herdr workspace list 未见双 Token: %s", wsList)
+	}
+	if err := clitui.ReportHerdrWorkspaceStatus(ctx, isoRunner, host, "sw:1 ag:3", ""); err != nil {
+		t.Fatalf("真实 herdr 清除告警 Token 失败: %v", err)
+	}
+	if wsList := string(runHerdr("workspace", "list")); !strings.Contains(wsList, `"nerv":"sw:1 ag:3"`) || strings.Contains(wsList, `"nerv_alert"`) {
+		t.Fatalf("真实 herdr 清除 nerv_alert 后仍残留: %s", wsList)
+	}
+
+	// 2. WatchHerdrFocusedWorkspaceCwd + FocusHerdrPaneByWorkDir 联动验真
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	cwdCh, err := clitui.WatchHerdrFocusedWorkspaceCwd(watchCtx, host)
+	if err != nil {
+		t.Fatalf("真实 herdr WatchHerdrFocusedWorkspaceCwd 失败: %v", err)
+	}
+	focusedPane, err := clitui.FocusHerdrPaneByWorkDir(ctx, nil, host, repo1)
+	if err != nil || focusedPane == "" {
+		cancelWatch()
+		t.Fatalf("真实 herdr FocusHerdrPaneByWorkDir(repo1) 失败: pane=%q err=%v", focusedPane, err)
+	}
+	select {
+	case gotCwd := <-cwdCh:
+		if gotCwd != repo1 {
+			cancelWatch()
+			t.Fatalf("真实 herdr 焦点事件目录不符: got=%q want=%q", gotCwd, repo1)
+		}
+	case <-time.After(3 * time.Second):
+		cancelWatch()
+		t.Fatal("真实 herdr 等待焦点切换事件超时")
+	}
+	cancelWatch()
+	select {
+	case _, ok := <-cwdCh:
+		if ok {
+			t.Fatal("真实 herdr cancelWatch 后通道应关闭")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("真实 herdr cancelWatch 后通道关闭超时")
+	}
+
+	// 3. BoardLaunchOverlay 真实打开 overlay 插件面板并返回 pane_id
+	ovRes, err := clitui.LaunchBoardInHost(ctx, clitui.BoardLaunchOptions{
+		Host:       host,
+		Mode:       clitui.BoardLaunchOverlay,
+		Cwd:        repo1,
+		NervctlBin: "/usr/local/bin/nervctl",
+		HomeDir:    isoHome,
+		Probe:      fakeProbe(nil, nil, isoHome),
+	})
+	if err != nil || ovRes.ActualAction != "herdr_plugin_overlay" || ovRes.PaneID == "" {
+		t.Fatalf("真实 herdr BoardLaunchOverlay 失败: res=%+v err=%v", ovRes, err)
 	}
 }

@@ -226,7 +226,7 @@ func executeInstallHerdr(ctx context.Context, env terminalInstallEnv) ([]install
 	}
 
 	if !env.Uninstall {
-		notes = append(notes, "Herdr 快捷键: prefix+alt+n（85% 模态浮窗）、prefix+shift+b（临时分屏）；tab_bar_right 每 3s 刷新 nervctl status --oneline。")
+		notes = append(notes, "Herdr 快捷键: prefix+alt+n（85% 模态浮窗）、prefix+shift+b（临时分屏）；已注入侧栏 $nerv/$nerv_alert 双色槽位、tab_bar_right 状态栏与 Overlay/命令面板插件。")
 	}
 	return changes, notes, nil
 }
@@ -306,21 +306,50 @@ func atomicWriteInstallFileWithValidate(targetPath string, data []byte, perm os.
 }
 
 func renderHerdrPluginManifest(nervctlPath string) []byte {
+	quotedBin := strconv.Quote(nervctlPath)
 	var b strings.Builder
 	b.WriteString(herdrManagedMarker + "\n")
 	b.WriteString("id = \"nerv\"\n")
 	b.WriteString("name = \"NERV Board\"\n")
-	b.WriteString("version = \"0.1.0\"\n")
+	b.WriteString("version = \"0.2.0\"\n")
 	b.WriteString("min_herdr_version = \"0.9.0\"\n")
 	b.WriteString("platforms = [\"linux\", \"macos\"]\n")
-	b.WriteString("description = \"NERV multi-agent swarm board popup\"\n\n")
+	b.WriteString("description = \"NERV multi-agent swarm board plugin\"\n\n")
 	b.WriteString("[[panes]]\n")
 	b.WriteString("id = \"board\"\n")
 	b.WriteString("title = \"NERV Board\"\n")
-	fmt.Fprintf(&b, "command = [%s, \"board\"]\n", strconv.Quote(nervctlPath))
+	fmt.Fprintf(&b, "command = [%s, \"board\"]\n", quotedBin)
 	b.WriteString("placement = \"popup\"\n")
 	b.WriteString("width = \"85%\"\n")
-	b.WriteString("height = \"85%\"\n")
+	b.WriteString("height = \"85%\"\n\n")
+	b.WriteString("[[panes]]\n")
+	b.WriteString("id = \"board_overlay\"\n")
+	b.WriteString("title = \"NERV Board (Overlay)\"\n")
+	fmt.Fprintf(&b, "command = [%s, \"board\"]\n", quotedBin)
+	b.WriteString("placement = \"overlay\"\n\n")
+	b.WriteString("[[actions]]\n")
+	b.WriteString("id = \"open_board_overlay\"\n")
+	b.WriteString("title = \"打开 NERV 看板（Overlay）\"\n")
+	b.WriteString("description = \"以 Overlay 模式打开 NERV 看板，退出自动恢复原焦点与缩放态\"\n")
+	fmt.Fprintf(&b, "command = [%s, \"board\", \"--overlay\"]\n", quotedBin)
+	b.WriteString("contexts = [\"global\", \"workspace\", \"pane\"]\n\n")
+	b.WriteString("[[actions]]\n")
+	b.WriteString("id = \"open_board_split\"\n")
+	b.WriteString("title = \"打开 NERV 看板（分屏）\"\n")
+	b.WriteString("description = \"在当前面板旁以自适应分屏打开 NERV 看板\"\n")
+	fmt.Fprintf(&b, "command = [%s, \"board\", \"--split\"]\n", quotedBin)
+	b.WriteString("contexts = [\"global\", \"workspace\", \"pane\"]\n\n")
+	b.WriteString("[[actions]]\n")
+	b.WriteString("id = \"show_status\"\n")
+	b.WriteString("title = \"查看 NERV 状态\"\n")
+	b.WriteString("description = \"查询当前 NERV 集群单行摘要状态\"\n")
+	fmt.Fprintf(&b, "command = [%s, \"status\", \"--oneline\"]\n", quotedBin)
+	b.WriteString("contexts = [\"global\", \"workspace\", \"pane\"]\n\n")
+	b.WriteString("[[link_handlers]]\n")
+	b.WriteString("id = \"nerv_uri\"\n")
+	b.WriteString("title = \"在 NERV 看板中打开 nerv:// 链接\"\n")
+	b.WriteString("pattern = \"nerv://[A-Za-z0-9_./:?=&%-]+\"\n")
+	b.WriteString("action = \"open_board_overlay\"\n")
 	return []byte(b.String())
 }
 
@@ -415,14 +444,20 @@ func upsertHerdrTOMLManaged(orig []byte, exists bool, nervctlPath string) ([]byt
 		return nil, false, err
 	}
 
-	// 3. 追加两个 [[keys.command]] 托管块
+	// 3. 无损注入 [ui.sidebar.spaces] 侧栏双色 $nerv / $nerv_alert 槽位
+	withSidebar, err := injectHerdrSidebarSpaces(withUI)
+	if err != nil {
+		return nil, false, err
+	}
+
+	// 4. 追加两个 [[keys.command]] 托管块
 	var out strings.Builder
-	out.WriteString(withUI)
-	if len(withUI) > 0 {
-		if !strings.HasSuffix(withUI, "\n") {
+	out.WriteString(withSidebar)
+	if len(withSidebar) > 0 {
+		if !strings.HasSuffix(withSidebar, "\n") {
 			out.WriteByte('\n')
 		}
-		if !strings.HasSuffix(withUI, "\n\n") {
+		if !strings.HasSuffix(withSidebar, "\n\n") {
 			out.WriteByte('\n')
 		}
 	}
@@ -511,80 +546,104 @@ func stripHerdrManagedTOML(src string) (string, bool) {
 		i++
 	}
 
-	// 第二步：移除 [ui] 中 NERV 托管的 tab_bar_right 块或数组元素
+	// 第二步：移除 [ui] 中 NERV 托管的 tab_bar_right 块或数组元素，空托管 [ui] 头一并回收
 	lines = pass1
-	uiStart, uiEnd := findTOMLSectionRange(lines, "ui")
-	if uiStart >= 0 {
-		arrStart, arrEnd := findTOMLKeyRange(lines, uiStart+1, uiEnd, "tab_bar_right")
-		if arrStart >= 0 {
-			isWholeManaged := lineHasManagedMarker(lines[arrEnd]) ||
-				(arrStart > uiStart+1 && strings.TrimSpace(lines[arrStart-1]) == herdrManagedMarker)
-			if isWholeManaged {
-				changed = true
-				removeFrom := arrStart
-				if arrStart > uiStart+1 && strings.TrimSpace(lines[arrStart-1]) == herdrManagedMarker {
-					removeFrom = arrStart - 1
-				}
-				lines = append(append([]string(nil), lines[:removeFrom]...), lines[arrEnd+1:]...)
-			} else {
-				// 用户已有 tab_bar_right 数组：仅删其中带 # nerv:managed 标记的行
-				var keptArr []string
-				removedInArr := false
-				for idx := arrStart; idx <= arrEnd; idx++ {
-					if lineHasManagedMarker(lines[idx]) {
-						removedInArr = true
-						changed = true
-						continue
-					}
-					keptArr = append(keptArr, lines[idx])
-				}
-				if removedInArr {
-					// 若数组删空成了两行 `tab_bar_right = [\n]`，收整为 `tab_bar_right = []\n`
-					if len(keptArr) == 2 &&
-						strings.HasSuffix(strings.TrimSpace(stripTOMLInlineComment(keptArr[0])), "[") &&
-						strings.TrimSpace(stripTOMLInlineComment(keptArr[1])) == "]" {
-						eqIdx := strings.IndexByte(keptArr[0], '=')
-						if eqIdx >= 0 {
-							keptArr = []string{keptArr[0][:eqIdx+1] + " []\n"}
-						}
-					}
-					nextLines := make([]string, 0, len(lines)-(arrEnd-arrStart+1)+len(keptArr))
-					nextLines = append(nextLines, lines[:arrStart]...)
-					nextLines = append(nextLines, keptArr...)
-					nextLines = append(nextLines, lines[arrEnd+1:]...)
-					lines = nextLines
-				}
-			}
+	if nextLines, removed := stripHerdrManagedSectionArray(lines, []string{"ui"}, "tab_bar_right"); removed {
+		lines = nextLines
+		changed = true
+	}
 
-			// 若 [ui] 本身由 NERV 创建且移除 tab_bar_right 后已无任何键值/注释，一并回收 [ui] 头
-			uiStart, uiEnd = findTOMLSectionRange(lines, "ui")
-			if uiStart >= 0 && isManagedUIHeader(lines, uiStart) {
-				bodyEmpty := true
-				for idx := uiStart + 1; idx < uiEnd; idx++ {
-					if strings.TrimSpace(lines[idx]) != "" {
-						bodyEmpty = false
-						break
-					}
-				}
-				if bodyEmpty {
-					changed = true
-					removeFrom := uiStart
-					if uiStart > 0 && strings.TrimSpace(lines[uiStart-1]) == herdrManagedMarker {
-						removeFrom = uiStart - 1
-					}
-					if removeFrom > 0 && strings.TrimSpace(lines[removeFrom-1]) == "" {
-						removeFrom--
-					}
-					lines = append(append([]string(nil), lines[:removeFrom]...), lines[uiEnd:]...)
-				}
-			}
-		}
+	// 第三步：移除 [ui.sidebar.spaces] 中 NERV 托管的 rows 块或数组元素，空托管头一并回收
+	if nextLines, removed := stripHerdrManagedSectionArray(lines, []string{"ui", "sidebar", "spaces"}, "rows"); removed {
+		lines = nextLines
+		changed = true
 	}
 
 	if !changed {
 		return src, false
 	}
 	return strings.Join(lines, ""), true
+}
+
+func stripHerdrManagedSectionArray(lines []string, sectionPath []string, arrayKey string) ([]string, bool) {
+	secStart, secEnd := findTOMLSectionPathRange(lines, sectionPath...)
+	if secStart < 0 {
+		return lines, false
+	}
+	arrStart, arrEnd := findTOMLKeyRange(lines, secStart+1, secEnd, arrayKey)
+	if arrStart < 0 {
+		return lines, false
+	}
+
+	changed := false
+	isWholeManaged := lineHasManagedMarker(lines[arrEnd]) ||
+		(arrStart > secStart+1 && strings.TrimSpace(lines[arrStart-1]) == herdrManagedMarker)
+	if isWholeManaged {
+		changed = true
+		removeFrom := arrStart
+		if arrStart > secStart+1 && strings.TrimSpace(lines[arrStart-1]) == herdrManagedMarker {
+			removeFrom = arrStart - 1
+		}
+		lines = append(append([]string(nil), lines[:removeFrom]...), lines[arrEnd+1:]...)
+	} else {
+		// 用户已有数组：仅删除其中带 # nerv:managed 标记的行
+		var keptArr []string
+		removedInArr := false
+		for idx := arrStart; idx <= arrEnd; idx++ {
+			if lineHasManagedMarker(lines[idx]) {
+				removedInArr = true
+				changed = true
+				continue
+			}
+			keptArr = append(keptArr, lines[idx])
+		}
+		if removedInArr {
+			// 若数组删空成了两行 `<key> = [\n]`，收整为 `<key> = []\n`
+			if len(keptArr) == 2 &&
+				strings.HasSuffix(strings.TrimSpace(stripTOMLInlineComment(keptArr[0])), "[") &&
+				strings.TrimSpace(stripTOMLInlineComment(keptArr[1])) == "]" {
+				eqIdx := strings.IndexByte(keptArr[0], '=')
+				if eqIdx >= 0 {
+					keptArr = []string{keptArr[0][:eqIdx+1] + " []\n"}
+				}
+			}
+			nextLines := make([]string, 0, len(lines)-(arrEnd-arrStart+1)+len(keptArr))
+			nextLines = append(nextLines, lines[:arrStart]...)
+			nextLines = append(nextLines, keptArr...)
+			nextLines = append(nextLines, lines[arrEnd+1:]...)
+			lines = nextLines
+		}
+	}
+
+	// 若该节由 NERV 创建且移除托管键后已无任何有效内容，一并回收节头与分隔空行
+	secStart, secEnd = findTOMLSectionPathRange(lines, sectionPath...)
+	if secStart >= 0 && isManagedUIHeader(lines, secStart) {
+		bodyEnd := secEnd
+		// 若紧贴下一个表头前有一行独立的 `# nerv:managed`，它属于下一个托管表头，不计入当前节正文。
+		if bodyEnd > secStart+1 && bodyEnd < len(lines) && strings.TrimSpace(lines[bodyEnd-1]) == herdrManagedMarker {
+			bodyEnd--
+		}
+		bodyEmpty := true
+		for idx := secStart + 1; idx < bodyEnd; idx++ {
+			if strings.TrimSpace(lines[idx]) != "" {
+				bodyEmpty = false
+				break
+			}
+		}
+		if bodyEmpty {
+			changed = true
+			removeFrom := secStart
+			if secStart > 0 && strings.TrimSpace(lines[secStart-1]) == herdrManagedMarker {
+				removeFrom = secStart - 1
+			}
+			if removeFrom > 0 && strings.TrimSpace(lines[removeFrom-1]) == "" {
+				removeFrom--
+			}
+			lines = append(append([]string(nil), lines[:removeFrom]...), lines[bodyEnd:]...)
+		}
+	}
+
+	return lines, changed
 }
 
 func isManagedKeysCommandStart(lines []string, idx int) bool {
@@ -611,6 +670,10 @@ func lineHasManagedMarker(line string) bool {
 }
 
 func findTOMLSectionRange(lines []string, section string) (start int, end int) {
+	return findTOMLSectionPathRange(lines, section)
+}
+
+func findTOMLSectionPathRange(lines []string, target ...string) (start int, end int) {
 	start = -1
 	end = len(lines)
 	mlDelim := ""
@@ -620,8 +683,17 @@ func findTOMLSectionRange(lines []string, section string) (start int, end int) {
 				if start >= 0 {
 					return start, i
 				}
-				if len(segs) == 1 && segs[0] == section {
-					start = i
+				if len(segs) == len(target) {
+					match := true
+					for j := range target {
+						if segs[j] != target[j] {
+							match = false
+							break
+						}
+					}
+					if match {
+						start = i
+					}
 				}
 			}
 		}
@@ -726,11 +798,8 @@ func injectHerdrTabBarRight(src, nervctlPath string) (string, error) {
 
 	arrStart, arrEnd := findTOMLKeyRange(lines, uiStart+1, uiEnd, "tab_bar_right")
 	if arrStart < 0 {
-		// [ui] 段存在但无 tab_bar_right：在该段末尾（尾部空行之前）无损插入
-		insertAt := uiEnd
-		for insertAt > uiStart+1 && strings.TrimSpace(lines[insertAt-1]) == "" {
-			insertAt--
-		}
+		// [ui] 段存在但无 tab_bar_right：在该段末尾（尾部空行及紧邻下一托管表头的标记行之前）无损插入
+		insertAt := sectionInsertPoint(lines, uiStart, uiEnd)
 		block := []string{
 			herdrManagedMarker + "\n",
 			"tab_bar_right = [\n",
@@ -748,8 +817,100 @@ func injectHerdrTabBarRight(src, nervctlPath string) (string, error) {
 	}
 
 	// [ui].tab_bar_right 已存在：无损追加 NERV 条目而不覆盖用户原有条目
+	return appendTOMLArrayElement(lines, arrStart, arrEnd, entryLine, "tab_bar_right")
+}
+
+// renderHerdrSidebarSpacesRow 渲染 [ui.sidebar.spaces].rows 中的 NERV 双色元数据槽位行。
+// herdr 0.9.1 要求内联 token 颜色使用严格 #RGB/#RRGGBB 十六进制色值。
+func renderHerdrSidebarSpacesRow(includeNormal, includeAlert bool) string {
+	var parts []string
+	if includeNormal {
+		parts = append(parts, `{ token = "$nerv", fg = "#89dceb" }`)
+	}
+	if includeAlert {
+		parts = append(parts, `{ token = "$nerv_alert", fg = "#f38ba8", bold = true }`)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("  [%s], %s", strings.Join(parts, ", "), herdrManagedMarker)
+}
+
+func injectHerdrSidebarSpaces(src string) (string, error) {
+	lines := splitLinesPreserveNewline(src)
+	defaultRowLine := renderHerdrSidebarSpacesRow(true, true) + "\n"
+
+	spStart, spEnd := findTOMLSectionPathRange(lines, "ui", "sidebar", "spaces")
+	if spStart < 0 {
+		var b strings.Builder
+		b.WriteString(src)
+		if len(src) > 0 {
+			if !strings.HasSuffix(src, "\n") {
+				b.WriteByte('\n')
+			}
+			if !strings.HasSuffix(src, "\n\n") {
+				b.WriteByte('\n')
+			}
+		}
+		b.WriteString("[ui.sidebar.spaces] " + herdrManagedMarker + "\n")
+		b.WriteString("rows = [\n")
+		b.WriteString("  [\"state_icon\", \"workspace\"],\n")
+		b.WriteString("  [\"branch\", \"git_status\"],\n")
+		b.WriteString(defaultRowLine)
+		b.WriteString("] " + herdrManagedMarker + "\n")
+		return b.String(), nil
+	}
+
+	arrStart, arrEnd := findTOMLKeyRange(lines, spStart+1, spEnd, "rows")
+	if arrStart < 0 {
+		insertAt := sectionInsertPoint(lines, spStart, spEnd)
+		block := []string{
+			herdrManagedMarker + "\n",
+			"rows = [\n",
+			"  [\"state_icon\", \"workspace\"],\n",
+			"  [\"branch\", \"git_status\"],\n",
+			defaultRowLine,
+			"] " + herdrManagedMarker + "\n",
+		}
+		next := make([]string, 0, len(lines)+len(block))
+		next = append(next, lines[:insertAt]...)
+		if insertAt > 0 && !strings.HasSuffix(lines[insertAt-1], "\n") {
+			next[insertAt-1] += "\n"
+		}
+		next = append(next, block...)
+		next = append(next, lines[insertAt:]...)
+		return strings.Join(next, ""), nil
+	}
+
+	// 用户已有 [ui.sidebar.spaces].rows：仅补齐用户未手动配置的 $nerv / $nerv_alert，完整保留所有自定义行。
+	var codeBuf strings.Builder
+	for _, l := range lines[arrStart : arrEnd+1] {
+		codeBuf.WriteString(stripTOMLInlineComment(l))
+	}
+	existingCode := codeBuf.String()
+	hasNormal := strings.Contains(existingCode, `"$nerv"`) || strings.Contains(existingCode, `'$nerv'`)
+	hasAlert := strings.Contains(existingCode, `"$nerv_alert"`) || strings.Contains(existingCode, `'$nerv_alert'`)
+	entryLine := renderHerdrSidebarSpacesRow(!hasNormal, !hasAlert)
+	if entryLine == "" {
+		return src, nil
+	}
+	return appendTOMLArrayElement(lines, arrStart, arrEnd, entryLine+"\n", "rows")
+}
+
+func sectionInsertPoint(lines []string, secStart, secEnd int) int {
+	insertAt := secEnd
+	if insertAt > secStart+1 && insertAt < len(lines) && strings.TrimSpace(lines[insertAt-1]) == herdrManagedMarker {
+		insertAt--
+	}
+	for insertAt > secStart+1 && strings.TrimSpace(lines[insertAt-1]) == "" {
+		insertAt--
+	}
+	return insertAt
+}
+
+func appendTOMLArrayElement(lines []string, arrStart, arrEnd int, entryLine, keyName string) (string, error) {
 	if arrStart == arrEnd {
-		// 单行数组如 `tab_bar_right = []` 或 `tab_bar_right = [{ type = "clock" }]`
+		// 单行数组如 `tab_bar_right = []` 或 `rows = [["state_icon", "workspace"]]`
 		line := lines[arrStart]
 		code := stripTOMLInlineComment(line)
 		trailingComment := line[len(code):]
@@ -758,7 +919,7 @@ func injectHerdrTabBarRight(src, nervctlPath string) (string, error) {
 		openIdx := strings.IndexByte(code, '[')
 		closeIdx := strings.LastIndexByte(code, ']')
 		if openIdx < 0 || closeIdx <= openIdx {
-			return "", fmt.Errorf("无法解析现有 tab_bar_right 数组语法: %s", strings.TrimSpace(line))
+			return "", fmt.Errorf("无法解析现有 %s 数组语法: %s", keyName, strings.TrimSpace(line))
 		}
 		prefix := code[:openIdx+1]
 		inner := strings.TrimSpace(code[openIdx+1 : closeIdx])
@@ -794,7 +955,7 @@ func injectHerdrTabBarRight(src, nervctlPath string) (string, error) {
 	closeCode := stripTOMLInlineComment(closeLine)
 	closeIdx := strings.LastIndexByte(closeCode, ']')
 	if closeIdx < 0 {
-		return "", fmt.Errorf("无法定位 tab_bar_right 数组闭合括号")
+		return "", fmt.Errorf("无法定位 %s 数组闭合括号", keyName)
 	}
 
 	// 若闭合行 `]` 前面同处一行还写有元素内容，先拆行再插入

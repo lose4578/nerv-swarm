@@ -268,6 +268,7 @@ const (
 	BoardLaunchForeground BoardLaunchMode = ""
 	BoardLaunchSplit      BoardLaunchMode = "split"
 	BoardLaunchPopup      BoardLaunchMode = "popup"
+	BoardLaunchOverlay    BoardLaunchMode = "overlay"
 	BoardLaunchTab        BoardLaunchMode = "tab"
 	BoardLaunchBg         BoardLaunchMode = "bg"
 )
@@ -389,6 +390,9 @@ func launchBoardInHerdr(
 			PaneID:       paneID,
 		}, nil
 
+	case BoardLaunchOverlay:
+		return launchHerdrOverlay(ctx, opts, sockCall, cwd)
+
 	case BoardLaunchPopup:
 		home := opts.HomeDir
 		if home == "" {
@@ -465,8 +469,8 @@ func launchBoardInHerdr(
 		return LaunchResult{}, NewCLIError(
 			ExitPreconditionFailed,
 			"unsupported_host_layout",
-			"herdr Gen 1 请使用 --split / --tab / --popup 打开看板（--bg 专用于 herdr-core / hc）",
-			"示例: nervctl board --split 或 nervctl board --popup",
+			"herdr Gen 1 请使用 --overlay / --split / --tab / --popup 打开看板（--bg 专用于 herdr-core / hc）",
+			"示例: nervctl board --overlay 或 nervctl board --split",
 			"",
 		)
 
@@ -571,7 +575,7 @@ func launchBoardInHC(
 			ActualAction: "hc_bg",
 		}, nil
 
-	case BoardLaunchSplit, BoardLaunchPopup, BoardLaunchTab:
+	case BoardLaunchSplit, BoardLaunchPopup, BoardLaunchOverlay, BoardLaunchTab:
 		return LaunchResult{}, NewCLIError(
 			ExitPreconditionFailed,
 			"unsupported_host_layout",
@@ -608,7 +612,7 @@ func launchBoardInTmux(
 	}
 
 	switch opts.Mode {
-	case BoardLaunchPopup:
+	case BoardLaunchPopup, BoardLaunchOverlay:
 		args := []string{
 			"display-popup",
 			"-E",
@@ -623,7 +627,7 @@ func launchBoardInTmux(
 		}
 		return LaunchResult{
 			Host:         TermHostTmux,
-			Mode:         string(BoardLaunchPopup),
+			Mode:         string(opts.Mode),
 			ActualAction: "tmux_popup",
 		}, nil
 
@@ -720,6 +724,560 @@ func ReportHerdrWorkspaceToken(ctx context.Context, runner TermCommandRunner, ho
 		"--ttl-ms", "30000",
 	)
 	return err
+}
+
+// ReportHerdrWorkspaceStatus 向 herdr Gen 1 侧边栏上报双色纯展示型 workspace token（nerv 常规态 + nerv_alert 告警态）。
+// 当 alertSummary 为空时显式传入 --clear-token nerv_alert 清除旧告警，避免陈旧告警残留。
+func ReportHerdrWorkspaceStatus(ctx context.Context, runner TermCommandRunner, host TermHostInfo, normalSummary, alertSummary string) error {
+	if host.Kind != TermHostHerdr || host.HerdrBin == "" || host.HerdrWorkspaceID == "" {
+		return nil
+	}
+	if runner == nil {
+		runner = defaultTermCommandRunner{}
+	}
+	normal := strings.TrimSpace(normalSummary)
+	alert := strings.TrimSpace(alertSummary)
+
+	// herdr 0.9.1 要求位置参数 <WORKSPACE_ID> 位于 --source 等选项之前。
+	args := []string{
+		"workspace", "report-metadata",
+		host.HerdrWorkspaceID,
+		"--source", "nerv",
+	}
+	if normal != "" {
+		args = append(args, "--token", "nerv="+normal)
+	} else {
+		args = append(args, "--clear-token", "nerv")
+	}
+	if alert != "" {
+		args = append(args, "--token", "nerv_alert="+alert)
+	} else {
+		args = append(args, "--clear-token", "nerv_alert")
+	}
+	args = append(args, "--ttl-ms", "30000")
+	_, err := runner.Run(ctx, host.HerdrBin, args...)
+	return err
+}
+
+// launchHerdrOverlay 通过 herdr UDS `plugin.pane.open` 以 overlay 放置模式打开看板（退出时自动恢复原焦点与缩放态）。
+// 若 overlay 返回服务端 RPC 错误（如旧清单缺少 board_overlay 入口），降级尝试 popup 浮窗，均失败时透出原始 RPC 错误。
+func launchHerdrOverlay(
+	ctx context.Context,
+	opts BoardLaunchOptions,
+	sockCall HerdrSocketCaller,
+	cwd string,
+) (LaunchResult, error) {
+	sockPath := strings.TrimSpace(opts.Host.HerdrSocketPath)
+	if sockPath == "" {
+		return LaunchResult{}, NewCLIError(
+			ExitPreconditionFailed,
+			"precondition_failed",
+			"未检测到 herdr UDS 路径，无法打开 overlay 面板",
+			"请确认处于运行中的 herdr 会话，或先执行 nervctl install herdr",
+			"",
+		)
+	}
+
+	// herdr 0.9.1 协议要求 overlay/popup 固定锚定当前活动面板，严禁传 workspace_id 与 target_pane_id。
+	overlayParams := map[string]any{
+		"plugin_id":  "nerv",
+		"entrypoint": "board_overlay",
+		"placement":  "overlay",
+		"focus":      true,
+		"cwd":        cwd,
+	}
+	if len(opts.ForwardEnv) > 0 {
+		overlayParams["env"] = opts.ForwardEnv
+	}
+	overlayReq := map[string]any{
+		"id":     "nerv-board-overlay",
+		"method": "plugin.pane.open",
+		"params": overlayParams,
+	}
+	rawResp, err := sockCall(ctx, sockPath, overlayReq)
+	if err != nil {
+		return LaunchResult{}, fmt.Errorf("herdr overlay 打开失败: %w", err)
+	}
+	paneID, ok, rpcErr := parseHerdrPluginPopupResponse(rawResp)
+	if ok && rpcErr == nil {
+		return LaunchResult{
+			Host:         TermHostHerdr,
+			Mode:         string(BoardLaunchOverlay),
+			ActualAction: "herdr_plugin_overlay",
+			PaneID:       paneID,
+		}, nil
+	}
+
+	// 服务端返回 RPC 错误时尝试降级到 popup 插件入口（严禁传 workspace_id 与 target_pane_id）。
+	popupParams := map[string]any{
+		"plugin_id":  "nerv",
+		"entrypoint": "board",
+		"placement":  "popup",
+		"width":      "85%",
+		"height":     "85%",
+		"focus":      true,
+		"cwd":        cwd,
+	}
+	if len(opts.ForwardEnv) > 0 {
+		popupParams["env"] = opts.ForwardEnv
+	}
+	popupReq := map[string]any{
+		"id":     "nerv-board-overlay-popup-fallback",
+		"method": "plugin.pane.open",
+		"params": popupParams,
+	}
+	popupRaw, popupErr := sockCall(ctx, sockPath, popupReq)
+	if popupErr == nil {
+		popupPaneID, popupOK, popupRPCErr := parseHerdrPluginPopupResponse(popupRaw)
+		if popupOK && popupRPCErr == nil {
+			return LaunchResult{
+				Host:         TermHostHerdr,
+				Mode:         string(BoardLaunchOverlay),
+				ActualAction: "herdr_plugin_popup_fallback",
+				PaneID:       popupPaneID,
+				Notice:       fmt.Sprintf("herdr overlay 打开失败（%v），已降级为 popup 浮窗打开；可执行 nervctl install herdr 更新插件清单。", rpcErr),
+			}, nil
+		}
+		popupErr = popupRPCErr
+	}
+
+	return LaunchResult{}, fmt.Errorf("herdr overlay 打开失败: %w（降级 popup 亦失败: %v）", rpcErr, popupErr)
+}
+
+type herdrPaneInfo struct {
+	PaneID        string `json:"pane_id"`
+	WorkspaceID   string `json:"workspace_id"`
+	TabID         string `json:"tab_id"`
+	Focused       bool   `json:"focused"`
+	Cwd           string `json:"cwd"`
+	ForegroundCwd string `json:"foreground_cwd"`
+}
+
+// FocusHerdrPaneByWorkDir 通过 herdr UDS `pane.list` 匹配目标工作目录所在终端面板，并调用 `pane.focus` 切入焦点。
+func FocusHerdrPaneByWorkDir(ctx context.Context, socketCall HerdrSocketCaller, host TermHostInfo, workDir string) (string, error) {
+	if host.Kind != TermHostHerdr {
+		return "", NewCLIError(
+			ExitPreconditionFailed,
+			"unsupported_host_layout",
+			fmt.Sprintf("当前终端宿主 %q 不支持 herdr 面板焦点跳转", host.Kind),
+			"请在 herdr 会话内使用面板焦点跳转",
+			"",
+		)
+	}
+	sockPath := strings.TrimSpace(host.HerdrSocketPath)
+	if sockPath == "" {
+		return "", errors.New("herdr socket 路径为空")
+	}
+	targetRaw := strings.TrimSpace(workDir)
+	if targetRaw == "" {
+		return "", errors.New("目标工作目录不能为空")
+	}
+	if socketCall == nil {
+		socketCall = defaultHerdrSocketCall
+	}
+
+	listRaw, err := socketCall(ctx, sockPath, map[string]any{
+		"id":     "nerv-pane-list",
+		"method": "pane.list",
+		"params": map[string]any{},
+	})
+	if err != nil {
+		return "", fmt.Errorf("查询 herdr 面板列表失败: %w", err)
+	}
+	panes, err := parseHerdrPaneListResponse(listRaw)
+	if err != nil {
+		return "", err
+	}
+
+	matchedPaneID := matchHerdrPaneByWorkDir(panes, targetRaw, host.HerdrPaneID, host.HerdrWorkspaceID)
+	if matchedPaneID == "" {
+		return "", fmt.Errorf("未在 herdr 中找到匹配工作目录 %s 的终端面板", targetRaw)
+	}
+
+	focusRaw, err := socketCall(ctx, sockPath, map[string]any{
+		"id":     "nerv-pane-focus",
+		"method": "pane.focus",
+		"params": map[string]any{
+			"pane_id": matchedPaneID,
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("切换 herdr 面板焦点 (%s) 失败: %w", matchedPaneID, err)
+	}
+	if err := parseHerdrRPCError(focusRaw, "pane.focus"); err != nil {
+		return "", err
+	}
+	return matchedPaneID, nil
+}
+
+// WatchHerdrFocusedWorkspaceCwd 通过 herdr UDS `events.subscribe` 订阅焦点变更事件（workspace_focused / pane_focused），
+// 并将焦点终端对应的工作目录推送至返回通道。ctx 取消或服务端断开时自动关闭连接并回收 goroutine，零泄漏。
+func WatchHerdrFocusedWorkspaceCwd(ctx context.Context, host TermHostInfo) (<-chan string, error) {
+	if host.Kind != TermHostHerdr {
+		return nil, NewCLIError(
+			ExitPreconditionFailed,
+			"unsupported_host_layout",
+			fmt.Sprintf("当前终端宿主 %q 不支持 herdr 焦点事件订阅", host.Kind),
+			"请在 herdr 会话内启用焦点联动监听",
+			"",
+		)
+	}
+	sockPath := strings.TrimSpace(host.HerdrSocketPath)
+	if sockPath == "" {
+		return nil, errors.New("herdr socket 路径为空")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	dialCtx, cancelDial := context.WithTimeout(ctx, 1500*time.Millisecond)
+	var d net.Dialer
+	conn, err := d.DialContext(dialCtx, "unix", sockPath)
+	cancelDial()
+	if err != nil {
+		return nil, fmt.Errorf("连接 herdr socket %s 失败: %w", sockPath, err)
+	}
+
+	handshakeDeadline := time.Now().Add(1500 * time.Millisecond)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(handshakeDeadline) {
+		handshakeDeadline = dl
+	}
+	_ = conn.SetDeadline(handshakeDeadline)
+
+	// herdr 0.9.1 Subscription 使用点分事件名 workspace.focused / pane.focused。
+	subReq := map[string]any{
+		"id":     "nerv-watch-focus",
+		"method": "events.subscribe",
+		"params": map[string]any{
+			"subscriptions": []map[string]any{
+				{"type": "workspace.focused"},
+				{"type": "pane.focused"},
+			},
+		},
+	}
+	payload, err := json.Marshal(subReq)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	payload = append(payload, '\n')
+	if _, err := conn.Write(payload); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("写入 herdr events.subscribe 请求失败: %w", err)
+	}
+
+	reader := bufio.NewReader(conn)
+	ackLine, err := reader.ReadBytes('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		_ = conn.Close()
+		return nil, fmt.Errorf("读取 herdr events.subscribe 确认失败: %w", err)
+	}
+	if len(strings.TrimSpace(string(ackLine))) == 0 {
+		_ = conn.Close()
+		return nil, errors.New("herdr events.subscribe 返回空响应")
+	}
+	if err := parseHerdrRPCError(ackLine, "events.subscribe"); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	// 握手成功后解除读写超时，挂接 ctx 取消回调立即关闭连接以唤醒阻塞读取并避免 goroutine 泄漏。
+	_ = conn.SetDeadline(time.Time{})
+	out := make(chan string, 8)
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+
+	go func() {
+		defer close(out)
+		defer conn.Close()
+		defer stopCancel()
+
+		var lastCwd string
+		for {
+			line, readErr := reader.ReadBytes('\n')
+			if len(strings.TrimSpace(string(line))) > 0 {
+				if cwd := resolveHerdrFocusEventCwd(ctx, defaultHerdrSocketCall, sockPath, host.HerdrPaneID, line); cwd != "" && cwd != lastCwd {
+					lastCwd = cwd
+					select {
+					case out <- cwd:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+
+	return out, nil
+}
+
+func resolveHerdrFocusEventCwd(
+	ctx context.Context,
+	socketCall HerdrSocketCaller,
+	sockPath string,
+	selfPaneID string,
+	line []byte,
+) string {
+	if ctx.Err() != nil {
+		return ""
+	}
+	var ev struct {
+		Event string `json:"event"`
+		Data  struct {
+			Type          string `json:"type"`
+			WorkspaceID   string `json:"workspace_id"`
+			PaneID        string `json:"pane_id"`
+			Cwd           string `json:"cwd"`
+			ForegroundCwd string `json:"foreground_cwd"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(line, &ev); err != nil {
+		return ""
+	}
+	kind := firstNonEmpty(ev.Event, ev.Data.Type)
+	if kind != "workspace_focused" && kind != "pane_focused" {
+		return ""
+	}
+	// 焦点回到看板自身所在面板时忽略，防止点击操作看板导致误切回看板启动目录。
+	if kind == "pane_focused" && selfPaneID != "" && ev.Data.PaneID == selfPaneID {
+		return ""
+	}
+	if direct := firstNonEmpty(ev.Data.ForegroundCwd, ev.Data.Cwd); direct != "" {
+		return filepath.Clean(direct)
+	}
+	if ev.Data.PaneID != "" {
+		if cwd := fetchHerdrPaneCwd(ctx, socketCall, sockPath, ev.Data.PaneID); cwd != "" {
+			return cwd
+		}
+	}
+	if ev.Data.WorkspaceID != "" {
+		if cwd := fetchHerdrWorkspaceFocusedCwd(ctx, socketCall, sockPath, ev.Data.WorkspaceID, selfPaneID); cwd != "" {
+			return cwd
+		}
+	}
+	return ""
+}
+
+func fetchHerdrPaneCwd(ctx context.Context, socketCall HerdrSocketCaller, sockPath, paneID string) string {
+	raw, err := socketCall(ctx, sockPath, map[string]any{
+		"id":     "nerv-pane-get",
+		"method": "pane.get",
+		"params": map[string]any{
+			"pane_id": paneID,
+		},
+	})
+	if err != nil {
+		return ""
+	}
+	var envelope struct {
+		Result *struct {
+			Pane *herdrPaneInfo `json:"pane"`
+		} `json:"result"`
+		Error *struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil || envelope.Error != nil || envelope.Result == nil || envelope.Result.Pane == nil {
+		return ""
+	}
+	if cwd := firstNonEmpty(envelope.Result.Pane.ForegroundCwd, envelope.Result.Pane.Cwd); cwd != "" {
+		return filepath.Clean(cwd)
+	}
+	return ""
+}
+
+func fetchHerdrWorkspaceFocusedCwd(ctx context.Context, socketCall HerdrSocketCaller, sockPath, workspaceID, selfPaneID string) string {
+	raw, err := socketCall(ctx, sockPath, map[string]any{
+		"id":     "nerv-ws-panes",
+		"method": "pane.list",
+		"params": map[string]any{
+			"workspace_id": workspaceID,
+		},
+	})
+	if err != nil {
+		return ""
+	}
+	panes, err := parseHerdrPaneListResponse(raw)
+	if err != nil || len(panes) == 0 {
+		return ""
+	}
+	// 优先取工作区内非看板自身的焦点面板 cwd，其次任一非自身面板，最后回退任意有效面板。
+	var fallbackNonSelf, fallbackFocused, fallbackAny string
+	for _, p := range panes {
+		cwd := firstNonEmpty(p.ForegroundCwd, p.Cwd)
+		if cwd == "" {
+			continue
+		}
+		clean := filepath.Clean(cwd)
+		isSelf := selfPaneID != "" && p.PaneID == selfPaneID
+		if p.Focused && !isSelf {
+			return clean
+		}
+		if !isSelf && fallbackNonSelf == "" {
+			fallbackNonSelf = clean
+		}
+		if p.Focused && fallbackFocused == "" {
+			fallbackFocused = clean
+		}
+		if fallbackAny == "" {
+			fallbackAny = clean
+		}
+	}
+	return firstNonEmpty(fallbackNonSelf, fallbackFocused, fallbackAny)
+}
+
+func parseHerdrRPCError(raw []byte, method string) error {
+	var envelope struct {
+		OK    *bool `json:"ok"`
+		Error *struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return fmt.Errorf("解析 herdr %s 响应失败: %w", method, err)
+	}
+	if envelope.Error != nil {
+		return fmt.Errorf("herdr %s 错误 [%s]: %s", method, envelope.Error.Code, envelope.Error.Message)
+	}
+	if envelope.OK != nil && !*envelope.OK {
+		return fmt.Errorf("herdr %s 返回 ok=false", method)
+	}
+	return nil
+}
+
+func parseHerdrPaneListResponse(raw []byte) ([]herdrPaneInfo, error) {
+	if err := parseHerdrRPCError(raw, "pane.list"); err != nil {
+		return nil, err
+	}
+	var envelope struct {
+		Result *struct {
+			Panes []herdrPaneInfo `json:"panes"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, fmt.Errorf("解析 herdr pane.list 响应失败: %w", err)
+	}
+	if envelope.Result == nil {
+		return nil, errors.New("herdr pane.list 响应缺少 result 字段")
+	}
+	return envelope.Result.Panes, nil
+}
+
+func matchHerdrPaneByWorkDir(panes []herdrPaneInfo, targetRaw, selfPaneID, currentWorkspaceID string) string {
+	target := normalizeHerdrMatchPath(targetRaw)
+	if target == "" {
+		return ""
+	}
+
+	type candidate struct {
+		paneID     string
+		tier       int  // 3=精确匹配, 2=面板在目标目录内, 1=目标目录在面板目录内
+		nonSelf    bool // 优先避免跳回看板自身面板
+		fgMatched  bool
+		sameWS     bool
+		pathMetric int // tier 2 越小越近；tier 1 越大越近
+	}
+
+	better := func(a, b candidate) bool {
+		if b.paneID == "" {
+			return true
+		}
+		if a.tier != b.tier {
+			return a.tier > b.tier
+		}
+		if a.nonSelf != b.nonSelf {
+			return a.nonSelf
+		}
+		if a.tier == 2 && a.pathMetric != b.pathMetric {
+			return a.pathMetric < b.pathMetric
+		}
+		if a.tier == 1 && a.pathMetric != b.pathMetric {
+			return a.pathMetric > b.pathMetric
+		}
+		if a.fgMatched != b.fgMatched {
+			return a.fgMatched
+		}
+		if a.sameWS != b.sameWS {
+			return a.sameWS
+		}
+		return false
+	}
+
+	var best candidate
+	for _, p := range panes {
+		if strings.TrimSpace(p.PaneID) == "" {
+			continue
+		}
+		paths := []struct {
+			raw string
+			fg  bool
+		}{
+			{raw: p.ForegroundCwd, fg: true},
+			{raw: p.Cwd, fg: false},
+		}
+		for _, item := range paths {
+			norm := normalizeHerdrMatchPath(item.raw)
+			tier, metric := scoreHerdrPathMatch(target, norm)
+			if tier == 0 {
+				continue
+			}
+			cand := candidate{
+				paneID:     p.PaneID,
+				tier:       tier,
+				nonSelf:    selfPaneID == "" || p.PaneID != selfPaneID,
+				fgMatched:  item.fg,
+				sameWS:     currentWorkspaceID != "" && p.WorkspaceID == currentWorkspaceID,
+				pathMetric: metric,
+			}
+			if better(cand, best) {
+				best = cand
+			}
+		}
+	}
+	return best.paneID
+}
+
+func normalizeHerdrMatchPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	clean := filepath.Clean(s)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return clean
+}
+
+func scoreHerdrPathMatch(target, cand string) (int, int) {
+	if target == "" || cand == "" {
+		return 0, 0
+	}
+	if cand == target {
+		return 3, len(cand)
+	}
+	if isHerdrSubpath(cand, target) {
+		return 2, len(cand)
+	}
+	if isHerdrSubpath(target, cand) {
+		return 1, len(cand)
+	}
+	return 0, 0
+}
+
+func isHerdrSubpath(child, parent string) bool {
+	if child == parent {
+		return false
+	}
+	if parent == string(filepath.Separator) {
+		return strings.HasPrefix(child, parent)
+	}
+	return strings.HasPrefix(child, parent+string(filepath.Separator))
 }
 
 // NotifyHerdrPendingCards 在待签审批卡数量新增时向 herdr Gen 1 发送原生 Toast 提醒（单向展示）。
