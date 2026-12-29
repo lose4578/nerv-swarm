@@ -1,4 +1,4 @@
-// nerv-next 是 NERV vNext 单二进制入口（serve | join | mcp | status | version；holder 位于入口最前分流）。
+// nerv-next 是 NERV vNext 单二进制入口（serve | join | mcp | status | doctor | version；holder 位于入口最前分流）。
 package main
 
 import (
@@ -60,6 +60,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runMCP(ctx, args[1:], stdin, stdout, stderr)
 	case "status":
 		return runStatus(ctx, args[1:], stdout, stderr)
+	case "doctor":
+		return runDoctor(ctx, args[1:], stdout, stderr)
 	case "version", "-v", "--version":
 		_, err := fmt.Fprintf(stdout, "nerv-next %s\n", app.Version)
 		return err
@@ -105,6 +107,10 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 	harnessEnv, err := resolveHarnessEnv(*harnessEnvPath, resolvedDataDir, defaultData)
 	if err != nil {
 		return err
+	}
+
+	if cleaned := driverbridge.CleanupStaleHolderSockets(); cleaned > 0 {
+		fmt.Fprintf(stderr, "已清理 %d 个陈旧 holder 套接字\n", cleaned)
 	}
 
 	rt, err := app.New(ctx, app.Config{
@@ -181,6 +187,10 @@ func runJoin(ctx context.Context, args []string, stderr io.Writer) error {
 	harnessEnv, err := resolveHarnessEnv(*harnessEnvPath, resolvedDataDir, defaultData)
 	if err != nil {
 		return err
+	}
+
+	if cleaned := driverbridge.CleanupStaleHolderSockets(); cleaned > 0 {
+		fmt.Fprintf(stderr, "已清理 %d 个陈旧 holder 套接字\n", cleaned)
 	}
 
 	rt, err := app.New(ctx, app.Config{
@@ -575,6 +585,7 @@ func printUsage(w io.Writer) {
   nerv-next join   --hub <nats-leaf-url> [--listen 127.0.0.1:0] [--node-id ...] [--pool-token ...] [--harness-env ...] [--data-dir ~/.nerv-next]
   nerv-next mcp    [--addr http://127.0.0.1:7620] [--token ...] [--harness-env ...] [--data-dir ~/.nerv-next] [--work-dir .]
   nerv-next status [--addr http://127.0.0.1:7620] [--token ...]
+  nerv-next doctor [--harness-env ...] [--data-dir ~/.nerv-next] [--json]
   nerv-next holder [holder 参数]
   nerv-next version
 `, app.Version)

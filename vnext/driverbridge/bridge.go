@@ -469,12 +469,16 @@ func (b *BridgeRunner) Kill(ctx context.Context, handle core.SessionHandle) erro
 	opKey := b.newOpKey("kill", sess.agentID)
 	opRes, closeErr := sess.driver.Close(ctx, sess.spiHandle, opKey, spi.CloseTerminateOwned)
 	err = opResultError("Kill", opRes, closeErr)
-	if err != nil && !isSessionAlreadyExitedError(sess, opRes, err) {
+	alreadyExited := err != nil && isSessionAlreadyExitedError(sess, opRes, err)
+	if err != nil && !alreadyExited {
 		return err
 	}
 
 	b.removeSession(sess)
 	sess.markKilled()
+	if alreadyExited || len(opRes.GetReceipt().GetEffectEvidence().GetCloseReport().GetRemainingChildPids()) == 0 {
+		removeHolderUDS(firstNonEmpty(sess.spiHandle.HolderUDS, handle.HolderUDS))
+	}
 	return nil
 }
 
@@ -826,6 +830,7 @@ func (b *BridgeRunner) markSessionExited(sess *managedSession) {
 	if sess.bgCancel != nil {
 		sess.bgCancel()
 	}
+	removeHolderUDS(sess.spiHandle.HolderUDS)
 }
 
 func (b *BridgeRunner) submitTurnLockedFree(ctx context.Context, sess *managedSession, payload string) (string, error) {
