@@ -521,6 +521,8 @@ func isSafeGitArgs(args []string) bool {
 		"ls-files", "ls-tree", "cat-file", "blame", "shortlog", "describe",
 		"name-rev", "diff-tree", "diff-index", "diff-files":
 		return !hasDangerousGitReadFlags(subArgs)
+	case "grep":
+		return isSafeGitGrepArgs(subArgs)
 	case "branch":
 		return isSafeGitBranchArgs(subArgs)
 	case "tag":
@@ -551,6 +553,25 @@ func hasDangerousGitReadFlags(args []string) bool {
 		}
 	}
 	return false
+}
+
+func isSafeGitGrepArgs(args []string) bool {
+	if hasDangerousGitReadFlags(args) {
+		return false
+	}
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "-O" || a == "--open-files-in-pager" || strings.HasPrefix(a, "--open-files-in-pager=") {
+			return false
+		}
+		// 拒绝把 -O 拼进短参数簇（如 -nO）触发外部 pager/命令执行。
+		if len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.ContainsRune(a[1:], 'O') {
+			return false
+		}
+	}
+	return true
 }
 
 func isSafeGitBranchArgs(args []string) bool {

@@ -34,6 +34,8 @@ func TestReadOnlySafeCommandAllowlist(t *testing.T) {
 		"git tag --list 'v*'",
 		"git ls-files",
 		"git blame README.md",
+		`git grep -n "mcp-bridge"`,
+		`git -C /tmp/worktree grep -n "mcp-bridge" -- agent-plugin/`,
 
 		// 测试与静态校验命令
 		"pytest",
@@ -156,6 +158,9 @@ func TestReadOnlyDangerousCommandDenied(t *testing.T) {
 		"git diff --ext-diff",
 		"git diff --output=/tmp/pwn.diff",
 		"git log --output /tmp/pwn.log",
+		"git grep -O vim pattern",
+		"git grep -nO vim pattern",
+		"git grep --open-files-in-pager=sh pattern",
 
 		// 只读命令的破坏性参数
 		"find . -delete",
