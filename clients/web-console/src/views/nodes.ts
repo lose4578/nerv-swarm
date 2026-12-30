@@ -25,6 +25,7 @@ export function mountNodesView(
 ): { readonly update: () => void } {
   let activeTab: "pool" | "matrix" | "arbiter" = initialTab;
   let showResolvedEscalations = true;
+  const resolvingIds = new Set<string>();
 
   const root = el("div", { class: "view-container", "data-view": "nodes" });
   const tabs = el("div", { class: "tabs" });
@@ -309,10 +310,51 @@ export function mountNodesView(
     } else {
       const escBody = el("div", { class: "panel-body form-stack" });
       for (const esc of escalations) {
+        const resolveBtn = !esc.resolved
+          ? (() => {
+              const btn = el(
+                "button",
+                {
+                  type: "button",
+                  class: "btn btn-signal btn-sm",
+                  disabled: resolvingIds.has(esc.id),
+                  "data-resolve-escalation": esc.id,
+                },
+                resolvingIds.has(esc.id) ? "处理中…" : "标记已处理",
+              ) as HTMLButtonElement;
+              btn.addEventListener("click", () => {
+                void (async () => {
+                  if (resolvingIds.has(esc.id)) return;
+                  resolvingIds.add(esc.id);
+                  btn.disabled = true;
+                  btn.textContent = "处理中…";
+                  try {
+                    await ctx.resolveEscalation(esc.swarm_id || swarmId, esc.id);
+                    ctx.pushToast({
+                      title: "升级事项已标记处理",
+                      detail: `@${esc.target_agent} · ${esc.id}`,
+                      tone: "ok",
+                    });
+                  } catch (err) {
+                    ctx.reportError("消解升级事项失败", err);
+                  } finally {
+                    resolvingIds.delete(esc.id);
+                    renderTabs();
+                    renderContent();
+                  }
+                })();
+              });
+              return btn;
+            })()
+          : null;
+
         escBody.appendChild(
           el(
             "div",
-            { class: esc.resolved ? "arbiter-escalation-card resolved" : "arbiter-escalation-card" },
+            {
+              class: esc.resolved ? "arbiter-escalation-card resolved" : "arbiter-escalation-card",
+              "data-escalation-card": esc.id,
+            },
             el(
               "div",
               { class: "inline-bar row-between" },
@@ -331,6 +373,10 @@ export function mountNodesView(
                     : { code: "PENDING", label: "待人类决策", tone: "danger", needsHuman: true },
                 ),
                 el("span", { class: "mono muted text-11" }, formatClockTime(esc.created_at)),
+                esc.resolved && esc.resolved_at
+                  ? el("span", { class: "mono muted text-11" }, `已处理 ${formatClockTime(esc.resolved_at)}`)
+                  : null,
+                resolveBtn,
               ),
             ),
             el("div", { class: "fw-500" }, esc.question),

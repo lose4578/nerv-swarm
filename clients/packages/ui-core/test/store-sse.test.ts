@@ -24,6 +24,8 @@ import {
   describeHealthBadge,
   describeRoomMode,
   describeRoomStatus,
+  describeUsageCoverage,
+  USAGE_COVERAGE_SEMANTICS,
 } from "../src/index";
 
 const baseAgent: AgentInfo = {
@@ -128,11 +130,26 @@ test("Store 与 applySSEEvent：去重、游标递增、保留 worktree_diff 与
   assert.equal(store.get(), prevRef);
   assert.equal(notifyCount, 3);
 
-  // 2. 收到 agent_state 更新：状态切 working 且完整保留既有 worktree_diff
+  // 2. 收到 agent_state 更新：状态切 working 且完整保留既有 worktree_diff，同时同步 holder_uds 与 usage
   const workingCoord: AgentInfo = {
     ...baseAgent,
     state: "working",
+    holder_uds: "/tmp/nerv-coord.sock",
     footprint: { age_turns: 3, error_streak: 0, badge: "WARM" },
+    usage: {
+      turns: 2,
+      usage_reported_turns: 2,
+      billable_input_tokens: 1200,
+      billable_output_tokens: 300,
+      cache_read_tokens: 400,
+      cache_write_tokens: 100,
+      known_cost_usd: 0.05,
+      cost_known_turns: 2,
+      cost_unknown_turns: 0,
+      total_duration_ms: 3000,
+      avg_duration_ms: 1500,
+      usage_coverage: "full",
+    },
     updated_at: "2026-12-30T00:02:00Z",
   };
   store.update((s) =>
@@ -147,6 +164,8 @@ test("Store 与 applySSEEvent：去重、游标递增、保留 worktree_diff 与
     }),
   );
   assert.equal(store.get().swarmDetail?.agents[0]?.state, "working");
+  assert.equal(store.get().swarmDetail?.agents[0]?.holder_uds, "/tmp/nerv-coord.sock");
+  assert.equal(store.get().swarmDetail?.agents[0]?.usage?.known_cost_usd, 0.05);
   assert.equal(store.get().swarmDetail?.agents[0]?.worktree_diff?.insertions, 5);
   assert.equal(store.get().swarms[0]?.working_agents, 1);
   assert.equal(store.get().swarms[0]?.waiting_agents, 0);
@@ -291,4 +310,12 @@ test("vNext 语义徽章全枚举覆盖检查", () => {
   assert.equal(describeForumCategory("adr").label, "架构决策");
   assert.equal(describeForumThreadStatus("pinned").tone, "signal");
   assert.equal(describeArbiterDecision("escalate_human").needsHuman, true);
+
+  assert.equal(USAGE_COVERAGE_SEMANTICS.full.label, "完整遥测");
+  assert.equal(USAGE_COVERAGE_SEMANTICS.partial.label, "部分上报");
+  assert.equal(USAGE_COVERAGE_SEMANTICS.none.label, "无原生上报");
+  assert.equal(describeUsageCoverage("full").tone, "ok");
+  assert.equal(describeUsageCoverage("partial").tone, "warn");
+  assert.equal(describeUsageCoverage("none").tone, "idle");
+  assert.equal(describeUsageCoverage(undefined).label, "无原生上报");
 });

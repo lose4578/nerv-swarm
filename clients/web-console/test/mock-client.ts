@@ -35,6 +35,7 @@ import type {
   PostForumReplyResponse,
   PostRoomMessageRequest,
   PostRoomMessageResponse,
+  ResolveEscalationResponse,
   Room,
   RoomDetailResponse,
   RoomMessage,
@@ -49,6 +50,7 @@ import type {
   SwarmResponse,
   SwarmSummary,
   UpdateForumThreadRequest,
+  UsageSummary,
 } from "@nerv/api-client";
 
 export const SAMPLE_ARTIFACT_SHA = "a".repeat(64);
@@ -148,6 +150,20 @@ export function createMockNervClient(): MockNervHarness {
             badge: "FRESH",
             last_progress_at: now,
           },
+          usage: {
+            turns: 4,
+            usage_reported_turns: 4,
+            billable_input_tokens: 18500,
+            billable_output_tokens: 3200,
+            cache_read_tokens: 12000,
+            cache_write_tokens: 2400,
+            known_cost_usd: 0.35,
+            cost_known_turns: 4,
+            cost_unknown_turns: 0,
+            total_duration_ms: 16000,
+            avg_duration_ms: 4000,
+            usage_coverage: "full",
+          },
           created_at: now,
           updated_at: now,
         },
@@ -176,11 +192,64 @@ export function createMockNervClient(): MockNervHarness {
             badge: "AGING",
             last_progress_at: now,
           },
+          usage: {
+            turns: 3,
+            usage_reported_turns: 2,
+            billable_input_tokens: 9400,
+            billable_output_tokens: 2100,
+            cache_read_tokens: 4500,
+            cache_write_tokens: 800,
+            known_cost_usd: 0.18,
+            cost_known_turns: 2,
+            cost_unknown_turns: 1,
+            total_duration_ms: 21000,
+            avg_duration_ms: 7000,
+            usage_coverage: "partial",
+          },
           worktree_diff: {
             changed_files: ["clients/web-console/src/views/board.ts"],
             insertions: 48,
             deletions: 6,
             dirty: true,
+          },
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "ag_revive",
+          swarm_id: "sw_alpha",
+          name: "worker-revive",
+          role: "verifier",
+          state: "stopped",
+          parent_name: "coordinator",
+          depth: 1,
+          owner_id: "owner-local",
+          node_id: "node-local-1",
+          harness: "gemini",
+          workspace: "worktree",
+          work_dir: "/workspace/wt-worker-revive",
+          worktree_branch: "swarm/worker-revive",
+          holder_uds: "/tmp/nerv-holder-ag_revive.sock",
+          footprint: {
+            owned_scope: "clients/packages/**",
+            age_turns: 2,
+            error_streak: 0,
+            badge: "WARM",
+            last_progress_at: now,
+          },
+          usage: {
+            turns: 2,
+            usage_reported_turns: 0,
+            billable_input_tokens: 0,
+            billable_output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            known_cost_usd: 0,
+            cost_known_turns: 0,
+            cost_unknown_turns: 2,
+            total_duration_ms: 8000,
+            avg_duration_ms: 4000,
+            usage_coverage: "none",
           },
           created_at: now,
           updated_at: now,
@@ -377,6 +446,16 @@ export function createMockNervClient(): MockNervHarness {
       resolved: false,
       created_at: now,
     },
+    {
+      id: "esc_2",
+      swarm_id: "sw_alpha",
+      target_agent: "worker-revive",
+      escalated_to: "human",
+      question: "是否跳过旧版兼容测试用例？",
+      reason: "需要人工确认兼容性边界",
+      resolved: false,
+      created_at: now,
+    },
   ];
 
   const artifacts = new Map<string, ArtifactPayload>([
@@ -413,6 +492,53 @@ export function createMockNervClient(): MockNervHarness {
   const globalSubs = new Set<SubscribeSSEOptions>();
   const swarmSubs = new Map<string, Set<SubscribeSSEOptions>>();
 
+  const aggregateUsage = (ags: readonly AgentView[]): UsageSummary => {
+    let turns = 0;
+    let usageReportedTurns = 0;
+    let billableInput = 0;
+    let billableOutput = 0;
+    let cacheRead = 0;
+    let cacheWrite = 0;
+    let knownCost = 0;
+    let costKnownTurns = 0;
+    let costUnknownTurns = 0;
+    let totalDuration = 0;
+    for (const ag of ags) {
+      const u = ag.usage;
+      if (!u || u.turns <= 0) continue;
+      turns += u.turns;
+      usageReportedTurns += u.usage_reported_turns;
+      billableInput += u.billable_input_tokens;
+      billableOutput += u.billable_output_tokens;
+      cacheRead += u.cache_read_tokens;
+      cacheWrite += u.cache_write_tokens;
+      knownCost += u.known_cost_usd;
+      costKnownTurns += u.cost_known_turns;
+      costUnknownTurns += u.cost_unknown_turns;
+      totalDuration += u.total_duration_ms;
+    }
+    const coverage =
+      turns <= 0 || usageReportedTurns <= 0
+        ? "none"
+        : usageReportedTurns >= turns
+          ? "full"
+          : "partial";
+    return {
+      turns,
+      usage_reported_turns: usageReportedTurns,
+      billable_input_tokens: billableInput,
+      billable_output_tokens: billableOutput,
+      cache_read_tokens: cacheRead,
+      cache_write_tokens: cacheWrite,
+      known_cost_usd: Number(knownCost.toFixed(6)),
+      cost_known_turns: costKnownTurns,
+      cost_unknown_turns: costUnknownTurns,
+      total_duration_ms: totalDuration,
+      avg_duration_ms: turns > 0 ? Math.round(totalDuration / turns) : 0,
+      usage_coverage: coverage,
+    };
+  };
+
   const buildSummaries = (): SwarmSummary[] =>
     swarms.map((sw) => {
       const ags = agentsBySwarm.get(sw.id) ?? [];
@@ -434,6 +560,7 @@ export function createMockNervClient(): MockNervHarness {
         waiting_agents: waiting,
         pending_escalations: escalations.filter((e) => e.swarm_id === sw.id && !e.resolved).length,
         debate_count: debates.filter((d) => d.swarm_id === sw.id).length,
+        usage: aggregateUsage(ags),
         created_at: sw.created_at,
         updated_at: sw.updated_at,
       };
@@ -486,14 +613,16 @@ export function createMockNervClient(): MockNervHarness {
     async getSwarm(swarmId: string): Promise<SwarmDetailResponse> {
       record("getSwarm", swarmId);
       const sw = swarms.find((s) => s.id === swarmId) ?? swarms[0];
+      const ags = agentsBySwarm.get(sw.id) ?? [];
       const msgs = messagesBySwarm.get(sw.id) ?? [];
       return {
         swarm: sw,
-        agents: agentsBySwarm.get(sw.id) ?? [],
+        agents: ags,
         debates: debates.filter((d) => d.swarm_id === sw.id),
         rooms: rooms.filter((r) => r.swarm_id === sw.id),
         arbiter_records: arbiterRecords.filter((r) => r.swarm_id === sw.id),
         escalations: escalations.filter((e) => e.swarm_id === sw.id),
+        usage: aggregateUsage(ags),
         head: msgs.reduce((m, x) => (x.seq > m ? x.seq : m), 0),
       };
     },
@@ -542,7 +671,35 @@ export function createMockNervClient(): MockNervHarness {
       };
       list.push(msg);
       messagesBySwarm.set(swarmId, list);
+      if (req.resolve_escalation_ids && req.resolve_escalation_ids.length > 0) {
+        const idSet = new Set(req.resolve_escalation_ids);
+        for (let i = 0; i < escalations.length; i++) {
+          const esc = escalations[i];
+          if (esc.swarm_id === swarmId && idSet.has(esc.id) && !esc.resolved) {
+            escalations[i] = { ...esc, resolved: true, resolved_at: now };
+          }
+        }
+      }
       return { message: msg, head: seq };
+    },
+
+    async resolveEscalation(
+      swarmId: string,
+      escalationId: string,
+    ): Promise<ResolveEscalationResponse> {
+      record("resolveEscalation", swarmId, escalationId);
+      const idx = escalations.findIndex((e) => e.swarm_id === swarmId && e.id === escalationId);
+      if (idx < 0) throw new Error(`未找到升级事项 ${escalationId}`);
+      const alreadyResolved = escalations[idx].resolved;
+      if (!alreadyResolved) {
+        escalations[idx] = { ...escalations[idx], resolved: true, resolved_at: now };
+      }
+      return {
+        swarm_id: swarmId,
+        escalation_id: escalationId,
+        resolved_count: alreadyResolved ? 0 : 1,
+        escalation: escalations[idx],
+      };
     },
 
     async getAgentDiff(

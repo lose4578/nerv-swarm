@@ -4,9 +4,13 @@ import {
   createNervClient,
   isNervApiError,
   tryParseNervURI,
+  type ArbiterEscalation,
   type ArtifactPayload,
+  type ChatRequest,
+  type ChatResponse,
   type NervClient,
   type NervSSEEvent,
+  type ResolveEscalationResponse,
   type SSESubscription,
 } from "@nerv/api-client";
 import {
@@ -74,6 +78,8 @@ export interface AppContext {
   setConnection(config: ConnectionConfig): Promise<void>;
   resetConnection(): Promise<void>;
   selectSwarm(swarmId: string, opts?: { readonly forceReloadMessages?: boolean }): Promise<void>;
+  postChat(swarmId: string, req: ChatRequest): Promise<ChatResponse>;
+  resolveEscalation(swarmId: string, escId: string): Promise<ResolveEscalationResponse>;
   refreshAll(): Promise<void>;
   startStreams(): void;
   stopStreams(): void;
@@ -415,6 +421,119 @@ export function createAppContext(hooks: {
         reportError(`加载蜂群 ${sid} 失败`, err);
       }
     }
+  };
+
+  const syncSwarmEscalationState = async (swarmId: string): Promise<void> => {
+    if (disposed) return;
+    const isCurrentDetail =
+      store.get().activeSwarmId === swarmId || store.get().swarmDetail?.swarm.id === swarmId;
+    const [detailRes, statusRes] = await Promise.all([
+      isCurrentDetail
+        ? client.getSwarm(swarmId, { include_resolved: true }).catch(() => undefined)
+        : Promise.resolve(undefined),
+      client.getStatus().catch(() => undefined),
+    ]);
+    if (disposed) return;
+    store.update((prev) => {
+      let next = prev;
+      if (statusRes) next = applyStatusSnapshot(next, statusRes);
+      if (detailRes && (next.activeSwarmId === swarmId || next.swarmDetail?.swarm.id === swarmId)) {
+        next = applySwarmDetail(next, detailRes);
+      }
+      return next;
+    });
+  };
+
+  const applyResolvedEscalationsLocally = (
+    prev: ConsoleState,
+    swarmId: string,
+    resolvedIds: readonly string[],
+    updatedEsc?: ArbiterEscalation,
+  ): ConsoleState => {
+    const idSet = new Set(resolvedIds.map((id) => id.trim()).filter(Boolean));
+    if (idSet.size === 0) return prev;
+    const nowIso = new Date().toISOString();
+
+    let nextDetail = prev.swarmDetail;
+    let newlyResolvedCount = 0;
+    if (nextDetail && nextDetail.swarm.id === swarmId) {
+      let changed = false;
+      const nextEscs = nextDetail.escalations.map((esc) => {
+        if (!idSet.has(esc.id)) return esc;
+        if (updatedEsc && updatedEsc.id === esc.id) {
+          if (!esc.resolved && updatedEsc.resolved) newlyResolvedCount += 1;
+          changed = true;
+          return updatedEsc;
+        }
+        if (esc.resolved) return esc;
+        newlyResolvedCount += 1;
+        changed = true;
+        return { ...esc, resolved: true, resolved_at: esc.resolved_at ?? nowIso };
+      });
+      if (changed) {
+        nextDetail = { ...nextDetail, escalations: nextEscs };
+      }
+    }
+
+    let nextSwarms = prev.swarms;
+    const swIdx = prev.swarms.findIndex((s) => s.id === swarmId);
+    if (swIdx >= 0) {
+      const targetPending =
+        nextDetail && nextDetail.swarm.id === swarmId
+          ? nextDetail.escalations.filter((e) => !e.resolved).length
+          : Math.max(0, prev.swarms[swIdx].pending_escalations - Math.max(newlyResolvedCount, idSet.size));
+      if (prev.swarms[swIdx].pending_escalations !== targetPending) {
+        const copy = prev.swarms.slice();
+        copy[swIdx] = { ...copy[swIdx], pending_escalations: targetPending };
+        nextSwarms = copy;
+      }
+    }
+
+    if (nextDetail === prev.swarmDetail && nextSwarms === prev.swarms) return prev;
+    return { ...prev, swarmDetail: nextDetail, swarms: nextSwarms };
+  };
+
+  const postChat = async (swarmId: string, req: ChatRequest): Promise<ChatResponse> => {
+    const cleanRefs = req.refs?.map((r) => r.trim()).filter(Boolean);
+    const cleanResolveIds = req.resolve_escalation_ids?.map((id) => id.trim()).filter(Boolean);
+    const payload: ChatRequest = {
+      text: req.text,
+      refs: cleanRefs && cleanRefs.length > 0 ? cleanRefs : undefined,
+      resolve_escalation_ids:
+        cleanResolveIds && cleanResolveIds.length > 0 ? cleanResolveIds : undefined,
+    };
+    const res = await client.postChat(swarmId, payload);
+    if (disposed) return res;
+
+    store.update((prev) => {
+      let next = applyMessagesPage(prev, {
+        messages: [res.message],
+        head: res.head,
+        truncated: false,
+      });
+      if (cleanResolveIds && cleanResolveIds.length > 0) {
+        next = applyResolvedEscalationsLocally(next, swarmId, cleanResolveIds);
+      }
+      return next;
+    });
+
+    if (cleanResolveIds && cleanResolveIds.length > 0) {
+      await syncSwarmEscalationState(swarmId);
+    }
+    return res;
+  };
+
+  const resolveEscalation = async (
+    swarmId: string,
+    escId: string,
+  ): Promise<ResolveEscalationResponse> => {
+    const res = await client.resolveEscalation(swarmId, escId);
+    if (disposed) return res;
+    store.update((prev) =>
+      applyResolvedEscalationsLocally(prev, swarmId, [escId], res.escalation),
+    );
+    await syncSwarmEscalationState(swarmId);
+    return res;
   };
 
   const refreshAll = async (): Promise<void> => {
@@ -977,6 +1096,8 @@ export function createAppContext(hooks: {
     setConnection,
     resetConnection,
     selectSwarm,
+    postChat,
+    resolveEscalation,
     refreshAll,
     startStreams,
     stopStreams,

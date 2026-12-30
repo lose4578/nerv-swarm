@@ -1,10 +1,15 @@
 // 视图 ①：总览指挥台（/overview）— 活跃蜂群、新建/停止蜂群、节点算力池摘要、Arbiter 裁决与未决升级汇总。
 
+import type { ArbiterEscalation, UsageSummary } from "@nerv/api-client";
 import {
   describeArbiterDecision,
   describeSwarmSummary,
+  describeUsageCoverage,
   formatClockTime,
+  formatDurationMs,
   formatId,
+  formatTokens,
+  formatUsageCost,
   resolveSwarmDisplayName,
   resolveSwarmSubtitle,
 } from "@nerv/ui-core";
@@ -12,6 +17,7 @@ import { icon } from "../components/icons";
 import { openConfirmModal, openFormModal } from "../components/modal";
 import {
   createRefCallbacks,
+  renderCoverageBadge,
   renderEmptyState,
   renderRefChip,
   renderSparkline,
@@ -64,11 +70,70 @@ export async function openCreateSwarmModal(ctx: AppContext): Promise<void> {
   }
 }
 
+function renderSwarmTelemetryCell(swarmId: string, usage?: UsageSummary): HTMLTableCellElement {
+  const cov = describeUsageCoverage(usage?.usage_coverage);
+  const costText = formatUsageCost(usage);
+  const hasTokenNumbers = Boolean(
+    usage &&
+      (usage.usage_coverage !== "none" ||
+        usage.billable_input_tokens > 0 ||
+        usage.billable_output_tokens > 0 ||
+        usage.cache_read_tokens > 0 ||
+        usage.cache_write_tokens > 0),
+  );
+  const durationText =
+    usage && usage.total_duration_ms > 0 ? formatDurationMs(usage.total_duration_ms) : "—";
+  const durationTitle =
+    usage && usage.turns > 0
+      ? `总耗时 ${formatDurationMs(usage.total_duration_ms)} · 均 ${formatDurationMs(usage.avg_duration_ms)} (${usage.turns} 回合)`
+      : "暂无耗时记录";
+
+  const detailLine = hasTokenNumbers && usage
+    ? `Tok ${formatTokens(usage.billable_input_tokens)}↑/${formatTokens(usage.billable_output_tokens)}↓ · Cache ${formatTokens(usage.cache_read_tokens)}R/${formatTokens(usage.cache_write_tokens)}W`
+    : usage && usage.turns > 0
+      ? `${usage.turns} 回合 · 无原生 Token 上报`
+      : "暂无遥测回合";
+
+  return el(
+    "td",
+    { "data-swarm-usage": swarmId },
+    el(
+      "div",
+      { class: "inline-bar" },
+      el("span", { class: "mono fw-600" }, costText),
+      renderCoverageBadge(cov),
+      el("span", { class: "mono muted text-11", title: durationTitle }, durationText),
+    ),
+    el("div", { class: "muted text-11 mono mt-2" }, detailLine),
+  );
+}
+
 export function mountOverviewView(
   container: HTMLElement,
   ctx: AppContext,
 ): { readonly update: () => void } {
   let showStopped = true;
+  const resolvingIds = new Set<string>();
+
+  const handleResolveEscalation = async (esc: ArbiterEscalation, btn: HTMLButtonElement) => {
+    if (resolvingIds.has(esc.id)) return;
+    resolvingIds.add(esc.id);
+    btn.disabled = true;
+    btn.textContent = "处理中…";
+    try {
+      await ctx.resolveEscalation(esc.swarm_id, esc.id);
+      ctx.pushToast({
+        title: "升级事项已标记处理",
+        detail: `@${esc.target_agent} · ${esc.id}`,
+        tone: "ok",
+      });
+    } catch (err) {
+      ctx.reportError("消解升级事项失败", err);
+    } finally {
+      resolvingIds.delete(esc.id);
+      render();
+    }
+  };
 
   const render = () => {
     const st = ctx.store.get();
@@ -98,21 +163,60 @@ export function mountOverviewView(
       ),
     );
 
-    // 未决 Arbiter 升级横幅
+    // 未决 Arbiter 升级横幅与紧凑逐条消解条
     const pendingEsc = countPendingEscalations(st);
+    const activePendingEscs = (st.swarmDetail?.escalations ?? []).filter((e) => !e.resolved);
     if (pendingEsc > 0) {
       const goArbiter = el("button", { type: "button", class: "btn btn-signal btn-sm" }, "处理升级 →");
       goArbiter.addEventListener("click", () => ctx.navigate("/nodes?tab=arbiter"));
+
+      const escRows =
+        activePendingEscs.length > 0
+          ? el(
+              "div",
+              { class: "overview-esc-list", "data-overview-escalation-list": "true" },
+              ...activePendingEscs.map((esc) => {
+                const resolveBtn = el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn btn-sm",
+                    disabled: resolvingIds.has(esc.id),
+                    "data-resolve-escalation": esc.id,
+                  },
+                  resolvingIds.has(esc.id) ? "处理中…" : "标记已处理",
+                ) as HTMLButtonElement;
+                resolveBtn.addEventListener("click", () => void handleResolveEscalation(esc, resolveBtn));
+                return el(
+                  "div",
+                  { class: "overview-esc-row", "data-overview-escalation-row": esc.id },
+                  el(
+                    "div",
+                    { class: "overview-esc-text" },
+                    el("strong", { class: "mono" }, `@${esc.target_agent}`),
+                    el("span", { class: "text-12" }, esc.question),
+                  ),
+                  resolveBtn,
+                );
+              }),
+            )
+          : null;
+
       root.appendChild(
         el(
           "div",
-          { class: "needs-you-strip", "data-overview-escalations": String(pendingEsc) },
+          { class: "needs-you-strip-wrap", "data-overview-escalations": String(pendingEsc) },
           el(
             "div",
-            { class: "needs-you-items" },
-            el("span", { class: "needs-you-chip mono" }, `◔ ${pendingEsc} 项 Fresh Arbiter 升级待人类决策`),
+            { class: "needs-you-strip" },
+            el(
+              "div",
+              { class: "needs-you-items" },
+              el("span", { class: "needs-you-chip mono" }, `◔ ${pendingEsc} 项 Fresh Arbiter 升级待人类决策`),
+            ),
+            goArbiter,
           ),
-          goArbiter,
+          escRows,
         ),
       );
     }
@@ -270,6 +374,9 @@ export function mountOverviewView(
             })()
           : null;
 
+        const swUsage =
+          sw.usage ?? (st.swarmDetail?.swarm.id === sw.id ? st.swarmDetail.usage : undefined);
+
         tbody.appendChild(
           el(
             "tr",
@@ -293,6 +400,7 @@ export function mountOverviewView(
               { class: "mono" },
               `${sw.working_agents}W · ${sw.waiting_agents}◷ / ${sw.agent_count}`,
             ),
+            renderSwarmTelemetryCell(sw.id, swUsage),
             el("td", { class: "num-right" }, `#${sw.head}`),
             el(
               "td",
@@ -319,6 +427,7 @@ export function mountOverviewView(
               el("th", undefined, "蜂群 / 工作目录"),
               el("th", undefined, "STATUS"),
               el("th", undefined, "AGENTS"),
+              el("th", undefined, "遥测 / 费用"),
               el("th", { class: "num-right" }, "HEAD"),
               el("th", { class: "num-right" }, "DEBATE / ESC"),
               el("th", undefined, "ACTIONS"),
@@ -421,6 +530,18 @@ export function mountOverviewView(
     } else {
       const arbBody = el("div", { class: "panel-body form-stack" });
       for (const esc of escalations.slice(0, 3)) {
+        const resolveBtn = el(
+          "button",
+          {
+            type: "button",
+            class: "btn btn-sm",
+            disabled: resolvingIds.has(esc.id),
+            "data-overview-arbiter-resolve": esc.id,
+          },
+          resolvingIds.has(esc.id) ? "处理中…" : "标记已处理",
+        ) as HTMLButtonElement;
+        resolveBtn.addEventListener("click", () => void handleResolveEscalation(esc, resolveBtn));
+
         arbBody.appendChild(
           el(
             "div",
@@ -429,7 +550,12 @@ export function mountOverviewView(
               "div",
               { class: "inline-bar row-between" },
               el("strong", { class: "mono" }, `升级 · @${esc.target_agent}`),
-              renderStatusCode({ code: "ESCALATE", label: "待人类介入", tone: "danger", needsHuman: true }),
+              el(
+                "div",
+                { class: "inline-bar" },
+                renderStatusCode({ code: "ESCALATE", label: "待人类介入", tone: "danger", needsHuman: true }),
+                resolveBtn,
+              ),
             ),
             el("div", { class: "text-12" }, esc.question),
             esc.artifact_refs && esc.artifact_refs.length > 0

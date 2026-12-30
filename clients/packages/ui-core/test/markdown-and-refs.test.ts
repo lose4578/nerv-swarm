@@ -1,16 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  canonicalDmChannel,
   decodeDmChannel,
+  dmChannelInvolves,
   encodeDmChannel,
   extractSeqFromRefUri,
   formatChannelLabel,
   formatPercent,
+  formatTokens,
+  formatUsageCost,
   formatWorktreeDiff,
   isAllowedMarkdownHref,
+  isDmChannel,
+  parseDmChannel,
   parseMarkdownInlines,
   parsePositiveSeq,
   parseSafeMarkdown,
+  peerFromDmChannel,
   resolveAgentDisplayName,
   resolveRefRoute,
   resolveSwarmDisplayName,
@@ -184,10 +191,91 @@ test("resolveRefRoute、extractSeqFromRefUri、DM 通道、Naming 与 Format 纯
   assert.equal(extractSeqFromRefUri("mem://m-1"), undefined);
 
   assert.equal(encodeDmChannel("@verifier"), "dm:verifier");
+  assert.equal(encodeDmChannel("worker-1", "coordinator"), "dm:coordinator:worker-1");
+  assert.equal(canonicalDmChannel("Worker-1", "Coordinator"), "dm:coordinator:worker-1");
+  assert.equal(canonicalDmChannel("a", ""), "");
   assert.equal(decodeDmChannel("dm:verifier"), "verifier");
+  assert.equal(decodeDmChannel("dm:worker-1:coordinator"), "coordinator:worker-1");
+  assert.deepEqual(parseDmChannel("DM:Worker-1:Alice"), { a: "alice", b: "worker-1", canonical: true });
+  assert.deepEqual(parseDmChannel("dm:verifier"), { a: "verifier", canonical: false });
+  assert.equal(parseDmChannel("dm:"), null);
+  assert.equal(parseDmChannel("dm::b"), null);
+  assert.equal(parseDmChannel("dm:a:"), null);
+  assert.equal(parseDmChannel("dm:a:b:c"), null);
+  assert.equal(isDmChannel("dm:a:b"), true);
+  assert.equal(isDmChannel("dm:a:b:c"), false);
+  assert.equal(dmChannelInvolves("dm:alice:bob", "alice", "bob"), true);
+  assert.equal(dmChannelInvolves("dm:alice:bob", "alice", "carol"), false);
+  assert.equal(dmChannelInvolves("dm:bob", "alice", "alice"), true);
+  assert.equal(peerFromDmChannel("dm:alice:bob", "alice"), "bob");
+  assert.equal(peerFromDmChannel("dm:alice:bob", "bob"), "alice");
+  assert.equal(peerFromDmChannel("dm:alice:bob", "carol", "bob"), "alice");
   assert.equal(formatChannelLabel(""), "主频道");
-  assert.equal(formatChannelLabel("dm:verifier"), "私聊 @verifier");
+  assert.equal(formatChannelLabel("dm:verifier"), "私信 @verifier");
+  assert.equal(formatChannelLabel("dm:worker-1:coordinator"), "私信 @coordinator ↔ @worker-1");
   assert.equal(formatChannelLabel("#design"), "#design");
+
+  assert.equal(formatTokens(undefined), "—");
+  assert.equal(formatTokens(-1), "—");
+  assert.equal(formatTokens(0), "0");
+  assert.equal(formatTokens(850), "850");
+  assert.equal(formatTokens(1000), "1K");
+  assert.equal(formatTokens(12500), "12.5K");
+  assert.equal(formatTokens(150000), "150K");
+  assert.equal(formatTokens(1_250_000), "1.25M");
+
+  assert.equal(formatUsageCost(undefined), "未知");
+  assert.equal(
+    formatUsageCost({
+      turns: 3,
+      usage_reported_turns: 0,
+      billable_input_tokens: 0,
+      billable_output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      known_cost_usd: 0,
+      cost_known_turns: 0,
+      cost_unknown_turns: 3,
+      total_duration_ms: 4000,
+      avg_duration_ms: 1333,
+      usage_coverage: "none",
+    }),
+    "未知",
+  );
+  assert.equal(
+    formatUsageCost({
+      turns: 2,
+      usage_reported_turns: 2,
+      billable_input_tokens: 5000,
+      billable_output_tokens: 1200,
+      cache_read_tokens: 2000,
+      cache_write_tokens: 500,
+      known_cost_usd: 0.42,
+      cost_known_turns: 2,
+      cost_unknown_turns: 0,
+      total_duration_ms: 8200,
+      avg_duration_ms: 4100,
+      usage_coverage: "full",
+    }),
+    "$0.42",
+  );
+  assert.equal(
+    formatUsageCost({
+      turns: 3,
+      usage_reported_turns: 2,
+      billable_input_tokens: 5000,
+      billable_output_tokens: 1200,
+      cache_read_tokens: 2000,
+      cache_write_tokens: 500,
+      known_cost_usd: 0.0032,
+      cost_known_turns: 2,
+      cost_unknown_turns: 1,
+      total_duration_ms: 9000,
+      avg_duration_ms: 3000,
+      usage_coverage: "partial",
+    }),
+    "$0.0032+",
+  );
 
   assert.equal(formatPercent(undefined), "—");
   assert.equal(formatPercent(0.736), "74%");

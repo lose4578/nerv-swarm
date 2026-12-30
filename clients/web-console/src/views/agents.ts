@@ -1,18 +1,23 @@
 // 视图 ④：Agents 与只读 Unified Diff（/agents）— 全员状态、ContextFootprint 与工作树补丁抽屉。
 
-import type { AgentDiffResponse, AgentView } from "@nerv/api-client";
+import type { AgentDiffResponse, AgentView, UsageSummary } from "@nerv/api-client";
 import {
   describeAgentRole,
   describeAgentState,
   describeHealthBadge,
+  describeUsageCoverage,
   formatClockTime,
+  formatDurationMs,
   formatPercent,
   formatRelativeTime,
+  formatTokens,
+  formatUsageCost,
   formatWorktreeDiff,
   resolveSwarmDisplayName,
 } from "@nerv/ui-core";
 import { icon } from "../components/icons";
 import {
+  renderCoverageBadge,
   renderEmptyState,
   renderIdChip,
   renderStatusCode,
@@ -20,6 +25,120 @@ import {
 } from "../components/primitives";
 import { formatApiErrorMessage, type AppContext } from "../context";
 import { clearChildren, el } from "../dom";
+
+function renderHotReviveBadge(agent: AgentView): HTMLElement | null {
+  if (agent.state !== "stopped") return null;
+  if (agent.holder_uds?.trim()) {
+    return el(
+      "span",
+      {
+        class: "status-code tone-info",
+        title: `Holder UDS 活跃，@提及即可热重连复活：${agent.holder_uds}`,
+        "data-agent-hot-revive": agent.name,
+      },
+      el("span", { class: "status-dot" }),
+      "可热复活",
+    );
+  }
+  return el(
+    "span",
+    {
+      class: "status-code tone-idle",
+      title: "无 holder_uds，唤醒时将冷启动重建进程",
+      "data-agent-cold-stopped": agent.name,
+    },
+    "冷停机",
+  );
+}
+
+function hasNativeTokenMetrics(u?: UsageSummary): boolean {
+  return Boolean(
+    u &&
+      (u.usage_coverage !== "none" ||
+        u.billable_input_tokens > 0 ||
+        u.billable_output_tokens > 0 ||
+        u.cache_read_tokens > 0 ||
+        u.cache_write_tokens > 0),
+  );
+}
+
+function renderAgentUsageSection(agentName: string, usage?: UsageSummary): HTMLElement {
+  const cov = describeUsageCoverage(usage?.usage_coverage);
+  const showTokens = hasNativeTokenMetrics(usage);
+  const costText = formatUsageCost(usage);
+  const turnsSub =
+    usage && usage.turns > 0
+      ? `${usage.usage_reported_turns}/${usage.turns} 回合上报`
+      : "暂无回合遥测";
+  const costSub =
+    usage && usage.turns > 0
+      ? `${usage.cost_known_turns} 已知 / ${usage.cost_unknown_turns} 未知`
+      : "未观测";
+  const durationVal =
+    usage && usage.turns > 0 ? formatDurationMs(usage.total_duration_ms) : "—";
+  const durationSub =
+    usage && usage.turns > 0 ? `均 ${formatDurationMs(usage.avg_duration_ms)} · ${usage.turns}t` : "0 回合";
+
+  return el(
+    "div",
+    { class: "form-stack", "data-agent-drawer-usage": agentName },
+    el(
+      "div",
+      { class: "inline-bar row-between" },
+      el("span", { class: "caps" }, "USAGE TELEMETRY"),
+      el(
+        "div",
+        { class: "inline-bar" },
+        renderCoverageBadge(cov),
+        el("span", { class: "mono muted text-11" }, turnsSub),
+      ),
+    ),
+    el(
+      "div",
+      { class: "footprint-grid" },
+      el(
+        "div",
+        { class: "footprint-cell" },
+        el("span", { class: "caps" }, "BILLABLE TOKENS"),
+        el(
+          "span",
+          { class: "footprint-val" },
+          showTokens && usage
+            ? `${formatTokens(usage.billable_input_tokens)} / ${formatTokens(usage.billable_output_tokens)}`
+            : "—",
+        ),
+        el("span", { class: "footprint-sub" }, "输入 / 输出"),
+      ),
+      el(
+        "div",
+        { class: "footprint-cell" },
+        el("span", { class: "caps" }, "PROMPT CACHE"),
+        el(
+          "span",
+          { class: "footprint-val" },
+          showTokens && usage
+            ? `${formatTokens(usage.cache_read_tokens)} / ${formatTokens(usage.cache_write_tokens)}`
+            : "—",
+        ),
+        el("span", { class: "footprint-sub" }, "读 / 写"),
+      ),
+      el(
+        "div",
+        { class: "footprint-cell" },
+        el("span", { class: "caps" }, "KNOWN COST"),
+        el("span", { class: "footprint-val" }, costText),
+        el("span", { class: "footprint-sub" }, costSub),
+      ),
+      el(
+        "div",
+        { class: "footprint-cell" },
+        el("span", { class: "caps" }, "DURATION"),
+        el("span", { class: "footprint-val" }, durationVal),
+        el("span", { class: "footprint-sub" }, durationSub),
+      ),
+    ),
+  );
+}
 
 /** 打开单个成员的 ContextFootprint 与只读 Unified Diff 抽屉（支持按文件筛选与基准 commit 切换）。 */
 export function openAgentDiffDrawer(ctx: AppContext, swarmId: string, agent: AgentView): void {
@@ -54,6 +173,7 @@ export function openAgentDiffDrawer(ctx: AppContext, swarmId: string, agent: Age
             "div",
             { class: "inline-bar" },
             renderStatusCode(describeAgentState(agent.state), agent.state === "working"),
+            renderHotReviveBadge(agent),
             renderStatusCode(describeHealthBadge(fp?.badge)),
             el("span", { class: "tag-chip" }, agent.harness),
             agent.model ? el("span", { class: "tag-chip" }, agent.model) : null,
@@ -90,6 +210,7 @@ export function openAgentDiffDrawer(ctx: AppContext, swarmId: string, agent: Age
             el("span", { class: "footprint-val" }, formatPercent(fp?.fill_ratio)),
           ),
         ),
+        renderAgentUsageSection(agent.name, agent.usage),
         el(
           "dl",
           { class: "kv-grid" },
@@ -97,6 +218,12 @@ export function openAgentDiffDrawer(ctx: AppContext, swarmId: string, agent: Age
           el("dd", { class: "mono" }, agent.worktree_branch || `${agent.workspace} (无托管分支)`),
           el("dt", undefined, "工作目录"),
           el("dd", { class: "mono" }, agent.work_dir || "—"),
+          agent.holder_uds || agent.state === "stopped" ? el("dt", undefined, "热重连通道") : null,
+          agent.holder_uds
+            ? el("dd", { class: "mono", "data-agent-holder-uds": agent.name }, `可热复活 · ${agent.holder_uds}`)
+            : agent.state === "stopped"
+              ? el("dd", { class: "mono muted" }, "无 holder_uds（唤醒时将冷启动重建）")
+              : null,
           el("dt", undefined, "算力节点 / 派生"),
           el(
             "dd",
@@ -418,7 +545,16 @@ export function mountAgentsView(
             `parent=${ag.parent_name || "human"} · d${ag.depth}${ag.fork_from ? ` · fork:${ag.fork_from}` : ""}`,
           ),
         ),
-        el("td", undefined, renderStatusCode(describeAgentState(ag.state), ag.state === "working")),
+        el(
+          "td",
+          undefined,
+          el(
+            "div",
+            { class: "inline-bar" },
+            renderStatusCode(describeAgentState(ag.state), ag.state === "working"),
+            renderHotReviveBadge(ag),
+          ),
+        ),
         el(
           "td",
           undefined,
@@ -440,6 +576,32 @@ export function mountAgentsView(
           ),
           el("div", { class: "muted text-11 mono mt-2" }, fpSummary),
         ),
+        (() => {
+          const u = ag.usage;
+          const cov = describeUsageCoverage(u?.usage_coverage);
+          const showTok = hasNativeTokenMetrics(u);
+          const tokLine = showTok && u
+            ? `in ${formatTokens(u.billable_input_tokens)} · out ${formatTokens(u.billable_output_tokens)} · cache ${formatTokens(u.cache_read_tokens)}R/${formatTokens(u.cache_write_tokens)}W`
+            : u && u.turns > 0
+              ? `${u.turns} 回合 · 无原生 Token 上报`
+              : "暂无回合遥测";
+          const durLine =
+            u && u.turns > 0
+              ? `总 ${formatDurationMs(u.total_duration_ms)} · 均 ${formatDurationMs(u.avg_duration_ms)}`
+              : "—";
+          return el(
+            "td",
+            { "data-agent-usage": ag.name },
+            el(
+              "div",
+              { class: "inline-bar" },
+              el("span", { class: "mono fw-600" }, formatUsageCost(u)),
+              renderCoverageBadge(cov),
+            ),
+            el("div", { class: "muted text-11 mono mt-2" }, tokLine),
+            el("div", { class: "muted text-11 mono mt-2" }, durLine),
+          );
+        })(),
         el(
           "td",
           undefined,
@@ -483,6 +645,7 @@ export function mountAgentsView(
               el("th", undefined, "STATE"),
               el("th", undefined, "HARNESS / NODE"),
               el("th", undefined, "CONTEXT FOOTPRINT"),
+              el("th", undefined, "USAGE / COST"),
               el("th", undefined, "WORKTREE / DIFF"),
               el("th", undefined, "ACTION"),
             ),

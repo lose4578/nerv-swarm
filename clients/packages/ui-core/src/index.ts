@@ -1,9 +1,13 @@
 export {
+  canonicalDmChannel,
   decodeDmChannel,
+  dmChannelInvolves,
   encodeDmChannel,
   formatChannelLabel,
   isDmChannel,
+  parseDmChannel,
   peerFromDmChannel,
+  type ParsedDmChannel,
 } from "./dm";
 
 export {
@@ -14,6 +18,8 @@ export {
   formatId,
   formatPercent,
   formatRelativeTime,
+  formatTokens,
+  formatUsageCost,
   formatWorktreeDiff,
   timestampToMs,
   type TimestampInput,
@@ -65,12 +71,14 @@ export {
   describeRoomMode,
   describeRoomStatus,
   describeSwarmSummary,
+  describeUsageCoverage,
   FORUM_CATEGORY_SEMANTICS,
   FORUM_THREAD_STATUS_SEMANTICS,
   HEALTH_BADGE_SEMANTICS,
   ROOM_MODE_SEMANTICS,
   ROOM_STATUS_SEMANTICS,
   SWARM_STATUS_SEMANTICS,
+  USAGE_COVERAGE_SEMANTICS,
   type SemanticBadge,
   type SemanticTone,
 } from "./semantics";

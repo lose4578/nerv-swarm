@@ -40,6 +40,20 @@ export function renderStatusCode(badge: SemanticBadge, live = false): HTMLSpanEl
   );
 }
 
+/** 遥测覆盖度中文语义徽标（完整遥测 / 部分上报 / 无原生上报）。 */
+export function renderCoverageBadge(badge: SemanticBadge): HTMLSpanElement {
+  return el(
+    "span",
+    {
+      class: `status-code tone-${badge.tone}`,
+      title: `${badge.code} · ${badge.label}`,
+      "data-usage-coverage": badge.code.toLowerCase(),
+    },
+    el("span", { class: "status-dot" }),
+    badge.label,
+  );
+}
+
 /** 中段省略 ID 胶囊：悬停显示全量，点击复制到剪贴板。 */
 export function renderIdChip(
   id: string,

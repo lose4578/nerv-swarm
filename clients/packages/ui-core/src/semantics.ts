@@ -12,6 +12,7 @@ import type {
   RoomStatus,
   SwarmStatus,
   SwarmSummary,
+  UsageCoverage,
 } from "@nerv/api-client";
 
 export type SemanticTone = "neutral" | "info" | "ok" | "signal" | "warn" | "danger" | "idle";
@@ -42,6 +43,12 @@ export const HEALTH_BADGE_SEMANTICS: Readonly<Record<HealthBadge, SemanticBadge>
   WARM: { code: "WARM", label: "温热", tone: "info" },
   AGING: { code: "AGING", label: "老化", tone: "warn" },
   STALE: { code: "STALE", label: "腐化风险", tone: "danger", needsHuman: true },
+};
+
+export const USAGE_COVERAGE_SEMANTICS: Readonly<Record<UsageCoverage, SemanticBadge>> = {
+  full: { code: "FULL", label: "完整遥测", tone: "ok" },
+  partial: { code: "PARTIAL", label: "部分上报", tone: "warn" },
+  none: { code: "NONE", label: "无原生上报", tone: "idle" },
 };
 
 export const SWARM_STATUS_SEMANTICS: Readonly<Record<SwarmStatus, SemanticBadge>> = {
@@ -113,6 +120,15 @@ export function describeAgentRole(role: AgentRole | string): string {
 export function describeHealthBadge(badge?: HealthBadge | null): SemanticBadge {
   if (!badge) return { code: "UNKNOWN", label: "未观测", tone: "neutral" };
   return HEALTH_BADGE_SEMANTICS[badge] ?? { code: String(badge), label: String(badge), tone: "neutral" };
+}
+
+export function describeUsageCoverage(coverage?: UsageCoverage | null): SemanticBadge {
+  if (!coverage) return USAGE_COVERAGE_SEMANTICS.none;
+  return USAGE_COVERAGE_SEMANTICS[coverage] ?? {
+    code: String(coverage).toUpperCase(),
+    label: String(coverage),
+    tone: "neutral",
+  };
 }
 
 export function describeDebateStatus(status: DebateStatus): SemanticBadge {

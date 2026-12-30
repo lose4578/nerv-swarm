@@ -171,6 +171,16 @@ const sampleMessages: Message[] = [
     text: "私下请核查单测",
     created_at: "2026-12-30T00:04:30Z",
   },
+  {
+    seq: 4,
+    swarm_id: "sw-1",
+    channel: "dm:coordinator:verifier-1",
+    sender_name: "verifier-1",
+    actor_id: "ag-sub",
+    owner_id: "alice",
+    text: "双向规范私信反馈",
+    created_at: "2026-12-30T00:05:10Z",
+  },
 ];
 
 test("buildSwarmAgentGraph: hierarchy 严格按 parent_name/depth 分层、解析组前缀与 DM 边且完全确定性", () => {
@@ -195,13 +205,14 @@ test("buildSwarmAgentGraph: hierarchy 严格按 parent_name/depth 分层、解�
   assert.equal(byId.get("debate:deb-1")?.nodeType, "debate");
   assert.equal(byId.get("room:room-1")?.nodeType, "room");
 
-  // 校验边解析（human->coord、coord->worker-1 组前缀 mention、worker-1->verifier-1 dm）
+  // 校验边解析（human->coord、coord->worker-1 组前缀 mention、worker-1->verifier-1 单段 dm、verifier-1->coord 双向规范 dm）
   assert.equal(g1.edges.some((e) => e.kind === "mention" && e.source === "ag-coord" && e.target === "ag-w1"), true);
   assert.equal(g1.edges.some((e) => e.kind === "dm" && e.source === "ag-w1" && e.target === "ag-sub" && e.recentActive), true);
+  assert.equal(g1.edges.some((e) => e.kind === "dm" && e.source === "ag-sub" && e.target === "ag-coord" && e.recentActive), true);
   assert.equal(g1.stats.staleAgents, 1);
   assert.equal(g1.stats.debateCount, 1);
   assert.equal(g1.stats.roomCount, 1);
-  assert.equal(g1.stats.dmEdgeCount, 1);
+  assert.equal(g1.stats.dmEdgeCount, 2);
 });
 
 test("buildSwarmAgentGraph: by_node 模式按物理 node_id 分组容器并绑定 PoolNode 元数据", () => {

@@ -22,7 +22,7 @@ import type {
   WorkspaceMode,
   WorktreeDiff,
 } from "@nerv/api-client";
-import { decodeDmChannel } from "./dm";
+import { parseDmChannel } from "./dm";
 import { formatId, timestampToMs } from "./format";
 import { deriveProjectNameFromWorkDir, resolveSwarmDisplayName, resolveSwarmSubtitle } from "./naming";
 import {
@@ -972,12 +972,18 @@ export function buildSwarmAgentGraph(
     const senderId = resolveParticipant(msg.sender_name) ?? resolveParticipant(msg.actor_id);
     if (!senderId) continue;
 
-    // 1. DM 通道 dm:<peer>
-    const dmPeer = msg.channel ? decodeDmChannel(msg.channel) : null;
-    if (dmPeer) {
+    // 1. DM 通道（兼容规范双段 dm:<a>:<b> 与历史单段 dm:<peer>）
+    const dmParsed = msg.channel ? parseDmChannel(msg.channel) : null;
+    if (dmParsed) {
+      const dmPeer = dmParsed.canonical
+        ? (msg.sender_name.trim().toLowerCase() === dmParsed.a ? dmParsed.b! : dmParsed.a)
+        : dmParsed.a;
+      const dmChannelLabel = dmParsed.canonical
+        ? `dm:${dmParsed.a}:${dmParsed.b}`
+        : `dm:${dmParsed.a}`;
       const targetId = resolveParticipant(dmPeer);
       if (targetId && targetId !== senderId) {
-        recordEdge(senderId, targetId, "dm", `dm:${dmPeer}`, msg);
+        recordEdge(senderId, targetId, "dm", dmChannelLabel, msg);
       }
       continue;
     }

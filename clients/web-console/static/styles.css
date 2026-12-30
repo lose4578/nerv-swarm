@@ -3697,3 +3697,82 @@ textarea {
   font-family: var(--font-mono);
   font-size: var(--fs-11);
 }
+
+/* ===== P0 遥测子标签、总览紧凑未决升级条与主对话逐条消解芯片 ===== */
+.footprint-sub {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--fg-3);
+}
+
+.needs-you-strip-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.overview-esc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.overview-esc-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 7px var(--sp-3);
+  border-radius: var(--radius-sm);
+  border: var(--hairline) solid var(--line-2);
+  border-left: 2px solid var(--signal);
+  background: var(--bg-2);
+  flex-wrap: wrap;
+}
+
+.overview-esc-text {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  flex: 1;
+  color: var(--fg-1);
+}
+
+.composer-escalations {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: var(--hairline) solid var(--line-2);
+  border-left: 2px solid var(--signal);
+  background: var(--bg-1);
+}
+
+.esc-resolve-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  border: var(--hairline) solid var(--line-2);
+  background: var(--bg-3);
+  color: var(--fg-2);
+  font-size: var(--fs-12);
+  cursor: pointer;
+  transition: background var(--dur-1) var(--ease-out), border-color var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out);
+}
+
+.esc-resolve-chip:hover {
+  border-color: var(--line-3);
+  color: var(--fg-1);
+}
+
+.esc-resolve-chip.selected {
+  background: var(--signal-soft);
+  border-color: var(--signal-line);
+  color: var(--signal);
+}

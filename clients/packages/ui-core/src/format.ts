@@ -1,6 +1,6 @@
 // NERV 仪表盘格式化纯函数（尾部保留 ID 截断、RFC3339 时间格式化、未观测值诚实显示 "—"）。
 
-import type { WorktreeDiff } from "@nerv/api-client";
+import type { UsageSummary, WorktreeDiff } from "@nerv/api-client";
 
 export type TimestampInput = string | number | Date | null | undefined;
 
@@ -94,4 +94,42 @@ export function formatWorktreeDiff(diff?: WorktreeDiff | null): string {
   }
   const stat = `+${diff.insertions} -${diff.deletions}`;
   return files > 0 ? `${stat} (${files} 文件)` : stat;
+}
+
+/** 紧凑格式化 Token 计数（无观测值或负数诚实返回 "—"）。 */
+export function formatTokens(n?: number | null): string {
+  if (n === undefined || n === null || !Number.isFinite(n) || n < 0) return "—";
+  const val = Math.round(n);
+  if (val < 1_000) return String(val);
+  if (val < 1_000_000) {
+    const k = val / 1_000;
+    return k >= 100 ? `${Math.round(k)}K` : `${Number(k.toFixed(1))}K`;
+  }
+  if (val < 1_000_000_000) {
+    const m = val / 1_000_000;
+    return m >= 100 ? `${Math.round(m)}M` : `${Number(m.toFixed(2))}M`;
+  }
+  return `${Number((val / 1_000_000_000).toFixed(2))}B`;
+}
+
+/** 诚实格式化遥测费用：cost_known_turns === 0 恒返 "未知"（绝不伪造 $0.00），部分已知附 "+" 标记。 */
+export function formatUsageCost(usage?: UsageSummary | null): string {
+  if (!usage || !Number.isFinite(usage.cost_known_turns) || usage.cost_known_turns <= 0) {
+    return "未知";
+  }
+  const usd = usage.known_cost_usd;
+  if (!Number.isFinite(usd) || usd < 0) {
+    return "未知";
+  }
+  let base: string;
+  if (usd === 0) {
+    base = "$0.00";
+  } else if (usd < 0.0001) {
+    base = "<$0.0001";
+  } else if (usd < 0.01) {
+    base = `$${usd.toFixed(4)}`;
+  } else {
+    base = `$${usd.toFixed(2)}`;
+  }
+  return usage.cost_unknown_turns > 0 ? `${base}+` : base;
 }

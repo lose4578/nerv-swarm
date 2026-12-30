@@ -19,6 +19,7 @@ import type {
   StatusResponse,
   SwarmDetailResponse,
   SwarmSummary,
+  UsageSummary,
 } from "@nerv/api-client";
 
 export type ThemeMode = "dark" | "light";
@@ -126,6 +127,25 @@ function sameMessage(a: Message, b: Message): boolean {
   );
 }
 
+function sameUsageSummary(a?: UsageSummary, b?: UsageSummary): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.turns === b.turns &&
+    a.usage_reported_turns === b.usage_reported_turns &&
+    a.billable_input_tokens === b.billable_input_tokens &&
+    a.billable_output_tokens === b.billable_output_tokens &&
+    a.cache_read_tokens === b.cache_read_tokens &&
+    a.cache_write_tokens === b.cache_write_tokens &&
+    a.known_cost_usd === b.known_cost_usd &&
+    a.cost_known_turns === b.cost_known_turns &&
+    a.cost_unknown_turns === b.cost_unknown_turns &&
+    a.total_duration_ms === b.total_duration_ms &&
+    a.avg_duration_ms === b.avg_duration_ms &&
+    a.usage_coverage === b.usage_coverage
+  );
+}
+
 function sameAgentInfo(a: AgentInfo, b: AgentInfo): boolean {
   return (
     a.id === b.id &&
@@ -142,13 +162,15 @@ function sameAgentInfo(a: AgentInfo, b: AgentInfo): boolean {
     a.workspace === b.workspace &&
     a.work_dir === b.work_dir &&
     (a.worktree_branch ?? "") === (b.worktree_branch ?? "") &&
+    (a.holder_uds ?? "") === (b.holder_uds ?? "") &&
     (a.last_seq ?? 0) === (b.last_seq ?? 0) &&
     a.updated_at === b.updated_at &&
     a.footprint?.badge === b.footprint?.badge &&
     a.footprint?.age_turns === b.footprint?.age_turns &&
     a.footprint?.error_streak === b.footprint?.error_streak &&
     a.footprint?.fill_ratio === b.footprint?.fill_ratio &&
-    a.footprint?.compact_count === b.footprint?.compact_count
+    a.footprint?.compact_count === b.footprint?.compact_count &&
+    sameUsageSummary(a.usage, b.usage)
   );
 }
 
@@ -294,6 +316,7 @@ function syncSwarmSummaryCounts(
   swarms: readonly SwarmSummary[],
   swarmId: string,
   agents: readonly AgentInfo[],
+  extra?: { readonly pendingEscalations?: number; readonly usage?: UsageSummary },
 ): readonly SwarmSummary[] {
   const idx = swarms.findIndex((s) => s.id === swarmId);
   if (idx < 0) return swarms;
@@ -306,11 +329,15 @@ function syncSwarmSummaryCounts(
   }
   const cur = swarms[idx];
   const active = working + waiting;
+  const nextPending = extra?.pendingEscalations ?? cur.pending_escalations;
+  const nextUsage = extra?.usage ?? cur.usage;
   if (
     cur.agent_count === agents.length &&
     cur.active_agents === active &&
     cur.working_agents === working &&
-    cur.waiting_agents === waiting
+    cur.waiting_agents === waiting &&
+    cur.pending_escalations === nextPending &&
+    sameUsageSummary(cur.usage, nextUsage)
   ) {
     return swarms;
   }
@@ -321,6 +348,8 @@ function syncSwarmSummaryCounts(
     active_agents: active,
     working_agents: working,
     waiting_agents: waiting,
+    pending_escalations: nextPending,
+    usage: nextUsage,
   };
   return next;
 }
@@ -386,7 +415,10 @@ export function applySwarmDetail(state: ConsoleState, detail: SwarmDetailRespons
     messagesHead: nextHead,
     rooms: mergedRooms,
     agentsBySwarm: nextAgentsBySwarm,
-    swarms: syncSwarmSummaryCounts(state.swarms, swarmId, detail.agents),
+    swarms: syncSwarmSummaryCounts(state.swarms, swarmId, detail.agents, {
+      pendingEscalations: detail.escalations.filter((e) => !e.resolved).length,
+      usage: detail.usage,
+    }),
   };
 }
 

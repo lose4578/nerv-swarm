@@ -163,7 +163,8 @@ test("buildApiUrl 与全量 22+ REST 端点 URL 拼装、查询参数及 Bearer 
   await client.getSwarm("sw/1", { include_resolved: false });
   await client.stopSwarm("sw-1");
   await client.getMessages("sw-1", { since: 10, seqs: [11, 12], tail: 20, channel: "#design", limit: 50 });
-  await client.postChat("sw-1", { text: "请继续", refs: ["msg://5"] });
+  await client.postChat("sw-1", { text: "请继续", refs: ["msg://5"], resolve_escalation_ids: ["esc-1"] });
+  await client.resolveEscalation("sw-1", "esc/1");
   await client.getAgentDiff("sw-1", "worker-1", { base: "HEAD~1", file: "src/a.ts", max_bytes: 4096 });
   await client.getArtifactMeta(`artifact://${sha}`);
   const art = await client.getArtifact(sha);
@@ -201,6 +202,7 @@ test("buildApiUrl 与全量 22+ REST 端点 URL 拼装、查询参数及 Bearer 
       "POST /v1/swarms/sw-1/stop",
       "GET /v1/swarms/sw-1/messages?since=10&seqs=11%2C12&tail=20&channel=%23design&limit=50",
       "POST /v1/swarms/sw-1/chat",
+      "POST /v1/swarms/sw-1/escalations/esc%2F1/resolve",
       "GET /v1/swarms/sw-1/agents/worker-1/diff?base=HEAD%7E1&file=src%2Fa.ts&max_bytes=4096",
       `GET /v1/artifacts/${sha}?meta=1`,
       `GET /v1/artifacts/${sha}`,
@@ -392,4 +394,75 @@ test("subscribeEvents 遇到 401 鉴权错误立即失败不盲目重试", async
   assert.equal(errors.length, 1);
   assert.equal(isNervApiError(errors[0]), true);
   assert.equal((errors[0] as NervApiError).code, "unauthenticated");
+});
+
+test("resolveEscalation 与 postChat(resolve_escalation_ids) 精确对齐后端 P0 契约", async () => {
+  const captured: Array<{ method: string; url: string; body?: unknown }> = [];
+  const client = createNervClient({
+    baseUrl: "http://127.0.0.1:8080",
+    fetch: async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      captured.push({ method: init?.method ?? "GET", url, body });
+
+      if (url.endsWith("/escalations/esc-7/resolve")) {
+        return jsonResponse({
+          swarm_id: "sw-1",
+          escalation_id: "esc-7",
+          resolved_count: 1,
+          escalation: {
+            id: "esc-7",
+            swarm_id: "sw-1",
+            target_agent: "worker-1",
+            question: "是否允许扩容？",
+            resolved: true,
+            resolved_at: "2026-12-30T09:00:00Z",
+            created_at: "2026-12-30T08:50:00Z",
+          },
+        });
+      }
+      return jsonResponse({
+        head: 12,
+        message: {
+          seq: 12,
+          swarm_id: "sw-1",
+          sender_name: "human",
+          actor_id: "human",
+          owner_id: "owner",
+          text: "批准",
+          created_at: "2026-12-30T09:01:00Z",
+        },
+      }, 201);
+    },
+  });
+
+  const resolved = await client.resolveEscalation("sw-1", "esc-7");
+  assert.equal(resolved.swarm_id, "sw-1");
+  assert.equal(resolved.escalation_id, "esc-7");
+  assert.equal(resolved.resolved_count, 1);
+  assert.equal(resolved.escalation.resolved, true);
+
+  await client.postChat("sw-1", {
+    text: "批准",
+    resolve_escalation_ids: ["esc-8", "esc-9"],
+  });
+
+  assert.deepEqual(captured, [
+    {
+      method: "POST",
+      url: "http://127.0.0.1:8080/v1/swarms/sw-1/escalations/esc-7/resolve",
+      body: undefined,
+    },
+    {
+      method: "POST",
+      url: "http://127.0.0.1:8080/v1/swarms/sw-1/chat",
+      body: {
+        text: "批准",
+        resolve_escalation_ids: ["esc-8", "esc-9"],
+      },
+    },
+  ]);
+
+  assert.throws(() => client.resolveEscalation("", "esc-7"), /swarmId/);
+  assert.throws(() => client.resolveEscalation("sw-1", "  "), /escalationId/);
 });

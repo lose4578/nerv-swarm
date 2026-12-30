@@ -14,6 +14,8 @@ export type WorkspaceMode = "worktree" | "inherit";
 
 export type HealthBadge = "FRESH" | "WARM" | "AGING" | "STALE";
 
+export type UsageCoverage = "full" | "partial" | "none";
+
 export type SwarmStatus = "active" | "stopped";
 
 export type DebateStatus = "running" | "done" | "failed" | "timed_out";
@@ -55,6 +57,21 @@ export interface ContextFootprint {
   readonly badge: HealthBadge;
 }
 
+export interface UsageSummary {
+  readonly turns: number;
+  readonly usage_reported_turns: number;
+  readonly billable_input_tokens: number;
+  readonly billable_output_tokens: number;
+  readonly cache_read_tokens: number;
+  readonly cache_write_tokens: number;
+  readonly known_cost_usd: number;
+  readonly cost_known_turns: number;
+  readonly cost_unknown_turns: number;
+  readonly total_duration_ms: number;
+  readonly avg_duration_ms: number;
+  readonly usage_coverage: UsageCoverage;
+}
+
 export interface SwarmInfo {
   readonly id: string;
   readonly title?: string;
@@ -79,6 +96,7 @@ export interface SwarmSummary {
   readonly waiting_agents: number;
   readonly pending_escalations: number;
   readonly debate_count: number;
+  readonly usage?: UsageSummary;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -100,10 +118,12 @@ export interface AgentInfo {
   readonly work_dir: string;
   readonly worktree_branch?: string;
   readonly session_id?: string;
+  readonly holder_uds?: string;
   readonly fork_from?: string;
   readonly fork_mode?: ForkMode;
   readonly brief?: string;
   readonly footprint?: ContextFootprint;
+  readonly usage?: UsageSummary;
   readonly last_seq?: number;
   readonly created_at: string;
   readonly updated_at: string;
@@ -412,6 +432,7 @@ export interface SwarmDetailResponse {
   readonly rooms: readonly Room[];
   readonly arbiter_records: readonly ArbiterRecord[];
   readonly escalations: readonly ArbiterEscalation[];
+  readonly usage?: UsageSummary;
   readonly head: number;
 }
 
@@ -432,11 +453,19 @@ export interface MessagesResponse {
 export interface ChatRequest {
   readonly text: string;
   readonly refs?: readonly string[];
+  readonly resolve_escalation_ids?: readonly string[];
 }
 
 export interface ChatResponse {
   readonly message: Message;
   readonly head: number;
+}
+
+export interface ResolveEscalationResponse {
+  readonly swarm_id: string;
+  readonly escalation_id: string;
+  readonly resolved_count: number;
+  readonly escalation: ArbiterEscalation;
 }
 
 export interface GetAgentDiffParams {

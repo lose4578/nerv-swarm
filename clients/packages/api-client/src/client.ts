@@ -31,6 +31,7 @@ import type {
   PostForumReplyResponse,
   PostRoomMessageRequest,
   PostRoomMessageResponse,
+  ResolveEscalationResponse,
   RoomDetailResponse,
   RoomResponse,
   SearchMemoryParams,
@@ -323,6 +324,20 @@ export class NervClient {
         body: req,
         request: reqOpts,
       },
+    );
+  }
+
+  resolveEscalation(
+    swarmId: string,
+    escalationId: string,
+    reqOpts?: RequestOptions,
+  ): Promise<ResolveEscalationResponse> {
+    const sid = requireNonEmptyParam(swarmId, "swarmId");
+    const eid = requireNonEmptyParam(escalationId, "escalationId");
+    return this.requestJson<ResolveEscalationResponse>(
+      "POST",
+      `/v1/swarms/${encodeURIComponent(sid)}/escalations/${encodeURIComponent(eid)}/resolve`,
+      { request: reqOpts },
     );
   }
 

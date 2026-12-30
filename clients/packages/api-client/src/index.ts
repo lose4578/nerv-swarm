@@ -95,6 +95,7 @@ export type {
   PostRoomMessageRequest,
   PostRoomMessageResponse,
   ReplaceBase,
+  ResolveEscalationResponse,
   Room,
   RoomDetailResponse,
   RoomMessage,
@@ -112,6 +113,8 @@ export type {
   SwarmStatus,
   SwarmSummary,
   UpdateForumThreadRequest,
+  UsageCoverage,
+  UsageSummary,
   WorkspaceMode,
   WorktreeDiff,
 } from "./types";

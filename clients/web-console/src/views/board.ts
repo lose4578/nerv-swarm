@@ -1,13 +1,14 @@
 // 视图 ③：主对话与消息板（/board，兼容 /chat）— 干净主对话输入栏 + 频道筛选 + 实时 SSE 消息流 + 规范 URI 一键抽屉。
 
 import {
-  applyMessagesPage,
   describeAgentState,
   describeHealthBadge,
   describeSwarmSummary,
+  dmChannelInvolves,
   encodeDmChannel,
   formatChannelLabel,
   formatClockTime,
+  parseDmChannel,
   resolveSwarmDisplayName,
 } from "@nerv/ui-core";
 import { icon } from "../components/icons";
@@ -35,15 +36,28 @@ export interface BoardViewHandle {
   readonly destroy: () => void;
 }
 
+function normalizeBoardChannelKey(channel?: string | null): string {
+  const trimmed = (channel ?? "").trim();
+  if (!trimmed || trimmed.toLowerCase() === "main") return "main";
+  const parsed = parseDmChannel(trimmed);
+  if (parsed) {
+    return parsed.canonical ? `dm:${parsed.a}:${parsed.b}` : `dm:${parsed.a}`;
+  }
+  return trimmed;
+}
+
 export function mountBoardView(
   container: HTMLElement,
   ctx: AppContext,
   opts: BoardMountOptions = {},
 ): BoardViewHandle {
-  let channelFilter = opts.dmPeer ? encodeDmChannel(opts.dmPeer) : "__all__";
+  let dmPeerFilter = opts.dmPeer?.trim() || undefined;
+  let channelFilter = dmPeerFilter ? encodeDmChannel(dmPeerFilter) : "__all__";
   let sending = false;
   let draftText = "";
   let draftRefs = "";
+  let lastSwarmIdForEsc: string | null = ctx.store.get().activeSwarmId;
+  const selectedEscalationIds = new Set<string>();
   let pendingTargetSeq = opts.targetSeq;
   let highlightedSeq: number | undefined;
   let highlightTimer = 0;
@@ -69,6 +83,10 @@ export function mountBoardView(
   container.appendChild(shell);
 
   // 持久输入控件，避免 SSE 新消息到达时重建输入框打断中文打字
+  const escalationsBar = el("div", {
+    class: "composer-escalations hidden",
+    "data-board-resolve-escalations": "true",
+  });
   const mentionsBar = el("div", { class: "composer-tokens" });
   const textarea = el("textarea", {
     class: "textarea",
@@ -106,21 +124,31 @@ export function mountBoardView(
       .map((s) => s.trim())
       .filter(Boolean);
 
+    const openIds = new Set(
+      (st.swarmDetail?.escalations ?? []).filter((e) => !e.resolved).map((e) => e.id),
+    );
+    const resolveIds = Array.from(selectedEscalationIds).filter((id) => openIds.has(id));
+
     sending = true;
     sendBtn.disabled = true;
     try {
-      const res = await ctx.getClient().postChat(swarmId, {
+      await ctx.postChat(swarmId, {
         text,
         refs: refs.length > 0 ? refs : undefined,
+        resolve_escalation_ids: resolveIds.length > 0 ? resolveIds : undefined,
       });
       if (disposed) return;
-      ctx.store.update((prev) =>
-        applyMessagesPage(prev, { messages: [res.message], head: res.head, truncated: false }),
-      );
+      selectedEscalationIds.clear();
       draftText = "";
       draftRefs = "";
       textarea.value = "";
       refsInput.value = "";
+      if (resolveIds.length > 0) {
+        ctx.pushToast({
+          title: `消息已发送并消解 ${resolveIds.length} 项升级`,
+          tone: "ok",
+        });
+      }
       messagesSlot.scrollTop = messagesSlot.scrollHeight;
     } catch (err) {
       ctx.reportError("发送主对话消息失败", err);
@@ -140,6 +168,7 @@ export function mountBoardView(
   sendBtn.addEventListener("click", () => void submitChat());
 
   composerWrap.append(
+    escalationsBar,
     mentionsBar,
     textarea,
     el("div", { class: "composer-foot" }, refsInput, sendBtn),
@@ -147,6 +176,11 @@ export function mountBoardView(
 
   const syncComposerState = () => {
     const st = ctx.store.get();
+    if (st.activeSwarmId !== lastSwarmIdForEsc) {
+      lastSwarmIdForEsc = st.activeSwarmId;
+      selectedEscalationIds.clear();
+    }
+
     const swarm = st.swarmDetail?.swarm;
     const stopped = swarm?.status === "stopped";
     const disabled = !st.activeSwarmId || stopped || sending;
@@ -168,6 +202,51 @@ export function mountBoardView(
           ),
         ),
       );
+    }
+
+    // 未决升级项可选勾选芯片（随本条主对话一并消解）
+    const openEscalations = (st.swarmDetail?.escalations ?? []).filter((e) => !e.resolved);
+    const openIdSet = new Set(openEscalations.map((e) => e.id));
+    for (const id of Array.from(selectedEscalationIds)) {
+      if (!openIdSet.has(id)) selectedEscalationIds.delete(id);
+    }
+
+    clearChildren(escalationsBar);
+    if (openEscalations.length === 0 || stopped) {
+      escalationsBar.classList.add("hidden");
+    } else {
+      escalationsBar.classList.remove("hidden");
+      escalationsBar.appendChild(
+        el(
+          "span",
+          { class: "caps" },
+          `随消息消解升级 (${selectedEscalationIds.size}/${openEscalations.length})`,
+        ),
+      );
+      for (const esc of openEscalations) {
+        const selected = selectedEscalationIds.has(esc.id);
+        const snippet = esc.question.length > 28 ? `${esc.question.slice(0, 28)}…` : esc.question;
+        const chip = el(
+          "button",
+          {
+            type: "button",
+            role: "checkbox",
+            "aria-checked": selected ? "true" : "false",
+            class: selected ? "esc-resolve-chip selected" : "esc-resolve-chip",
+            title: `勾选后发送消息时一并消解：@${esc.target_agent} — ${esc.question}`,
+            "data-board-resolve-esc": esc.id,
+          },
+          el("span", { class: "mono" }, selected ? "✓" : "☐"),
+          el("span", { class: "mono fw-600" }, `@${esc.target_agent}`),
+          el("span", undefined, snippet),
+        );
+        chip.addEventListener("click", () => {
+          if (selectedEscalationIds.has(esc.id)) selectedEscalationIds.delete(esc.id);
+          else selectedEscalationIds.add(esc.id);
+          syncComposerState();
+        });
+        escalationsBar.appendChild(chip);
+      }
     }
 
     // 快捷 @mention 成员胶囊
@@ -226,6 +305,7 @@ export function mountBoardView(
           ),
         );
         btn.addEventListener("click", () => {
+          dmPeerFilter = undefined;
           channelFilter = "__all__";
           void ctx.selectSwarm(sw.id);
           opts.onSwarmSync?.(sw.id);
@@ -234,10 +314,10 @@ export function mountBoardView(
       }
     }
 
-    // 频道筛选区
+    // 频道筛选区（归一化双向私信频道键 dm:<min>:<max> 与历史单段 dm:<peer>）
     const channelCounts = new Map<string, number>();
     for (const m of st.messages) {
-      const key = (m.channel ?? "").trim() || "main";
+      const key = normalizeBoardChannelKey(m.channel);
       channelCounts.set(key, (channelCounts.get(key) ?? 0) + 1);
     }
     const channels = Array.from(channelCounts.keys()).sort((a, b) => {
@@ -261,8 +341,10 @@ export function mountBoardView(
       el("span", { class: "mono text-11 muted" }, String(st.messages.length)),
     );
     allBtn.addEventListener("click", () => {
+      dmPeerFilter = undefined;
       channelFilter = "__all__";
       renderSidebar();
+      renderHeader();
       renderMessages();
     });
     sidebarScroll.appendChild(allBtn);
@@ -279,8 +361,10 @@ export function mountBoardView(
         el("span", { class: "mono text-11 muted" }, String(channelCounts.get(ch) ?? 0)),
       );
       btn.addEventListener("click", () => {
+        dmPeerFilter = undefined;
         channelFilter = ch;
         renderSidebar();
+        renderHeader();
         renderMessages();
       });
       sidebarScroll.appendChild(btn);
@@ -331,7 +415,11 @@ export function mountBoardView(
     const filtered =
       channelFilter === "__all__"
         ? st.messages
-        : st.messages.filter((m) => ((m.channel ?? "").trim() || "main") === channelFilter);
+        : st.messages.filter((m) => {
+            const key = normalizeBoardChannelKey(m.channel);
+            if (key === channelFilter) return true;
+            return Boolean(dmPeerFilter && dmChannelInvolves(m.channel ?? "", m.sender_name, dmPeerFilter));
+          });
 
     if (pendingTargetSeq !== undefined && filtered.some((m) => m.seq === pendingTargetSeq)) {
       highlightedSeq = pendingTargetSeq;

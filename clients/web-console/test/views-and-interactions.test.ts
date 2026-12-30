@@ -366,3 +366,209 @@ test("论坛支持新建帖子与回帖，连接配置弹窗与命令面板可�
 
   handle.dispose();
 });
+
+test("P0 遥测台账与总览逐条消解：蜂群展示诚实遥测摘要，点击标记已处理仅消解单条升级", async () => {
+  const dom = installFakeDom("/overview");
+  const mock = createMockNervClient();
+  const handle = mountConsoleApp({
+    root: dom.root as unknown as HTMLElement,
+    client: mock.client,
+    disableStreams: true,
+  });
+  await handle.refreshAll();
+
+  const usageCell = dom.root.findFirst((n) => n.attrs["data-swarm-usage"] === "sw_alpha");
+  assert.ok(usageCell, "总览蜂群行应展示遥测摘要列");
+  const usageText = usageCell.textAll();
+  assert.ok(usageText.includes("$0.53+"), `期望诚实部分已知费用 $0.53+，实际: ${usageText}`);
+  assert.ok(usageText.includes("部分上报"), `期望覆盖度徽章「部分上报」，实际: ${usageText}`);
+  assert.ok(usageText.includes("27.9K↑/5.3K↓"), `期望计费 Token 汇总，实际: ${usageText}`);
+  assert.ok(usageText.includes("16.5KR/3.2KW"), `期望 Prompt Cache 汇总，实际: ${usageText}`);
+  assert.ok(usageText.includes("45s"), `期望总耗时 45s，实际: ${usageText}`);
+
+  // 紧凑未决升级条同时存在 esc_1 与 esc_2，点击 esc_1「标记已处理」仅消解 esc_1
+  const escRow1 = dom.root.findFirst((n) => n.attrs["data-overview-escalation-row"] === "esc_1");
+  const escRow2 = dom.root.findFirst((n) => n.attrs["data-overview-escalation-row"] === "esc_2");
+  assert.ok(escRow1 && escRow2, "总览未决升级条应展示全部未决升级项");
+
+  const resolveBtn1 = dom.root.findFirst((n) => n.attrs["data-resolve-escalation"] === "esc_1");
+  assert.ok(resolveBtn1);
+  resolveBtn1.trigger("click");
+  await flushMicrotasks(10);
+
+  assert.ok(
+    mock.calls.some((c) => c.method === "resolveEscalation" && c.args[0] === "sw_alpha" && c.args[1] === "esc_1"),
+    "点击总览标记已处理必须调用 resolveEscalation(sw_alpha, esc_1)",
+  );
+  assert.equal(
+    dom.root.findFirst((n) => n.attrs["data-overview-escalation-row"] === "esc_1"),
+    undefined,
+    "已消解的 esc_1 应从总览未决条消失",
+  );
+  assert.ok(
+    dom.root.findFirst((n) => n.attrs["data-overview-escalation-row"] === "esc_2"),
+    "未操作的 esc_2 必须保持未决状态",
+  );
+  assert.ok(dom.root.textAll().includes("升级事项已标记处理"), "消解完成后应弹出成功 Toast");
+
+  handle.dispose();
+});
+
+test("P0 Agents 遥测与 stopped 热复活标识：诚实展示未知费用、覆盖度与 holder_uds", async () => {
+  const dom = installFakeDom("/agents");
+  const mock = createMockNervClient();
+  const handle = mountConsoleApp({
+    root: dom.root as unknown as HTMLElement,
+    client: mock.client,
+    disableStreams: true,
+  });
+  await handle.refreshAll();
+
+  const coordUsage = dom.root.findFirst((n) => n.attrs["data-agent-usage"] === "coordinator");
+  const reviveUsage = dom.root.findFirst((n) => n.attrs["data-agent-usage"] === "worker-revive");
+  assert.ok(coordUsage && reviveUsage);
+
+  assert.ok(coordUsage.textAll().includes("$0.35"));
+  assert.ok(coordUsage.textAll().includes("完整遥测"));
+  assert.ok(reviveUsage.textAll().includes("未知"), "cost_known_turns === 0 必须诚实显示「未知」");
+  assert.equal(reviveUsage.textAll().includes("$0.00"), false, "严禁伪造 $0.00");
+  assert.ok(reviveUsage.textAll().includes("无原生上报"));
+
+  const hotReviveBadge = dom.root.findFirst((n) => n.attrs["data-agent-hot-revive"] === "worker-revive");
+  assert.ok(hotReviveBadge, "具备 holder_uds 的 stopped 成员必须展示可热复活状态标识");
+  assert.ok(hotReviveBadge.textAll().includes("可热复活"));
+
+  // 打开 worker-revive 抽屉，验证 UsageSummary 与 holder_uds 展示
+  const reviveDiffBtn = dom.root.findFirst((n) => n.attrs["data-agent-diff-btn"] === "worker-revive");
+  assert.ok(reviveDiffBtn);
+  reviveDiffBtn.trigger("click");
+  await flushMicrotasks();
+
+  const drawerUsage = dom.root.findFirst((n) => n.attrs["data-agent-drawer-usage"] === "worker-revive");
+  assert.ok(drawerUsage, "成员抽屉必须展示 UsageSummary 区块");
+  assert.ok(drawerUsage.textAll().includes("未知"));
+  assert.ok(drawerUsage.textAll().includes("无原生上报"));
+  assert.ok(drawerUsage.textAll().includes("8s"));
+  const holderField = dom.root.findFirst((n) => n.attrs["data-agent-holder-uds"] === "worker-revive");
+  assert.ok(holderField);
+  assert.ok(holderField.textAll().includes("/tmp/nerv-holder-ag_revive.sock"));
+
+  handle.dispose();
+});
+
+test("P0 Nodes Arbiter 视图支持逐条点击标记已处理并刷新 Toast", async () => {
+  const dom = installFakeDom("/nodes?tab=arbiter");
+  const mock = createMockNervClient();
+  const handle = mountConsoleApp({
+    root: dom.root as unknown as HTMLElement,
+    client: mock.client,
+    disableStreams: true,
+  });
+  await handle.refreshAll();
+
+  const resolveBtn = dom.root.findFirst((n) => n.attrs["data-resolve-escalation"] === "esc_2");
+  assert.ok(resolveBtn, "Arbiter 未决升级卡片应渲染逐条「标记已处理」按钮");
+  resolveBtn.trigger("click");
+  await flushMicrotasks(10);
+
+  assert.ok(
+    mock.calls.some((c) => c.method === "resolveEscalation" && c.args[0] === "sw_alpha" && c.args[1] === "esc_2"),
+  );
+  const esc2Card = dom.root.findFirst((n) => n.attrs["data-escalation-card"] === "esc_2");
+  const esc1Card = dom.root.findFirst((n) => n.attrs["data-escalation-card"] === "esc_1");
+  assert.ok(esc2Card?.classList.contains("resolved"), "esc_2 卡片应即时翻转为已消解");
+  assert.equal(esc1Card?.classList.contains("resolved"), false, "esc_1 仍应保持未决");
+  assert.ok(dom.root.textAll().includes("升级事项已标记处理"), "完成后应弹出 Toast");
+
+  handle.dispose();
+});
+
+test("P0 Board 双向私信标签展示与主对话附带勾选 resolve_escalation_ids 逐条消解", async () => {
+  const dom = installFakeDom("/board/sw_alpha");
+  const mock = createMockNervClient();
+  const handle = mountConsoleApp({
+    root: dom.root as unknown as HTMLElement,
+    client: mock.client,
+    disableStreams: false,
+  });
+  await flushMicrotasks(10);
+
+  // 推送一条规范双向私信 dm:worker-ui:coordinator（故意反序以验证归一化展示为 @coordinator ↔ @worker-ui）
+  mock.emitGlobalSSE({
+    event: "message",
+    id: "3",
+    data: {
+      kind: "message",
+      swarm_id: "sw_alpha",
+      seq: 3,
+      published_at: "2026-12-30T08:10:00Z",
+      message: {
+        seq: 3,
+        swarm_id: "sw_alpha",
+        channel: "dm:worker-ui:coordinator",
+        sender_name: "worker-ui",
+        actor_id: "ag_worker",
+        owner_id: "owner-local",
+        text: "双向私信联调正常",
+        created_at: "2026-12-30T08:10:00Z",
+      },
+    },
+  });
+  await flushMicrotasks();
+
+  assert.ok(
+    dom.root.textAll().includes("私信 @coordinator ↔ @worker-ui"),
+    "消息板应以双向规范标签呈现「私信 @coordinator ↔ @worker-ui」",
+  );
+
+  // 主对话栏上方展示未决升级勾选芯片，仅勾选 esc_1 随消息一并消解
+  const esc1Chip = dom.root.findFirst((n) => n.attrs["data-board-resolve-esc"] === "esc_1");
+  const esc2Chip = dom.root.findFirst((n) => n.attrs["data-board-resolve-esc"] === "esc_2");
+  assert.ok(esc1Chip && esc2Chip, "主对话栏上方应展示可选升级消解芯片");
+
+  esc1Chip.trigger("click");
+  const ta = dom.root.findFirst((n) => n.attrs["data-board-composer"] === "text");
+  const sendBtn = dom.root.findFirst((n) => n.attrs["data-board-action"] === "send");
+  assert.ok(ta && sendBtn);
+  ta.value = "批准调整端口默认值，继续推进";
+  ta.trigger("input");
+  sendBtn.trigger("click");
+  await flushMicrotasks(10);
+
+  const chatCall = mock.calls.find((c) => c.method === "postChat");
+  assert.ok(chatCall, "应调用 postChat");
+  assert.deepEqual(
+    (chatCall.args[1] as { resolve_escalation_ids?: string[] }).resolve_escalation_ids,
+    ["esc_1"],
+    "postChat 必须精确传递勾选的 resolve_escalation_ids",
+  );
+  assert.equal(
+    dom.root.findFirst((n) => n.attrs["data-board-resolve-esc"] === "esc_1"),
+    undefined,
+    "esc_1 随消息消解后芯片应移除",
+  );
+  assert.ok(
+    dom.root.findFirst((n) => n.attrs["data-board-resolve-esc"] === "esc_2"),
+    "未勾选的 esc_2 必须保留待处理",
+  );
+
+  // 不勾选任何升级芯片直接发送普通消息：不得携带 resolve_escalation_ids，亦不得误消 esc_2
+  ta.value = "普通进度询问，不消解剩余升级";
+  ta.trigger("input");
+  sendBtn.trigger("click");
+  await flushMicrotasks(10);
+
+  const chatCalls = mock.calls.filter((c) => c.method === "postChat");
+  assert.equal(chatCalls.length, 2);
+  assert.equal(
+    (chatCalls[1].args[1] as { resolve_escalation_ids?: string[] }).resolve_escalation_ids,
+    undefined,
+    "未勾选升级芯片时不得附带 resolve_escalation_ids",
+  );
+  assert.ok(
+    dom.root.findFirst((n) => n.attrs["data-board-resolve-esc"] === "esc_2"),
+    "普通主对话发送后 esc_2 仍必须保留未决",
+  );
+
+  handle.dispose();
+});
