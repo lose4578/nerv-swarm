@@ -48,57 +48,24 @@ func (e *Engine) handleDebate(ctx context.Context, call CallContext, rawArgs jso
 		blind = *args.Blind
 	}
 
-	swarm, err := e.requireSwarm(ctx, call.SwarmID)
+	room, debate, err := e.StartBlindRoom(ctx, StartBlindRoomRequest{
+		SwarmID:      call.SwarmID,
+		OwnerID:      call.Actor.OwnerID,
+		CreatedBy:    call.AgentName,
+		AuthorType:   core.AuthorTypeAgent,
+		Topic:        topic,
+		ContextRefs:  args.ContextRefs,
+		Participants: args.Participants,
+		Rounds:       rounds,
+		Blind:        blind,
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	participants := e.resolveDebateParticipants(ctx, args.Participants)
-	now := e.now().UTC()
-	debateID := newRandomID("deb")
-	channel := "#debate-" + debateID
-
-	debate := core.Debate{
-		ID:           debateID,
-		SwarmID:      swarm.ID,
-		OwnerID:      call.Actor.OwnerID,
-		Topic:        topic,
-		Channel:      channel,
-		Blind:        blind,
-		Rounds:       rounds,
-		ContextRefs:  dedupeStrings(args.ContextRefs),
-		Participants: participants,
-		Status:       core.DebateStatusRunning,
-		CreatedAt:    now,
-		UpdatedAt:    now,
-	}
-	if err := e.store.SaveDebate(ctx, debate); err != nil {
-		return nil, fmt.Errorf("保存异步辩论任务失败: %w", err)
-	}
-	busDebate := debate
-	busDebate.Participants = slices.Clone(debate.Participants)
-	busDebate.ContextRefs = slices.Clone(debate.ContextRefs)
-	e.bus.Publish(core.BusEvent{
-		Kind:        core.BusEventDebate,
-		SwarmID:     swarm.ID,
-		Channel:     debate.Channel,
-		Sender:      call.AgentName,
-		Debate:      &busDebate,
-		PublishedAt: now,
-	})
-
-	// 绑定引擎后台上下文异步执行（深拷贝切片隔离底层数组，避免与回包序列化竞争），确保 MCP 调用在 <1s 内立即返回 running。
-	asyncDebate := debate
-	asyncDebate.Participants = slices.Clone(debate.Participants)
-	asyncDebate.ContextRefs = slices.Clone(debate.ContextRefs)
-	e.bgWG.Add(1)
-	go func(d core.Debate, workDir string) {
-		defer e.bgWG.Done()
-		e.runDebateAsync(d, workDir)
-	}(asyncDebate, swarm.WorkDir)
-
 	return map[string]any{
 		"debate_id":    debate.ID,
+		"room_id":      room.ID,
 		"status":       debate.Status,
 		"participants": slices.Clone(debate.Participants),
 		"channel":      debate.Channel,
@@ -350,7 +317,7 @@ type debateRoundRecord struct {
 	TimedOut    bool
 }
 
-func (e *Engine) runDebateAsync(debate core.Debate, workDir string) {
+func (e *Engine) runDebateAsync(debate core.Debate, roomID, workDir string) {
 	runner := e.debateRunner
 	if runner == nil {
 		runner = func(ctx context.Context, req DebateParticipantRequest) (DebateParticipantResult, error) {
@@ -460,14 +427,22 @@ func (e *Engine) runDebateAsync(debate core.Debate, workDir string) {
 	debate.CompletedAt = &now
 
 	_ = e.store.SaveDebate(e.bgCtx, debate)
+	busDebate := debate
+	busDebate.Participants = slices.Clone(debate.Participants)
+	busDebate.ContextRefs = slices.Clone(debate.ContextRefs)
 	e.bus.Publish(core.BusEvent{
 		Kind:        core.BusEventDebate,
 		SwarmID:     debate.SwarmID,
 		Channel:     debate.Channel,
 		Sender:      "system",
-		Debate:      &debate,
+		Debate:      &busDebate,
 		PublishedAt: now,
 	})
+
+	// 将各轮异构参评立场作为 RoomMessage 追加进关联盲评会议室，并更新 Summary/ResultURI + 广播 BusEventRoom。
+	if strings.TrimSpace(roomID) != "" {
+		e.publishDebateResultToRoom(roomID, debate, allRounds, resultURI, now)
+	}
 
 	// 在主群板自动发系统汇总帖并唤醒 @coordinator；若产物落盘失败则显式暴露错误且不附无效 artifact:// 引用。
 	boardText := fmt.Sprintf("@coordinator [debate:%s %s] %s", debate.ID, debate.Status, debate.Summary)
@@ -490,6 +465,87 @@ func (e *Engine) runDebateAsync(debate core.Debate, workDir string) {
 	if err == nil {
 		e.bus.Publish(core.NewMessageEvent(savedMsg))
 	}
+}
+
+func (e *Engine) publishDebateResultToRoom(roomID string, debate core.Debate, allRounds [][]debateRoundRecord, resultURI string, now time.Time) {
+	if _, err := e.store.GetRoom(e.bgCtx, roomID); err != nil {
+		return
+	}
+
+	var lastMsg *core.RoomMessage
+	for _, roundRecs := range allRounds {
+		for _, rec := range roundRecs {
+			rawBody := strings.TrimSpace(rec.Position)
+			if rec.Err != nil {
+				rawBody = fmt.Sprintf("[未提交: %v]", rec.Err)
+			} else if rawBody == "" {
+				rawBody = "[空立场]"
+			}
+
+			body, spilledURI, spilled, spillErr := e.spillCollabText(
+				e.bgCtx,
+				debate.SwarmID,
+				debate.OwnerID,
+				fmt.Sprintf("debate-%s-r%d-%s.txt", debate.ID, rec.Round, rec.Participant.Name),
+				rawBody,
+				now,
+			)
+			if spillErr != nil {
+				body = rawBody
+				spilled = false
+			}
+
+			artURI := resultURI
+			var refs []string
+			if spilled && spilledURI != "" {
+				artURI = spilledURI
+				if resultURI != "" {
+					refs = []string{resultURI}
+				}
+			}
+
+			saved, appendErr := e.store.AppendRoomMessage(e.bgCtx, core.RoomMessage{
+				ID:          newRandomID("rmsg"),
+				RoomID:      roomID,
+				SwarmID:     debate.SwarmID,
+				Author:      rec.Participant.Name,
+				AuthorType:  core.AuthorTypeAgent,
+				Harness:     rec.Participant.Harness,
+				Model:       rec.Participant.Model,
+				Round:       rec.Round,
+				Body:        body,
+				ArtifactURI: artURI,
+				Refs:        refs,
+				CreatedAt:   now,
+			})
+			if appendErr == nil {
+				cp := saved
+				lastMsg = &cp
+			}
+		}
+	}
+
+	room, err := e.store.GetRoom(e.bgCtx, roomID)
+	if err != nil {
+		return
+	}
+	room.Summary = debate.Summary
+	room.ResultURI = resultURI
+	room.UpdatedAt = now
+	if err := e.store.SaveRoom(e.bgCtx, room); err != nil {
+		return
+	}
+
+	busRoom := room
+	e.bus.Publish(core.BusEvent{
+		Kind:        core.BusEventRoom,
+		SwarmID:     debate.SwarmID,
+		Channel:     debate.Channel,
+		Sender:      "system",
+		Room:        &busRoom,
+		RoomMessage: lastMsg,
+		PublishedAt: now,
+	})
 }
 
 func (e *Engine) executeDebateRound(

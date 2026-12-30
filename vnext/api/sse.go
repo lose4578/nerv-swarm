@@ -20,11 +20,12 @@ type SSESnapshotPayload struct {
 	SwarmID string           `json:"swarm_id"`
 	Agents  []core.AgentInfo `json:"agents"`
 	Debates []core.Debate    `json:"debates"`
+	Rooms   []core.Room      `json:"rooms"`
 	Head    int64            `json:"head"`
 }
 
 // handleGlobalEvents 提供 GET /v1/events 全局级实时 SSE 事件流（订阅全部蜂群）。
-// 仅推送实时 message|agent_state|debate|arbiter 事件与 : ping 心跳，不回放历史消息。
+// 仅推送实时 message|agent_state|debate|arbiter|room|forum 事件与 : ping 心跳，不回放历史消息。
 func (s *Server) handleGlobalEvents(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
@@ -118,8 +119,9 @@ func (s *Server) handleSwarmEvents(w http.ResponseWriter, r *http.Request) {
 	default:
 	}
 
-	// 必须先订阅实时总线再读取历史回放，消除订阅空窗导致的漏消息竞态。
-	evCh, unsubscribe := s.bus.Subscribe(swarmID)
+	// 必须先订阅实时总线再读取历史回放，消除订阅空窗导致的漏消息竞态；
+	// 订阅全局流并在下方按当前 swarmID 过滤，以同时透传不绑定特定蜂群的全局 event: forum。
+	evCh, unsubscribe := s.bus.Subscribe("")
 	defer unsubscribe()
 
 	s.activeStreams.Add(1)
@@ -163,6 +165,10 @@ func (s *Server) handleSwarmEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if !isSupportedSSEEventKind(ev.Kind) {
+				continue
+			}
+			// 仅放行当前蜂群事件，以及未绑定特定蜂群的全局论坛事件（SwarmID == ""）。
+			if ev.SwarmID != swarmID && !(ev.Kind == core.BusEventForum && ev.SwarmID == "") {
 				continue
 			}
 			if ev.Kind == core.BusEventMessage {
@@ -241,7 +247,7 @@ func parseLastEventID(r *http.Request) (int64, bool, error) {
 
 func isSupportedSSEEventKind(kind core.BusEventKind) bool {
 	switch kind {
-	case core.BusEventMessage, core.BusEventAgentState, core.BusEventDebate, core.BusEventArbiter:
+	case core.BusEventMessage, core.BusEventAgentState, core.BusEventDebate, core.BusEventArbiter, core.BusEventRoom, core.BusEventForum:
 		return true
 	default:
 		return false
@@ -292,6 +298,10 @@ func (s *Server) writeSwarmSnapshotFrame(ctx context.Context, w io.Writer, flush
 	if err != nil {
 		return err
 	}
+	rooms, err := s.store.ListRooms(ctx, swarmID)
+	if err != nil {
+		return err
+	}
 	head, err := s.store.HeadSeq(ctx, swarmID)
 	if err != nil {
 		return err
@@ -305,10 +315,14 @@ func (s *Server) writeSwarmSnapshotFrame(ctx context.Context, w io.Writer, flush
 	if debates == nil {
 		debates = []core.Debate{}
 	}
+	if rooms == nil {
+		rooms = []core.Room{}
+	}
 	payload, err := json.Marshal(SSESnapshotPayload{
 		SwarmID: swarmID,
 		Agents:  agents,
 		Debates: debates,
+		Rooms:   rooms,
 		Head:    head,
 	})
 	if err != nil {

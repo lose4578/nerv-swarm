@@ -409,6 +409,10 @@ func (e *Engine) InvokeTool(ctx context.Context, call CallContext, toolName stri
 		return e.handleWait(ctx, call, rawArgs)
 	case "recall":
 		return e.handleRecall(ctx, call, rawArgs)
+	case "room":
+		return e.handleRoom(ctx, call, rawArgs)
+	case "forum":
+		return e.handleForum(ctx, call, rawArgs)
 	case "debate":
 		return e.handleDebate(ctx, call, rawArgs)
 	case "verdict":
@@ -537,7 +541,7 @@ func (e *Engine) handleNervStart(ctx context.Context, call CallContext, args ner
 		"title":          swarm.Title,
 		"work_dir":       swarm.WorkDir,
 		"status":         swarm.Status,
-		"unlocked_tools": []string{"agent", "post", "read", "wait", "recall", "debate"},
+		"unlocked_tools": []string{"agent", "post", "read", "wait", "recall", "room", "forum", "debate"},
 	}
 	if coreGuide, ok := skills.Get("nerv-core"); ok {
 		resp["guide"] = coreGuide
@@ -565,7 +569,7 @@ func (e *Engine) handleNervAttach(ctx context.Context, call CallContext, args ne
 		"status":         swarm.Status,
 		"head":           head,
 		"members_count":  len(agents),
-		"unlocked_tools": []string{"agent", "post", "read", "wait", "recall", "debate"},
+		"unlocked_tools": []string{"agent", "post", "read", "wait", "recall", "room", "forum", "debate"},
 	}, nil
 }
 

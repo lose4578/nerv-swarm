@@ -74,7 +74,7 @@ func buildPromptsGetResult(role EndpointRole, rawParams json.RawMessage) (map[st
 	}
 
 	var sb strings.Builder
-	sb.WriteString("请先调用 MCP 工具 `nerv(action=\"start\", title=\"...\", work_dir=\".\")` 启动蜂群并解锁 6 枚协作工具，再严格按照下方主控心法组织后台蜂群推进任务。\n\n")
+	sb.WriteString("请先调用 MCP 工具 `nerv(action=\"start\", title=\"...\", work_dir=\".\")` 启动蜂群并解锁 8 枚协作工具，再严格按照下方主控心法组织后台蜂群推进任务。\n\n")
 	if goal := strings.TrimSpace(params.Arguments["goal"]); goal != "" {
 		sb.WriteString("当前用户目标：\n")
 		sb.WriteString(goal)

@@ -202,6 +202,60 @@ func (c *runtimeSwarmController) SendHumanMessage(ctx context.Context, actor cor
 	return saved, nil
 }
 
+// notifyAsyncMentions 将会议室发言或论坛回帖中的非否定 @name 转为一条轻量异步主板指针消息，
+// 经由 deliveryBus 复用到现有 deliveryPump：正在执行中的 Agent 绝不被打断，将在自然下一轮消费。
+func (r *Runtime) notifyAsyncMentions(ctx context.Context, notice api.MentionNotice) error {
+	swarmID := strings.TrimSpace(notice.SwarmID)
+	mentions := dedupeStrings(notice.Mentions)
+	if swarmID == "" || len(mentions) == 0 {
+		return nil
+	}
+	sw, err := r.store.GetSwarm(ctx, swarmID)
+	if err != nil || sw.Status != core.SwarmStatusActive {
+		return nil
+	}
+
+	sender := strings.TrimSpace(notice.Sender)
+	if sender == "" {
+		sender = "human"
+	}
+	actorID := strings.TrimSpace(notice.ActorID)
+	if actorID == "" {
+		actorID = sender
+	}
+	ownerID := strings.TrimSpace(notice.OwnerID)
+	if ownerID == "" {
+		ownerID = r.ownerID
+	}
+	createdAt := notice.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+
+	prefixParts := make([]string, len(mentions))
+	for i, m := range mentions {
+		prefixParts[i] = "@" + m
+	}
+	text := fmt.Sprintf("%s %s\n查看: %s", strings.Join(prefixParts, " "), strings.TrimSpace(notice.Snippet), strings.TrimSpace(notice.PointerURI))
+
+	saved, err := r.store.AppendMessage(ctx, core.Message{
+		SwarmID:    swarmID,
+		SenderName: sender,
+		ActorID:    actorID,
+		OwnerID:    ownerID,
+		Mentions:   mentions,
+		Text:       text,
+		Refs:       []string{strings.TrimSpace(notice.PointerURI)},
+		Links:      []string{strings.TrimSpace(notice.PointerURI)},
+		CreatedAt:  createdAt,
+	})
+	if err != nil {
+		return err
+	}
+	r.bus.Publish(core.NewMessageEvent(saved))
+	return nil
+}
+
 // resolveAuthComponents 按 Config 装配外部 API/MCP 与跨机内部对象传输的可插拔认证组件。
 func resolveAuthComponents(cfg Config, ownerID string) (
 	auth core.Authenticator,

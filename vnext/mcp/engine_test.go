@@ -20,24 +20,32 @@ import (
 // ---------- 测试内存桩（零外部依赖，并发安全支持 -race） ----------
 
 type memStore struct {
-	mu        sync.RWMutex
-	swarms    map[string]core.SwarmInfo
-	agents    map[string]map[string]core.AgentInfo
-	messages  map[string][]core.Message
-	artifacts map[string]core.Artifact
-	memories  map[string]core.MemoryEntry
-	memOrder  []string
-	debates   map[string]core.Debate
+	mu           sync.RWMutex
+	swarms       map[string]core.SwarmInfo
+	agents       map[string]map[string]core.AgentInfo
+	messages     map[string][]core.Message
+	artifacts    map[string]core.Artifact
+	memories     map[string]core.MemoryEntry
+	memOrder     []string
+	debates      map[string]core.Debate
+	rooms        map[string]core.Room
+	roomMessages map[string][]core.RoomMessage
+	forumThreads map[string]core.ForumThread
+	forumReplies map[string][]core.ForumReply
 }
 
 func newMemStore() *memStore {
 	return &memStore{
-		swarms:    make(map[string]core.SwarmInfo),
-		agents:    make(map[string]map[string]core.AgentInfo),
-		messages:  make(map[string][]core.Message),
-		artifacts: make(map[string]core.Artifact),
-		memories:  make(map[string]core.MemoryEntry),
-		debates:   make(map[string]core.Debate),
+		swarms:       make(map[string]core.SwarmInfo),
+		agents:       make(map[string]map[string]core.AgentInfo),
+		messages:     make(map[string][]core.Message),
+		artifacts:    make(map[string]core.Artifact),
+		memories:     make(map[string]core.MemoryEntry),
+		debates:      make(map[string]core.Debate),
+		rooms:        make(map[string]core.Room),
+		roomMessages: make(map[string][]core.RoomMessage),
+		forumThreads: make(map[string]core.ForumThread),
+		forumReplies: make(map[string][]core.ForumReply),
 	}
 }
 
@@ -275,6 +283,310 @@ func (s *memStore) ListEscalations(_ context.Context, _ string, _ bool) ([]core.
 }
 func (s *memStore) ResolveEscalationsBefore(_ context.Context, _ string, _ time.Time) (int, error) {
 	return 0, nil
+}
+
+func (s *memStore) SaveRoom(_ context.Context, room core.Room) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if prev, ok := s.rooms[room.ID]; ok {
+		if room.CreatedAt.IsZero() {
+			room.CreatedAt = prev.CreatedAt
+		}
+		if room.MessageCount == 0 && prev.MessageCount > 0 {
+			room.MessageCount = prev.MessageCount
+		}
+	}
+	if room.CreatedAt.IsZero() {
+		room.CreatedAt = time.Now().UTC()
+	}
+	if room.UpdatedAt.IsZero() {
+		room.UpdatedAt = room.CreatedAt
+	}
+	if room.ClosedAt != nil {
+		t := *room.ClosedAt
+		room.ClosedAt = &t
+	}
+	s.rooms[room.ID] = room
+	return nil
+}
+
+func (s *memStore) GetRoom(_ context.Context, roomID string) (core.Room, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.rooms[roomID]
+	if !ok {
+		return core.Room{}, core.ErrNotFound
+	}
+	if r.ClosedAt != nil {
+		t := *r.ClosedAt
+		r.ClosedAt = &t
+	}
+	return r, nil
+}
+
+func (s *memStore) ListRooms(_ context.Context, swarmID string) ([]core.Room, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []core.Room
+	for _, r := range s.rooms {
+		if swarmID != "" && r.SwarmID != swarmID {
+			continue
+		}
+		if r.ClosedAt != nil {
+			t := *r.ClosedAt
+			r.ClosedAt = &t
+		}
+		out = append(out, r)
+	}
+	slices.SortFunc(out, func(a, b core.Room) int {
+		if a.UpdatedAt.After(b.UpdatedAt) {
+			return -1
+		}
+		if b.UpdatedAt.After(a.UpdatedAt) {
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out, nil
+}
+
+func (s *memStore) AppendRoomMessage(_ context.Context, msg core.RoomMessage) (core.RoomMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	room, ok := s.rooms[msg.RoomID]
+	if !ok {
+		return core.RoomMessage{}, core.ErrNotFound
+	}
+	if msg.SwarmID == "" {
+		msg.SwarmID = room.SwarmID
+	}
+	list := s.roomMessages[msg.RoomID]
+	msg.Seq = uint64(len(list) + 1)
+	if msg.ID == "" {
+		msg.ID = fmt.Sprintf("rmsg-%d", msg.Seq)
+	}
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = time.Now().UTC()
+	}
+	msg.Refs = slices.Clone(msg.Refs)
+	msg.Mentions = slices.Clone(msg.Mentions)
+	s.roomMessages[msg.RoomID] = append(list, msg)
+	room.MessageCount = len(s.roomMessages[msg.RoomID])
+	if msg.CreatedAt.After(room.UpdatedAt) {
+		room.UpdatedAt = msg.CreatedAt
+	}
+	s.rooms[msg.RoomID] = room
+	return msg, nil
+}
+
+func (s *memStore) ListRoomMessages(_ context.Context, roomID string, sinceSeq uint64, limit int) ([]core.RoomMessage, uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	all := s.roomMessages[roomID]
+	head := uint64(len(all))
+	var out []core.RoomMessage
+	for _, m := range all {
+		if m.Seq <= sinceSeq {
+			continue
+		}
+		cp := m
+		cp.Refs = slices.Clone(m.Refs)
+		cp.Mentions = slices.Clone(m.Mentions)
+		out = append(out, cp)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, head, nil
+}
+
+func (s *memStore) SaveForumThread(_ context.Context, thread core.ForumThread) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if thread.ProjectID == "" {
+		thread.ProjectID = core.GlobalForumProjectID
+	}
+	if prev, ok := s.forumThreads[thread.ID]; ok {
+		if thread.CreatedAt.IsZero() {
+			thread.CreatedAt = prev.CreatedAt
+		}
+		if thread.ReplyCount == 0 && prev.ReplyCount > 0 {
+			thread.ReplyCount = prev.ReplyCount
+		}
+	}
+	if thread.CreatedAt.IsZero() {
+		thread.CreatedAt = time.Now().UTC()
+	}
+	if thread.UpdatedAt.IsZero() {
+		thread.UpdatedAt = thread.CreatedAt
+	}
+	thread.Tags = slices.Clone(thread.Tags)
+	thread.Refs = slices.Clone(thread.Refs)
+	s.forumThreads[thread.ID] = thread
+	return nil
+}
+
+func (s *memStore) GetForumThread(_ context.Context, threadID string) (core.ForumThread, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	th, ok := s.forumThreads[threadID]
+	if !ok {
+		return core.ForumThread{}, core.ErrNotFound
+	}
+	th.Tags = slices.Clone(th.Tags)
+	th.Refs = slices.Clone(th.Refs)
+	return th, nil
+}
+
+func matchForumProject(threadProjectID, filterProjectID string) bool {
+	if filterProjectID == "" {
+		return true
+	}
+	if filterProjectID == core.GlobalForumProjectID {
+		return threadProjectID == core.GlobalForumProjectID
+	}
+	return threadProjectID == filterProjectID || threadProjectID == core.GlobalForumProjectID
+}
+
+func sortForumThreads(threads []core.ForumThread) {
+	slices.SortFunc(threads, func(a, b core.ForumThread) int {
+		ap := 1
+		if a.Status == core.ForumStatusPinned {
+			ap = 0
+		}
+		bp := 1
+		if b.Status == core.ForumStatusPinned {
+			bp = 0
+		}
+		if ap != bp {
+			return ap - bp
+		}
+		if a.UpdatedAt.After(b.UpdatedAt) {
+			return -1
+		}
+		if b.UpdatedAt.After(a.UpdatedAt) {
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+}
+
+func (s *memStore) ListForumThreads(_ context.Context, projectID, category, status string, limit int) ([]core.ForumThread, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []core.ForumThread
+	for _, th := range s.forumThreads {
+		if !matchForumProject(th.ProjectID, projectID) {
+			continue
+		}
+		if category != "" && th.Category != category {
+			continue
+		}
+		if status != "" && string(th.Status) != status {
+			continue
+		}
+		cp := th
+		cp.Tags = slices.Clone(th.Tags)
+		cp.Refs = slices.Clone(th.Refs)
+		out = append(out, cp)
+	}
+	sortForumThreads(out)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *memStore) SearchForumThreads(_ context.Context, projectID, query string, limit int) ([]core.ForumThread, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	tokens := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	var out []core.ForumThread
+	for _, th := range s.forumThreads {
+		if !matchForumProject(th.ProjectID, projectID) {
+			continue
+		}
+		var sb strings.Builder
+		sb.WriteString(strings.ToLower(th.Title))
+		sb.WriteByte('\n')
+		sb.WriteString(strings.ToLower(th.Body))
+		sb.WriteByte('\n')
+		sb.WriteString(strings.ToLower(strings.Join(th.Tags, " ")))
+		sb.WriteByte('\n')
+		sb.WriteString(strings.ToLower(th.Author))
+		for _, r := range s.forumReplies[th.ID] {
+			sb.WriteByte('\n')
+			sb.WriteString(strings.ToLower(r.Author))
+			sb.WriteByte(' ')
+			sb.WriteString(strings.ToLower(r.Body))
+		}
+		hay := sb.String()
+		matched := true
+		for _, tok := range tokens {
+			if !strings.Contains(hay, tok) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			cp := th
+			cp.Tags = slices.Clone(th.Tags)
+			cp.Refs = slices.Clone(th.Refs)
+			out = append(out, cp)
+		}
+	}
+	sortForumThreads(out)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *memStore) AppendForumReply(_ context.Context, reply core.ForumReply) (core.ForumReply, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	th, ok := s.forumThreads[reply.ThreadID]
+	if !ok {
+		return core.ForumReply{}, core.ErrNotFound
+	}
+	list := s.forumReplies[reply.ThreadID]
+	reply.Seq = uint64(len(list) + 1)
+	if reply.ID == "" {
+		reply.ID = fmt.Sprintf("freply-%d", reply.Seq)
+	}
+	if reply.CreatedAt.IsZero() {
+		reply.CreatedAt = time.Now().UTC()
+	}
+	reply.Refs = slices.Clone(reply.Refs)
+	reply.Mentions = slices.Clone(reply.Mentions)
+	s.forumReplies[reply.ThreadID] = append(list, reply)
+	th.ReplyCount = len(s.forumReplies[reply.ThreadID])
+	if reply.CreatedAt.After(th.UpdatedAt) {
+		th.UpdatedAt = reply.CreatedAt
+	}
+	s.forumThreads[reply.ThreadID] = th
+	return reply, nil
+}
+
+func (s *memStore) ListForumReplies(_ context.Context, threadID string, sinceSeq uint64, limit int) ([]core.ForumReply, uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	all := s.forumReplies[threadID]
+	head := uint64(len(all))
+	var out []core.ForumReply
+	for _, r := range all {
+		if r.Seq <= sinceSeq {
+			continue
+		}
+		cp := r
+		cp.Refs = slices.Clone(r.Refs)
+		cp.Mentions = slices.Clone(r.Mentions)
+		out = append(out, cp)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, head, nil
 }
 
 func (s *memStore) Close() error { return nil }

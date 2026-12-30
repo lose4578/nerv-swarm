@@ -598,12 +598,12 @@ func (e *Engine) handleRecall(ctx context.Context, call CallContext, rawArgs jso
 	}
 
 	if uri != "" {
-		return e.recallByURI(ctx, call, uri)
+		return e.recallByURI(ctx, call, uri, args.Limit)
 	}
 	return e.recallByQuery(ctx, call, query, args.Limit)
 }
 
-func (e *Engine) recallByURI(ctx context.Context, call CallContext, uri string) (any, error) {
+func (e *Engine) recallByURI(ctx context.Context, call CallContext, uri string, limit int) (any, error) {
 	switch {
 	case strings.HasPrefix(uri, "guide://"):
 		content, ok := skills.Get(uri)
@@ -683,9 +683,100 @@ func (e *Engine) recallByURI(ctx context.Context, call CallContext, uri string) 
 			"memory": entry,
 		}, nil
 
+	case strings.HasPrefix(uri, "room://"):
+		if limit < 0 {
+			return nil, fmt.Errorf("%w: recall.limit 不能为负数 (%d)", core.ErrInvalidArgument, limit)
+		}
+		roomID, seq, hasSeq, err := parseCollabRecallURI(uri, "room://")
+		if err != nil {
+			return nil, err
+		}
+		room, err := e.store.GetRoom(ctx, roomID)
+		if err != nil {
+			return nil, err
+		}
+		if limit == 0 {
+			limit = 50
+		}
+		var since uint64
+		if hasSeq && seq > 0 {
+			since = seq - 1
+		}
+		msgs, head, err := e.store.ListRoomMessages(ctx, room.ID, since, limit)
+		if err != nil {
+			return nil, err
+		}
+		if msgs == nil {
+			msgs = []core.RoomMessage{}
+		}
+		resp := map[string]any{
+			"kind":     "room",
+			"uri":      uri,
+			"room":     room,
+			"messages": msgs,
+			"head":     head,
+		}
+		if room.DebateID != "" {
+			if deb, dErr := e.store.GetDebate(ctx, room.DebateID); dErr == nil {
+				resp["debate"] = deb
+			}
+		}
+		return resp, nil
+
+	case strings.HasPrefix(uri, "forum://"):
+		if limit < 0 {
+			return nil, fmt.Errorf("%w: recall.limit 不能为负数 (%d)", core.ErrInvalidArgument, limit)
+		}
+		threadID, seq, hasSeq, err := parseCollabRecallURI(uri, "forum://")
+		if err != nil {
+			return nil, err
+		}
+		thread, err := e.store.GetForumThread(ctx, threadID)
+		if err != nil {
+			return nil, err
+		}
+		if limit == 0 {
+			limit = 50
+		}
+		var since uint64
+		if hasSeq && seq > 0 {
+			since = seq - 1
+		}
+		replies, head, err := e.store.ListForumReplies(ctx, thread.ID, since, limit)
+		if err != nil {
+			return nil, err
+		}
+		if replies == nil {
+			replies = []core.ForumReply{}
+		}
+		return map[string]any{
+			"kind":    "forum",
+			"uri":     uri,
+			"thread":  thread,
+			"replies": replies,
+			"head":    head,
+		}, nil
+
 	default:
 		return nil, fmt.Errorf("%w: 不支持的 recall URI 协议 %q", core.ErrInvalidArgument, uri)
 	}
+}
+
+func parseCollabRecallURI(uri, prefix string) (id string, seq uint64, hasSeq bool, err error) {
+	rest := strings.TrimSpace(strings.TrimPrefix(uri, prefix))
+	rawID, rawSeq, found := strings.Cut(rest, "#")
+	id = strings.TrimSpace(rawID)
+	if id == "" {
+		return "", 0, false, fmt.Errorf("%w: 非法协作 URI %q", core.ErrInvalidArgument, uri)
+	}
+	if !found {
+		return id, 0, false, nil
+	}
+	parsed, pErr := strconv.ParseUint(strings.TrimSpace(rawSeq), 10, 64)
+	if pErr != nil || parsed == 0 {
+		return "", 0, false, fmt.Errorf("%w: 非法协作 URI 序号 %q", core.ErrInvalidArgument, uri)
+	}
+	return id, parsed, true, nil
 }
 
 func (e *Engine) recallByQuery(ctx context.Context, call CallContext, query string, limit int) (any, error) {

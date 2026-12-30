@@ -502,7 +502,7 @@ func TestMVPEndToEndLoop(t *testing.T) {
 
 	postList := sc.call("tools/list", nil)
 	postTools := extractToolNames(t, postList.Result)
-	wantUnlocked := []string{"agent", "post", "read", "wait", "recall", "debate"}
+	wantUnlocked := []string{"agent", "post", "read", "wait", "recall", "room", "forum", "debate"}
 	if !slices.Equal(postTools, wantUnlocked) {
 		t.Fatalf("解锁后工具集不匹配: got=%v want=%v", postTools, wantUnlocked)
 	}

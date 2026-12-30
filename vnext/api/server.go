@@ -133,6 +133,8 @@ type Deps struct {
 	Arbiter            ArbiterReader
 	Escalations        EscalationReader
 	ResolveEscalations EscalationResolver
+	StartBlindRoom     func(ctx context.Context, req StartBlindRoomRequest) (core.Room, error)
+	NotifyMentions     func(ctx context.Context, notice MentionNotice) error
 
 	// 可选运行时展示与传输参数（零值均走安全默认值）。
 	Version          string
@@ -142,6 +144,7 @@ type Deps struct {
 	CORSAllowOrigin  string
 	SSEHeartbeat     time.Duration
 	MaxBodyBytes     int64
+	SpillThreshold   int
 	Now              func() time.Time
 }
 
@@ -207,6 +210,7 @@ type SwarmDetailResponse struct {
 	Swarm          core.SwarmInfo           `json:"swarm"`
 	Agents         []AgentView              `json:"agents"`
 	Debates        []core.Debate            `json:"debates"`
+	Rooms          []core.Room              `json:"rooms"`
 	ArbiterRecords []core.ArbiterRecord     `json:"arbiter_records"`
 	Escalations    []core.ArbiterEscalation `json:"escalations"`
 	Head           int64                    `json:"head"`
@@ -244,6 +248,8 @@ type Server struct {
 	arbiter            ArbiterReader
 	escalations        EscalationReader
 	resolveEscalations EscalationResolver
+	startBlindRoom     func(ctx context.Context, req StartBlindRoomRequest) (core.Room, error)
+	notifyMentions     func(ctx context.Context, notice MentionNotice) error
 	version            string
 	nodeID             string
 	defaultWorkDir     string
@@ -251,6 +257,7 @@ type Server struct {
 	corsAllowOrigin    string
 	sseHeartbeat       time.Duration
 	maxBodyBytes       int64
+	spillThreshold     int
 	now                func() time.Time
 
 	handler       http.Handler
@@ -273,6 +280,9 @@ func NewServer(deps Deps) (*Server, error) {
 	if deps.MaxBodyBytes < 0 {
 		return nil, fmt.Errorf("%w: Deps.MaxBodyBytes 不能为负数 (%d)", core.ErrInvalidArgument, deps.MaxBodyBytes)
 	}
+	if deps.SpillThreshold < 0 {
+		return nil, fmt.Errorf("%w: Deps.SpillThreshold 不能为负数 (%d)", core.ErrInvalidArgument, deps.SpillThreshold)
+	}
 
 	bus := deps.Bus
 	if bus == nil {
@@ -290,6 +300,10 @@ func NewServer(deps Deps) (*Server, error) {
 	maxBody := deps.MaxBodyBytes
 	if maxBody == 0 {
 		maxBody = DefaultMaxBodyBytes
+	}
+	spillThreshold := deps.SpillThreshold
+	if spillThreshold == 0 {
+		spillThreshold = core.DefaultSpillThresholdBytes
 	}
 	nowFn := deps.Now
 	if nowFn == nil {
@@ -314,6 +328,8 @@ func NewServer(deps Deps) (*Server, error) {
 		arbiter:            deps.Arbiter,
 		escalations:        deps.Escalations,
 		resolveEscalations: deps.ResolveEscalations,
+		startBlindRoom:     deps.StartBlindRoom,
+		notifyMentions:     deps.NotifyMentions,
 		version:            strings.TrimSpace(deps.Version),
 		nodeID:             strings.TrimSpace(deps.NodeID),
 		defaultWorkDir:     strings.TrimSpace(deps.DefaultWorkDir),
@@ -321,6 +337,7 @@ func NewServer(deps Deps) (*Server, error) {
 		corsAllowOrigin:    strings.TrimSpace(deps.CORSAllowOrigin),
 		sseHeartbeat:       heartbeat,
 		maxBodyBytes:       maxBody,
+		spillThreshold:     spillThreshold,
 		now:                nowFn,
 		closeCh:            make(chan struct{}),
 	}
@@ -410,6 +427,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle("GET /v1/memory",
 		s.authMW.WrapFunc(ActionMemoryRead, memoryResource, nil, s.handleSearchMemory))
 
+	s.registerCollabRoutes(mux)
+
 	if s.corsAllowOrigin != "" {
 		return s.withCORS(mux)
 	}
@@ -422,7 +441,7 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 		if s.corsAllowOrigin != "*" {
 			w.Header().Add("Vary", "Origin")
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID, X-Nerv-Token, X-Nerv-Actor, X-Nerv-Owner")
 		w.Header().Set("Access-Control-Expose-Headers", "Content-Type, X-Nerv-Artifact-SHA256, X-Nerv-Artifact-URI")
 
@@ -694,6 +713,11 @@ func (s *Server) handleGetSwarm(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, fmt.Errorf("读取蜂群辩论记录失败: %w", err))
 		return
 	}
+	rooms, err := s.store.ListRooms(ctx, swarmID)
+	if err != nil {
+		writeAPIError(w, fmt.Errorf("读取蜂群会议室列表失败: %w", err))
+		return
+	}
 	head, err := s.store.HeadSeq(ctx, swarmID)
 	if err != nil {
 		writeAPIError(w, fmt.Errorf("读取蜂群消息游标失败: %w", err))
@@ -738,11 +762,15 @@ func (s *Server) handleGetSwarm(w http.ResponseWriter, r *http.Request) {
 	if debates == nil {
 		debates = []core.Debate{}
 	}
+	if rooms == nil {
+		rooms = []core.Room{}
+	}
 
 	writeJSON(w, http.StatusOK, SwarmDetailResponse{
 		Swarm:          sw,
 		Agents:         agentViews,
 		Debates:        debates,
+		Rooms:          rooms,
 		ArbiterRecords: arbiterRecords,
 		Escalations:    escalations,
 		Head:           head,

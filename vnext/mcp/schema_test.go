@@ -13,7 +13,7 @@ import (
 	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
-// TestSchemaBudgetsToolCountsAndDeterminism 验证 1→5/6/2 工具数、L1 Token 预算、确定性字节序与 Golden SHA-256。
+// TestSchemaBudgetsToolCountsAndDeterminism 验证 1→7/8/2 工具数、L1 Token 预算、确定性字节序与 Golden SHA-256。
 func TestSchemaBudgetsToolCountsAndDeterminism(t *testing.T) {
 	want := map[mcp.EndpointRole]struct {
 		tools     []string
@@ -24,11 +24,11 @@ func TestSchemaBudgetsToolCountsAndDeterminism(t *testing.T) {
 			maxTokens: mcp.MaxPreSwarmTokens,
 		},
 		mcp.RoleWorker: {
-			tools:     []string{"agent", "post", "read", "wait", "recall"},
+			tools:     []string{"agent", "post", "read", "wait", "recall", "room", "forum"},
 			maxTokens: mcp.MaxWorkerTokens,
 		},
 		mcp.RoleCoordinator: {
-			tools:     []string{"agent", "post", "read", "wait", "recall", "debate"},
+			tools:     []string{"agent", "post", "read", "wait", "recall", "room", "forum", "debate"},
 			maxTokens: mcp.MaxCoordinatorTokens,
 		},
 		mcp.RoleArbiter: {
@@ -106,7 +106,18 @@ func TestSchemaBudgetsToolCountsAndDeterminism(t *testing.T) {
 			role, len(tools), len(raw3), estTokens, spec.maxTokens, gotDigest[:16])
 	}
 
-	// 4 个角色的 Golden SHA-256 必须两两不同。
+	// 4 个角色的 Golden SHA-256 必须两两不同，且 pre_swarm 与 arbiter 保持 100% 零改动冻结。
+	const (
+		wantPreSwarmPrefix = "546843ff4fb594b6"
+		wantArbiterPrefix  = "68ea7ff3460fffb2"
+	)
+	if !strings.HasPrefix(digests[mcp.RolePreSwarm], wantPreSwarmPrefix) {
+		t.Fatalf("RolePreSwarm Golden SHA-256 不得漂移: got=%s want_prefix=%s", digests[mcp.RolePreSwarm], wantPreSwarmPrefix)
+	}
+	if !strings.HasPrefix(digests[mcp.RoleArbiter], wantArbiterPrefix) {
+		t.Fatalf("RoleArbiter Golden SHA-256 不得漂移: got=%s want_prefix=%s", digests[mcp.RoleArbiter], wantArbiterPrefix)
+	}
+
 	seen := make(map[string]mcp.EndpointRole, len(digests))
 	for r, d := range digests {
 		if prev, dup := seen[d]; dup {
@@ -147,16 +158,35 @@ func TestSchemaBannedLegacyFieldsAndStrictActions(t *testing.T) {
 	}
 	var agentSpec *mcp.ToolSpec
 	var postSpec *mcp.ToolSpec
+	var roomSpec *mcp.ToolSpec
+	var forumSpec *mcp.ToolSpec
 	for i := range coordTools {
 		switch coordTools[i].Name {
 		case "agent":
 			agentSpec = &coordTools[i]
 		case "post":
 			postSpec = &coordTools[i]
+		case "room":
+			roomSpec = &coordTools[i]
+		case "forum":
+			forumSpec = &coordTools[i]
 		}
 	}
-	if agentSpec == nil || postSpec == nil {
-		t.Fatal("coordinator 端点缺少 agent 或 post 工具")
+	if agentSpec == nil || postSpec == nil || roomSpec == nil || forumSpec == nil {
+		t.Fatal("coordinator 端点缺少 agent/post/room/forum 工具")
+	}
+
+	wantRoomActions := []string{"open", "list", "read", "post", "close"}
+	wantForumActions := []string{"list", "search", "read", "post", "reply", "status"}
+	for _, prop := range roomSpec.Properties {
+		if prop.Name == "action" && !slices.Equal(prop.Enum, wantRoomActions) {
+			t.Fatalf("room.action 枚举不匹配: got=%v want=%v", prop.Enum, wantRoomActions)
+		}
+	}
+	for _, prop := range forumSpec.Properties {
+		if prop.Name == "action" && !slices.Equal(prop.Enum, wantForumActions) {
+			t.Fatalf("forum.action 枚举不匹配: got=%v want=%v", prop.Enum, wantForumActions)
+		}
 	}
 
 	wantActions := []string{"spawn", "status", "cancel", "kill", "pool", "title"}

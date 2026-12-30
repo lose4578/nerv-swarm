@@ -21,9 +21,9 @@ type EndpointRole string
 const (
 	// RolePreSwarm 为外部宿主未启群时的 1 工具最小入口（仅 nerv）。
 	RolePreSwarm EndpointRole = "pre_swarm"
-	// RoleWorker 为受管 Worker / Verifier 的 5 工具静态端点。
+	// RoleWorker 为受管 Worker / Verifier 的 7 工具静态端点。
 	RoleWorker EndpointRole = "worker"
-	// RoleCoordinator 为主控协调员的 6 工具端点（Worker 5 工具 + debate）。
+	// RoleCoordinator 为主控协调员的 8 工具端点（Worker 7 工具 + debate）。
 	RoleCoordinator EndpointRole = "coordinator"
 	// RoleArbiter 为 Fresh Arbiter 的 2 工具纯只读端点（recall + verdict）。
 	RoleArbiter EndpointRole = "arbiter"
@@ -39,8 +39,8 @@ const (
 
 	// L1 静态 MCP Schema 估算 Token 硬预算上限。
 	MaxPreSwarmTokens    = 250
-	MaxWorkerTokens      = 900
-	MaxCoordinatorTokens = 1200
+	MaxWorkerTokens      = 1450
+	MaxCoordinatorTokens = 1650
 	MaxArbiterTokens     = 350
 )
 
@@ -305,6 +305,44 @@ func workerTools() []ToolSpec {
 			},
 		},
 		recallToolSpec(),
+		{
+			Name:        "room",
+			Description: "异步会议室(讨论/盲评，不阻塞)",
+			Properties: []ToolProperty{
+				{Name: "action", Type: "string", Description: "操作", Enum: []string{"open", "list", "read", "post", "close"}},
+				{Name: "room_id", Type: "string", Description: "房间ID"},
+				{Name: "topic", Type: "string", Description: "议题"},
+				{Name: "mode", Type: "string", Description: "模式", Enum: []string{"open", "blind"}},
+				{Name: "text", Type: "string", Description: "正文(@name轻通知)"},
+				{Name: "reply_to", Type: "integer", Description: "回复seq"},
+				{Name: "since", Type: "integer", Description: "此seq后"},
+				{Name: "limit", Type: "integer", Description: "上限"},
+				{Name: "refs", Type: "array", Description: "引用URI", ItemType: "string"},
+				{Name: "participants", Type: "array", Description: "盲评审员", ItemType: "string"},
+				{Name: "rounds", Type: "integer", Description: "轮次1-2"},
+				{Name: "summary", Type: "string", Description: "关房总结"},
+			},
+			Required: []string{"action"},
+		},
+		{
+			Name:        "forum",
+			Description: "异步论坛(项目/全局发帖回帖检索)",
+			Properties: []ToolProperty{
+				{Name: "action", Type: "string", Description: "操作", Enum: []string{"list", "search", "read", "post", "reply", "status"}},
+				{Name: "thread_id", Type: "string", Description: "帖子ID"},
+				{Name: "project_id", Type: "string", Description: "项目ID(global跨项目)"},
+				{Name: "category", Type: "string", Description: "分类", Enum: []string{"discussion", "proposal", "adr", "pitfall", "question"}},
+				{Name: "title", Type: "string", Description: "标题"},
+				{Name: "text", Type: "string", Description: "正文(@name轻通知)"},
+				{Name: "query", Type: "string", Description: "搜索词"},
+				{Name: "tags", Type: "array", Description: "标签", ItemType: "string"},
+				{Name: "refs", Type: "array", Description: "引用URI", ItemType: "string"},
+				{Name: "status", Type: "string", Description: "状态", Enum: []string{"open", "pinned", "resolved"}},
+				{Name: "since", Type: "integer", Description: "此seq后"},
+				{Name: "limit", Type: "integer", Description: "上限"},
+			},
+			Required: []string{"action"},
+		},
 	}
 }
 

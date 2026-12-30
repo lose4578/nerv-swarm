@@ -38,6 +38,16 @@ const (
 	ActionArtifactsRead   = "api.artifacts.read"
 	ActionMemoryRead      = "api.memory.read"
 	ActionEventsSubscribe = "api.events.subscribe"
+	ActionRoomsList       = "api.rooms.list"
+	ActionRoomsCreate     = "api.rooms.create"
+	ActionRoomsRead       = "api.rooms.read"
+	ActionRoomsPost       = "api.rooms.post"
+	ActionRoomsClose      = "api.rooms.close"
+	ActionForumList       = "api.forum.list"
+	ActionForumCreate     = "api.forum.create"
+	ActionForumRead       = "api.forum.read"
+	ActionForumReply      = "api.forum.reply"
+	ActionForumUpdate     = "api.forum.update"
 )
 
 // ErrorResponse 为全 API 统一的 JSON 错误响应结构。

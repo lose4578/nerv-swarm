@@ -122,6 +122,8 @@ func TestCoreSkillBudgetAndAnchors(t *testing.T) {
 		"post",
 		"read",
 		"wait",
+		"room",
+		"forum",
 		"worktree",
 		"ContextFootprint",
 		"FRESH | WARM | AGING | STALE",

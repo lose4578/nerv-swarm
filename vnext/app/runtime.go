@@ -510,11 +510,27 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		Arbiter:            api.ArbiterReaderFunc(rt.listArbiterRecords),
 		Escalations:        api.EscalationReaderFunc(rt.listEscalations),
 		ResolveEscalations: api.EscalationResolverFunc(rt.resolveEscalationsBefore),
-		Version:            Version,
-		NodeID:             nodeID,
-		DefaultWorkDir:     workDir,
-		DefaultProjectID:   mcp.ProjectIDForWorkDir(workDir),
-		CORSAllowOrigin:    cfg.CORSAllowOrigin,
+		StartBlindRoom: func(sctx context.Context, req api.StartBlindRoomRequest) (core.Room, error) {
+			room, _, sErr := eng.StartBlindRoom(sctx, mcp.StartBlindRoomRequest{
+				SwarmID:      req.SwarmID,
+				OwnerID:      req.OwnerID,
+				CreatedBy:    req.CreatedBy,
+				AuthorType:   req.AuthorType,
+				Topic:        req.Topic,
+				ContextRefs:  req.ContextRefs,
+				Participants: req.Participants,
+				Rounds:       req.Rounds,
+				Blind:        true,
+			})
+			return room, sErr
+		},
+		NotifyMentions:   rt.notifyAsyncMentions,
+		Version:          Version,
+		NodeID:           nodeID,
+		DefaultWorkDir:   workDir,
+		DefaultProjectID: mcp.ProjectIDForWorkDir(workDir),
+		CORSAllowOrigin:  cfg.CORSAllowOrigin,
+		SpillThreshold:   cfg.SpillThreshold,
 	})
 	if err != nil {
 		_ = eng.Close()
@@ -1183,6 +1199,45 @@ func resolveDebateContextRef(ctx context.Context, store core.Store, swarmID, ref
 			fmt.Fprintf(&mb, "\nsource_refs: %s", strings.Join(entry.SourceRefs, ", "))
 		}
 		return hdr, truncateContextText(mb.String(), maxBytes)
+
+	case strings.HasPrefix(ref, "room://"):
+		idPart, _, _ := strings.Cut(strings.TrimSpace(strings.TrimPrefix(ref, "room://")), "#")
+		idPart = strings.TrimSpace(idPart)
+		if idPart == "" {
+			return ref, fmt.Sprintf("[缺失: 非法会议室引用 %s]", ref)
+		}
+		room, err := store.GetRoom(ctx, idPart)
+		if err != nil {
+			return ref, fmt.Sprintf("[缺失: 未找到会议室 %s (%v)]", ref, err)
+		}
+		msgs, _, _ := store.ListRoomMessages(ctx, room.ID, 0, 20)
+		var rb strings.Builder
+		fmt.Fprintf(&rb, "议题: %s (%s/%s)", room.Topic, room.Mode, room.Status)
+		if room.Summary != "" {
+			fmt.Fprintf(&rb, "\n总结: %s", room.Summary)
+		}
+		for _, m := range msgs {
+			fmt.Fprintf(&rb, "\n#%d %s: %s", m.Seq, m.Author, m.Body)
+		}
+		return fmt.Sprintf("%s (topic=%s)", ref, room.Topic), truncateContextText(rb.String(), maxBytes)
+
+	case strings.HasPrefix(ref, "forum://"):
+		idPart, _, _ := strings.Cut(strings.TrimSpace(strings.TrimPrefix(ref, "forum://")), "#")
+		idPart = strings.TrimSpace(idPart)
+		if idPart == "" {
+			return ref, fmt.Sprintf("[缺失: 非法论坛引用 %s]", ref)
+		}
+		thread, err := store.GetForumThread(ctx, idPart)
+		if err != nil {
+			return ref, fmt.Sprintf("[缺失: 未找到论坛帖子 %s (%v)]", ref, err)
+		}
+		replies, _, _ := store.ListForumReplies(ctx, thread.ID, 0, 20)
+		var fb strings.Builder
+		fmt.Fprintf(&fb, "标题: %s [%s/%s]\n%s", thread.Title, thread.Category, thread.Status, thread.Body)
+		for _, rp := range replies {
+			fmt.Fprintf(&fb, "\n#%d %s: %s", rp.Seq, rp.Author, rp.Body)
+		}
+		return fmt.Sprintf("%s (title=%s)", ref, thread.Title), truncateContextText(fb.String(), maxBytes)
 
 	default:
 		return ref, fmt.Sprintf("[未展开: 不支持的参考引用协议 %s]", ref)

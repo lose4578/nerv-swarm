@@ -295,6 +295,34 @@ func (s *memStore) ResolveEscalationsBefore(_ context.Context, swarmID string, b
 	return n, nil
 }
 
+func (s *memStore) SaveRoom(_ context.Context, _ core.Room) error { return nil }
+func (s *memStore) GetRoom(_ context.Context, _ string) (core.Room, error) {
+	return core.Room{}, core.ErrNotFound
+}
+func (s *memStore) ListRooms(_ context.Context, _ string) ([]core.Room, error) { return nil, nil }
+func (s *memStore) AppendRoomMessage(_ context.Context, msg core.RoomMessage) (core.RoomMessage, error) {
+	return msg, nil
+}
+func (s *memStore) ListRoomMessages(_ context.Context, _ string, _ uint64, _ int) ([]core.RoomMessage, uint64, error) {
+	return nil, 0, nil
+}
+func (s *memStore) SaveForumThread(_ context.Context, _ core.ForumThread) error { return nil }
+func (s *memStore) GetForumThread(_ context.Context, _ string) (core.ForumThread, error) {
+	return core.ForumThread{}, core.ErrNotFound
+}
+func (s *memStore) ListForumThreads(_ context.Context, _, _, _ string, _ int) ([]core.ForumThread, error) {
+	return nil, nil
+}
+func (s *memStore) SearchForumThreads(_ context.Context, _, _ string, _ int) ([]core.ForumThread, error) {
+	return nil, nil
+}
+func (s *memStore) AppendForumReply(_ context.Context, reply core.ForumReply) (core.ForumReply, error) {
+	return reply, nil
+}
+func (s *memStore) ListForumReplies(_ context.Context, _ string, _ uint64, _ int) ([]core.ForumReply, uint64, error) {
+	return nil, 0, nil
+}
+
 func (s *memStore) Close() error { return nil }
 
 type mockRunner struct {
