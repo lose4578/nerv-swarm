@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +44,7 @@ type StdioOptions struct {
 	AgentName        string
 	DefaultWorkDir   string
 	InitialSwarmID   string
+	StaticTools      bool          // 静态暴露全部 9 枚主控工具（适配不支持 list_changed 的宿主如 Codex）
 	MaxFrameBytes    int
 	ProgressInterval time.Duration // 可选覆写 wait 进度保活间隔（零值默认 DefaultStdioProgressInterval）
 }
@@ -51,17 +53,19 @@ type StdioOptions struct {
 type StdioProxyConfig struct {
 	BaseURL          string        // 运行中的 nerv-swarm serve 基地址（如 http://127.0.0.1:7620）
 	AuthToken        string        // 可选 Bearer / X-Nerv-Token 访问令牌
-	WorkDir          string        // 默认项目工作目录（在 nerv(start) 未显式指定 work_dir 时自动透传）
+	WorkDir          string        // 默认项目工作目录（在 nerv(start|attach) 未显式指定或传入相对 work_dir 时自动解析）
 	SwarmID          string        // 可选初始已附着蜂群 ID（非空时直接解锁 8 工具）
 	AgentName        string        // 可选调用者名称（默认 coordinator）
+	StaticTools      bool          // 静态暴露全部 9 枚主控工具（适配不支持 list_changed 的宿主如 Codex）
 	HTTPClient       *http.Client  // 可选自定义 HTTP 客户端（零值使用支持长阻塞 wait 且自动绕过回环代理的客户端）
 	MaxFrameBytes    int           // 可选单行帧上限（零值使用 DefaultStdioMaxFrameBytes）
 	ProgressInterval time.Duration // 可选覆写 wait 进度保活间隔（零值默认 DefaultStdioProgressInterval）
 }
 
 // ServeStdioProxy 启动外部宿主 Stdio MCP 代理循环：
-// 未启群前仅暴露冻结的 1 工具 nerv；通过唯一 nerv-swarm serve 的 /mcp/coordinator 执行 nerv(start|attach)
-// 获取 swarm_id 后推送 notifications/tools/list_changed 解锁 6 工具，后续全部工具调用实时透传至同一 serve 实例，
+// 未启群前默认仅暴露冻结的 1 工具 nerv（静态模式或 Codex 宿主则直接暴露 9 工具）；
+// 通过唯一 nerv-swarm serve 的 /mcp/coordinator 执行 nerv(start|attach) 获取 swarm_id 后在动态模式推送
+// notifications/tools/list_changed 解锁 8 工具，后续全部工具调用实时透传至同一 serve 实例，
 // 彻底根除 nerv-swarm mcp 与 nerv-swarm serve 的双脑割裂。
 func ServeStdioProxy(ctx context.Context, r io.Reader, w io.Writer, cfg StdioProxyConfig) error {
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
@@ -99,6 +103,7 @@ func ServeStdioProxy(ctx context.Context, r io.Reader, w io.Writer, cfg StdioPro
 		AgentName:        agentName,
 		DefaultWorkDir:   cfg.WorkDir,
 		InitialSwarmID:   cfg.SwarmID,
+		StaticTools:      cfg.StaticTools,
 		MaxFrameBytes:    cfg.MaxFrameBytes,
 		ProgressInterval: cfg.ProgressInterval,
 	})
@@ -153,6 +158,9 @@ func (c *stdioHTTPProxyClient) InvokeTool(ctx context.Context, call CallContext,
 	req.Header.Set(HeaderAgent, agentName)
 	if sid := strings.TrimSpace(call.SwarmID); sid != "" {
 		req.Header.Set(HeaderSwarm, sid)
+	}
+	if ch := strings.TrimSpace(call.ClientHarness); ch != "" {
+		req.Header.Set(HeaderClientHarness, ch)
 	}
 	if c.authToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.authToken)
@@ -221,13 +229,20 @@ func (c *stdioHTTPProxyClient) prepareForwardArgs(toolName string, rawArgs json.
 		return rawArgs
 	}
 	act, _ := m["action"].(string)
-	if !strings.EqualFold(strings.TrimSpace(act), "start") {
+	act = strings.ToLower(strings.TrimSpace(act))
+	if act != "start" && act != "attach" {
 		return rawArgs
 	}
-	if wd, ok := m["work_dir"].(string); ok && strings.TrimSpace(wd) != "" {
+	wd, _ := m["work_dir"].(string)
+	wd = strings.TrimSpace(wd)
+	switch {
+	case wd == "":
+		m["work_dir"] = filepath.Clean(c.defaultDir)
+	case !filepath.IsAbs(wd):
+		m["work_dir"] = filepath.Clean(filepath.Join(c.defaultDir, wd))
+	default:
 		return rawArgs
 	}
-	m["work_dir"] = c.defaultDir
 	encoded, err := json.Marshal(m)
 	if err != nil {
 		return rawArgs
@@ -260,8 +275,67 @@ func isLoopbackHost(host string) bool {
 	return false
 }
 
+type mcpCancelledParams struct {
+	RequestID json.RawMessage `json:"requestId"`
+	Reason    string          `json:"reason,omitempty"`
+}
+
+func detectClientHarness(rawParams json.RawMessage) string {
+	var p mcpInitializeParams
+	if err := json.Unmarshal(rawParams, &p); err != nil || p.ClientInfo == nil {
+		return ""
+	}
+	return detectClientHarnessName(p.ClientInfo.Name)
+}
+
+func detectClientHarnessName(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return ""
+	}
+	switch {
+	case strings.Contains(lower, "claude"):
+		return "claude"
+	case strings.Contains(lower, "codex"):
+		return "codex"
+	case strings.Contains(lower, "antigravity") || lower == "agy" || strings.HasPrefix(lower, "agy-") || strings.HasPrefix(lower, "agy_"):
+		return "antigravity"
+	case strings.Contains(lower, "opencode"):
+		return "opencode"
+	case lower == "pi" || strings.HasPrefix(lower, "pi-") || strings.HasPrefix(lower, "pi_") || strings.HasPrefix(lower, "pi/") || strings.Contains(lower, "pi-coding") || strings.Contains(lower, "pi-agent"):
+		return "pi"
+	default:
+		return ""
+	}
+}
+
+func canonicalRequestID(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		return "s:" + s
+	}
+	var n json.Number
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&n); err == nil {
+		if iv, err := n.Int64(); err == nil {
+			return "n:" + strconv.FormatInt(iv, 10)
+		}
+		if fv, err := n.Float64(); err == nil {
+			return "n:" + strconv.FormatFloat(fv, 'f', -1, 64)
+		}
+	}
+	return "raw:" + string(trimmed)
+}
+
 // ServeStdio 启动按行收发的 JSON-RPC 2.0 外部宿主 Stdio MCP 循环：
-// 未建群时仅暴露 1 工具 nerv；成功执行 nerv(start|attach) 后推送 notifications/tools/list_changed 解锁 6 工具。
+// 动态模式未建群时仅暴露 1 工具 nerv，成功执行 nerv(start|attach) 后推送 notifications/tools/list_changed 解锁 8 工具；
+// 静态模式（StaticTools=true 或 Codex 宿主）直接暴露 9 工具并在无 swarmID 时透明自动附着当前目录活跃蜂群；
+// nerv 保持同步执行以确保状态与通知因果顺序，其余 tools/call 在独立 goroutine 并发派发并支持 notifications/cancelled 即时取消。
 func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions) error {
 	backend := opts.Client
 	if backend == nil && opts.Engine != nil {
@@ -297,8 +371,83 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions
 		actor.Kind = core.ActorKindHuman
 	}
 
-	swarmID := strings.TrimSpace(opts.InitialSwarmID)
-	unlocked := swarmID != ""
+	stdioCtx, stdioCancel := context.WithCancel(ctx)
+	var callWG sync.WaitGroup
+	defer func() {
+		stdioCancel()
+		callWG.Wait()
+	}()
+
+	var (
+		stateMu       sync.RWMutex
+		swarmID       = strings.TrimSpace(opts.InitialSwarmID)
+		unlocked      = swarmID != ""
+		staticTools   = opts.StaticTools
+		clientHarness = ""
+	)
+	currentState := func() (sid string, isUnlocked, isStatic bool, harness string) {
+		stateMu.RLock()
+		sid, isUnlocked, isStatic, harness = swarmID, unlocked, staticTools, clientHarness
+		stateMu.RUnlock()
+		return
+	}
+
+	var (
+		inFlightMu  sync.Mutex
+		inFlight    = make(map[string]context.CancelFunc)
+		inFlightSeq = make(map[string]uint64)
+		nextCallSeq uint64
+		attachMu    sync.Mutex
+	)
+
+	ensureStaticSwarmAttached := func(callCtx context.Context) (string, error) {
+		attachMu.Lock()
+		defer attachMu.Unlock()
+		if err := callCtx.Err(); err != nil {
+			return "", err
+		}
+
+		stateMu.RLock()
+		existing := swarmID
+		harness := clientHarness
+		stateMu.RUnlock()
+		if existing != "" {
+			return existing, nil
+		}
+
+		attachMap := map[string]any{"action": "attach"}
+		if wd := strings.TrimSpace(opts.DefaultWorkDir); wd != "" {
+			attachMap["work_dir"] = wd
+		}
+		attachRaw, err := json.Marshal(attachMap)
+		if err != nil {
+			return "", err
+		}
+		res, err := backend.InvokeTool(callCtx, CallContext{
+			AgentName:     agentName,
+			Role:          RoleCoordinator,
+			AgentRole:     core.AgentRoleCoordinator,
+			Actor:         actor,
+			WorkDir:       opts.DefaultWorkDir,
+			ClientHarness: harness,
+		}, "nerv", attachRaw)
+		if err != nil {
+			return "", err
+		}
+		nextID := extractSwarmID(res)
+		if nextID == "" {
+			return "", fmt.Errorf("自动附着未返回有效 swarm_id")
+		}
+		stateMu.Lock()
+		if swarmID == "" {
+			swarmID = nextID
+			unlocked = true
+		} else {
+			nextID = swarmID
+		}
+		stateMu.Unlock()
+		return nextID, nil
+	}
 
 	br := bufio.NewReaderSize(r, 64*1024)
 	var writeMu sync.Mutex
@@ -315,7 +464,7 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions
 	}
 
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := stdioCtx.Err(); err != nil {
 			return err
 		}
 		line, err := readLineBounded(br, maxFrame)
@@ -344,19 +493,39 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions
 			continue
 		}
 
-		// 客户端通知（无 id）静默消费。
-		if len(req.ID) == 0 || string(req.ID) == "null" {
+		// 客户端通知（无 id）：立即消费 notifications/cancelled，其余通知静默跳过。
+		if len(req.ID) == 0 || bytes.Equal(bytes.TrimSpace(req.ID), []byte("null")) {
+			if req.Method == "notifications/cancelled" {
+				var cp mcpCancelledParams
+				if json.Unmarshal(req.Params, &cp) == nil {
+					if key := canonicalRequestID(cp.RequestID); key != "" {
+						inFlightMu.Lock()
+						cancelFn, ok := inFlight[key]
+						delete(inFlight, key)
+						delete(inFlightSeq, key)
+						inFlightMu.Unlock()
+						if ok && cancelFn != nil {
+							cancelFn()
+						}
+					}
+				}
+			}
 			continue
-		}
-
-		activeRole := RolePreSwarm
-		if unlocked {
-			activeRole = RoleCoordinator
 		}
 
 		switch req.Method {
 		case "initialize":
-			if err := writeLine(rpcSuccessResponse(req.ID, buildInitializeResult(req.Params, true, true))); err != nil {
+			detected := detectClientHarness(req.Params)
+			stateMu.Lock()
+			if detected != "" {
+				clientHarness = detected
+			}
+			if clientHarness == "codex" {
+				staticTools = true
+			}
+			listChanged := !staticTools
+			stateMu.Unlock()
+			if err := writeLine(rpcSuccessResponse(req.ID, buildInitializeResult(req.Params, listChanged, true))); err != nil {
 				return err
 			}
 
@@ -366,11 +535,21 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions
 			}
 
 		case "prompts/list":
+			_, isUnlocked, isStatic, _ := currentState()
+			activeRole := RolePreSwarm
+			if isUnlocked || isStatic {
+				activeRole = RoleCoordinator
+			}
 			if err := writeLine(rpcSuccessResponse(req.ID, buildPromptsListResult(activeRole))); err != nil {
 				return err
 			}
 
 		case "prompts/get":
+			_, isUnlocked, isStatic, _ := currentState()
+			activeRole := RolePreSwarm
+			if isUnlocked || isStatic {
+				activeRole = RoleCoordinator
+			}
 			res, rpcErr := buildPromptsGetResult(activeRole, req.Params)
 			if rpcErr != nil {
 				if werr := writeLine(rpcErrorResponse(req.ID, rpcErr.Code, rpcErr.Message)); werr != nil {
@@ -383,7 +562,20 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions
 			}
 
 		case "tools/list":
-			raw, err := CanonicalToolsListJSON(activeRole)
+			_, isUnlocked, isStatic, _ := currentState()
+			var (
+				raw []byte
+				err error
+			)
+			if isStatic {
+				raw, err = CanonicalStaticCoordinatorToolsListJSON()
+			} else {
+				activeRole := RolePreSwarm
+				if isUnlocked {
+					activeRole = RoleCoordinator
+				}
+				raw, err = CanonicalToolsListJSON(activeRole)
+			}
 			if err != nil {
 				if werr := writeLine(rpcErrorResponse(req.ID, rpcCodeInvalidRequest, err.Error())); werr != nil {
 					return werr
@@ -402,11 +594,81 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions
 				}
 				continue
 			}
+			toolName := strings.TrimSpace(params.Name)
+			curSwarmID, curUnlocked, curStatic, curHarness := currentState()
 
-			if !isToolCallPermitted(activeRole, params.Name) {
-				msg := fmt.Sprintf("当前状态 %q 不允许调用工具 %q", activeRole, params.Name)
-				if !unlocked {
-					msg = fmt.Sprintf("蜂群尚未启动，请先调用 nerv(action=\"start\"|\"attach\") 再调用 %q", params.Name)
+			// nerv 工具保持同步执行，严格保证 swarmID/unlocked 状态切换与 list_changed 通知的因果顺序。
+			if toolName == "nerv" {
+				callRole := RolePreSwarm
+				if curUnlocked || curStatic {
+					callRole = RoleCoordinator
+				}
+				callCtx := CallContext{
+					SwarmID:       curSwarmID,
+					AgentName:     agentName,
+					Role:          callRole,
+					AgentRole:     core.AgentRoleCoordinator,
+					Actor:         actor,
+					WorkDir:       opts.DefaultWorkDir,
+					ClientHarness: curHarness,
+				}
+				result, callErr := backend.InvokeTool(stdioCtx, callCtx, toolName, params.Arguments)
+				if callErr != nil {
+					if werr := writeLine(rpcSuccessResponse(req.ID, mcpToolErrorResult(callErr))); werr != nil {
+						return werr
+					}
+					continue
+				}
+
+				emitListChanged := false
+				var na nervArgs
+				_ = json.Unmarshal(params.Arguments, &na)
+				switch strings.ToLower(strings.TrimSpace(na.Action)) {
+				case "start", "attach":
+					if nextID := extractSwarmID(result); nextID != "" {
+						stateMu.Lock()
+						swarmID = nextID
+						if !unlocked {
+							unlocked = true
+							if !staticTools {
+								emitListChanged = true
+							}
+						}
+						stateMu.Unlock()
+					}
+				case "stop":
+					stateMu.Lock()
+					wasUnlocked := unlocked
+					unlocked = false
+					swarmID = ""
+					if wasUnlocked && !staticTools {
+						emitListChanged = true
+					}
+					stateMu.Unlock()
+				}
+
+				if err := writeLine(rpcSuccessResponse(req.ID, mcpToolSuccessResult(result))); err != nil {
+					return err
+				}
+				if emitListChanged {
+					if err := writeLine(rpcNotification{
+						JSONRPC: "2.0",
+						Method:  "notifications/tools/list_changed",
+					}); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+
+			activeRole := RolePreSwarm
+			if curUnlocked || curStatic {
+				activeRole = RoleCoordinator
+			}
+			if !isToolCallPermitted(activeRole, toolName) {
+				msg := fmt.Sprintf("当前状态 %q 不允许调用工具 %q", activeRole, toolName)
+				if !curUnlocked && !curStatic {
+					msg = fmt.Sprintf("蜂群尚未启动，请先调用 nerv(action=\"start\"|\"attach\") 再调用 %q", toolName)
 				}
 				if werr := writeLine(rpcErrorResponse(req.ID, rpcCodeForbidden, msg)); werr != nil {
 					return werr
@@ -414,63 +676,79 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions
 				continue
 			}
 
-			callCtx := CallContext{
-				SwarmID:   swarmID,
-				AgentName: agentName,
-				Role:      activeRole,
-				AgentRole: core.AgentRoleCoordinator,
-				Actor:     actor,
-				WorkDir:   opts.DefaultWorkDir,
+			reqID := bytes.Clone(req.ID)
+			toolArgs := bytes.Clone(params.Arguments)
+			progressTok := extractProgressToken(params.Meta)
+			reqKey := canonicalRequestID(reqID)
+
+			reqCtx, rawCancel := context.WithCancel(stdioCtx)
+			var clientCancelled atomic.Bool
+			cancelFromClient := func() {
+				clientCancelled.Store(true)
+				rawCancel()
 			}
-			stopProgress := func() {}
-			if params.Name == "wait" {
-				if tok := extractProgressToken(params.Meta); len(tok) > 0 {
-					stopProgress = startWaitProgressKeepalive(ctx, progressInterval, tok, writeLine)
-				}
-			}
-			result, callErr := backend.InvokeTool(ctx, callCtx, params.Name, params.Arguments)
-			stopProgress()
-			if callErr != nil {
-				if werr := writeLine(rpcSuccessResponse(req.ID, mcpToolErrorResult(callErr))); werr != nil {
-					return werr
-				}
-				continue
+			nextCallSeq++
+			mySeq := nextCallSeq
+			if reqKey != "" {
+				inFlightMu.Lock()
+				inFlight[reqKey] = cancelFromClient
+				inFlightSeq[reqKey] = mySeq
+				inFlightMu.Unlock()
 			}
 
-			emitListChanged := false
-			if params.Name == "nerv" {
-				var na nervArgs
-				_ = json.Unmarshal(params.Arguments, &na)
-				action := strings.ToLower(strings.TrimSpace(na.Action))
-				switch action {
-				case "start", "attach":
-					if nextID := extractSwarmID(result); nextID != "" {
-						swarmID = nextID
-						if !unlocked {
-							unlocked = true
-							emitListChanged = true
+			callWG.Add(1)
+			go func(sid string, isStatic bool, harness string) {
+				defer func() {
+					if reqKey != "" {
+						inFlightMu.Lock()
+						if inFlightSeq[reqKey] == mySeq {
+							delete(inFlight, reqKey)
+							delete(inFlightSeq, reqKey)
 						}
+						inFlightMu.Unlock()
 					}
-				case "stop":
-					if unlocked {
-						unlocked = false
-						swarmID = ""
-						emitListChanged = true
-					}
-				}
-			}
+					rawCancel()
+					callWG.Done()
+				}()
 
-			if err := writeLine(rpcSuccessResponse(req.ID, mcpToolSuccessResult(result))); err != nil {
-				return err
-			}
-			if emitListChanged {
-				if err := writeLine(rpcNotification{
-					JSONRPC: "2.0",
-					Method:  "notifications/tools/list_changed",
-				}); err != nil {
-					return err
+				if isStatic && sid == "" {
+					resolvedID, attachErr := ensureStaticSwarmAttached(reqCtx)
+					if clientCancelled.Load() || stdioCtx.Err() != nil {
+						return
+					}
+					if attachErr != nil {
+						_ = writeLine(rpcSuccessResponse(reqID, mcpToolErrorResult(
+							fmt.Errorf("当前目录暂无活跃蜂群，请先调用 nerv(action=\"start\"|\"attach\") 启动或附着蜂群后再调用 %q（自动附着失败: %v）", toolName, attachErr),
+						)))
+						return
+					}
+					sid = resolvedID
 				}
-			}
+
+				callCtx := CallContext{
+					SwarmID:       sid,
+					AgentName:     agentName,
+					Role:          RoleCoordinator,
+					AgentRole:     core.AgentRoleCoordinator,
+					Actor:         actor,
+					WorkDir:       opts.DefaultWorkDir,
+					ClientHarness: harness,
+				}
+				stopProgress := func() {}
+				if toolName == "wait" && len(progressTok) > 0 {
+					stopProgress = startWaitProgressKeepalive(reqCtx, progressInterval, progressTok, writeLine)
+				}
+				result, callErr := backend.InvokeTool(reqCtx, callCtx, toolName, toolArgs)
+				stopProgress()
+				if clientCancelled.Load() || stdioCtx.Err() != nil {
+					return
+				}
+				if callErr != nil {
+					_ = writeLine(rpcSuccessResponse(reqID, mcpToolErrorResult(callErr)))
+					return
+				}
+				_ = writeLine(rpcSuccessResponse(reqID, mcpToolSuccessResult(result)))
+			}(curSwarmID, curStatic, curHarness)
 
 		default:
 			if err := writeLine(rpcErrorResponse(req.ID, rpcCodeMethodNotFound, fmt.Sprintf("不支持的 MCP 方法 %q", req.Method))); err != nil {

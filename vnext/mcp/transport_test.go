@@ -202,7 +202,7 @@ func (stubDenyAuth) Authenticate(context.Context, core.AuthMetadata) (core.Actor
 	return core.Actor{}, core.ErrUnauthenticated
 }
 
-// TestStdioPreSwarmUnlockFlowAndCustomClient 验证 Stdio 未建群 1 工具 -> nerv(start) 推送 list_changed -> 解锁 6 工具，以及可注入 RPC 客户端。
+// TestStdioPreSwarmUnlockFlowAndCustomClient 验证 Stdio 未建群 1 工具 -> nerv(start) 推送 list_changed -> 解锁 8 工具，以及可注入 RPC 客户端。
 func TestStdioPreSwarmUnlockFlowAndCustomClient(t *testing.T) {
 	t.Run("直连本机 Engine 完整解锁闭环", func(t *testing.T) {
 		store := newMemStore()
@@ -219,45 +219,60 @@ func TestStdioPreSwarmUnlockFlowAndCustomClient(t *testing.T) {
 		}
 		defer eng.Close()
 
-		input := strings.Join([]string{
-			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
-			`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
-			`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
-			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"post","arguments":{"text":"未启群尝试发帖"}}}`,
-			fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nerv","arguments":{"action":"start","title":"Stdio蜂群","work_dir":%q}}}`, workDir),
-			`{"jsonrpc":"2.0","id":5,"method":"tools/list"}`,
-			`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"post","arguments":{"text":"已解锁发帖"}}}`,
-			`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read","arguments":{"since":0}}}`,
-			`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"nerv","arguments":{"action":"stop"}}}`,
-			`{"jsonrpc":"2.0","id":9,"method":"tools/list"}`,
-		}, "\n") + "\n"
-
-		var out bytes.Buffer
-		if err := mcp.ServeStdio(context.Background(), strings.NewReader(input), &out, mcp.StdioOptions{
-			Engine:         eng,
-			DefaultWorkDir: workDir,
-		}); err != nil {
-			t.Fatalf("ServeStdio 执行失败: %v", err)
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- mcp.ServeStdio(context.Background(), inR, outW, mcp.StdioOptions{
+				Engine:         eng,
+				DefaultWorkDir: workDir,
+			})
+			_ = outW.Close()
+		}()
+		br := bufio.NewReader(outR)
+		send := func(line string) {
+			t.Helper()
+			if _, werr := io.WriteString(inW, line+"\n"); werr != nil {
+				t.Fatalf("写入 Stdio 请求失败: %v", werr)
+			}
+		}
+		readFrame := func() testRPCResp {
+			t.Helper()
+			line, rerr := br.ReadBytes('\n')
+			if rerr != nil {
+				t.Fatalf("读取 Stdio 输出失败: %v", rerr)
+			}
+			var f testRPCResp
+			if uerr := json.Unmarshal(bytes.TrimSpace(line), &f); uerr != nil {
+				t.Fatalf("解析 Stdio 输出帧失败: %v (line=%s)", uerr, line)
+			}
+			return f
 		}
 
-		// 逐行解析输出，核验所有响应与 notifications/tools/list_changed 通知顺序。
 		var frames []testRPCResp
-		scanner := bufio.NewReader(&out)
-		for {
-			line, err := scanner.ReadBytes('\n')
-			if len(bytes.TrimSpace(line)) > 0 {
-				var f testRPCResp
-				if uerr := json.Unmarshal(line, &f); uerr != nil {
-					t.Fatalf("解析 Stdio 输出帧失败: %v (line=%s)", uerr, line)
-				}
-				frames = append(frames, f)
-			}
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				t.Fatalf("读取 Stdio 输出失败: %v", err)
-			}
+		send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`)
+		frames = append(frames, readFrame())
+		send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+		send(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+		frames = append(frames, readFrame())
+		send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"post","arguments":{"text":"未启群尝试发帖"}}}`)
+		frames = append(frames, readFrame())
+		send(fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nerv","arguments":{"action":"start","title":"Stdio蜂群","work_dir":%q}}}`, workDir))
+		frames = append(frames, readFrame(), readFrame())
+		send(`{"jsonrpc":"2.0","id":5,"method":"tools/list"}`)
+		frames = append(frames, readFrame())
+		send(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"post","arguments":{"text":"已解锁发帖"}}}`)
+		frames = append(frames, readFrame())
+		send(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read","arguments":{"since":0}}}`)
+		frames = append(frames, readFrame())
+		send(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"nerv","arguments":{"action":"stop"}}}`)
+		frames = append(frames, readFrame(), readFrame())
+		send(`{"jsonrpc":"2.0","id":9,"method":"tools/list"}`)
+		frames = append(frames, readFrame())
+
+		_ = inW.Close()
+		if err := <-errCh; err != nil {
+			t.Fatalf("ServeStdio 执行失败: %v", err)
 		}
 
 		// 预期帧序：
@@ -266,14 +281,14 @@ func TestStdioPreSwarmUnlockFlowAndCustomClient(t *testing.T) {
 		// 2: id=3 post 未启群被拒 (-32003)
 		// 3: id=4 nerv(start) 成功
 		// 4: notification notifications/tools/list_changed (解锁)
-		// 5: id=5 tools/list (coordinator 6 工具)
+		// 5: id=5 tools/list (coordinator 8 工具)
 		// 6: id=6 post 成功
 		// 7: id=7 read 读到刚才发帖
 		// 8: id=8 nerv(stop) 成功
 		// 9: notification notifications/tools/list_changed (回锁)
 		// 10: id=9 tools/list (回到 pre_swarm 1 工具)
 		if len(frames) != 11 {
-			t.Fatalf("Stdio 输出帧数应为 11，实际 %d:\n%s", len(frames), out.String())
+			t.Fatalf("Stdio 输出帧数应为 11，实际 %d", len(frames))
 		}
 
 		var initRes struct {
@@ -306,7 +321,7 @@ func TestStdioPreSwarmUnlockFlowAndCustomClient(t *testing.T) {
 		}
 		sumCoord := sha256.Sum256(frames[5].Result)
 		if hex.EncodeToString(sumCoord[:]) != coordDigest {
-			t.Fatalf("解锁后 tools/list 必须匹配 RoleCoordinator 6 工具 Golden SHA-256")
+			t.Fatalf("解锁后 tools/list 必须匹配 RoleCoordinator 8 工具 Golden SHA-256")
 		}
 		if frames[6].Error != nil || frames[7].Error != nil {
 			t.Fatalf("解锁后 post/read 应成功执行")
@@ -324,32 +339,59 @@ func TestStdioPreSwarmUnlockFlowAndCustomClient(t *testing.T) {
 	})
 
 	t.Run("注入自定义 StdioClient 转发后端", func(t *testing.T) {
-		var calls []string
+		var (
+			callsMu sync.Mutex
+			calls   []string
+		)
 		customClient := stubStdioClient(func(_ context.Context, call mcp.CallContext, toolName string, _ json.RawMessage) (any, error) {
+			callsMu.Lock()
 			calls = append(calls, fmt.Sprintf("%s@%s:%s", toolName, call.Role, call.SwarmID))
+			callsMu.Unlock()
 			if toolName == "nerv" {
 				return map[string]any{"swarm_id": "remote-swarm-99", "status": "active"}, nil
 			}
 			return map[string]any{"ok": true, "swarm_id": call.SwarmID}, nil
 		})
 
-		input := strings.Join([]string{
-			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nerv","arguments":{"action":"start"}}}`,
-			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent","arguments":{"action":"status"}}}`,
-		}, "\n") + "\n"
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- mcp.ServeStdio(context.Background(), inR, outW, mcp.StdioOptions{
+				Client: customClient,
+			})
+			_ = outW.Close()
+		}()
+		br := bufio.NewReader(outR)
 
-		var out bytes.Buffer
-		if err := mcp.ServeStdio(context.Background(), strings.NewReader(input), &out, mcp.StdioOptions{
-			Client: customClient,
-		}); err != nil {
+		_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nerv","arguments":{"action":"start"}}}`+"\n")
+		line1, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("读取 nerv(start) 响应失败: %v", err)
+		}
+		line2, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("读取 list_changed 通知失败: %v", err)
+		}
+		_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent","arguments":{"action":"status"}}}`+"\n")
+		line3, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("读取 agent(status) 响应失败: %v", err)
+		}
+		_ = inW.Close()
+		if err := <-errCh; err != nil {
 			t.Fatalf("自定义 Client ServeStdio 失败: %v", err)
 		}
+		outStr := line1 + line2 + line3
+		callsMu.Lock()
+		gotCalls := append([]string(nil), calls...)
+		callsMu.Unlock()
 		wantCalls := []string{"nerv@pre_swarm:", "agent@coordinator:remote-swarm-99"}
-		if strings.Join(calls, ",") != strings.Join(wantCalls, ",") {
-			t.Fatalf("自定义 StdioClient 调用轨迹不匹配: got=%v want=%v", calls, wantCalls)
+		if strings.Join(gotCalls, ",") != strings.Join(wantCalls, ",") {
+			t.Fatalf("自定义 StdioClient 调用轨迹不匹配: got=%v want=%v", gotCalls, wantCalls)
 		}
-		if !strings.Contains(out.String(), `"notifications/tools/list_changed"`) {
-			t.Fatalf("自定义 Client 启动蜂群后必须发出 list_changed 通知，输出:\n%s", out.String())
+		if !strings.Contains(outStr, `"notifications/tools/list_changed"`) {
+			t.Fatalf("自定义 Client 启动蜂群后必须发出 list_changed 通知，输出:\n%s", outStr)
 		}
 	})
 
@@ -365,15 +407,30 @@ func TestStdioPreSwarmUnlockFlowAndCustomClient(t *testing.T) {
 				"arguments": map[string]any{"text": bigText},
 			},
 		})
-		var out bytes.Buffer
-		if err := mcp.ServeStdio(context.Background(), bytes.NewReader(append(line, '\n')), &out, mcp.StdioOptions{
-			Engine:         env.eng,
-			InitialSwarmID: env.swarmID,
-		}); err != nil {
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- mcp.ServeStdio(context.Background(), inR, outW, mcp.StdioOptions{
+				Engine:         env.eng,
+				InitialSwarmID: env.swarmID,
+			})
+			_ = outW.Close()
+		}()
+		br := bufio.NewReader(outR)
+		if _, err := inW.Write(append(line, '\n')); err != nil {
+			t.Fatalf("写入 70KB 帧失败: %v", err)
+		}
+		respLine, err := br.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("读取 70KB 帧响应失败: %v", err)
+		}
+		_ = inW.Close()
+		if err := <-errCh; err != nil {
 			t.Fatalf("70KB 单行 JSON-RPC 帧不应被截断或报错: %v", err)
 		}
 		var resp testRPCResp
-		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+		if err := json.Unmarshal(bytes.TrimSpace(respLine), &resp); err != nil {
 			t.Fatalf("解析 70KB 帧响应失败: %v", err)
 		}
 		if resp.Error != nil {
@@ -386,7 +443,7 @@ func TestStdioPreSwarmUnlockFlowAndCustomClient(t *testing.T) {
 			IsError bool `json:"isError"`
 		}
 		if err := json.Unmarshal(resp.Result, &callRes); err != nil || callRes.IsError || len(callRes.Content) == 0 {
-			t.Fatalf("解析 70KB tools/call 结果失败: %s", out.String())
+			t.Fatalf("解析 70KB tools/call 结果失败: %s", string(respLine))
 		}
 		var payload map[string]any
 		if err := json.Unmarshal([]byte(callRes.Content[0].Text), &payload); err != nil {
@@ -925,19 +982,37 @@ func TestServeStdioProxyEndToEnd(t *testing.T) {
 			t.Fatalf("错误令牌应返回 isError=true 且不解锁，输出: %s", badOut.String())
 		}
 
-		// 正确令牌 nerv(attach) 成功附着 env.swarmID 并解锁 6 工具。
-		input := strings.Join([]string{
-			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nerv","arguments":{"action":"attach"}}}`,
-			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent","arguments":{"action":"status"}}}`,
-		}, "\n") + "\n"
-		var okOut bytes.Buffer
-		if err := mcp.ServeStdioProxy(context.Background(), strings.NewReader(input), &okOut, mcp.StdioProxyConfig{
-			BaseURL:   srv.URL,
-			AuthToken: "good-token",
-		}); err != nil {
+		// 正确令牌 nerv(attach) 成功附着 env.swarmID 并解锁 8 工具。
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- mcp.ServeStdioProxy(context.Background(), inR, outW, mcp.StdioProxyConfig{
+				BaseURL:   srv.URL,
+				AuthToken: "good-token",
+			})
+			_ = outW.Close()
+		}()
+		br := bufio.NewReader(outR)
+		_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nerv","arguments":{"action":"attach"}}}`+"\n")
+		l1, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("读取 attach 响应失败: %v", err)
+		}
+		l2, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("读取 list_changed 通知失败: %v", err)
+		}
+		_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent","arguments":{"action":"status"}}}`+"\n")
+		l3, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("读取 agent(status) 响应失败: %v", err)
+		}
+		_ = inW.Close()
+		if err := <-errCh; err != nil {
 			t.Fatalf("ServeStdioProxy attach 失败: %v", err)
 		}
-		outStr := okOut.String()
+		outStr := l1 + l2 + l3
 		if !strings.Contains(outStr, `"notifications/tools/list_changed"`) || !strings.Contains(outStr, env.swarmID) {
 			t.Fatalf("nerv(attach) 应附着 %s 并解锁后续 agent(status)，输出:\n%s", env.swarmID, outStr)
 		}
@@ -1057,40 +1132,72 @@ func TestStdioWaitProgressKeepaliveAndOrdering(t *testing.T) {
 
 	t.Run("数字 progressToken、无 token 及非 wait 工具行为正确", func(t *testing.T) {
 		env := newTestEnv(t, testEnvOpts{waitTimeout: 60 * time.Millisecond})
-		input := strings.Join([]string{
-			// 1. 非 wait 工具即便传 progressToken 也不发 progress
-			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"since":0},"_meta":{"progressToken":99}}}`,
-			// 2. wait 不传 progressToken 不发 progress，正常返回 quiet
-			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wait","arguments":{"since":0}}}`,
-			// 3. wait 传数字 progressToken 收到 progress 通知后以 quiet 结束
-			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wait","arguments":{"since":0},"_meta":{"progressToken":42}}}`,
-		}, "\n") + "\n"
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- mcp.ServeStdio(context.Background(), inR, outW, mcp.StdioOptions{
+				Engine:           env.eng,
+				InitialSwarmID:   env.swarmID,
+				ProgressInterval: 15 * time.Millisecond,
+			})
+			_ = outW.Close()
+		}()
+		br := bufio.NewReader(outR)
+		send := func(line string) {
+			t.Helper()
+			if _, werr := io.WriteString(inW, line+"\n"); werr != nil {
+				t.Fatalf("写入请求失败: %v", werr)
+			}
+		}
+		readFrame := func() rpcFrame {
+			t.Helper()
+			line, rerr := br.ReadBytes('\n')
+			if rerr != nil {
+				t.Fatalf("读取帧失败: %v", rerr)
+			}
+			var f rpcFrame
+			if uerr := json.Unmarshal(bytes.TrimSpace(line), &f); uerr != nil {
+				t.Fatalf("解析输出帧失败: %v (line=%s)", uerr, line)
+			}
+			return f
+		}
 
-		var out bytes.Buffer
-		if err := mcp.ServeStdio(context.Background(), strings.NewReader(input), &out, mcp.StdioOptions{
-			Engine:           env.eng,
-			InitialSwarmID:   env.swarmID,
-			ProgressInterval: 15 * time.Millisecond,
-		}); err != nil {
+		// 1. 非 wait 工具即便传 progressToken 也不发 progress
+		send(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"since":0},"_meta":{"progressToken":99}}}`)
+		f1 := readFrame()
+		if string(f1.ID) != "1" || f1.Method != "" {
+			t.Fatalf("首帧应直接是 id=1 响应（无 progress），实际: %+v", f1)
+		}
+
+		// 2. wait 不传 progressToken 不发 progress，正常返回 quiet
+		send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wait","arguments":{"since":0}}}`)
+		f2 := readFrame()
+		if string(f2.ID) != "2" || f2.Method != "" {
+			t.Fatalf("第二帧应直接是 id=2 响应（无 progress），实际: %+v", f2)
+		}
+
+		// 3. wait 传数字 progressToken 收到 progress 通知后以 quiet 结束
+		send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wait","arguments":{"since":0},"_meta":{"progressToken":42}}}`)
+		var progressFrames []rpcFrame
+		var last rpcFrame
+		for {
+			f := readFrame()
+			if f.Method == "notifications/progress" {
+				progressFrames = append(progressFrames, f)
+				continue
+			}
+			last = f
+			break
+		}
+		_ = inW.Close()
+		if err := <-errCh; err != nil {
 			t.Fatalf("ServeStdio 执行失败: %v", err)
 		}
 
-		var frames []rpcFrame
-		for _, rawLine := range strings.Split(strings.TrimSpace(out.String()), "\n") {
-			var f rpcFrame
-			if err := json.Unmarshal([]byte(rawLine), &f); err != nil {
-				t.Fatalf("解析输出帧失败: %v (line=%s)", err, rawLine)
-			}
-			frames = append(frames, f)
+		if len(progressFrames) < 1 {
+			t.Fatalf("id=3 wait 应至少收到 1 条数字 progressToken 保活通知")
 		}
-
-		if len(frames) < 4 {
-			t.Fatalf("期望至少 4 帧（id=1、id=2、>=1 个 progress、id=3），实际 %d:\n%s", len(frames), out.String())
-		}
-		if string(frames[0].ID) != "1" || string(frames[1].ID) != "2" {
-			t.Fatalf("前两帧应直接是 id=1 与 id=2 响应（无 progress），实际: %+v %+v", frames[0], frames[1])
-		}
-		last := frames[len(frames)-1]
 		var waitCallRes struct {
 			Content []struct {
 				Text string `json:"text"`
@@ -1103,10 +1210,7 @@ func TestStdioWaitProgressKeepaliveAndOrdering(t *testing.T) {
 		if string(last.ID) != "3" || !strings.Contains(waitCallRes.Content[0].Text, `"status":"quiet"`) {
 			t.Fatalf("尾帧必须为 id=3 quiet 响应，实际: %+v (text=%s)", last, waitCallRes.Content[0].Text)
 		}
-		for _, pf := range frames[2 : len(frames)-1] {
-			if pf.Method != "notifications/progress" {
-				t.Fatalf("id=3 响应前中间帧必须均为 notifications/progress，实际: %+v", pf)
-			}
+		for _, pf := range progressFrames {
 			var p struct {
 				ProgressToken int    `json:"progressToken"`
 				Progress      int    `json:"progress"`

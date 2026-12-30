@@ -25,6 +25,9 @@ const (
 	ProtocolVersion = "2025-03-26"
 	// DefaultWaitTimeout 为 wait 默认休眠心跳超时（5 分钟，搭配 MCP notifications/progress 协议保活）。
 	DefaultWaitTimeout = 300 * time.Second
+	// AntigravityDefaultWaitTimeout 与 AntigravityMaxWaitTimeoutSec 为 Antigravity 宿主安全休眠上限（稳妥低于其不可续期的 180s MCP 硬超时）。
+	AntigravityDefaultWaitTimeout = 120 * time.Second
+	AntigravityMaxWaitTimeoutSec  = 150
 	// MinWaitTimeoutSec 与 MaxWaitTimeoutSec 为 wait.timeout_sec 的合法秒数范围（1 秒至 30 分钟）。
 	MinWaitTimeoutSec = 1
 	MaxWaitTimeoutSec = 1800
@@ -101,12 +104,13 @@ type SessionBinding struct {
 
 // CallContext 承载单次工具调用的归因身份与作用域上下文。
 type CallContext struct {
-	SwarmID   string
-	AgentName string
-	Role      EndpointRole
-	AgentRole core.AgentRole
-	Actor     core.Actor
-	WorkDir   string
+	SwarmID       string
+	AgentName     string
+	Role          EndpointRole
+	AgentRole     core.AgentRole
+	Actor         core.Actor
+	WorkDir       string
+	ClientHarness string
 }
 
 // Engine 是受管静态 HTTP 端点池与外部宿主 Stdio 共用的唯一 MCP 执行内核。
@@ -426,6 +430,7 @@ func (e *Engine) InvokeTool(ctx context.Context, call CallContext, toolName stri
 }
 
 func (e *Engine) normalizeCallContext(call CallContext) CallContext {
+	call.ClientHarness = strings.ToLower(strings.TrimSpace(call.ClientHarness))
 	if strings.TrimSpace(call.Actor.OwnerID) == "" {
 		call.Actor.OwnerID = core.DefaultOwnerID
 	}
@@ -526,7 +531,7 @@ func (e *Engine) handleNervStart(ctx context.Context, call CallContext, args ner
 		Depth:     0,
 		OwnerID:   call.Actor.OwnerID,
 		NodeID:    e.localNodeID,
-		Harness:   e.resolveDefaultHarness(ctx),
+		Harness:   e.resolveCoordinatorHarness(ctx, call.ClientHarness),
 		Model:     e.defaultModel,
 		Effort:    e.defaultEffort,
 		Workspace: core.WorkspaceModeInherit,
@@ -591,7 +596,7 @@ func (e *Engine) buildForumHighlights(ctx context.Context, projectID string, lim
 }
 
 func (e *Engine) handleNervAttach(ctx context.Context, call CallContext, args nervArgs) (any, error) {
-	swarm, err := e.findTargetSwarm(ctx, call.SwarmID, args, true)
+	swarm, err := e.findTargetSwarm(ctx, call, args, true)
 	if err != nil {
 		return nil, err
 	}
@@ -651,7 +656,7 @@ func (e *Engine) handleNervStatus(ctx context.Context, call CallContext, args ne
 }
 
 func (e *Engine) handleNervStop(ctx context.Context, call CallContext, args nervArgs) (any, error) {
-	swarm, err := e.findTargetSwarm(ctx, call.SwarmID, args, true)
+	swarm, err := e.findTargetSwarm(ctx, call, args, true)
 	if err != nil {
 		return nil, err
 	}
@@ -685,11 +690,11 @@ func (e *Engine) handleNervStop(ctx context.Context, call CallContext, args nerv
 	}, nil
 }
 
-func (e *Engine) findTargetSwarm(ctx context.Context, callSwarmID string, args nervArgs, activeOnly bool) (core.SwarmInfo, error) {
+func (e *Engine) findTargetSwarm(ctx context.Context, call CallContext, args nervArgs, activeOnly bool) (core.SwarmInfo, error) {
 	if id := strings.TrimSpace(args.SwarmID); id != "" {
 		return e.store.GetSwarm(ctx, id)
 	}
-	if id := strings.TrimSpace(callSwarmID); id != "" && strings.TrimSpace(args.Title) == "" && strings.TrimSpace(args.WorkDir) == "" {
+	if id := strings.TrimSpace(call.SwarmID); id != "" && strings.TrimSpace(args.Title) == "" && strings.TrimSpace(args.WorkDir) == "" {
 		return e.store.GetSwarm(ctx, id)
 	}
 	swarms, err := e.store.ListSwarms(ctx)
@@ -698,8 +703,12 @@ func (e *Engine) findTargetSwarm(ctx context.Context, callSwarmID string, args n
 	}
 	wantTitle := strings.TrimSpace(args.Title)
 	wantDir := ""
-	if strings.TrimSpace(args.WorkDir) != "" {
-		wantDir = filepath.Clean(strings.TrimSpace(args.WorkDir))
+	if rawWD := strings.TrimSpace(args.WorkDir); rawWD != "" {
+		resolved, rErr := e.resolveStartWorkDir(rawWD, call.WorkDir)
+		if rErr != nil {
+			return core.SwarmInfo{}, rErr
+		}
+		wantDir = resolved
 	}
 
 	var matched *core.SwarmInfo
@@ -727,11 +736,15 @@ func (e *Engine) findTargetSwarm(ctx context.Context, callSwarmID string, args n
 
 func (e *Engine) resolveStartWorkDir(argDir, callDir string) (string, error) {
 	dir := strings.TrimSpace(argDir)
-	if dir == "" {
-		dir = strings.TrimSpace(callDir)
+	base := strings.TrimSpace(callDir)
+	if base == "" {
+		base = e.defaultWorkDir
 	}
-	if dir == "" {
-		dir = e.defaultWorkDir
+	switch {
+	case dir == "":
+		dir = base
+	case !filepath.IsAbs(dir) && base != "":
+		dir = filepath.Join(base, dir)
 	}
 	if dir == "" {
 		var err error
@@ -745,6 +758,23 @@ func (e *Engine) resolveStartWorkDir(argDir, callDir string) (string, error) {
 		return "", fmt.Errorf("解析工作目录失败: %w", err)
 	}
 	return filepath.Clean(abs), nil
+}
+
+func (e *Engine) resolveCoordinatorHarness(ctx context.Context, clientHarness string) string {
+	ch := strings.ToLower(strings.TrimSpace(clientHarness))
+	if ch != "" {
+		if e.runner == nil {
+			return ch
+		}
+		if caps, err := e.runner.Harnesses(ctx); err == nil {
+			for _, c := range caps {
+				if c.Available && strings.EqualFold(strings.TrimSpace(c.Name), ch) {
+					return strings.TrimSpace(c.Name)
+				}
+			}
+		}
+	}
+	return e.resolveDefaultHarness(ctx)
 }
 
 func (e *Engine) resolveDefaultHarness(ctx context.Context) string {

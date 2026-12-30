@@ -106,9 +106,9 @@ func TestSchemaBudgetsToolCountsAndDeterminism(t *testing.T) {
 			role, len(tools), len(raw3), estTokens, spec.maxTokens, gotDigest[:16])
 	}
 
-	// 4 个角色的 Golden SHA-256 必须两两不同，且 pre_swarm 与 arbiter 保持 100% 零改动冻结。
+	// 4 个角色的 Golden SHA-256 必须两两不同，worker/coordinator/arbiter 保持零改动冻结。
 	const (
-		wantPreSwarmPrefix    = "546843ff4fb594b6"
+		wantPreSwarmPrefix    = "ea6115882e82bc16"
 		wantWorkerPrefix      = "73b4a69570977a5e"
 		wantCoordinatorPrefix = "672dc326ada4b4bc"
 		wantArbiterPrefix     = "68ea7ff3460fffb2"
@@ -132,6 +132,50 @@ func TestSchemaBudgetsToolCountsAndDeterminism(t *testing.T) {
 			t.Fatalf("角色 %s 与 %s 的 Golden SHA-256 发生意外碰撞: %s", prev, r, d)
 		}
 		seen[d] = r
+	}
+}
+
+// TestCanonicalStaticCoordinatorToolsListJSON 验证静态主控 9 工具列表的确定性字节序、工具顺序与防御性拷贝。
+func TestCanonicalStaticCoordinatorToolsListJSON(t *testing.T) {
+	raw1, err := mcp.CanonicalStaticCoordinatorToolsListJSON()
+	if err != nil {
+		t.Fatalf("CanonicalStaticCoordinatorToolsListJSON 失败: %v", err)
+	}
+	raw2, err := mcp.CanonicalStaticCoordinatorToolsListJSON()
+	if err != nil {
+		t.Fatalf("二次 CanonicalStaticCoordinatorToolsListJSON 失败: %v", err)
+	}
+	if !bytes.Equal(raw1, raw2) {
+		t.Fatal("静态主控 9 工具列表 JSON 不具备确定性字节序")
+	}
+	if !json.Valid(raw1) {
+		t.Fatalf("静态主控 9 工具列表输出非法 JSON: %s", raw1)
+	}
+	raw1[0] = 'X'
+	raw3, err := mcp.CanonicalStaticCoordinatorToolsListJSON()
+	if err != nil || raw3[0] == 'X' {
+		t.Fatalf("CanonicalStaticCoordinatorToolsListJSON 未返回防御性拷贝: err=%v", err)
+	}
+
+	var parsed struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(raw3, &parsed); err != nil {
+		t.Fatalf("解析静态主控工具列表失败: %v", err)
+	}
+	wantNames := []string{"nerv", "agent", "post", "read", "wait", "recall", "room", "forum", "debate"}
+	gotNames := make([]string, len(parsed.Tools))
+	for i, tool := range parsed.Tools {
+		gotNames[i] = tool.Name
+	}
+	if !slices.Equal(gotNames, wantNames) {
+		t.Fatalf("静态主控工具列表不匹配: got=%v want=%v", gotNames, wantNames)
+	}
+	if !strings.Contains(parsed.Tools[0].Description, "解锁8工具") {
+		t.Fatalf("nerv 工具描述应更新为解锁8工具，实际: %q", parsed.Tools[0].Description)
 	}
 }
 

@@ -1108,9 +1108,9 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64) *holderv1.HolderS
 	args = append(args, "app-server", "--stdio")
 	if spec.McpEndpointURL != "" {
 		// 单次 MCP 透传，绝不写 ~/.codex/config.toml；
-		// 当用户或系统配置定义了宿主 [mcp_servers.nerv] / [mcp_servers.nerv-swarm] 时仅显式禁用本工具的宿主 stdio 入口，
+		// 当用户或系统配置定义了宿主 [mcp_servers.nerv] / [mcp_servers.nerv-swarm] / [mcp_servers.nerv_swarm] 时仅显式禁用本工具的宿主 stdio 入口，
 		// 避免受管 Worker 误拉宿主 stdio MCP，绝不触碰用户的其他个人 MCP；未定义时严禁注入孤立 enabled=false（Codex 0.180.0 会报 invalid transport）。
-		for _, hostKey := range []string{hostMCPServerKey, "nerv-swarm"} {
+		for _, hostKey := range []string{hostMCPServerKey, "nerv-swarm", "nerv_swarm"} {
 			if codexStartupConfigHasMCPServer(env, hostKey) {
 				args = append(args, "-c", fmt.Sprintf("mcp_servers.%s.enabled=false", hostKey))
 			}

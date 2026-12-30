@@ -244,7 +244,7 @@ func TestRound1P04bHarnessEnvDiscoveryAndValidation(t *testing.T) {
 		}{
 			{"serve", []string{"-harness-env"}},
 			{"join", []string{"-harness-env"}},
-			{"mcp", []string{"-addr", "-token", "-harness-env"}},
+			{"mcp", []string{"-addr", "-token", "-static-tools", "-harness-env"}},
 		} {
 			var out, errBuf bytes.Buffer
 			if err := run(context.Background(), []string{tc.cmd, "--help"}, strings.NewReader(""), &out, &errBuf); err != nil {
@@ -629,4 +629,76 @@ func TestDefaultDataDirPrecedence(t *testing.T) {
 	if err != nil || got != primaryDir {
 		t.Fatalf("NERV_SWARM_DATA_DIR 应优先于 NERV_DATA_DIR 返回 %q，实际 got=%q err=%v", primaryDir, got, err)
 	}
+}
+
+// TestMCPStaticToolsFlagProxyAndInProcess 验证 nerv-swarm mcp --static-tools 在代理模式与进程内回退模式下
+// 均声明 listChanged:false 并静态暴露全部 9 枚主控工具。
+func TestMCPStaticToolsFlagProxyAndInProcess(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+
+	verifyStaticOutput := func(t *testing.T, args []string) {
+		t.Helper()
+		input := strings.Join([]string{
+			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"custom-host","version":"1.0"}}}`,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		}, "\n") + "\n"
+		var out, errBuf bytes.Buffer
+		if err := run(context.Background(), args, strings.NewReader(input), &out, &errBuf); err != nil {
+			t.Fatalf("运行 %v 失败: %v (stderr=%s)", args, err, errBuf.String())
+		}
+		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("期望输出 2 帧，实际 %d:\n%s", len(lines), out.String())
+		}
+		if !strings.Contains(lines[0], `"listChanged":false`) {
+			t.Fatalf("--static-tools 下 initialize 必须声明 listChanged=false，实际: %s", lines[0])
+		}
+		var listResp struct {
+			Result struct {
+				Tools []struct {
+					Name string `json:"name"`
+				} `json:"tools"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
+			t.Fatalf("解析 tools/list 响应失败: %v (%s)", err, lines[1])
+		}
+		if len(listResp.Result.Tools) != 9 || listResp.Result.Tools[0].Name != "nerv" || listResp.Result.Tools[8].Name != "debate" {
+			t.Fatalf("--static-tools 下应静态暴露 9 枚主控工具，实际: %+v", listResp.Result.Tools)
+		}
+	}
+
+	t.Run("进程内回退模式透传 --static-tools", func(t *testing.T) {
+		verifyStaticOutput(t, []string{
+			"mcp",
+			"--data-dir", t.TempDir(),
+			"--work-dir", workDir,
+			"--static-tools",
+		})
+	})
+
+	t.Run("代理模式透传 --static-tools", func(t *testing.T) {
+		rt, err := app.New(context.Background(), app.Config{
+			DataDir:    t.TempDir(),
+			WorkDir:    workDir,
+			ListenAddr: "127.0.0.1:0",
+			Runner:     driverbridge.NewMockBridgeRunner(),
+		})
+		if err != nil {
+			t.Fatalf("启动测试 Runtime 失败: %v", err)
+		}
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = rt.Close(closeCtx)
+		}()
+
+		verifyStaticOutput(t, []string{
+			"mcp",
+			"--addr", rt.BaseURL(),
+			"--work-dir", workDir,
+			"--static-tools",
+		})
+	})
 }

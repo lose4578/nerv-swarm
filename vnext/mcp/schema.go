@@ -87,7 +87,8 @@ var (
 		RoleCoordinator,
 		RoleArbiter,
 	}
-	frozenEndpoints = initFrozenEndpoints()
+	frozenEndpoints            = initFrozenEndpoints()
+	staticCoordinatorToolsJSON = marshalCanonicalToolsList(append(preSwarmTools(), coordinatorTools()...))
 )
 
 func initFrozenEndpoints() map[EndpointRole]frozenEndpoint {
@@ -196,6 +197,11 @@ func CanonicalToolsListJSON(role EndpointRole) ([]byte, error) {
 	return bytes.Clone(ep.canonJSON), nil
 }
 
+// CanonicalStaticCoordinatorToolsListJSON 返回静态主控模式按确定性字节序冻结的 9 工具列表 JSON（nerv + coordinatorTools，防御性拷贝）。
+func CanonicalStaticCoordinatorToolsListJSON() ([]byte, error) {
+	return bytes.Clone(staticCoordinatorToolsJSON), nil
+}
+
 // EndpointGoldenDigest 返回指定角色端点冻结 tools/list JSON 的 SHA-256 十六进制摘要。
 func EndpointGoldenDigest(role EndpointRole) (string, error) {
 	ep, ok := frozenEndpoints[role]
@@ -227,7 +233,7 @@ func preSwarmTools() []ToolSpec {
 	return []ToolSpec{
 		{
 			Name:        "nerv",
-			Description: "启停或附着蜂群；start/attach后解锁6工具",
+			Description: "启停或附着蜂群；start/attach后解锁8工具",
 			Properties: []ToolProperty{
 				{Name: "action", Type: "string", Description: "操作类型", Enum: []string{"start", "attach", "status", "stop"}},
 				{Name: "title", Type: "string", Description: "蜂群标题"},

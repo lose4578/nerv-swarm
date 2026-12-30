@@ -108,11 +108,15 @@ func TestSetupDetectAndInteractiveToggle(t *testing.T) {
 	if _, err := toml.Decode(codexStr, &codexDoc); err != nil {
 		t.Fatalf("生成的 config.toml 语法非法: %v\n%s", err, codexStr)
 	}
-	if codexDoc.MCPServers["nerv-swarm"].Command != binPath ||
-		len(codexDoc.MCPServers["nerv-swarm"].Args) != 1 ||
-		codexDoc.MCPServers["nerv-swarm"].Args[0] != "mcp" ||
-		codexDoc.MCPServers["nerv-swarm"].ToolTimeoutSec != 600 {
-		t.Fatalf("Codex nerv-swarm TOML 节异常: %+v", codexDoc.MCPServers["nerv-swarm"])
+	if codexDoc.MCPServers["nerv_swarm"].Command != binPath ||
+		len(codexDoc.MCPServers["nerv_swarm"].Args) != 2 ||
+		codexDoc.MCPServers["nerv_swarm"].Args[0] != "mcp" ||
+		codexDoc.MCPServers["nerv_swarm"].Args[1] != "--static-tools" ||
+		codexDoc.MCPServers["nerv_swarm"].ToolTimeoutSec != 600 {
+		t.Fatalf("Codex nerv_swarm TOML 节异常: %+v", codexDoc.MCPServers["nerv_swarm"])
+	}
+	if _, hasOld := codexDoc.MCPServers["nerv-swarm"]; hasOld {
+		t.Fatalf("Codex 不应保留旧键 nerv-swarm:\n%s", codexStr)
 	}
 
 	// 3. 验证 Antigravity 主配置与已存在的旧版镜像同步写入且保留 cloudflare
@@ -178,8 +182,8 @@ func TestSetupDetectAndInteractiveToggle(t *testing.T) {
 		t.Fatalf("卸载失败: %v", err)
 	}
 	codexAfter, _ := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
-	if strings.Contains(string(codexAfter), "[mcp_servers.nerv-swarm]") {
-		t.Fatalf("卸载后仍残留 nerv-swarm:\n%s", string(codexAfter))
+	if strings.Contains(string(codexAfter), "[mcp_servers.nerv_swarm]") || strings.Contains(string(codexAfter), "[mcp_servers.nerv-swarm]") {
+		t.Fatalf("卸载后仍残留 nerv_swarm/nerv-swarm:\n%s", string(codexAfter))
 	}
 	if !strings.Contains(string(codexAfter), "# 个人保留注释") || !strings.Contains(string(codexAfter), "[mcp_servers.serena]") {
 		t.Fatalf("卸载破坏了原有 Codex 配置:\n%s", string(codexAfter))
@@ -287,5 +291,99 @@ func TestSetupRejectsCorruptCodexTOML(t *testing.T) {
 	err := runSetupWithEnv(context.Background(), []string{"--agents", "codex", "--binary", "/usr/local/bin/nerv-swarm"}, env, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
 	if err == nil {
 		t.Fatalf("损坏的 TOML 应当明确报错拒绝覆盖")
+	}
+}
+
+// TestSetupCodexMigrationFromLegacyKey 验证 Codex 从旧键 [mcp_servers.nerv-swarm] 平滑升级迁移至 [mcp_servers.nerv_swarm]
+// 并写入 args = ["mcp", "--static-tools"]，同时兼容识别与卸载旧键、无损保留注释与其他个人 MCP。
+func TestSetupCodexMigrationFromLegacyKey(t *testing.T) {
+	home := t.TempDir()
+	codexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatalf("创建 .codex 目录失败: %v", err)
+	}
+	cfgPath := filepath.Join(codexDir, "config.toml")
+	legacyTOML := "# 个人保留注释\nmodel = \"gpt-5\"\n\n[mcp_servers.serena]\ncommand = \"uvx\"\nargs = [\"serena\"]\n\n[mcp_servers.nerv-swarm]\ncommand = \"/old/bin/nerv-swarm\"\nargs = [\"mcp\"]\ntool_timeout_sec = 600\n"
+	if err := os.WriteFile(cfgPath, []byte(legacyTOML), 0o600); err != nil {
+		t.Fatalf("写入旧版 config.toml 失败: %v", err)
+	}
+
+	env := newTestSetupEnv(t, home, map[string]string{"codex": "/usr/local/bin/codex"}, nil)
+
+	// 1. 仅存在旧键 nerv-swarm 时，detectSetupAgents 必须识别为已配置。
+	statuses := detectSetupAgents(env)
+	foundCodex := false
+	for _, st := range statuses {
+		if st.Spec.ID == "codex" {
+			foundCodex = true
+			if !st.Configured {
+				t.Fatalf("存在旧键 [mcp_servers.nerv-swarm] 时 isAgentMCPConfigured 应返回 true")
+			}
+		}
+	}
+	if !foundCodex {
+		t.Fatal("detectSetupAgents 未返回 codex 条目")
+	}
+
+	// 2. 执行 setup 迁移：清理旧键 nerv-swarm，写入新键 nerv_swarm + ["--static-tools"]，保留注释与 serena。
+	binPath := "/usr/local/bin/nerv-swarm"
+	var outMig bytes.Buffer
+	if err := runSetupWithEnv(context.Background(), []string{"--agents", "codex", "--binary", binPath, "--json"}, env, strings.NewReader(""), &outMig, &bytes.Buffer{}); err != nil {
+		t.Fatalf("Codex 迁移安装失败: %v", err)
+	}
+	rawAfter, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("读取迁移后 config.toml 失败: %v", err)
+	}
+	afterStr := string(rawAfter)
+	if !strings.Contains(afterStr, "# 个人保留注释") || !strings.Contains(afterStr, "[mcp_servers.serena]") {
+		t.Fatalf("迁移破坏了个人注释或 serena 节:\n%s", afterStr)
+	}
+	if strings.Contains(afterStr, "[mcp_servers.nerv-swarm]") {
+		t.Fatalf("迁移后必须清理旧键 [mcp_servers.nerv-swarm]:\n%s", afterStr)
+	}
+	var doc struct {
+		MCPServers map[string]struct {
+			Command        string   `toml:"command"`
+			Args           []string `toml:"args"`
+			ToolTimeoutSec int      `toml:"tool_timeout_sec"`
+		} `toml:"mcp_servers"`
+	}
+	if _, err := toml.Decode(afterStr, &doc); err != nil {
+		t.Fatalf("迁移后 TOML 非法: %v\n%s", err, afterStr)
+	}
+	entry, ok := doc.MCPServers["nerv_swarm"]
+	if !ok || entry.Command != binPath || len(entry.Args) != 2 || entry.Args[0] != "mcp" || entry.Args[1] != "--static-tools" || entry.ToolTimeoutSec != 600 {
+		t.Fatalf("迁移后 [mcp_servers.nerv_swarm] 不符合预期: ok=%v entry=%+v", ok, entry)
+	}
+
+	// 3. 再次执行应幂等返回 unchanged。
+	var outIdem bytes.Buffer
+	if err := runSetupWithEnv(context.Background(), []string{"--agents", "codex", "--binary", binPath, "--json"}, env, strings.NewReader(""), &outIdem, &bytes.Buffer{}); err != nil {
+		t.Fatalf("幂等重跑失败: %v", err)
+	}
+	var rep setupReport
+	if err := json.Unmarshal(outIdem.Bytes(), &rep); err != nil {
+		t.Fatalf("解析幂等报告失败: %v", err)
+	}
+	for _, ch := range rep.Changes {
+		if ch.Action != "unchanged" {
+			t.Fatalf("迁移后重跑应为 unchanged，实际: %+v", ch)
+		}
+	}
+
+	// 4. 验证仅存在旧键 [mcp_servers.nerv-swarm] 时直接 --uninstall --yes 也能自动选中并干净移除。
+	if err := os.WriteFile(cfgPath, []byte(legacyTOML), 0o600); err != nil {
+		t.Fatalf("重写旧版 config.toml 失败: %v", err)
+	}
+	if err := runSetupWithEnv(context.Background(), []string{"--uninstall", "--yes", "--binary", binPath}, env, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
+		t.Fatalf("卸载旧键失败: %v", err)
+	}
+	uninstalledRaw, _ := os.ReadFile(cfgPath)
+	if strings.Contains(string(uninstalledRaw), "nerv-swarm") || strings.Contains(string(uninstalledRaw), "nerv_swarm") {
+		t.Fatalf("卸载后仍残留 nerv 键:\n%s", string(uninstalledRaw))
+	}
+	if !strings.Contains(string(uninstalledRaw), "# 个人保留注释") || !strings.Contains(string(uninstalledRaw), "[mcp_servers.serena]") {
+		t.Fatalf("卸载破坏了原有注释或 serena 节:\n%s", string(uninstalledRaw))
 	}
 }

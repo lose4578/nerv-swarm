@@ -14,10 +14,11 @@ import (
 
 const (
 	// 受管静态 HTTP MCP 端点的归因身份请求头。
-	HeaderSwarm = "X-Nerv-Swarm"
-	HeaderAgent = "X-Nerv-Agent"
-	HeaderRole  = "X-Nerv-Role"
-	HeaderToken = "X-Nerv-Token"
+	HeaderSwarm         = "X-Nerv-Swarm"
+	HeaderAgent         = "X-Nerv-Agent"
+	HeaderRole          = "X-Nerv-Role"
+	HeaderToken         = "X-Nerv-Token"
+	HeaderClientHarness = "X-Nerv-Client-Harness"
 
 	maxHTTPBodyBytes = 4 * 1024 * 1024
 
@@ -53,8 +54,14 @@ type rpcNotification struct {
 	Params  any    `json:"params,omitempty"`
 }
 
+type mcpClientInfo struct {
+	Name    string `json:"name,omitempty"`
+	Version string `json:"version,omitempty"`
+}
+
 type mcpInitializeParams struct {
-	ProtocolVersion string `json:"protocolVersion,omitempty"`
+	ProtocolVersion string         `json:"protocolVersion,omitempty"`
+	ClientInfo      *mcpClientInfo `json:"clientInfo,omitempty"`
 }
 
 type mcpToolCallMeta struct {
@@ -236,6 +243,7 @@ func (h *HTTPHandler) authenticateHTTP(r *http.Request, endpointRole EndpointRol
 	swarmID := strings.TrimSpace(r.Header.Get(HeaderSwarm))
 	agentName := strings.TrimSpace(r.Header.Get(HeaderAgent))
 	rawRole := strings.ToLower(strings.TrimSpace(r.Header.Get(HeaderRole)))
+	clientHarness := strings.ToLower(strings.TrimSpace(r.Header.Get(HeaderClientHarness)))
 
 	agentRole, err := verifyEndpointRoleHeader(endpointRole, rawRole)
 	if err != nil {
@@ -254,6 +262,9 @@ func (h *HTTPHandler) authenticateHTTP(r *http.Request, endpointRole EndpointRol
 		HeaderAgent: agentName,
 		HeaderRole:  rawRole,
 	}
+	if clientHarness != "" {
+		headers[HeaderClientHarness] = clientHarness
+	}
 	actor, err := h.engine.auth.Authenticate(r.Context(), core.AuthMetadata{
 		Token:      token,
 		RemoteAddr: r.RemoteAddr,
@@ -266,11 +277,12 @@ func (h *HTTPHandler) authenticateHTTP(r *http.Request, endpointRole EndpointRol
 	}
 
 	return CallContext{
-		SwarmID:   swarmID,
-		AgentName: agentName,
-		Role:      endpointRole,
-		AgentRole: agentRole,
-		Actor:     actor,
+		SwarmID:       swarmID,
+		AgentName:     agentName,
+		Role:          endpointRole,
+		AgentRole:     agentRole,
+		Actor:         actor,
+		ClientHarness: clientHarness,
 	}, http.StatusOK, nil
 }
 

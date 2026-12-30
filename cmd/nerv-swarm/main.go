@@ -230,6 +230,7 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	workDir := fs.String("work-dir", ".", "默认项目工作目录")
 	addr := fs.String("addr", "", "可选：显式附着运行中的 nerv-swarm serve 基地址（如 http://127.0.0.1:7620）")
 	token := fs.String("token", "", "可选：附着运行中 serve 时的 Bearer 访问令牌")
+	staticTools := fs.Bool("static-tools", false, "静态暴露全部 9 枚主控 MCP 工具（适配不支持 list_changed 的宿主如 Codex）")
 	harnessEnvPath := fs.String("harness-env", "", "可选：按 Harness 隔离环境变量的 JSON 配置文件路径（默认自动探测 harnesses.json）")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -253,14 +254,14 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		if err := probeServeHealthz(ctx, endpoint); err != nil {
 			return fmt.Errorf("无法附着指定的 nerv-swarm serve 地址 %s: %w", endpoint, err)
 		}
-		return serveMCPProxy(ctx, stdin, stdout, endpoint, strings.TrimSpace(*token), resolvedWorkDir)
+		return serveMCPProxy(ctx, stdin, stdout, endpoint, strings.TrimSpace(*token), resolvedWorkDir, *staticTools)
 	}
 
 	// 2. 自动探测 <dataDir>/serve.addr 并绕过本机代理探活 /healthz；命中则共享唯一 serve 控制面。
 	if discovered, ok := readServeAddrFile(filepath.Join(resolvedDataDir, serveAddrFilename)); ok {
 		endpoint := normalizeHTTPBaseURL(discovered)
 		if probeServeHealthz(ctx, endpoint) == nil {
-			return serveMCPProxy(ctx, stdin, stdout, endpoint, strings.TrimSpace(*token), resolvedWorkDir)
+			return serveMCPProxy(ctx, stdin, stdout, endpoint, strings.TrimSpace(*token), resolvedWorkDir, *staticTools)
 		}
 	}
 
@@ -284,17 +285,25 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		_ = rt.Close(closeCtx)
 	}()
 
+	if *staticTools {
+		return mcp.ServeStdio(ctx, stdin, stdout, mcp.StdioOptions{
+			Engine:         rt.Engine(),
+			DefaultWorkDir: resolvedWorkDir,
+			StaticTools:    true,
+		})
+	}
 	return rt.ServeStdio(ctx, stdin, stdout)
 }
 
-func serveMCPProxy(ctx context.Context, stdin io.Reader, stdout io.Writer, baseURL, authToken, workDir string) error {
+func serveMCPProxy(ctx context.Context, stdin io.Reader, stdout io.Writer, baseURL, authToken, workDir string, staticTools bool) error {
 	httpClient := newLoopbackSafeHTTPClient(0)
 	defer httpClient.CloseIdleConnections()
 	return mcp.ServeStdioProxy(ctx, stdin, stdout, mcp.StdioProxyConfig{
-		BaseURL:    baseURL,
-		AuthToken:  authToken,
-		WorkDir:    workDir,
-		HTTPClient: httpClient,
+		BaseURL:     baseURL,
+		AuthToken:   authToken,
+		WorkDir:     workDir,
+		StaticTools: staticTools,
+		HTTPClient:  httpClient,
 	})
 }
 
@@ -585,7 +594,7 @@ func printUsage(w io.Writer) {
 用法:
   nerv-swarm serve  [--listen 127.0.0.1:7620] [--mode local|hub|leaf] [--leaf-listen ...] [--hub ...] [--pool-token ...] [--auth-token ...] [--cors-origin ...] [--harness-env ...] [--data-dir ~/.nerv-swarm] [--work-dir .]
   nerv-swarm join   --hub <nats-leaf-url> [--listen 127.0.0.1:0] [--node-id ...] [--pool-token ...] [--harness-env ...] [--data-dir ~/.nerv-swarm]
-  nerv-swarm mcp    [--addr http://127.0.0.1:7620] [--token ...] [--harness-env ...] [--data-dir ~/.nerv-swarm] [--work-dir .]
+  nerv-swarm mcp    [--addr http://127.0.0.1:7620] [--token ...] [--static-tools] [--harness-env ...] [--data-dir ~/.nerv-swarm] [--work-dir .]
   nerv-swarm status [--addr http://127.0.0.1:7620] [--token ...]
   nerv-swarm doctor [--harness-env ...] [--data-dir ~/.nerv-swarm] [--json]
   nerv-swarm setup  [--agents claude,codex,...] [--yes] [--all] [--uninstall] [--dry-run] [--json]

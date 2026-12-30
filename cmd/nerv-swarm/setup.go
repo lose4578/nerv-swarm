@@ -19,9 +19,11 @@ import (
 )
 
 const (
-	setupMCPServerKey = "nerv-swarm"
-	setupMCPSubcmd    = "mcp"
-	openCodeSchemaURL = "https://opencode.ai/config.json"
+	setupMCPServerKey      = "nerv-swarm"
+	setupCodexMCPServerKey = "nerv_swarm"
+	setupMCPSubcmd         = "mcp"
+	setupMCPStaticToolsArg = "--static-tools"
+	openCodeSchemaURL      = "https://opencode.ai/config.json"
 )
 
 // setupAgentSpec 描述单个可配置 MCP 与 /nerv 快捷入口的 Agent 后端定义。
@@ -352,8 +354,9 @@ func isAgentMCPConfigured(spec setupAgentSpec, cfgPath string) bool {
 		if _, err := toml.Decode(string(raw), &doc); err != nil {
 			return false
 		}
-		_, ok := doc.MCPServers[setupMCPServerKey]
-		return ok
+		_, okNew := doc.MCPServers[setupCodexMCPServerKey]
+		_, okOld := doc.MCPServers[setupMCPServerKey]
+		return okNew || okOld
 	}
 	var root map[string]any
 	if err := json.Unmarshal(raw, &root); err != nil {
@@ -937,7 +940,7 @@ func jsonSemanticEqual(a, b []byte) bool {
 }
 
 // ============================================================================
-// Codex TOML [mcp_servers.nerv-swarm] 手术式无损补丁（完整保留注释与其他段）
+// Codex TOML [mcp_servers.nerv_swarm] 手术式无损补丁（完整保留注释与其他段，兼容清理旧键 nerv-swarm）
 // ============================================================================
 
 func applyCodexTOMLFile(agentID, cfgPath, binPath string, uninstall, dryRun bool) (setupChange, error) {
@@ -985,11 +988,13 @@ func applyCodexTOMLFile(agentID, cfgPath, binPath string, uninstall, dryRun bool
 
 func renderCodexTOMLSection(binPath string) string {
 	// Codex 按 command 自动推断 stdio，不写 type = "stdio" 避免告警；
-	// tool_timeout_sec = 600 放行 5 分钟零消耗 wait 心跳（TOML bare key 合法支持连字符）。
-	return fmt.Sprintf("[mcp_servers.%s]\ncommand = %s\nargs = [%s]\ntool_timeout_sec = 600\n",
-		setupMCPServerKey,
+	// 键名改用下划线 nerv_swarm 对齐 Codex 规范化命名，启用 --static-tools 静态暴露 9 枚主控工具，
+	// tool_timeout_sec = 600 放行 5 分钟零消耗 wait 心跳。
+	return fmt.Sprintf("[mcp_servers.%s]\ncommand = %s\nargs = [%s, %s]\ntool_timeout_sec = 600\n",
+		setupCodexMCPServerKey,
 		strconv.Quote(binPath),
 		strconv.Quote(setupMCPSubcmd),
+		strconv.Quote(setupMCPStaticToolsArg),
 	)
 }
 
@@ -1007,9 +1012,11 @@ func upsertCodexTOMLSection(orig []byte, exists bool, binPath string) ([]byte, b
 	}
 
 	block := renderCodexTOMLSection(binPath)
-	base, found := stripTOMLSectionsByPrefix(string(orig), "mcp_servers", setupMCPServerKey)
-	if !found {
-		base = string(orig)
+	base := string(orig)
+	for _, key := range []string{setupCodexMCPServerKey, setupMCPServerKey} {
+		if stripped, ok := stripTOMLSectionsByPrefix(base, "mcp_servers", key); ok {
+			base = stripped
+		}
 	}
 
 	var out strings.Builder
@@ -1041,13 +1048,20 @@ func removeCodexTOMLSection(orig []byte) ([]byte, bool, error) {
 	if err := validateTOML(orig); err != nil {
 		return nil, false, fmt.Errorf("现有 Codex config.toml 语法非法，拒绝卸载修改: %w", err)
 	}
-	stripped, found := stripTOMLSectionsByPrefix(string(orig), "mcp_servers", setupMCPServerKey)
+	stripped := string(orig)
+	found := false
+	for _, key := range []string{setupCodexMCPServerKey, setupMCPServerKey} {
+		if s, ok := stripTOMLSectionsByPrefix(stripped, "mcp_servers", key); ok {
+			stripped = s
+			found = true
+		}
+	}
 	if !found {
 		return orig, false, nil
 	}
 	next := []byte(stripped)
 	if err := validateTOML(next); err != nil {
-		return nil, false, fmt.Errorf("移除 [mcp_servers.%s] 后 TOML 校验失败: %w", setupMCPServerKey, err)
+		return nil, false, fmt.Errorf("移除 [mcp_servers.%s] 后 TOML 校验失败: %w", setupCodexMCPServerKey, err)
 	}
 	return next, true, nil
 }

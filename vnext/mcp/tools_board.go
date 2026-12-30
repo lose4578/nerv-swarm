@@ -447,11 +447,18 @@ func (e *Engine) handleWait(ctx context.Context, call CallContext, rawArgs json.
 		return nil, fmt.Errorf("%w: wait.since 不能为负数 (%d)", core.ErrInvalidArgument, args.Since)
 	}
 	waitTimeout := e.waitTimeout
+	isAntigravity := strings.EqualFold(strings.TrimSpace(call.ClientHarness), "antigravity")
 	if args.TimeoutSec != nil {
 		if *args.TimeoutSec < MinWaitTimeoutSec || *args.TimeoutSec > MaxWaitTimeoutSec {
 			return nil, fmt.Errorf("%w: wait.timeout_sec 必须在 %d..%d 之间 (%d)", core.ErrInvalidArgument, MinWaitTimeoutSec, MaxWaitTimeoutSec, *args.TimeoutSec)
 		}
-		waitTimeout = time.Duration(*args.TimeoutSec) * time.Second
+		sec := *args.TimeoutSec
+		if isAntigravity && sec > AntigravityMaxWaitTimeoutSec {
+			sec = AntigravityMaxWaitTimeoutSec
+		}
+		waitTimeout = time.Duration(sec) * time.Second
+	} else if isAntigravity && waitTimeout > AntigravityDefaultWaitTimeout {
+		waitTimeout = AntigravityDefaultWaitTimeout
 	}
 	swarm, err := e.requireSwarm(ctx, call.SwarmID)
 	if err != nil {
