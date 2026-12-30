@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -115,6 +116,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 		fmt.Fprintf(stderr, "已清理 %d 个陈旧 holder 套接字\n", cleaned)
 	}
 
+	syncStderr := newSyncWriter(stderr)
 	rt, err := app.New(ctx, app.Config{
 		DataDir:           resolvedDataDir,
 		WorkDir:           *workDir,
@@ -128,7 +130,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 		CORSAllowOrigin:   *corsOrigin,
 		AdvertiseHTTPAddr: *advertiseHTTP,
 		HarnessEnv:        harnessEnv,
-		LogWriter:         stderr,
+		LogWriter:         syncStderr,
 	})
 	if err != nil {
 		return err
@@ -144,9 +146,9 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 	defer removeServeAddrFileIfMatch(addrFile, rt.BaseURL())
 
 	if leafURL := rt.LeafURL(); leafURL != "" {
-		fmt.Fprintf(stderr, "nerv-swarm Headless Hub 已启动: %s (leaf=%s, data-dir=%s)\n", rt.BaseURL(), leafURL, resolvedDataDir)
+		fmt.Fprintf(syncStderr, "nerv-swarm Headless Hub 已启动: %s (leaf=%s, data-dir=%s)\n", rt.BaseURL(), leafURL, resolvedDataDir)
 	} else {
-		fmt.Fprintf(stderr, "nerv-swarm Headless 服务已启动: %s (mode=%s, data-dir=%s)\n", rt.BaseURL(), *mode, resolvedDataDir)
+		fmt.Fprintf(syncStderr, "nerv-swarm Headless 服务已启动: %s (mode=%s, data-dir=%s)\n", rt.BaseURL(), *mode, resolvedDataDir)
 	}
 
 	<-ctx.Done()
@@ -196,6 +198,7 @@ func runJoin(ctx context.Context, args []string, stderr io.Writer) error {
 		fmt.Fprintf(stderr, "已清理 %d 个陈旧 holder 套接字\n", cleaned)
 	}
 
+	syncStderr := newSyncWriter(stderr)
 	rt, err := app.New(ctx, app.Config{
 		DataDir:           resolvedDataDir,
 		WorkDir:           *workDir,
@@ -208,12 +211,12 @@ func runJoin(ctx context.Context, args []string, stderr io.Writer) error {
 		CORSAllowOrigin:   *corsOrigin,
 		AdvertiseHTTPAddr: *advertiseHTTP,
 		HarnessEnv:        harnessEnv,
-		LogWriter:         stderr,
+		LogWriter:         syncStderr,
 	})
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stderr, "nerv-swarm Leaf 节点 %s 已接入 %s (http=%s, data-dir=%s)\n", sanitizeNodeID(*nodeID), *hubURL, rt.BaseURL(), resolvedDataDir)
+	fmt.Fprintf(syncStderr, "nerv-swarm Leaf 节点 %s 已接入 %s (http=%s, data-dir=%s)\n", sanitizeNodeID(*nodeID), *hubURL, rt.BaseURL(), resolvedDataDir)
 
 	<-ctx.Done()
 	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -577,6 +580,24 @@ func newLoopbackSafeHTTPClient(timeout time.Duration) *http.Client {
 		Transport: tr,
 		Timeout:   timeout,
 	}
+}
+
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func newSyncWriter(w io.Writer) *syncWriter {
+	if w == nil {
+		w = io.Discard
+	}
+	return &syncWriter{w: w}
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
 }
 
 func isLoopbackHost(host string) bool {
