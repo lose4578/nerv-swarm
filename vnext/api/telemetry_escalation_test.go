@@ -290,3 +290,74 @@ func TestSwarmSummaryAndDetailExposeAggregatedUsage(t *testing.T) {
 		t.Fatalf("SwarmDetailResponse.Usage 不符: %+v", detail.Usage)
 	}
 }
+
+type ledgerOnlyUsageStore struct {
+	*memStore
+	swarmUsage core.UsageSummary
+	byAgent    map[string]core.UsageSummary
+}
+
+func (s *ledgerOnlyUsageStore) RecordUsage(_ context.Context, _ core.UsageRecord) error { return nil }
+
+func (s *ledgerOnlyUsageStore) GetSwarmUsage(_ context.Context, _ string) (core.UsageSummary, map[string]core.UsageSummary, error) {
+	cp := make(map[string]core.UsageSummary, len(s.byAgent))
+	for k, v := range s.byAgent {
+		cp[k] = v
+	}
+	return s.swarmUsage, cp, nil
+}
+
+func (s *ledgerOnlyUsageStore) ListUsageRecords(_ context.Context, _, _ string) ([]core.UsageRecord, error) {
+	return nil, nil
+}
+
+// TestListSwarmsIncludeAgentsBackfillsUsageFromLedger 验证当 vnext_usage_ledger 领先于 AgentInfo.Usage 时，
+// GET /v1/swarms?include=agents 同样将台账成员用量回填至返回的 agents[i].usage，与 GET /v1/swarms/{id} 一致。
+func TestListSwarmsIncludeAgentsBackfillsUsageFromLedger(t *testing.T) {
+	ctx := context.Background()
+	base := newMemStore()
+	_ = base.SaveSwarm(ctx, core.SwarmInfo{ID: "sw-ledger", WorkDir: "/repo/l", Status: core.SwarmStatusActive})
+	// AgentInfo.Usage 故意留空，模拟台账领先于 vnext_agents.data_json 的场景
+	_ = base.SaveAgent(ctx, core.AgentInfo{ID: "ag-l1", SwarmID: "sw-ledger", Name: "coder-1", Role: core.AgentRoleWorker, State: core.AgentStateWaiting})
+
+	ledgerUsage := core.UsageSummary{
+		Turns:                2,
+		UsageReportedTurns:   2,
+		BillableInputTokens:  4000,
+		BillableOutputTokens: 800,
+		CacheReadTokens:      10000,
+		KnownCostUSD:         0.064,
+		CostKnownTurns:       2,
+		TotalDurationMs:      2400,
+		AvgDurationMs:        1200,
+		UsageCoverage:        core.UsageCoverageFull,
+	}
+	st := &ledgerOnlyUsageStore{
+		memStore:   base,
+		swarmUsage: ledgerUsage,
+		byAgent:    map[string]core.UsageSummary{"coder-1": ledgerUsage},
+	}
+
+	srv, err := NewServer(Deps{Store: st})
+	if err != nil {
+		t.Fatalf("创建 Server 失败: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/swarms?include=agents", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/swarms?include=agents 失败: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp ListSwarmsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("反序列化响应失败: %v", err)
+	}
+	if len(resp.Swarms) != 1 || resp.Swarms[0].Usage == nil || resp.Swarms[0].Usage.Turns != 2 {
+		t.Fatalf("SwarmSummary.Usage 异常: %+v", resp.Swarms)
+	}
+	if len(resp.Agents) != 1 || resp.Agents[0].Usage == nil ||
+		resp.Agents[0].Usage.Turns != 2 || resp.Agents[0].Usage.BillableInputTokens != 4000 ||
+		math.Abs(resp.Agents[0].Usage.KnownCostUSD-0.064) > 1e-9 || resp.Agents[0].Usage.UsageCoverage != core.UsageCoverageFull {
+		t.Fatalf("GET /v1/swarms?include=agents 未按台账回填成员 Usage: %+v", resp.Agents)
+	}
+}

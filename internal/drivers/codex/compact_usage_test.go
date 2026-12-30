@@ -359,7 +359,7 @@ func TestCodexDualScopeTurnTotalDeltaNoDoubleCounting(t *testing.T) {
 		"params": map[string]any{"threadId": "thr-bill", "turn": map[string]any{"id": "t-1", "status": "completed"}},
 	})
 
-	// Turn 2 Step 1（线程累计 total=45000，本回合净增 20000 输入、15000 缓存读、400 输出）
+	// Turn 2 Step 1（消耗后以 status="failed" 失败结束：本回合净增 20000 输入、15000 缓存读、400 输出）
 	pushCodexFrame(t, sess, 5, map[string]any{
 		"method": "turn/started",
 		"params": map[string]any{"threadId": "thr-bill", "turn": map[string]any{"id": "t-2"}},
@@ -378,13 +378,39 @@ func TestCodexDualScopeTurnTotalDeltaNoDoubleCounting(t *testing.T) {
 	})
 	pushCodexFrame(t, sess, 7, map[string]any{
 		"method": "turn/completed",
-		"params": map[string]any{"threadId": "thr-bill", "turn": map[string]any{"id": "t-2", "status": "completed"}},
+		"params": map[string]any{"threadId": "thr-bill", "turn": map[string]any{"id": "t-2", "status": "failed", "error": "upstream rate limit"}},
 	})
 
-	facts := drainCodexFacts(t, stream, 10)
+	// Turn 3 Step 1（失败回合后的后续正常回合：total=55000，本回合净增 10000 输入、7000 缓存读、250 输出，无双计/无负值）
+	pushCodexFrame(t, sess, 8, map[string]any{
+		"method": "turn/started",
+		"params": map[string]any{"threadId": "thr-bill", "turn": map[string]any{"id": "t-3"}},
+	})
+	pushCodexFrame(t, sess, 9, map[string]any{
+		"method": "thread/tokenUsage/updated",
+		"params": map[string]any{
+			"threadId": "thr-bill",
+			"turnId":   "t-3",
+			"tokenUsage": map[string]any{
+				"last":               map[string]any{"inputTokens": 10000, "cachedInputTokens": 7000, "outputTokens": 250},
+				"total":              map[string]any{"inputTokens": 55000, "cachedInputTokens": 39000, "outputTokens": 1150},
+				"modelContextWindow": 200000,
+			},
+		},
+	})
+	pushCodexFrame(t, sess, 10, map[string]any{
+		"method": "turn/completed",
+		"params": map[string]any{"threadId": "thr-bill", "turn": map[string]any{"id": "t-3", "status": "completed"}},
+	})
+
+	facts := drainCodexFacts(t, stream, 14)
 	latestTurnTotal := make(map[spi.TurnID]spi.DriverFact)
 	var snapshots []spi.DriverFact
+	var sawT2Failed bool
 	for _, f := range facts {
+		if f.Kind == spi.FactTurnClosed && f.TurnID == "t-2" && f.CloseReason == nervv1.TurnCloseReason_TURN_CLOSE_REASON_CRASHED {
+			sawT2Failed = true
+		}
 		if f.Kind != spi.DriverFactUsage {
 			continue
 		}
@@ -397,22 +423,29 @@ func TestCodexDualScopeTurnTotalDeltaNoDoubleCounting(t *testing.T) {
 			t.Fatalf("未知 UsageScope: %+v", f)
 		}
 	}
-	if len(snapshots) != 3 || snapshots[0].InputTokens != 10000 || snapshots[1].InputTokens != 15000 || snapshots[2].InputTokens != 20000 {
+	if !sawT2Failed {
+		t.Fatal("未观测到 t-2 的失败 TurnClosed(CRASHED)")
+	}
+	if len(snapshots) != 4 || snapshots[0].InputTokens != 10000 || snapshots[1].InputTokens != 15000 || snapshots[2].InputTokens != 20000 || snapshots[3].InputTokens != 10000 {
 		t.Fatalf("context_snapshot 应严格取 usage.Last，实际: %+v", snapshots)
 	}
 	t1 := latestTurnTotal["t-1"]
 	t2 := latestTurnTotal["t-2"]
+	t3 := latestTurnTotal["t-3"]
 	if t1.BillableInputTokens != 8000 || t1.CacheReadTokens != 17000 || t1.BillableOutputTokens != 500 || t1.CostUSD != nil {
 		t.Fatalf("t-1 最终 turn_total 不符: %+v", t1)
 	}
 	if t2.BillableInputTokens != 5000 || t2.CacheReadTokens != 15000 || t2.BillableOutputTokens != 400 || t2.CostUSD != nil {
-		t.Fatalf("t-2 增量 turn_total 不符: %+v", t2)
+		t.Fatalf("t-2 失败回合增量 turn_total 不符: %+v", t2)
 	}
-	// 两回合合并总和必须严格等于线程最终 total（45000 = 13000 非缓存 + 32000 缓存读，900 输出）
-	sumBillableIn := t1.BillableInputTokens + t2.BillableInputTokens
-	sumCacheRead := t1.CacheReadTokens + t2.CacheReadTokens
-	sumOut := t1.BillableOutputTokens + t2.BillableOutputTokens
-	if sumBillableIn != 13000 || sumCacheRead != 32000 || sumOut != 900 {
-		t.Fatalf("跨回合汇总发生双计或漏计: billableIn=%d cacheRead=%d out=%d", sumBillableIn, sumCacheRead, sumOut)
+	if t3.BillableInputTokens != 3000 || t3.CacheReadTokens != 7000 || t3.BillableOutputTokens != 250 || t3.CostUSD != nil {
+		t.Fatalf("t-3 续接回合增量 turn_total 不符: %+v", t3)
+	}
+	// 三回合（含失败回合）合并总和必须严格等于线程最终 total（55000 = 16000 非缓存 + 39000 缓存读，1150 输出）
+	sumBillableIn := t1.BillableInputTokens + t2.BillableInputTokens + t3.BillableInputTokens
+	sumCacheRead := t1.CacheReadTokens + t2.CacheReadTokens + t3.CacheReadTokens
+	sumOut := t1.BillableOutputTokens + t2.BillableOutputTokens + t3.BillableOutputTokens
+	if sumBillableIn != 16000 || sumCacheRead != 39000 || sumOut != 1150 {
+		t.Fatalf("跨回合汇总（含失败回合）发生双计或漏计: billableIn=%d cacheRead=%d out=%d", sumBillableIn, sumCacheRead, sumOut)
 	}
 }

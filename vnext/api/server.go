@@ -1339,7 +1339,13 @@ func (s *Server) buildSwarmSummary(ctx context.Context, sw core.SwarmInfo) (Swar
 			waitingAgents++
 		}
 	}
-	swarmUsage, _ := s.resolveSwarmUsage(ctx, sw.ID, agents)
+	swarmUsage, usageByAgent := s.resolveSwarmUsage(ctx, sw.ID, agents)
+	for i := range agents {
+		if u, ok := usageByAgent[agents[i].Name]; ok && u.Turns > 0 {
+			uCopy := u
+			agents[i].Usage = &uCopy
+		}
+	}
 	return SwarmSummary{
 		ID:                 sw.ID,
 		Title:              sw.Title,

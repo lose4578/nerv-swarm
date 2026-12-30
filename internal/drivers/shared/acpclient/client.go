@@ -1850,8 +1850,8 @@ func (s *acpSession) emitFact(fact spi.DriverFact) {
 const maxACPTurnHeadBytes = 512
 
 type acpUsageCost struct {
-	Amount   float64 `json:"amount"`
-	Currency string  `json:"currency"`
+	Amount   *float64 `json:"amount,omitempty"`
+	Currency string   `json:"currency"`
 }
 
 type acpPromptResultUsage struct {
@@ -1980,10 +1980,10 @@ func extractACPResultCostUSD(u *acpPromptResultUsage) *float64 {
 			}
 		}
 	}
-	if u.Cost != nil {
+	if u.Cost != nil && u.Cost.Amount != nil {
 		cur := strings.TrimSpace(u.Cost.Currency)
 		if cur == "" || strings.EqualFold(cur, "USD") {
-			v := u.Cost.Amount
+			v := *u.Cost.Amount
 			if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
 				return &v
 			}

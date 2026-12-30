@@ -1331,3 +1331,61 @@ turn3Loop:
 	}
 	waitTurnCloseAllowPending(t, stream, nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED)
 }
+
+// TestACPClient_EmptyCostObjectDoesNotFabricateZeroCost 验证 ACP 返回空 cost 对象或缺失 amount 字段时，
+// 必须保持 CostUSD == nil（绝不伪造 $0 原生费用），而显式 amount=0 或正数正常透传。
+func TestACPClient_EmptyCostObjectDoesNotFabricateZeroCost(t *testing.T) {
+	cases := []struct {
+		name     string
+		rawJSON  string
+		wantNil  bool
+		wantCost float64
+	}{
+		{
+			name:    "空 cost 对象不伪造 0 美元",
+			rawJSON: `{"inputTokens":1000,"outputTokens":50,"cost":{}}`,
+			wantNil: true,
+		},
+		{
+			name:    "仅含 currency 缺少 amount 不伪造 0 美元",
+			rawJSON: `{"inputTokens":1000,"outputTokens":50,"cost":{"currency":"USD"}}`,
+			wantNil: true,
+		},
+		{
+			name:    "非 USD 币种忽略",
+			rawJSON: `{"inputTokens":1000,"outputTokens":50,"cost":{"amount":1.5,"currency":"EUR"}}`,
+			wantNil: true,
+		},
+		{
+			name:     "显式 amount=0 合法透传",
+			rawJSON:  `{"inputTokens":1000,"outputTokens":50,"cost":{"amount":0,"currency":"USD"}}`,
+			wantNil:  false,
+			wantCost: 0,
+		},
+		{
+			name:     "显式正数 amount 合法透传",
+			rawJSON:  `{"inputTokens":1000,"outputTokens":50,"cost":{"amount":0.025,"currency":"USD"}}`,
+			wantNil:  false,
+			wantCost: 0.025,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var u acpPromptResultUsage
+			if err := json.Unmarshal([]byte(tc.rawJSON), &u); err != nil {
+				t.Fatalf("反序列化测试载荷失败: %v", err)
+			}
+			got := extractACPResultCostUSD(&u)
+			if tc.wantNil {
+				if got != nil {
+					t.Fatalf("期望 CostUSD == nil，实际 %v", *got)
+				}
+				return
+			}
+			if got == nil || *got != tc.wantCost {
+				t.Fatalf("期望 CostUSD == %v，实际 %v", tc.wantCost, got)
+			}
+		})
+	}
+}
