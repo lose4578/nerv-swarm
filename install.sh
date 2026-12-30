@@ -22,6 +22,20 @@ SKIP_MCP=0
 AUTO_YES=0
 AGENTS=""
 
+# 终端彩色样式（非 TTY 或设置 NO_COLOR 时自动降级纯文本）
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RESET="$(printf '\033[0m')"
+  C_BOLD="$(printf '\033[1m')"
+  C_DIM="$(printf '\033[2m')"
+  C_CYAN="$(printf '\033[36m')"
+  C_GREEN="$(printf '\033[32m')"
+else
+  C_RESET="" C_BOLD="" C_DIM="" C_CYAN="" C_GREEN=""
+fi
+
+step() { printf "%s▸%s %s\n" "$C_CYAN" "$C_RESET" "$1"; }
+ok()   { printf "%s✓%s %s\n" "$C_GREEN" "$C_RESET" "$1"; }
+
 usage() {
   cat <<EOF
 Usage: install.sh [options]
@@ -172,7 +186,8 @@ install_prebuilt() {
   tmpdir="$(mktemp -d)"
   trap 'rm -rf "$tmpdir"' EXIT INT TERM
 
-  echo "Downloading nerv-swarm ${VERSION} (${OS}/${ARCH})..."
+  echo ""
+  step "Downloading nerv-swarm ${VERSION} (${OS}/${ARCH})..."
   curl -fsSL "${base_url}/${archive}" -o "${tmpdir}/${archive}"
   curl -fsSL "${base_url}/checksums.txt" -o "${tmpdir}/checksums.txt"
 
@@ -195,12 +210,9 @@ else
   install_prebuilt
 fi
 
-echo ""
-echo "Installed binaries to ${PREFIX}:"
-echo "  - ${PREFIX}/nerv-swarm"
-echo "  - ${PREFIX}/nerv-board"
+ok "Installed nerv-swarm and nerv-board to ${PREFIX}"
 
-# 第二步：自动探测本机 Agent 后端并引导用户选择要安装 MCP 的对象（默认全选，用户可取消）
+# 第二步：自动探测本机 Agent 后端并启动原生方向键多选界面（↑/↓ 移动、Space 切换、Enter 确认）
 if [ "$SKIP_MCP" -eq 0 ]; then
   if [ -n "$AGENTS" ]; then
     "${PREFIX}/nerv-swarm" setup --binary "${PREFIX}/nerv-swarm" --agents "$AGENTS"
@@ -212,8 +224,7 @@ if [ "$SKIP_MCP" -eq 0 ]; then
     "${PREFIX}/nerv-swarm" setup --binary "${PREFIX}/nerv-swarm" </dev/tty >/dev/tty
   else
     echo ""
-    echo "Non-interactive terminal detected; skipping interactive MCP selection."
-    echo "Run '${PREFIX}/nerv-swarm setup' (or re-run with '--yes') to configure agent MCPs."
+    printf "%sNon-interactive terminal detected; run '%s/nerv-swarm setup' (or pass --yes) to configure agent MCPs.%s\n" "$C_DIM" "$PREFIX" "$C_RESET"
   fi
 fi
 
@@ -221,13 +232,13 @@ case ":${PATH}:" in
   *":${PREFIX}:"*) ;;
   *)
     echo ""
-    echo "Add ${PREFIX} to your PATH:"
-    echo "  export PATH=\"${PREFIX}:\$PATH\""
+    step "Add ${PREFIX} to your PATH:"
+    printf "  export PATH=\"%s:\$PATH\"\n" "$PREFIX"
     ;;
 esac
 
 echo ""
-echo "Next steps:"
-echo "  nerv-swarm serve          # Start headless swarm kernel"
-echo "  nerv-board                # Optional: open 3D terminal glass window"
-echo "  nerv-swarm setup          # Re-run agent MCP setup anytime"
+step "Next steps:"
+printf "  %snerv-swarm serve%s          %s# Start headless swarm kernel%s\n" "$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET"
+printf "  %snerv-board%s                %s# Optional: open 3D terminal glass window%s\n" "$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET"
+printf "  %snerv-swarm setup%s          %s# Re-run agent MCP setup anytime%s\n" "$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET"

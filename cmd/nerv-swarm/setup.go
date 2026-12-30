@@ -360,7 +360,7 @@ func selectAgentsByFlag(statuses []setupAgentStatus, raw string) ([]setupAgentSt
 	return out, nil
 }
 
-// promptSetupSelection 提供零外部依赖的终端多选交互：自动全选已检测 Agent，支持序号取消/勾选与回车确认。
+// promptSetupSelection 提供原生方向键交互多选（↑/↓ 移动、Space 勾选/取消、a 全选/全不选、Enter 确认、Esc 跳过）。
 func promptSetupSelection(statuses []setupAgentStatus, uninstall bool, homeDir string, stdin io.Reader, stdout io.Writer) ([]setupAgentStatus, error) {
 	checked := make([]bool, len(statuses))
 	for i, st := range statuses {
@@ -371,28 +371,72 @@ func promptSetupSelection(statuses []setupAgentStatus, uninstall bool, homeDir s
 		}
 	}
 
-	actionLabel := "安装"
-	if uninstall {
-		actionLabel = "卸载"
+	var ttyFile *os.File
+	isTTY := false
+	if f, ok := stdin.(*os.File); ok {
+		restore, enabled := enableRawTTY(f)
+		if enabled {
+			ttyFile = f
+			isTTY = true
+			defer restore()
+		}
 	}
 
-	scanner := bufio.NewScanner(stdin)
-	for {
-		fmt.Fprintln(stdout)
-		if uninstall {
-			fmt.Fprintln(stdout, "请选择要卸载 nerv-swarm MCP 的 Agent 后端（默认选中已配置项）：")
-		} else {
-			fmt.Fprintln(stdout, "本机 Agent 后端检测结果（默认全选已检测项，可输入序号取消或勾选）：")
-		}
-		fmt.Fprintln(stdout)
+	useColor := isTTY && os.Getenv("NO_COLOR") == ""
+	if isTTY {
+		fmt.Fprint(stdout, "\x1b[?25l")
+		defer fmt.Fprint(stdout, "\x1b[?25h")
+	}
 
+	style := newSetupANSIStyle(useColor)
+	fmt.Fprintln(stdout)
+	if uninstall {
+		fmt.Fprintf(stdout, "  %s %s\n", style.cyan("◆"), style.bold("nerv-swarm MCP 卸载"))
+		fmt.Fprintf(stdout, "  %s\n", style.dim("选择要移除 nerv-swarm MCP 的 Agent 后端（默认选中已配置项）："))
+	} else {
+		fmt.Fprintf(stdout, "  %s %s\n", style.cyan("◆"), style.bold("nerv-swarm MCP 配置"))
+		fmt.Fprintf(stdout, "  %s\n", style.dim("已自动检测本机 Agent 后端并默认全选，按需取消："))
+	}
+
+	cursor := 0
+	// 初始光标停在第一个已勾选的选项上，操作更顺手
+	for i, c := range checked {
+		if c {
+			cursor = i
+			break
+		}
+	}
+
+	renderLines := func(final bool) int {
+		lines := 0
+		writeLine := func(s string) {
+			if isTTY {
+				fmt.Fprintf(stdout, "\r\x1b[2K%s\n", s)
+			} else {
+				fmt.Fprintf(stdout, "%s\n", s)
+			}
+			lines++
+		}
+
+		writeLine("")
 		selectedCount := 0
 		for i, st := range statuses {
-			mark := " "
 			if checked[i] {
-				mark = "x"
 				selectedCount++
 			}
+			pointer := " "
+			if !final && i == cursor {
+				pointer = style.cyan("❯")
+			}
+			mark := style.dim("○")
+			name := st.Spec.Name
+			if checked[i] {
+				mark = style.green("●")
+			}
+			if !final && i == cursor {
+				name = style.bold(name)
+			}
+
 			tag := "未检测到"
 			if st.Detected {
 				tag = "已检测到"
@@ -400,58 +444,82 @@ func promptSetupSelection(statuses []setupAgentStatus, uninstall bool, homeDir s
 			if st.Configured {
 				tag += " · 已配置"
 			}
-			fmt.Fprintf(stdout, "  [%s] %d. %-13s (%s · %s)\n",
-				mark, i+1, st.Spec.Name, tag, shortenHomePath(st.ConfigPath, homeDir))
+			meta := style.dim(fmt.Sprintf("%s · %s", tag, shortenHomePath(st.ConfigPath, homeDir)))
+			// 按原始字符宽度补齐，避免 ANSI 转义码破坏列对齐
+			pad := 13 - len(st.Spec.Name)
+			if pad < 1 {
+				pad = 1
+			}
+			writeLine(fmt.Sprintf("  %s %s %s%s %s", pointer, mark, name, strings.Repeat(" ", pad), meta))
 		}
-		fmt.Fprintln(stdout)
-		fmt.Fprintf(stdout, "输入序号切换（如 2 或 1 3），[a]全选，[n]全不选，[q]跳过，直接回车确认%s（已选 %d 项）> ", actionLabel, selectedCount)
+		writeLine("")
+		if !final {
+			actionLabel := "确认安装"
+			if uninstall {
+				actionLabel = "确认卸载"
+			}
+			hint := fmt.Sprintf("  ↑/↓ 移动 · Space 切换 · a 全选/全不选 · Enter %s（已选 %d 项）· Esc 跳过", actionLabel, selectedCount)
+			writeLine(style.dim(hint))
+		}
+		return lines
+	}
 
-		if !scanner.Scan() {
-			if err := scanner.Err(); err != nil {
-				return nil, fmt.Errorf("读取终端输入失败: %w", err)
-			}
-			// EOF 时按当前选中项确认（或跳过）
-			break
-		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			break
-		}
-		lower := strings.ToLower(line)
-		switch lower {
-		case "q", "quit", "skip", "0":
-			return nil, nil
-		case "a", "all":
-			for i := range checked {
-				checked[i] = true
-			}
-			continue
-		case "n", "none":
-			for i := range checked {
-				checked[i] = false
-			}
-			continue
-		}
-
-		fields := strings.FieldsFunc(line, func(r rune) bool {
-			return r == ' ' || r == ',' || r == '，' || r == '\t'
-		})
-		valid := len(fields) > 0
-		var indices []int
-		for _, f := range fields {
-			n, err := strconv.Atoi(f)
-			if err != nil || n < 1 || n > len(statuses) {
-				valid = false
+	drawn := renderLines(false)
+	br := bufio.NewReader(stdin)
+	for {
+		key, err := readChecklistKey(br, ttyFile)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
 				break
 			}
-			indices = append(indices, n-1)
+			return nil, fmt.Errorf("读取按键输入失败: %w", err)
 		}
-		if !valid {
-			fmt.Fprintf(stdout, "  无效输入 %q，请输入 1-%d 的序号、a/n/q 或直接回车。\n", line, len(statuses))
+		switch key {
+		case keyUp:
+			cursor = (cursor - 1 + len(statuses)) % len(statuses)
+		case keyDown:
+			cursor = (cursor + 1) % len(statuses)
+		case keyToggle:
+			checked[cursor] = !checked[cursor]
+		case keyToggleAll:
+			allChecked := true
+			for _, c := range checked {
+				if !c {
+					allChecked = false
+					break
+				}
+			}
+			for i := range checked {
+				checked[i] = !allChecked
+			}
+		case keyConfirm:
+			if isTTY && drawn > 0 {
+				fmt.Fprintf(stdout, "\x1b[%dA", drawn)
+				_ = renderLines(true)
+				// 清除原交互提示残留的最后一行
+				fmt.Fprint(stdout, "\r\x1b[2K")
+			}
+			var out []setupAgentStatus
+			for i, st := range statuses {
+				if checked[i] {
+					out = append(out, st)
+				}
+			}
+			return out, nil
+		case keyCancel:
+			if isTTY && drawn > 0 {
+				fmt.Fprintf(stdout, "\x1b[%dA", drawn)
+				_ = renderLines(true)
+				fmt.Fprint(stdout, "\r\x1b[2K")
+			}
+			return nil, nil
+		default:
 			continue
 		}
-		for _, idx := range indices {
-			checked[idx] = !checked[idx]
+
+		if isTTY {
+			fmt.Fprintf(stdout, "\x1b[%dA", drawn)
+			drawn = renderLines(false)
 		}
 	}
 
@@ -463,6 +531,95 @@ func promptSetupSelection(statuses []setupAgentStatus, uninstall bool, homeDir s
 	}
 	return out, nil
 }
+
+type checklistKey int
+
+const (
+	keyUnknown checklistKey = iota
+	keyUp
+	keyDown
+	keyToggle
+	keyToggleAll
+	keyConfirm
+	keyCancel
+)
+
+func readChecklistKey(br *bufio.Reader, ttyFile *os.File) (checklistKey, error) {
+	b, err := br.ReadByte()
+	if err != nil {
+		return keyUnknown, err
+	}
+	switch b {
+	case 0x03: // Ctrl+C
+		return keyCancel, nil
+	case '\r', '\n':
+		return keyConfirm, nil
+	case ' ', 'x', 'X':
+		return keyToggle, nil
+	case 'a', 'A':
+		return keyToggleAll, nil
+	case 'k', 'K':
+		return keyUp, nil
+	case 'j', 'J':
+		return keyDown, nil
+	case 'q', 'Q':
+		return keyCancel, nil
+	case 0x1b: // ESC 或方向键转义序列
+		if br.Buffered() == 0 && (ttyFile == nil || !hasPendingTTYBytes(ttyFile, 25)) {
+			return keyCancel, nil
+		}
+		b2, err := br.ReadByte()
+		if err != nil {
+			return keyCancel, nil
+		}
+		if b2 == '[' || b2 == 'O' {
+			b3, err := br.ReadByte()
+			if err != nil {
+				return keyUnknown, nil
+			}
+			switch b3 {
+			case 'A':
+				return keyUp, nil
+			case 'B':
+				return keyDown, nil
+			default:
+				// 消费完整 CSI 参数序列直至终结符，避免残余字符泄露为普通按键
+				if b2 == '[' && (b3 < 0x40 || b3 > 0x7e) {
+					for {
+						nb, err := br.ReadByte()
+						if err != nil || (nb >= 0x40 && nb <= 0x7e) {
+							break
+						}
+					}
+				}
+				return keyUnknown, nil
+			}
+		}
+		return keyUnknown, nil
+	default:
+		return keyUnknown, nil
+	}
+}
+
+type setupANSIStyle struct {
+	enabled bool
+}
+
+func newSetupANSIStyle(enabled bool) setupANSIStyle {
+	return setupANSIStyle{enabled: enabled}
+}
+
+func (s setupANSIStyle) wrap(code, text string) string {
+	if !s.enabled {
+		return text
+	}
+	return "\x1b[" + code + "m" + text + "\x1b[0m"
+}
+
+func (s setupANSIStyle) bold(text string) string  { return s.wrap("1", text) }
+func (s setupANSIStyle) dim(text string) string   { return s.wrap("2", text) }
+func (s setupANSIStyle) green(text string) string { return s.wrap("32", text) }
+func (s setupANSIStyle) cyan(text string) string  { return s.wrap("36", text) }
 
 func applyAgentMCPSetup(spec setupAgentSpec, env setupEnv, binPath string, uninstall, dryRun bool) ([]setupChange, error) {
 	cfgPath := spec.ConfigPath(env.homeDir, env.getenv)
@@ -554,20 +711,20 @@ func renderSetupSummary(w io.Writer, report setupReport, homeDir string) {
 		prefix = "[预览] "
 	}
 	for _, ch := range report.Changes {
-		var label string
+		var icon, label string
 		switch ch.Action {
 		case "create":
-			label = "新建"
+			icon, label = "✓", "新建"
 		case "update":
-			label = "更新"
+			icon, label = "✓", "更新"
 		case "unchanged":
-			label = "已就绪"
+			icon, label = "·", "已就绪"
 		case "remove":
-			label = "已移除"
+			icon, label = "✓", "已移除"
 		default:
-			label = "跳过"
+			icon, label = "·", "跳过"
 		}
-		fmt.Fprintf(w, "  %s%-12s [%s] %s\n", prefix, ch.Agent, label, shortenHomePath(ch.Path, homeDir))
+		fmt.Fprintf(w, "  %s %s%-12s %-6s %s\n", icon, prefix, ch.Agent, label, shortenHomePath(ch.Path, homeDir))
 	}
 	if !report.Uninstall {
 		fmt.Fprintf(w, "\n其他 MCP 宿主可直接配置 stdio 命令：%s %s\n", report.Binary, setupMCPSubcmd)

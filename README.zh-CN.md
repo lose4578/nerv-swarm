@@ -63,7 +63,7 @@
 curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh
 ```
 
-自动下载并校验 Linux / macOS 预编译的 `nerv-swarm` 与 `nerv-board`，安装完成后**自动检测本机已安装的 Agent 后端**（`Claude Code`、`Codex`、`Antigravity`、`OpenCode`、`Pi`），弹出交互勾选清单（**默认全选已检测项，可输入序号取消**），无损写入对应 MCP 配置、绝不破坏你原有的个人 MCP。
+自动下载并校验 Linux / macOS 预编译的 `nerv-swarm` 与 `nerv-board`，安装完成后**自动检测本机已安装的 Agent 后端**（`Claude Code`、`Codex`、`Antigravity`、`OpenCode`、`Pi`），弹出原生方向键多选界面（`↑/↓` 移动 · `Space` 勾选/取消 · `Enter` 确认，**默认全选已检测项**），无损写入对应 MCP 配置、绝不破坏你原有的个人 MCP。
 
 - 随时重新配置或卸载 MCP：`nerv-swarm setup`（支持 `--yes`、`--agents claude,codex`、`--dry-run`、`--uninstall`）
 - 无交互全自动 / 仅装基础组件：追加 `| sh -s -- --yes` 或 `| sh -s -- --no-mcp`

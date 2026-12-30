@@ -63,7 +63,7 @@
 curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh
 ```
 
-Automatically downloads SHA-256 verified `nerv-swarm` and `nerv-board` binaries (Linux & macOS), then **auto-detects installed agent backends** (`Claude Code`, `Codex`, `Antigravity`, `OpenCode`, `Pi`) with an interactive checklist (**all detected agents pre-selected by default** — toggle off any you don't want).
+Automatically downloads SHA-256 verified `nerv-swarm` and `nerv-board` binaries (Linux & macOS), then **auto-detects installed agent backends** (`Claude Code`, `Codex`, `Antigravity`, `OpenCode`, `Pi`) with an interactive arrow-key selector (`↑/↓` move · `Space` toggle · `Enter` confirm; **all detected pre-selected by default**).
 
 - Re-run MCP setup anytime: `nerv-swarm setup` (supports `--yes`, `--agents claude,codex`, `--dry-run`, `--uninstall`)
 - Non-interactive / binaries only: append `| sh -s -- --yes` or `| sh -s -- --no-mcp`

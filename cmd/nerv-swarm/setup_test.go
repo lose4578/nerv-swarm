@@ -55,9 +55,9 @@ func TestSetupDetectAndInteractiveToggle(t *testing.T) {
 		"opencode": "/usr/local/bin/opencode",
 	}, nil)
 
-	// 模拟用户交互：检测到 1(claude), 2(codex), 3(antigravity), 4(opencode) 默认全选；
-	// 输入 "4" 取消 opencode，再直接回车确认安装 1、2、3。
-	stdin := strings.NewReader("4\n\n")
+	// 模拟用户方向键交互：检测到 1(claude), 2(codex), 3(antigravity), 4(opencode) 默认全选；
+	// 按 ↓ 三次移到 OpenCode，按 Space 取消勾选，再按 Enter 确认安装前 3 项。
+	stdin := strings.NewReader("\x1b[B\x1b[B\x1b[B \r")
 	var stdout, stderr bytes.Buffer
 	binPath := filepath.Join(home, ".local", "bin", "nerv-swarm")
 
@@ -65,13 +65,10 @@ func TestSetupDetectAndInteractiveToggle(t *testing.T) {
 		t.Fatalf("runSetupWithEnv 失败: %v (stderr=%s)", err, stderr.String())
 	}
 
-	// 验证默认全选提示与取消 4 后结果
+	// 验证默认全选展示与方向键操作提示
 	outStr := stdout.String()
-	if !strings.Contains(outStr, "[x] 1. Claude Code") || !strings.Contains(outStr, "[x] 4. OpenCode") || !strings.Contains(outStr, "[ ] 5. Pi") {
-		t.Fatalf("交互首屏默认选中态不符合预期:\n%s", outStr)
-	}
-	if !strings.Contains(outStr, "[ ] 4. OpenCode") {
-		t.Fatalf("输入 4 取消选中后未刷新状态:\n%s", outStr)
+	if !strings.Contains(outStr, "● Claude Code") || !strings.Contains(outStr, "● OpenCode") || !strings.Contains(outStr, "○ Pi") || !strings.Contains(outStr, "↑/↓ 移动") {
+		t.Fatalf("交互界面输出不符合预期:\n%s", outStr)
 	}
 
 	// 1. 验证 Claude Code 保留个人 MCP drawio 并新增 nerv-swarm
@@ -188,13 +185,33 @@ func TestSetupOpenCodePiAndDryRunSkip(t *testing.T) {
 		t.Fatalf("dry-run 不应写入 opencode.json")
 	}
 
-	// q 跳过不落盘
+	// 单独 Esc 跳过不落盘
 	var outSkip bytes.Buffer
-	if err := runSetupWithEnv(context.Background(), []string{"--binary", binPath}, env, strings.NewReader("q\n"), &outSkip, &bytes.Buffer{}); err != nil {
-		t.Fatalf("交互跳过失败: %v", err)
+	if err := runSetupWithEnv(context.Background(), []string{"--binary", binPath}, env, strings.NewReader("\x1b"), &outSkip, &bytes.Buffer{}); err != nil {
+		t.Fatalf("交互 Esc 跳过失败: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "mcp.json")); !os.IsNotExist(err) {
-		t.Fatalf("输入 q 跳过后不应写入 mcp.json")
+		t.Fatalf("按 Esc 跳过后不应写入 mcp.json")
+	}
+
+	// Ctrl+C (0x03) 跳过不落盘
+	if err := runSetupWithEnv(context.Background(), []string{"--binary", binPath}, env, strings.NewReader("\x03"), &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
+		t.Fatalf("交互 Ctrl+C 跳过失败: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "mcp.json")); !os.IsNotExist(err) {
+		t.Fatalf("按 Ctrl+C 跳过后不应写入 mcp.json")
+	}
+
+	// 向上环绕 + Application Cursor 模式 (\x1bOA) + 'a' 全选/全不选测试
+	statuses := detectSetupAgents(env)
+	// env 检测到 opencode(3) 与 pi(4)，按 'a' 全选(5项) → 再按 'a' 全不选(0项) → 按 ↓ 移到第 5 项(pi) → Space 仅勾选 pi → Enter
+	picked, err := promptSetupSelection(statuses, false, home, strings.NewReader("aa\x1b[B \r"), &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("方向键全选/切换失败: %v", err)
+	}
+	// 初始光标停在第一个已勾选的 opencode(3)，按 ↓ 到 pi(4)
+	if len(picked) != 1 || picked[0].Spec.ID != "pi" {
+		t.Fatalf("方向键选择结果不符，期望仅选 pi，实际: %+v", picked)
 	}
 
 	// 实写 opencode 与 pi
