@@ -1,4 +1,4 @@
-// nerv-swarm 是 NERV Swarm 单二进制入口（serve | join | mcp | status | doctor | version；holder 位于入口最前分流）。
+// nerv-swarm 是 NERV Swarm 单二进制入口（serve | join | mcp | status | doctor | setup | version）。
 package main
 
 import (
@@ -21,24 +21,18 @@ import (
 	"time"
 
 	"github.com/lose4578/nerv-swarm/vnext/app"
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
+	"github.com/lose4578/nerv-swarm/vnext/launcher"
 	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
 const (
 	serveAddrFilename        = "serve.addr"
 	defaultHarnessesFilename = "harnesses.json"
+	defaultLaunchersFilename = "launchers.json"
 	healthzProbeTimeout      = 1500 * time.Millisecond
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "holder" {
-		if err := driverbridge.RunHolderCLI(os.Args[2:]); err != nil && !errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintf(os.Stderr, "nerv-swarm holder 退出异常: %v\n", err)
-			os.Exit(1)
-		}
-		return
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
@@ -96,8 +90,8 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 	corsOrigin := fs.String("cors-origin", "", "可选 HTTP API CORS Allow-Origin（如 http://localhost:5173）")
 	advertiseHTTP := fs.String("advertise-http", "", "多机模式下本节点对外可达对象拉取 HTTP 地址（留空自动推导）")
 	harnessEnvPath := fs.String("harness-env", "", "可选：按 Harness 隔离环境变量的 JSON 配置文件路径（默认自动探测 harnesses.json）")
+	launchersPath := fs.String("launchers", "", "可选：自定义 CLI 启动器模板 JSON 配置文件路径（默认自动探测 launchers.json）")
 	webDir := fs.String("web-dir", "", "可选：本地静态前端构建目录（留空则保持纯 Headless 模式）")
-	detachOnExit := fs.Bool("detach-on-exit", false, "热重启模式：退出时仅断开 holder 控制连接并保留受管进程树存活（默认关闭）")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -113,28 +107,28 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-
-	if cleaned := driverbridge.CleanupStaleHolderSockets(); cleaned > 0 {
-		fmt.Fprintf(stderr, "已清理 %d 个陈旧 holder 套接字\n", cleaned)
+	customLaunchers, err := resolveCustomLaunchers(*launchersPath, resolvedDataDir, defaultData)
+	if err != nil {
+		return err
 	}
 
 	syncStderr := newSyncWriter(stderr)
 	rt, err := app.New(ctx, app.Config{
-		DataDir:              resolvedDataDir,
-		WorkDir:              *workDir,
-		ListenAddr:           *listen,
-		NodeID:               *nodeID,
-		PoolMode:             *mode,
-		LeafListenAddr:       *leafListen,
-		HubURL:               *hubURL,
-		PoolToken:            *poolToken,
-		AuthToken:            *authToken,
-		CORSAllowOrigin:      *corsOrigin,
-		WebDir:               *webDir,
-		AdvertiseHTTPAddr:    *advertiseHTTP,
-		HarnessEnv:           harnessEnv,
-		DetachHoldersOnClose: *detachOnExit,
-		LogWriter:            syncStderr,
+		DataDir:           resolvedDataDir,
+		WorkDir:           *workDir,
+		ListenAddr:        *listen,
+		NodeID:            *nodeID,
+		PoolMode:          *mode,
+		LeafListenAddr:    *leafListen,
+		HubURL:            *hubURL,
+		PoolToken:         *poolToken,
+		AuthToken:         *authToken,
+		CORSAllowOrigin:   *corsOrigin,
+		WebDir:            *webDir,
+		AdvertiseHTTPAddr: *advertiseHTTP,
+		HarnessEnv:        harnessEnv,
+		CustomLaunchers:   customLaunchers,
+		LogWriter:         syncStderr,
 	})
 	if err != nil {
 		return err
@@ -182,6 +176,7 @@ func runJoin(ctx context.Context, args []string, stderr io.Writer) error {
 	advertiseHTTP := fs.String("advertise-http", "", "本节点对外可达对象拉取 HTTP 地址（留空自动推导）")
 	corsOrigin := fs.String("cors-origin", "", "可选 HTTP API CORS Allow-Origin")
 	harnessEnvPath := fs.String("harness-env", "", "可选：按 Harness 隔离环境变量的 JSON 配置文件路径（默认自动探测 harnesses.json）")
+	launchersPath := fs.String("launchers", "", "可选：自定义 CLI 启动器模板 JSON 配置文件路径（默认自动探测 launchers.json）")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -200,9 +195,9 @@ func runJoin(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-
-	if cleaned := driverbridge.CleanupStaleHolderSockets(); cleaned > 0 {
-		fmt.Fprintf(stderr, "已清理 %d 个陈旧 holder 套接字\n", cleaned)
+	customLaunchers, err := resolveCustomLaunchers(*launchersPath, resolvedDataDir, defaultData)
+	if err != nil {
+		return err
 	}
 
 	syncStderr := newSyncWriter(stderr)
@@ -218,6 +213,7 @@ func runJoin(ctx context.Context, args []string, stderr io.Writer) error {
 		CORSAllowOrigin:   *corsOrigin,
 		AdvertiseHTTPAddr: *advertiseHTTP,
 		HarnessEnv:        harnessEnv,
+		CustomLaunchers:   customLaunchers,
 		LogWriter:         syncStderr,
 	})
 	if err != nil {
@@ -244,6 +240,7 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	token := fs.String("token", "", "可选：附着运行中 serve 时的 Bearer 访问令牌")
 	staticTools := fs.Bool("static-tools", false, "静态暴露全部 9 枚主控 MCP 工具（适配不支持 list_changed 的宿主如 Codex）")
 	harnessEnvPath := fs.String("harness-env", "", "可选：按 Harness 隔离环境变量的 JSON 配置文件路径（默认自动探测 harnesses.json）")
+	launchersPath := fs.String("launchers", "", "可选：自定义 CLI 启动器模板 JSON 配置文件路径（默认自动探测 launchers.json）")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -282,11 +279,16 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	if err != nil {
 		return err
 	}
+	customLaunchers, err := resolveCustomLaunchers(*launchersPath, resolvedDataDir, defaultData)
+	if err != nil {
+		return err
+	}
 	rt, err := app.New(ctx, app.Config{
-		DataDir:    resolvedDataDir,
-		WorkDir:    resolvedWorkDir,
-		ListenAddr: "127.0.0.1:0",
-		HarnessEnv: harnessEnv,
+		DataDir:         resolvedDataDir,
+		WorkDir:         resolvedWorkDir,
+		ListenAddr:      "127.0.0.1:0",
+		HarnessEnv:      harnessEnv,
+		CustomLaunchers: customLaunchers,
 	})
 	if err != nil {
 		return err
@@ -436,7 +438,7 @@ func resolveLocalPath(raw string) (string, error) {
 
 // resolveHarnessEnv 按「显式 --harness-env > <dataDir>/harnesses.json > ~/.nerv-swarm/harnesses.json」
 // 加载按 Harness 隔离环境变量配置；自动探测文件缺失时静默跳过，显式文件缺失或 JSON 非法时直接报错。
-func resolveHarnessEnv(explicitPath, resolvedDataDir, defaultDataDir string) (map[string]driverbridge.HarnessEnvSpec, error) {
+func resolveHarnessEnv(explicitPath, resolvedDataDir, defaultDataDir string) (map[string]launcher.HarnessEnvSpec, error) {
 	if explicit := strings.TrimSpace(explicitPath); explicit != "" {
 		path, err := resolveLocalPath(explicit)
 		if err != nil {
@@ -445,22 +447,10 @@ func resolveHarnessEnv(explicitPath, resolvedDataDir, defaultDataDir string) (ma
 		if _, err := os.Stat(path); err != nil {
 			return nil, fmt.Errorf("指定的 Harness 环境配置文件不可用 %s: %w", path, err)
 		}
-		return driverbridge.LoadHarnessEnvFile(path)
+		return launcher.LoadHarnessEnvFile(path)
 	}
 
-	candidates := make([]string, 0, 2)
-	if strings.TrimSpace(resolvedDataDir) != "" {
-		candidates = append(candidates, filepath.Join(resolvedDataDir, defaultHarnessesFilename))
-	}
-	if strings.TrimSpace(defaultDataDir) != "" {
-		if defAbs, err := resolveLocalPath(defaultDataDir); err == nil {
-			cand := filepath.Join(defAbs, defaultHarnessesFilename)
-			if len(candidates) == 0 || cand != candidates[0] {
-				candidates = append(candidates, cand)
-			}
-		}
-	}
-
+	candidates := configDiscoveryCandidates(resolvedDataDir, defaultDataDir, defaultHarnessesFilename)
 	for _, cand := range candidates {
 		_, err := os.Stat(cand)
 		if err != nil {
@@ -469,9 +459,53 @@ func resolveHarnessEnv(explicitPath, resolvedDataDir, defaultDataDir string) (ma
 			}
 			return nil, fmt.Errorf("检查 Harness 环境配置文件 %s 失败: %w", cand, err)
 		}
-		return driverbridge.LoadHarnessEnvFile(cand)
+		return launcher.LoadHarnessEnvFile(cand)
 	}
 	return nil, nil
+}
+
+// resolveCustomLaunchers 按「显式 --launchers > <dataDir>/launchers.json > ~/.nerv-swarm/launchers.json」
+// 加载自定义 CLI 启动器模板配置；自动探测文件缺失时静默跳过，显式文件缺失或 JSON 非法时直接报错。
+func resolveCustomLaunchers(explicitPath, resolvedDataDir, defaultDataDir string) (map[string]launcher.CustomSpec, error) {
+	if explicit := strings.TrimSpace(explicitPath); explicit != "" {
+		path, err := resolveLocalPath(explicit)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := os.Stat(path); err != nil {
+			return nil, fmt.Errorf("指定的自定义启动器配置文件不可用 %s: %w", path, err)
+		}
+		return launcher.LoadCustomLaunchersFile(path)
+	}
+
+	candidates := configDiscoveryCandidates(resolvedDataDir, defaultDataDir, defaultLaunchersFilename)
+	for _, cand := range candidates {
+		_, err := os.Stat(cand)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("检查自定义启动器配置文件 %s 失败: %w", cand, err)
+		}
+		return launcher.LoadCustomLaunchersFile(cand)
+	}
+	return nil, nil
+}
+
+func configDiscoveryCandidates(resolvedDataDir, defaultDataDir, filename string) []string {
+	candidates := make([]string, 0, 2)
+	if strings.TrimSpace(resolvedDataDir) != "" {
+		candidates = append(candidates, filepath.Join(resolvedDataDir, filename))
+	}
+	if strings.TrimSpace(defaultDataDir) != "" {
+		if defAbs, err := resolveLocalPath(defaultDataDir); err == nil {
+			cand := filepath.Join(defAbs, filename)
+			if len(candidates) == 0 || cand != candidates[0] {
+				candidates = append(candidates, cand)
+			}
+		}
+	}
+	return candidates
 }
 
 func writeServeAddrFile(addrFile, baseURL string) error {
@@ -622,13 +656,12 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, `nerv-swarm (%s) — NERV Swarm 纯 Headless 多智能体协作运行时
 
 用法:
-  nerv-swarm serve  [--listen 127.0.0.1:7620] [--mode local|hub|leaf] [--leaf-listen ...] [--hub ...] [--pool-token ...] [--auth-token ...] [--cors-origin ...] [--harness-env ...] [--web-dir ...] [--detach-on-exit] [--data-dir ~/.nerv-swarm] [--work-dir .]
-  nerv-swarm join   --hub <nats-leaf-url> [--listen 127.0.0.1:0] [--node-id ...] [--pool-token ...] [--harness-env ...] [--data-dir ~/.nerv-swarm]
-  nerv-swarm mcp    [--addr http://127.0.0.1:7620] [--token ...] [--static-tools] [--harness-env ...] [--data-dir ~/.nerv-swarm] [--work-dir .]
+  nerv-swarm serve  [--listen 127.0.0.1:7620] [--mode local|hub|leaf] [--leaf-listen ...] [--hub ...] [--pool-token ...] [--auth-token ...] [--cors-origin ...] [--harness-env ...] [--launchers ...] [--web-dir ...] [--data-dir ~/.nerv-swarm] [--work-dir .]
+  nerv-swarm join   --hub <nats-leaf-url> [--listen 127.0.0.1:0] [--node-id ...] [--pool-token ...] [--harness-env ...] [--launchers ...] [--data-dir ~/.nerv-swarm]
+  nerv-swarm mcp    [--addr http://127.0.0.1:7620] [--token ...] [--static-tools] [--harness-env ...] [--launchers ...] [--data-dir ~/.nerv-swarm] [--work-dir .]
   nerv-swarm status [--addr http://127.0.0.1:7620] [--token ...]
-  nerv-swarm doctor [--harness-env ...] [--data-dir ~/.nerv-swarm] [--json]
+  nerv-swarm doctor [--harness-env ...] [--launchers ...] [--data-dir ~/.nerv-swarm] [--json]
   nerv-swarm setup  [--agents claude,codex,...] [--yes] [--all] [--uninstall] [--dry-run] [--json]
-  nerv-swarm holder [holder 参数]
   nerv-swarm version
 
 环境变量:

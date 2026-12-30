@@ -4,15 +4,15 @@
 
 ## 一、架构分层与构建测试速查
 
-`nerv-swarm` 严格执行 **纯标准库核心 + 三窄桥隔离 + 无环 DAG + Headless 客户端边界**，全部由 `internal/archtest` 静态强检，**`go test -v ./internal/archtest/...` 严禁破坏**：
+`nerv-swarm` 严格执行 **纯标准库核心 + 两窄桥隔离 + 无环 DAG + Headless 客户端边界**，全部由 `internal/archtest` 静态强检，**`go test -v ./internal/archtest/...` 严禁破坏**：
 
 | 层级 | 路径 | 职责与红线 |
 | :--- | :--- | :--- |
-| **纯标准库核心** | `vnext/core`、`vnext/worktree`、`vnext/skills` | **100% 纯 Go 标准库**（零第三方依赖、零 `internal/**` 或 `pkg/**` 耦合）；`vnext/skills` 为唯一 Skill/角色卡真源 |
-| **三窄桥层** | `vnext/driverbridge`、`vnext/storage`、`vnext/transport` | 严格窄桥：`driverbridge` 仅桥接 `internal/drivers/**` + `pkg/spi` + `pkg/nervpb`；`storage` 仅桥接 `internal/platform/localstore`；`transport` 仅桥接 NATS |
-| **协作与编排内核** | `vnext/mcp`、`vnext/arbiter`、`vnext/api`、`vnext/app` | 零第三方重依赖（禁 `charm.land` / `bubbletea` / `connectrpc` / `nats` / `sqlite`）；`vnext/app` 为运行时组合根 |
-| **主二进制入口** | `cmd/nerv-swarm` | 单二进制 Headless 运行时（`serve \| join \| mcp \| status \| doctor \| setup \| holder \| version`）；传递闭包严禁 `charm.land` / `bubbletea` / `connectrpc` / `clients/**` |
-| **底层驱动与底座** | `internal/drivers/`、`internal/platform/localstore/`、`pkg/spi/`、`pkg/nervpb/` | 8 套原生 `HarnessDriver` + OS `holder` 跨重启保活；子驱动间零互导、零 `localstore`/`nats`/SQLite、协议读路径禁用 `bufio.Scanner`；单向隔离禁导 `vnext/**` |
+| **纯标准库核心** | `vnext/core`、`vnext/worktree`、`vnext/skills`、`vnext/launcher` | **100% 纯 Go 标准库**（零第三方依赖、零 `internal/**` 或 `pkg/**` 耦合）；`vnext/skills` 为唯一 Skill/角色卡真源；`vnext/launcher` 为内置 6 套超薄 CLI + `launchers.json` 自定义启动器（协议读路径禁用 `bufio.Scanner`） |
+| **两窄桥层** | `vnext/storage`、`vnext/transport` | 严格窄桥：`storage` 仅桥接 `internal/platform/localstore`；`transport` 仅桥接 NATS |
+| **协作与编排内核** | `vnext/mcp`、`vnext/arbiter`、`vnext/api`、`vnext/app` | 零第三方重依赖（禁 `charm.land` / `bubbletea` / `connectrpc` / `nats` / `sqlite` / `protobuf`）；`vnext/app` 为运行时组合根 |
+| **主二进制入口** | `cmd/nerv-swarm` | 单二进制 Headless 运行时（`serve \| join \| mcp \| status \| doctor \| setup \| version`）；传递闭包严禁 `charm.land` / `bubbletea` / `connectrpc` / `google.golang.org/protobuf` / `clients/**` |
+| **底层持久化底座** | `internal/platform/localstore/` | 单机 SQLite 状态与外锚持久化底座；单向隔离禁导 `vnext/**`（零 `internal/drivers` / `pkg/spi` / `pkg/nervpb` / `protobuf`） |
 | **Headless 观察窗** | `clients/cli-tui/`、`cmd/nerv-board/` | 严格无头隔离：仅通过 HTTP/JSON + SSE 对接 `nerv-swarm`，严禁导入 `vnext/**`、`internal/**`、`pkg/**` 与 `connectrpc` |
 
 常用构建与验证命令：
@@ -21,7 +21,7 @@
 make build                                            # 编译 bin/nerv-swarm 与 bin/nerv-board
 make build-swarm                                      # 仅编译 bin/nerv-swarm
 make build-board                                      # 仅编译 bin/nerv-board
-make test-arch                                        # 静态架构守卫（纯标准库、三窄桥、无环 DAG、传递闭包、反僵尸）
+make test-arch                                        # 静态架构守卫（纯标准库、两窄桥、无环 DAG、传递闭包、反僵尸）
 make test                                             # Go 全仓竞态测试（go test -race -count=1 ./...）
 ```
 

@@ -305,20 +305,15 @@ func (b *KVBucket) List(ctx context.Context, prefix string) ([]KVEntry, error) {
 
 // Watch 监听本地桶指定精确键、斜杠前缀（"owner/"）或 NATS 通配（* 单段 / > 多段）的已提交变更。
 func (b *KVBucket) Watch(ctx context.Context, pattern string) <-chan KVEvent {
-	return b.watchInternal(ctx, pattern, false, false)
+	return b.watchInternal(ctx, pattern, false)
 }
 
-// WatchPrefix 显式按前缀监听本地桶变更（与严格 SPI 精确键语义解耦，P1-11）。
+// WatchPrefix 显式按前缀监听本地桶变更。
 func (b *KVBucket) WatchPrefix(ctx context.Context, prefix string) <-chan KVEvent {
-	return b.watchInternal(ctx, prefix, false, true)
+	return b.watchInternal(ctx, prefix, true)
 }
 
-// watchSPI 专供 SPIKVAdapter 使用：严格对齐 JetStream 精确键 + NATS 通配语义，绝不将尾斜杠自动扩展为前缀（P1-11）。
-func (b *KVBucket) watchSPI(ctx context.Context, pattern string) <-chan KVEvent {
-	return b.watchInternal(ctx, pattern, true, false)
-}
-
-func (b *KVBucket) watchInternal(ctx context.Context, pattern string, strictSPI bool, prefix bool) <-chan KVEvent {
+func (b *KVBucket) watchInternal(ctx context.Context, pattern string, prefix bool) <-chan KVEvent {
 	ch := make(chan KVEvent, 64)
 	b.store.watchMu.Lock()
 	if b.store.closed {
@@ -331,7 +326,7 @@ func (b *KVBucket) watchInternal(ctx context.Context, pattern string, strictSPI 
 	if b.store.watchers[b.bucket] == nil {
 		b.store.watchers[b.bucket] = make(map[uint64]*kvWatcher)
 	}
-	b.store.watchers[b.bucket][id] = &kvWatcher{pattern: pattern, strictSPI: strictSPI, prefix: prefix, ch: ch}
+	b.store.watchers[b.bucket][id] = &kvWatcher{pattern: pattern, prefix: prefix, ch: ch}
 	closeCh := b.store.closeCh
 	b.store.watchMu.Unlock()
 
@@ -355,19 +350,10 @@ func (b *KVBucket) watchInternal(ctx context.Context, pattern string, strictSPI 
 
 // ValidateWatchPattern 严格校验 Watch 模式合法性，拒绝非法非末尾 '>'、局部 '*'、空段或混合斜杠通配（P1-11）。
 func ValidateWatchPattern(pattern string) error {
-	return validateWatchPatternMode(pattern, false)
-}
-
-// ValidateSPIWatchPattern 校验公共 spi.KVStore.Watch 模式（与 JetStream 一致，不支持尾斜杠前缀扩展，P1-11）。
-func ValidateSPIWatchPattern(pattern string) error {
-	return validateWatchPatternMode(pattern, true)
-}
-
-func validateWatchPatternMode(pattern string, strictSPI bool) error {
 	if pattern == "" || pattern == ">" {
 		return nil
 	}
-	if !strictSPI && strings.HasSuffix(pattern, "/") {
+	if strings.HasSuffix(pattern, "/") {
 		if strings.ContainsAny(pattern, "*>") {
 			return fmt.Errorf("invalid watch pattern %q: slash prefix cannot mix wildcards", pattern)
 		}
@@ -401,22 +387,13 @@ func validateWatchPatternMode(pattern string, strictSPI bool) error {
 
 // matchWatchPattern 用于本地 KVBucket.Watch（保留斜杠前缀兼容）；非法通配模式一律 fail-closed 返回 false。
 func matchWatchPattern(pattern, key string) bool {
-	return matchWatchPatternMode(pattern, key, false)
-}
-
-// matchSPIWatchPattern 严格对齐 JetStream 精确键 + NATS 点分通配语义，绝不把 "owner/" 扩展为前缀匹配（P1-11）。
-func matchSPIWatchPattern(pattern, key string) bool {
-	return matchWatchPatternMode(pattern, key, true)
-}
-
-func matchWatchPatternMode(pattern, key string, strictSPI bool) bool {
-	if validateWatchPatternMode(pattern, strictSPI) != nil {
+	if ValidateWatchPattern(pattern) != nil {
 		return false
 	}
 	if pattern == "" || pattern == ">" {
 		return true
 	}
-	if !strictSPI && strings.HasSuffix(pattern, "/") {
+	if strings.HasSuffix(pattern, "/") {
 		return strings.HasPrefix(key, pattern)
 	}
 	if strings.ContainsAny(pattern, "*>") {
@@ -448,8 +425,6 @@ func (s *LocalStateDB) notifyKV(bucket string, ev KVEvent) {
 		matched := false
 		if w.prefix {
 			matched = strings.HasPrefix(ev.Key, w.pattern)
-		} else if w.strictSPI {
-			matched = matchSPIWatchPattern(w.pattern, ev.Key)
 		} else {
 			matched = matchWatchPattern(w.pattern, ev.Key)
 		}

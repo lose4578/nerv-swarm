@@ -1,5 +1,5 @@
-// Package app 是 NERV vNext 极薄单机组合根，仅通过 vnext/{core,worktree,driverbridge,storage,mcp}
-// 装配存储、事件总线、工作树隔离、异构驱动桥与纯 Headless MCP 服务，零历史重负依赖。
+// Package app 是 NERV vNext 极薄单机组合根，仅通过 vnext/{core,worktree,launcher,storage,mcp}
+// 装配存储、事件总线、工作树隔离、超薄执行器与纯 Headless MCP 服务，零历史重负依赖。
 package app
 
 import (

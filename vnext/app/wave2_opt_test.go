@@ -18,7 +18,6 @@ import (
 	"github.com/lose4578/nerv-swarm/vnext/app"
 	"github.com/lose4578/nerv-swarm/vnext/arbiter"
 	"github.com/lose4578/nerv-swarm/vnext/core"
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
 	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
@@ -26,8 +25,8 @@ import (
 // 1. touched_paths 彻底过滤 .git/...、/.git/...、index.lock、ORIG_HEAD、COMMIT_EDITMSG、FETCH_HEAD 等内部噪音；
 // 2. 工具调用报错后紧接空输出 TurnDone 时保留 error_streak 不被空回合清零，仅在真正有效无错回合后才清零。
 func TestWave2FootprintFiltersGitMetadataAndPreservesErrorStreakOnEmptyTurnDone(t *testing.T) {
-	mockRunner := driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	mockRunner := NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "codex", Available: true, Models: []string{"gpt-5.4"}},
 		}),
 	)
@@ -139,8 +138,8 @@ func TestWave2FootprintFiltersGitMetadataAndPreservesErrorStreakOnEmptyTurnDone(
 // 1. Worker 调用 MCP post(done=true) 后退出（即使 exit_code=143）绝不误触发 Arbiter；
 // 2. Helper (depth=2, ParentName="worker-lead") 触发升格时自动 @worker-lead 并由 deliveryPump 投递唤醒 worker-lead！
 func TestWave2OnAgentDoneSuppressesArbiterAndHelperEscalationWakesParent(t *testing.T) {
-	mockRunner := driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	mockRunner := NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true, Models: []string{"claude-sonnet-4"}},
 			{Name: "codex", Available: true, Models: []string{"gpt-5.4"}},
 		}),
@@ -289,12 +288,12 @@ func TestWave2SQLiteRestartRecoveryDiffPatchAndDebateModelE2E(t *testing.T) {
 	repoDir := initWave2GitRepo(t)
 
 	var debateDelayCalls atomic.Int32
-	mockRunner1 := driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	mockRunner1 := NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true, Models: []string{"claude-sonnet-4"}},
 			{Name: "codex", Available: true, Models: []string{"gpt-5.4"}},
 		}),
-		driverbridge.WithMockTurnHandler(func(_ context.Context, _ core.SessionHandle, _ string, _ core.TurnRequest, emit func(core.RunnerEvent)) error {
+		WithMockTurnHandler(func(_ context.Context, _ core.SessionHandle, _ string, _ core.TurnRequest, emit func(core.RunnerEvent)) error {
 			debateDelayCalls.Add(1)
 			time.Sleep(15 * time.Millisecond)
 			emit(core.RunnerEvent{Kind: core.RunnerEventOutputDelta, Text: "独立客观架构评审意见"})
@@ -410,8 +409,8 @@ func TestWave2SQLiteRestartRecoveryDiffPatchAndDebateModelE2E(t *testing.T) {
 	}
 
 	// 4. 在同一 DataDir 上重启 Runtime 2，验证 SQLite 持久化记录无损恢复 + project_id 一致 + /chat 自动消解！
-	mockRunner2 := driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{{Name: "codex", Available: true}}),
+	mockRunner2 := NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{{Name: "codex", Available: true}}),
 	)
 	rt2, err := app.New(ctx, app.Config{
 		DataDir:    dataDir,
@@ -499,7 +498,7 @@ func initWave2GitRepo(t *testing.T) string {
 // TestRuntimeWaitTimeoutEnvOverride 验证 NERV_SWARM_WAIT_TIMEOUT_SEC 环境变量可覆写默认等待时长并严格校验边界。
 func TestRuntimeWaitTimeoutEnvOverride(t *testing.T) {
 	ctx := context.Background()
-	mockRunner := driverbridge.NewMockBridgeRunner()
+	mockRunner := NewMockBridgeRunner()
 
 	for _, bad := range []string{"0", "-10", "1801", "not-a-number"} {
 		t.Setenv("NERV_SWARM_WAIT_TIMEOUT_SEC", bad)

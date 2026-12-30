@@ -1,4 +1,4 @@
-package driverbridge
+package app_test
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lose4578/nerv-swarm/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/launcher"
 )
 
 var _ core.Runner = (*MockBridgeRunner)(nil)
@@ -130,8 +131,8 @@ func (s *mockSession) subscribe(ctx context.Context) <-chan core.RunnerEvent {
 	return sub.ch
 }
 
-// MockBridgeRunner 是零外部二进制依赖的内存 Runner，实现与 BridgeRunner 完全一致的契约与诚实退化语义，
-// 专供 vnext/app 与集成测试端到端验证使用。
+// MockBridgeRunner 是零外部二进制依赖的内存测试 Runner，实现与 launcher.Launcher 一致的契约与诚实退化语义，
+// 仅编译进 vnext/app 测试二进制，零生产二进制膨胀。
 type MockBridgeRunner struct {
 	mu          sync.RWMutex
 	harnesses   []core.HarnessCapability
@@ -142,7 +143,7 @@ type MockBridgeRunner struct {
 	seq         atomic.Uint64
 }
 
-// NewMockBridgeRunner 创建零外部依赖的 MockBridgeRunner（默认内置全量 8 套驱动能力声明）。
+// NewMockBridgeRunner 创建零外部依赖的内存测试 Runner（默认内置 6 套启动器能力声明）。
 func NewMockBridgeRunner(opts ...MockOption) *MockBridgeRunner {
 	m := &MockBridgeRunner{
 		harnesses:   defaultMockHarnesses(),
@@ -157,9 +158,9 @@ func NewMockBridgeRunner(opts ...MockOption) *MockBridgeRunner {
 	return m
 }
 
-// SupportsNativeFork 与 BridgeRunner 保持一致：仅 claude 与 opencode 返回 true。
+// SupportsNativeFork 与 launcher 保持一致：仅 claude 与 codex 返回 true。
 func (m *MockBridgeRunner) SupportsNativeFork(harness string) bool {
-	return SupportsNativeFork(harness)
+	return launcher.SupportsNativeFork(harness)
 }
 
 // Harnesses 返回按名称排序的模拟驱动能力列表。
@@ -182,14 +183,14 @@ func (m *MockBridgeRunner) Harnesses(_ context.Context) ([]core.HarnessCapabilit
 
 // Spawn 创建内存模拟会话；若携带 InitialPrompt 则自动投递首回合。
 func (m *MockBridgeRunner) Spawn(ctx context.Context, req core.SpawnRequest) (core.SessionHandle, error) {
-	harness := normalizeHarnessName(req.Harness)
+	harness := mockNormalizeHarness(req.Harness)
 	if harness == "" {
 		return core.SessionHandle{}, fmt.Errorf("%w: harness 不能为空", core.ErrInvalidArgument)
 	}
 	if !m.hasHarness(harness) {
 		return core.SessionHandle{}, fmt.Errorf("%w: 未注册驱动 %q", core.ErrUnsupported, req.Harness)
 	}
-	agentID := resolveAgentID(req)
+	agentID := mockResolveAgentID(req)
 	if agentID == "" {
 		return core.SessionHandle{}, fmt.Errorf("%w: agent_id 不能为空", core.ErrInvalidArgument)
 	}
@@ -235,8 +236,8 @@ func (m *MockBridgeRunner) Spawn(ctx context.Context, req core.SpawnRequest) (co
 // Fork 严格遵循诚实退化语义：同驱动且 SupportsNativeFork 且源 SessionID 非空返回 native_session，否则退化为 ground_truth_handoff。
 func (m *MockBridgeRunner) Fork(ctx context.Context, req core.ForkRequest) (core.SessionHandle, error) {
 	spawnReq := req.Spawn
-	targetHarness := normalizeHarnessName(spawnReq.Harness)
-	sourceHarness := normalizeHarnessName(req.Source.Harness)
+	targetHarness := mockNormalizeHarness(spawnReq.Harness)
+	sourceHarness := mockNormalizeHarness(req.Source.Harness)
 	if targetHarness == "" {
 		targetHarness = sourceHarness
 		spawnReq.Harness = targetHarness
@@ -265,7 +266,7 @@ func (m *MockBridgeRunner) Fork(ctx context.Context, req core.ForkRequest) (core
 		return handle, nil
 	}
 
-	degraded := injectGroundTruthHandoff(spawnReq, req.Source, req.HandoffBrief)
+	degraded := mockInjectGroundTruthHandoff(spawnReq, req.Source, req.HandoffBrief)
 	handle, err := m.Spawn(ctx, degraded)
 	if err != nil {
 		return core.SessionHandle{}, err
@@ -296,7 +297,7 @@ func (m *MockBridgeRunner) SendTurn(_ context.Context, handle core.SessionHandle
 	sys := sess.pendingSystemPrompt
 	sess.pendingSystemPrompt = ""
 	effectiveReq := req
-	effectiveReq.Prompt = composeTurnPayload(sys, req.SystemNote, req.Prompt)
+	effectiveReq.Prompt = mockComposeTurnPayload(sys, req.SystemNote, req.Prompt)
 	sess.lastTurnID = turnID
 	sess.turns = append(sess.turns, effectiveReq)
 	sess.activeCancels[turnID] = cancel
@@ -476,21 +477,20 @@ func (m *MockBridgeRunner) hasHarness(name string) bool {
 			return true
 		}
 	}
-	return isKnownHarness(name)
+	return slices.Contains(launcher.KnownHarnesses(), name)
 }
 
 func defaultMockHarnesses() []core.HarnessCapability {
-	out := make([]core.HarnessCapability, 0, len(knownHarnesses))
-	for _, name := range knownHarnesses {
-		nativeSteer := name == "codex" || name == "pi" || name == "sdk"
+	known := launcher.KnownHarnesses()
+	out := make([]core.HarnessCapability, 0, len(known))
+	for _, name := range known {
 		out = append(out, core.HarnessCapability{
-			Name:        name,
-			Available:   true,
-			Binary:      "mock-" + name,
-			Version:     "mock-1.0.0",
-			Models:      []string{"mock-default"},
-			NativeFork:  SupportsNativeFork(name),
-			NativeSteer: nativeSteer,
+			Name:       name,
+			Available:  true,
+			Binary:     "mock-" + name,
+			Version:    "mock-1.0.0",
+			Models:     []string{"mock-default"},
+			NativeFork: launcher.SupportsNativeFork(name),
 		})
 	}
 	return out
@@ -507,4 +507,64 @@ func defaultMockTurnHandler(ctx context.Context, handle core.SessionHandle, turn
 		Text:   fmt.Sprintf("mock[%s]: %s", handle.Harness, req.Prompt),
 	})
 	return nil
+}
+
+func mockNormalizeHarness(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+func mockResolveAgentID(req core.SpawnRequest) string {
+	if id := strings.TrimSpace(req.AgentID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(req.AgentName)
+}
+
+func mockComposeTurnPayload(systemPrompt, systemNote, prompt string) string {
+	var parts []string
+	if sys := strings.TrimSpace(systemPrompt); sys != "" {
+		parts = append(parts, sys)
+	}
+	if note := strings.TrimSpace(systemNote); note != "" {
+		parts = append(parts, "[System Note]\n"+note)
+	}
+	if strings.TrimSpace(prompt) != "" {
+		parts = append(parts, prompt)
+	}
+	if len(parts) == 0 {
+		return prompt
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func mockInjectGroundTruthHandoff(req core.SpawnRequest, src core.SessionHandle, handoffBrief string) core.SpawnRequest {
+	out := req
+	if len(req.Env) > 0 {
+		out.Env = maps.Clone(req.Env)
+	}
+	lines := []string{"[ground_truth_handoff]"}
+	for _, kv := range [][2]string{
+		{"source_agent", src.AgentID},
+		{"source_harness", src.Harness},
+		{"source_session", src.SessionID},
+	} {
+		if v := strings.TrimSpace(kv[1]); v != "" {
+			lines = append(lines, kv[0]+": "+v)
+		}
+	}
+	block := strings.Join(append(lines, "mode: ground_truth_handoff（干净新会话，不含原会话全量历史）"), "\n")
+	if brief := strings.TrimSpace(handoffBrief); brief != "" {
+		block += "\n\n" + brief
+	}
+	switch {
+	case strings.TrimSpace(req.InitialPrompt) != "":
+		out.InitialPrompt = block + "\n\n" + strings.TrimSpace(req.InitialPrompt)
+	case strings.TrimSpace(handoffBrief) != "":
+		out.InitialPrompt = block
+	case strings.TrimSpace(req.SystemPrompt) != "":
+		out.SystemPrompt = strings.TrimSpace(req.SystemPrompt) + "\n\n" + block
+	default:
+		out.SystemPrompt = block
+	}
+	return out
 }

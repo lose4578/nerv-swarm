@@ -1,9 +1,9 @@
 // Package archtest 实现 nerv-swarm 静态架构守卫测试（仅含 *_test.go，零生产二进制依赖）。
 // 强制执行：
-//  1. vnext/core、vnext/worktree、vnext/skills 100% 纯 Go 标准库（零第三方依赖、零 internal/pkg 耦合）；
-//  2. 三条严格窄桥（driverbridge -> internal/drivers/** + pkg/spi + pkg/nervpb；storage -> localstore；transport -> nats）；
-//  3. internal/drivers/* 零驱动互导、零 localstore/SQLite/NATS、协议读路径禁用 bufio.Scanner；
-//  4. cmd/nerv-swarm 发行二进制传递闭包严禁 charm.land / bubbletea / connectrpc / clients/** / testing；
+//  1. vnext/core、vnext/worktree、vnext/skills、vnext/launcher 100% 纯 Go 标准库（零第三方依赖、零 internal/pkg 耦合）；
+//  2. 两条严格窄桥（storage -> localstore；transport -> nats）；
+//  3. vnext/launcher 协议读路径禁用 bufio.Scanner；
+//  4. cmd/nerv-swarm 发行二进制传递闭包严禁 charm.land / bubbletea / connectrpc / google.golang.org/protobuf / clients/** / testing；
 //  5. clients/cli-tui 与 cmd/nerv-board 严格无头隔离；
 //  6. 内层包 vnext/{mcp,arbiter,api} 禁止反向导入组合根 vnext/app，且 vnext/mcp 与 vnext/arbiter 零直接互导；
 //  7. 未归类生产包硬报错、全部生产包严格无环 DAG 与反僵尸目录守卫。
@@ -36,7 +36,7 @@ func (v violation) String() string {
 	return fmt.Sprintf("[%s] %s: %s", v.Rule, v.File, v.Detail)
 }
 
-// inDir 执行严格路径段匹配，消除前缀相似目录（如 pkg/nervpb2）漏报。
+// inDir 执行严格路径段匹配，消除前缀相似目录漏报。
 func inDir(pkgDir, dir string) bool {
 	return pkgDir == dir || strings.HasPrefix(pkgDir, dir+"/")
 }
@@ -44,36 +44,21 @@ func inDir(pkgDir, dir string) bool {
 // pkgRole 表示严格归类后的仓内模块角色（未归类包一律硬报错，绝不静默放行）。
 type pkgRole struct {
 	Kind      string
-	SubName   string // 对 DRIVER 为具体子驱动名
 	DAGBucket string // 模块级无环 DAG 节点名
 }
 
 func classifyPkgDir(pkgDir string) pkgRole {
 	switch {
-	case inDir(pkgDir, "pkg/nervpb"):
-		return pkgRole{Kind: "PKG_NERVPB", DAGBucket: "pkg/nervpb"}
-	case inDir(pkgDir, "pkg/spi"):
-		return pkgRole{Kind: "PKG_SPI", DAGBucket: "pkg/spi"}
 	case inDir(pkgDir, "internal/platform/localstore"):
 		return pkgRole{Kind: "LOCALSTORE", DAGBucket: "localstore"}
-	case pkgDir == "internal/drivers":
-		return pkgRole{Kind: "DRIVERS_ROOT", DAGBucket: "drivers"}
-	case inDir(pkgDir, "internal/drivers/shared/compliance"):
-		return pkgRole{Kind: "DRIVERS_COMPLIANCE", DAGBucket: "drivers/compliance"}
-	case inDir(pkgDir, "internal/drivers/shared"):
-		return pkgRole{Kind: "DRIVERS_SHARED", DAGBucket: "drivers/shared"}
-	case strings.HasPrefix(pkgDir, "internal/drivers/"):
-		rest := strings.TrimPrefix(pkgDir, "internal/drivers/")
-		sub, _, _ := strings.Cut(rest, "/")
-		return pkgRole{Kind: "DRIVER", SubName: sub, DAGBucket: "drivers/" + sub}
 	case inDir(pkgDir, "vnext/core"):
 		return pkgRole{Kind: "VNEXT_CORE", DAGBucket: "vnext/core"}
 	case inDir(pkgDir, "vnext/worktree"):
 		return pkgRole{Kind: "VNEXT_WORKTREE", DAGBucket: "vnext/worktree"}
 	case inDir(pkgDir, "vnext/skills"):
 		return pkgRole{Kind: "VNEXT_SKILLS", DAGBucket: "vnext/skills"}
-	case inDir(pkgDir, "vnext/driverbridge"):
-		return pkgRole{Kind: "VNEXT_DRIVERBRIDGE", DAGBucket: "vnext/driverbridge"}
+	case inDir(pkgDir, "vnext/launcher"):
+		return pkgRole{Kind: "VNEXT_LAUNCHER", DAGBucket: "vnext/launcher"}
 	case inDir(pkgDir, "vnext/storage"):
 		return pkgRole{Kind: "VNEXT_STORAGE", DAGBucket: "vnext/storage"}
 	case inDir(pkgDir, "vnext/transport"):
@@ -105,17 +90,19 @@ func inspectRepo(root string) ([]violation, error) {
 	zombies := []string{
 		"internal/app",
 		"internal/collab",
+		"internal/drivers",
 		"internal/gateway",
 		"internal/mesh",
 		"internal/policy",
 		"internal/runtime",
+		"vnext/driverbridge",
 		"cmd/nervd",
 		"cmd/nervhub",
 		"cmd/nervctl",
 		"cmd/probe",
 		"cmd/nerv-next",
-		"pkg/spi/skills",
-		"pkg/spi/hooks.go",
+		"pkg/spi",
+		"pkg/nervpb",
 		"proto",
 		"sdk",
 		"testkit",
@@ -184,29 +171,6 @@ func inspectRepo(root string) ([]violation, error) {
 			})
 		}
 
-		// 禁止在 pkg/spi 中重新声明已废除符号
-		if pkgDir == "pkg/spi" && !isTest {
-			for _, decl := range fileAST.Decls {
-				gd, ok := decl.(*ast.GenDecl)
-				if !ok {
-					continue
-				}
-				for _, spec := range gd.Specs {
-					ts, ok := spec.(*ast.TypeSpec)
-					if !ok {
-						continue
-					}
-					if ts.Name.Name == "ApprovalRouter" || ts.Name.Name == "EventStream" || ts.Name.Name == "AttachExisting" {
-						violations = append(violations, violation{
-							Rule:   "SPI_BANNED_SYMBOL",
-							File:   rel,
-							Detail: fmt.Sprintf("禁止声明已废除的 SPI 符号 %s", ts.Name.Name),
-						})
-					}
-				}
-			}
-		}
-
 		bufioAliases := make(map[string]bool)
 		bufioDotImport := false
 		for _, impSpec := range fileAST.Imports {
@@ -214,7 +178,7 @@ func inspectRepo(root string) ([]violation, error) {
 			if uerr != nil {
 				return fmt.Errorf("解析 import 字面量失败 %s (%s): %w", rel, impSpec.Path.Value, uerr)
 			}
-			violations = append(violations, checkImportRules(rel, pkgDir, fromRole, imp, isTest)...)
+			violations = append(violations, checkImportRules(rel, pkgDir, fromRole, imp)...)
 			if !isTest {
 				if localSub, ok := strings.CutPrefix(imp, modulePath+"/"); ok {
 					toRole := classifyPkgDir(localSub)
@@ -232,25 +196,25 @@ func inspectRepo(root string) ([]violation, error) {
 			}
 		}
 
-		// internal/drivers 协议读路径严禁使用存在 64KB 单行截断陷阱的 bufio.Scanner
-		if !isTest && inDir(pkgDir, "internal/drivers") && (len(bufioAliases) > 0 || bufioDotImport) {
+		// vnext/launcher 协议读路径严禁使用存在 64KB 单行截断陷阱的 bufio.Scanner
+		if !isTest && inDir(pkgDir, "vnext/launcher") && (len(bufioAliases) > 0 || bufioDotImport) {
 			ast.Inspect(fileAST, func(n ast.Node) bool {
 				switch node := n.(type) {
 				case *ast.SelectorExpr:
 					ident, ok := node.X.(*ast.Ident)
 					if ok && bufioAliases[ident.Name] && (node.Sel.Name == "Scanner" || node.Sel.Name == "NewScanner") {
 						violations = append(violations, violation{
-							Rule:   "DRIVER_NO_BUFIO_SCANNER",
+							Rule:   "LAUNCHER_NO_BUFIO_SCANNER",
 							File:   rel,
-							Detail: fmt.Sprintf("驱动协议读路径严禁使用 %s.%s（64KB 单行上限地雷），须改用有界流式读取器", ident.Name, node.Sel.Name),
+							Detail: fmt.Sprintf("执行器协议读路径严禁使用 %s.%s（64KB 单行上限地雷），须改用有界流式读取器", ident.Name, node.Sel.Name),
 						})
 					}
 				case *ast.Ident:
 					if bufioDotImport && (node.Name == "Scanner" || node.Name == "NewScanner") {
 						violations = append(violations, violation{
-							Rule:   "DRIVER_NO_BUFIO_SCANNER",
+							Rule:   "LAUNCHER_NO_BUFIO_SCANNER",
 							File:   rel,
-							Detail: fmt.Sprintf("驱动协议读路径严禁经点导入使用 bufio.%s（64KB 单行上限地雷）", node.Name),
+							Detail: fmt.Sprintf("执行器协议读路径严禁经点导入使用 bufio.%s（64KB 单行上限地雷）", node.Name),
 						})
 					}
 				}
@@ -276,7 +240,7 @@ func inspectRepo(root string) ([]violation, error) {
 }
 
 // checkImportRules 对单条 import 语句执行正面许可矩阵与第三方依赖边界校验。
-func checkImportRules(relFile, pkgDir string, fromRole pkgRole, imp string, isTest bool) []violation {
+func checkImportRules(relFile, pkgDir string, fromRole pkgRole, imp string) []violation {
 	var out []violation
 	localSub, isLocal := strings.CutPrefix(imp, modulePath+"/")
 	if imp == modulePath {
@@ -287,18 +251,7 @@ func checkImportRules(relFile, pkgDir string, fromRole pkgRole, imp string, isTe
 	// ---------- 1. 仓内依赖正面许可矩阵 ----------
 	if isLocal {
 		toRole := classifyPkgDir(localSub)
-
-		// 生产代码严禁导入驱动测试合规辅助包
-		if !isTest && toRole.Kind == "DRIVERS_COMPLIANCE" && fromRole.Kind != "DRIVERS_COMPLIANCE" {
-			out = append(out, violation{
-				Rule:   "PROD_NO_TEST_HELPER",
-				File:   relFile,
-				Detail: fmt.Sprintf("生产代码严禁导入测试辅助包: %s", imp),
-			})
-			return out
-		}
-
-		if rule, ok := checkLocalAllowMatrix(fromRole, toRole, isTest); !ok {
+		if rule, ok := checkLocalAllowMatrix(fromRole, toRole); !ok {
 			out = append(out, violation{
 				Rule:   rule,
 				File:   relFile,
@@ -309,7 +262,7 @@ func checkImportRules(relFile, pkgDir string, fromRole pkgRole, imp string, isTe
 	}
 
 	// ---------- 2. 第三方 / 标准库依赖约束 ----------
-	// vnext/core、vnext/worktree、vnext/skills：100% 纯 Go 标准库（禁一切外部依赖）
+	// vnext/core、vnext/worktree、vnext/skills、vnext/launcher：100% 纯 Go 标准库（禁一切外部依赖）
 	if fromRole.Kind == "VNEXT_CORE" {
 		if isExternalImport(imp) {
 			out = append(out, violation{
@@ -320,7 +273,7 @@ func checkImportRules(relFile, pkgDir string, fromRole pkgRole, imp string, isTe
 		}
 		return out
 	}
-	if fromRole.Kind == "VNEXT_WORKTREE" || fromRole.Kind == "VNEXT_SKILLS" {
+	if fromRole.Kind == "VNEXT_WORKTREE" || fromRole.Kind == "VNEXT_SKILLS" || fromRole.Kind == "VNEXT_LAUNCHER" {
 		if isExternalImport(imp) {
 			out = append(out, violation{
 				Rule:   "VNEXT_PURE_STDLIB",
@@ -331,29 +284,7 @@ func checkImportRules(relFile, pkgDir string, fromRole pkgRole, imp string, isTe
 		return out
 	}
 
-	// pkg/nervpb 与 pkg/spi：仅允许 Go 标准库与 google.golang.org/protobuf
-	if fromRole.Kind == "PKG_NERVPB" {
-		if isExternalImport(imp) && !isProtobufImport(imp) {
-			out = append(out, violation{
-				Rule:   "PKG_NERVPB_PURE",
-				File:   relFile,
-				Detail: fmt.Sprintf("pkg/nervpb 仅允许依赖标准库与 google.golang.org/protobuf，禁止导入 %s", imp),
-			})
-		}
-		return out
-	}
-	if fromRole.Kind == "PKG_SPI" {
-		if isExternalImport(imp) && !isProtobufImport(imp) {
-			out = append(out, violation{
-				Rule:   "PKG_SPI_PURE",
-				File:   relFile,
-				Detail: fmt.Sprintf("pkg/spi 仅允许依赖标准库、google.golang.org/protobuf 与 pkg/nervpb，禁止导入 %s", imp),
-			})
-		}
-		return out
-	}
-
-	// vnext/** 与 cmd/nerv-swarm 严禁引入 TUI 框架与 ConnectRPC
+	// vnext/** 与 cmd/nerv-swarm 严禁引入 TUI 框架、ConnectRPC 与 protobuf
 	if isSwarmRole(fromRole) && isSwarmForbiddenThirdParty(imp) {
 		out = append(out, violation{
 			Rule:   "SWARM_FORBIDDEN_THIRD_PARTY",
@@ -373,28 +304,15 @@ func checkImportRules(relFile, pkgDir string, fromRole pkgRole, imp string, isTe
 
 	// SQLite 驱动仅允许封装在 internal/platform/localstore 内
 	if isSQLiteImport(imp) && fromRole.Kind != "LOCALSTORE" {
-		rule := "SQLITE_CONFINED"
-		if isDriverRole(fromRole) {
-			rule = "DRIVER_NO_STORAGE"
-		}
 		out = append(out, violation{
-			Rule:   rule,
+			Rule:   "SQLITE_CONFINED",
 			File:   relFile,
 			Detail: fmt.Sprintf("仅允许 internal/platform/localstore 导入 SQLite 驱动，%s 禁止导入 %s", pkgDir, imp),
 		})
 	}
 
-	// internal/drivers/* 严禁导入 database/sql、NATS、ConnectRPC
-	if isDriverRole(fromRole) && (imp == "database/sql" || isNATSImport(imp) || isConnectImport(imp)) {
-		out = append(out, violation{
-			Rule:   "DRIVER_NO_STORAGE",
-			File:   relFile,
-			Detail: fmt.Sprintf("驱动包 %s 严禁导入 %s", pkgDir, imp),
-		})
-	}
-
-	// internal/platform/localstore 严禁导入 NATS 或 ConnectRPC
-	if fromRole.Kind == "LOCALSTORE" && (isNATSImport(imp) || isConnectImport(imp)) {
+	// internal/platform/localstore 严禁导入 NATS、ConnectRPC 或 protobuf
+	if fromRole.Kind == "LOCALSTORE" && (isNATSImport(imp) || isConnectImport(imp) || isProtobufImport(imp)) {
 		out = append(out, violation{
 			Rule:   "LOCALSTORE_PURE_BASE",
 			File:   relFile,
@@ -402,12 +320,12 @@ func checkImportRules(relFile, pkgDir string, fromRole pkgRole, imp string, isTe
 		})
 	}
 
-	// clients/cli-tui 与 cmd/nerv-board 严格零 ConnectRPC
-	if isClientRole(fromRole) && isConnectImport(imp) {
+	// clients/cli-tui 与 cmd/nerv-board 严格零 ConnectRPC 与 protobuf
+	if isClientRole(fromRole) && (isConnectImport(imp) || isProtobufImport(imp)) {
 		out = append(out, violation{
 			Rule:   "HEADLESS_CLIENT_ISOLATION",
 			File:   relFile,
-			Detail: fmt.Sprintf("%s 严禁导入 ConnectRPC (%s)", pkgDir, imp),
+			Detail: fmt.Sprintf("%s 严禁导入 %s", pkgDir, imp),
 		})
 	}
 
@@ -415,66 +333,18 @@ func checkImportRules(relFile, pkgDir string, fromRole pkgRole, imp string, isTe
 }
 
 // checkLocalAllowMatrix 执行仓内模块正面许可矩阵，返回 (违规规则名, 是否放行)。
-func checkLocalAllowMatrix(from, to pkgRole, isTest bool) (string, bool) {
-	// 单向分层隔离：底层资产（pkg/**、internal/**）严禁反向导入 vnext/**、cmd/** 或 clients/**
+func checkLocalAllowMatrix(from, to pkgRole) (string, bool) {
+	// 单向分层隔离：底层持久化底座（internal/**）严禁反向导入 vnext/**、cmd/** 或 clients/**
 	if !isSwarmRole(from) && !isClientRole(from) && (isSwarmRole(to) || isClientRole(to)) {
 		return "ONE_WAY_ISOLATION", false
 	}
 
 	switch from.Kind {
-	case "PKG_NERVPB":
-		if to.Kind == "PKG_NERVPB" {
-			return "", true
-		}
-		return "PKG_NERVPB_PURE", false
-
-	case "PKG_SPI":
-		if to.Kind == "PKG_SPI" || to.Kind == "PKG_NERVPB" {
-			return "", true
-		}
-		return "PKG_SPI_PURE", false
-
 	case "LOCALSTORE":
-		if to.Kind == "LOCALSTORE" || to.Kind == "PKG_SPI" || to.Kind == "PKG_NERVPB" {
+		if to.Kind == "LOCALSTORE" {
 			return "", true
 		}
 		return "LOCALSTORE_ZERO_BUSINESS", false
-
-	case "DRIVERS_ROOT":
-		if to.Kind == "DRIVERS_ROOT" || to.Kind == "DRIVERS_SHARED" || to.Kind == "PKG_SPI" || to.Kind == "PKG_NERVPB" {
-			return "", true
-		}
-		if to.Kind == "LOCALSTORE" {
-			return "DRIVER_NO_STORAGE", false
-		}
-		return "DRIVER_ISOLATION", false
-
-	case "DRIVERS_SHARED":
-		if to.Kind == "DRIVERS_SHARED" || to.Kind == "PKG_SPI" || to.Kind == "PKG_NERVPB" {
-			return "", true
-		}
-		if to.Kind == "LOCALSTORE" {
-			return "DRIVER_NO_STORAGE", false
-		}
-		return "DRIVER_ISOLATION", false
-
-	case "DRIVERS_COMPLIANCE":
-		if to.Kind == "DRIVERS_COMPLIANCE" || to.Kind == "PKG_SPI" || to.Kind == "PKG_NERVPB" {
-			return "", true
-		}
-		return "DRIVER_ISOLATION", false
-
-	case "DRIVER":
-		if (to.Kind == "DRIVER" && to.SubName == from.SubName) ||
-			to.Kind == "DRIVERS_SHARED" ||
-			(isTest && to.Kind == "DRIVERS_COMPLIANCE") ||
-			to.Kind == "PKG_SPI" || to.Kind == "PKG_NERVPB" {
-			return "", true
-		}
-		if to.Kind == "LOCALSTORE" {
-			return "DRIVER_NO_STORAGE", false
-		}
-		return "DRIVER_ISOLATION", false
 
 	case "VNEXT_CORE":
 		if to.Kind == "VNEXT_CORE" {
@@ -482,19 +352,11 @@ func checkLocalAllowMatrix(from, to pkgRole, isTest bool) (string, bool) {
 		}
 		return "VNEXT_CORE_PURE", false
 
-	case "VNEXT_WORKTREE", "VNEXT_SKILLS":
+	case "VNEXT_WORKTREE", "VNEXT_SKILLS", "VNEXT_LAUNCHER":
 		if to.Kind == from.Kind || to.Kind == "VNEXT_CORE" {
 			return "", true
 		}
 		return "VNEXT_PURE_STDLIB", false
-
-	case "VNEXT_DRIVERBRIDGE":
-		if to.Kind == "VNEXT_DRIVERBRIDGE" || to.Kind == "VNEXT_CORE" ||
-			to.Kind == "DRIVERS_ROOT" || to.Kind == "DRIVERS_SHARED" || to.Kind == "DRIVER" ||
-			to.Kind == "PKG_SPI" || to.Kind == "PKG_NERVPB" {
-			return "", true
-		}
-		return "VNEXT_BRIDGE_BOUNDARY", false
 
 	case "VNEXT_STORAGE":
 		if to.Kind == "VNEXT_STORAGE" || to.Kind == "VNEXT_CORE" || to.Kind == "LOCALSTORE" {
@@ -552,14 +414,10 @@ func checkLocalAllowMatrix(from, to pkgRole, isTest bool) (string, bool) {
 	}
 }
 
-func isDriverRole(r pkgRole) bool {
-	return r.Kind == "DRIVERS_ROOT" || r.Kind == "DRIVERS_SHARED" || r.Kind == "DRIVER" || r.Kind == "DRIVERS_COMPLIANCE"
-}
-
 func isVNextInnerRole(r pkgRole) bool {
 	switch r.Kind {
-	case "VNEXT_CORE", "VNEXT_WORKTREE", "VNEXT_SKILLS",
-		"VNEXT_DRIVERBRIDGE", "VNEXT_STORAGE", "VNEXT_TRANSPORT",
+	case "VNEXT_CORE", "VNEXT_WORKTREE", "VNEXT_SKILLS", "VNEXT_LAUNCHER",
+		"VNEXT_STORAGE", "VNEXT_TRANSPORT",
 		"VNEXT_MCP", "VNEXT_ARBITER", "VNEXT_API", "VNEXT_APP":
 		return true
 	default:
@@ -599,7 +457,8 @@ func isSQLiteImport(imp string) bool {
 func isSwarmForbiddenThirdParty(imp string) bool {
 	return imp == "charm.land" || strings.HasPrefix(imp, "charm.land/") ||
 		imp == "github.com/charmbracelet" || strings.HasPrefix(imp, "github.com/charmbracelet/") ||
-		isConnectImport(imp)
+		isConnectImport(imp) ||
+		isProtobufImport(imp)
 }
 
 func isSwarmForbiddenTransitiveDep(dep string) bool {
@@ -609,7 +468,8 @@ func isSwarmForbiddenTransitiveDep(dep string) bool {
 	for _, prefix := range []string{
 		modulePath + "/clients",
 		modulePath + "/cmd/nerv-board",
-		modulePath + "/internal/drivers/shared/compliance",
+		modulePath + "/internal/drivers",
+		modulePath + "/pkg",
 	} {
 		if dep == prefix || strings.HasPrefix(dep, prefix+"/") {
 			return true
@@ -700,52 +560,36 @@ func TestRepositoryArchitectureGuard(t *testing.T) {
 func TestReleaseBinaryTransitiveClosure(t *testing.T) {
 	repoRoot := findRepoRoot(t)
 
-	// 1. vnext/core、vnext/worktree、vnext/skills 传递依赖闭包必须 100% 纯 Go 标准库（仅允许依赖自身与 vnext/core）
-	for _, purePkg := range []string{"./vnext/core/...", "./vnext/worktree/...", "./vnext/skills/..."} {
-		cmd := exec.Command("go", "list", "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", purePkg)
+	// 1. vnext/core、vnext/worktree、vnext/skills、vnext/launcher 传递依赖闭包必须 100% 纯 Go 标准库（仅允许依赖自身与 vnext/core）
+	for _, tc := range []struct {
+		pattern string
+		self    string
+	}{
+		{"./vnext/core/...", modulePath + "/vnext/core"},
+		{"./vnext/worktree/...", modulePath + "/vnext/worktree"},
+		{"./vnext/skills/...", modulePath + "/vnext/skills"},
+		{"./vnext/launcher/...", modulePath + "/vnext/launcher"},
+	} {
+		cmd := exec.Command("go", "list", "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", tc.pattern)
 		cmd.Dir = repoRoot
 		out, err := cmd.CombinedOutput()
 		if err != nil {
-			t.Fatalf("go list -deps %s 失败: %v\n%s", purePkg, err, out)
+			t.Fatalf("go list -deps %s 失败: %v\n%s", tc.pattern, err, out)
 		}
 		for _, dep := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 			dep = strings.TrimSpace(dep)
 			if dep == "" {
 				continue
 			}
-			if dep == modulePath+"/vnext/core" || strings.HasPrefix(dep, modulePath+"/vnext/core/") ||
-				dep == modulePath+"/vnext/worktree" || strings.HasPrefix(dep, modulePath+"/vnext/worktree/") ||
-				dep == modulePath+"/vnext/skills" || strings.HasPrefix(dep, modulePath+"/vnext/skills/") {
+			if dep == tc.self || strings.HasPrefix(dep, tc.self+"/") ||
+				dep == modulePath+"/vnext/core" || strings.HasPrefix(dep, modulePath+"/vnext/core/") {
 				continue
 			}
-			t.Fatalf("纯标准库违规：%s 传递依赖闭包禁止引入外部或非纯包 %s", purePkg, dep)
+			t.Fatalf("纯标准库违规：%s 传递依赖闭包禁止引入外部或非纯包 %s", tc.pattern, dep)
 		}
 	}
 
-	// 2. pkg/nervpb 与 pkg/spi 传递依赖闭包严禁出现 connectrpc、NATS、SQLite 或仓内实现包
-	for _, pkg := range []string{"./pkg/nervpb/...", "./pkg/spi/..."} {
-		cmd := exec.Command("go", "list", "-deps", pkg)
-		cmd.Dir = repoRoot
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("go list -deps %s 失败: %v\n%s", pkg, err, out)
-		}
-		for _, dep := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			dep = strings.TrimSpace(dep)
-			if dep == "" {
-				continue
-			}
-			if isConnectImport(dep) || isNATSImport(dep) || isSQLiteImport(dep) ||
-				strings.HasPrefix(dep, modulePath+"/internal/") ||
-				strings.HasPrefix(dep, modulePath+"/vnext/") ||
-				strings.HasPrefix(dep, modulePath+"/clients/") ||
-				strings.HasPrefix(dep, modulePath+"/cmd/") {
-				t.Fatalf("底层契约包 %s 存在违规传递依赖: %s", pkg, dep)
-			}
-		}
-	}
-
-	// 3. cmd/nerv-swarm 发行二进制传递闭包：严禁 charm.land / bubbletea / connectrpc / clients/** / testing
+	// 2. cmd/nerv-swarm 发行二进制传递闭包：严禁 charm.land / bubbletea / connectrpc / protobuf / clients/** / testing
 	cmd := exec.Command("go", "list", "-deps", "./cmd/nerv-swarm")
 	cmd.Dir = repoRoot
 	out, err := cmd.CombinedOutput()
@@ -762,7 +606,7 @@ func TestReleaseBinaryTransitiveClosure(t *testing.T) {
 		}
 	}
 
-	// 4. clients/cli-tui 与 cmd/nerv-board 传递依赖闭包严格 Headless（零 vnext/**、internal/**、pkg/**、connectrpc）
+	// 3. clients/cli-tui 与 cmd/nerv-board 传递依赖闭包严格 Headless（零 vnext/**、internal/**、pkg/**、connectrpc、protobuf）
 	for _, clientPkg := range []string{"./clients/cli-tui/...", "./cmd/nerv-board"} {
 		bcmd := exec.Command("go", "list", "-deps", clientPkg)
 		bcmd.Dir = repoRoot
@@ -775,7 +619,7 @@ func TestReleaseBinaryTransitiveClosure(t *testing.T) {
 			if dep == "" {
 				continue
 			}
-			if isConnectImport(dep) ||
+			if isConnectImport(dep) || isProtobufImport(dep) ||
 				strings.HasPrefix(dep, modulePath+"/vnext/") ||
 				strings.HasPrefix(dep, modulePath+"/internal/") ||
 				strings.HasPrefix(dep, modulePath+"/pkg/") {
@@ -800,9 +644,9 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 			wantRule: "VNEXT_CORE_PURE",
 		},
 		{
-			name:     "vnext/core 禁止导入 pkg/spi",
-			relFile:  "vnext/core/bad_spi.go",
-			content:  "package core\nimport _ \"github.com/lose4578/nerv-swarm/pkg/spi\"\n",
+			name:     "vnext/core 禁止导入 vnext/launcher",
+			relFile:  "vnext/core/bad_launcher.go",
+			content:  "package core\nimport _ \"github.com/lose4578/nerv-swarm/vnext/launcher\"\n",
 			wantRule: "VNEXT_CORE_PURE",
 		},
 		{
@@ -818,21 +662,39 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 			wantRule: "VNEXT_PURE_STDLIB",
 		},
 		{
-			name:     "窄桥越界：vnext/driverbridge 禁止导入 localstore",
-			relFile:  "vnext/driverbridge/bad_ls.go",
-			content:  "package driverbridge\nimport _ \"github.com/lose4578/nerv-swarm/internal/platform/localstore\"\n",
-			wantRule: "VNEXT_BRIDGE_BOUNDARY",
+			name:     "vnext/launcher 禁止导入第三方依赖",
+			relFile:  "vnext/launcher/bad_ext.go",
+			content:  "package launcher\nimport _ \"github.com/google/uuid\"\n",
+			wantRule: "VNEXT_PURE_STDLIB",
 		},
 		{
-			name:     "窄桥越界：vnext/driverbridge 禁止导入 NATS",
-			relFile:  "vnext/driverbridge/bad_nats.go",
-			content:  "package driverbridge\nimport _ \"github.com/nats-io/nats.go\"\n",
+			name:     "vnext/launcher 禁止导入 localstore",
+			relFile:  "vnext/launcher/bad_ls.go",
+			content:  "package launcher\nimport _ \"github.com/lose4578/nerv-swarm/internal/platform/localstore\"\n",
+			wantRule: "VNEXT_PURE_STDLIB",
+		},
+		{
+			name:     "vnext/launcher 禁止导入 vnext/storage",
+			relFile:  "vnext/launcher/bad_storage.go",
+			content:  "package launcher\nimport _ \"github.com/lose4578/nerv-swarm/vnext/storage\"\n",
+			wantRule: "VNEXT_PURE_STDLIB",
+		},
+		{
+			name:     "vnext/launcher 禁 bufio.Scanner（含反引号与别名导入）",
+			relFile:  "vnext/launcher/bad_scan.go",
+			content:  "package launcher\nimport (b `bufio`; \"io\")\nfunc f(r io.Reader){ _ = b.NewScanner(r) }\n",
+			wantRule: "LAUNCHER_NO_BUFIO_SCANNER",
+		},
+		{
+			name:     "窄桥越界：vnext/storage 禁止导入 NATS",
+			relFile:  "vnext/storage/bad_nats.go",
+			content:  "package storage\nimport _ \"github.com/nats-io/nats.go\"\n",
 			wantRule: "BRIDGE_NATS_CONFINED",
 		},
 		{
-			name:     "窄桥越界：vnext/storage 禁止导入 internal/drivers",
-			relFile:  "vnext/storage/bad_drv.go",
-			content:  "package storage\nimport _ \"github.com/lose4578/nerv-swarm/internal/drivers/codex\"\n",
+			name:     "窄桥越界：vnext/storage 禁止导入 vnext/transport",
+			relFile:  "vnext/storage/bad_tr.go",
+			content:  "package storage\nimport _ \"github.com/lose4578/nerv-swarm/vnext/transport\"\n",
 			wantRule: "VNEXT_BRIDGE_BOUNDARY",
 		},
 		{
@@ -842,9 +704,9 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 			wantRule: "VNEXT_BRIDGE_BOUNDARY",
 		},
 		{
-			name:     "vnext/mcp 禁止直接导入 internal/drivers",
-			relFile:  "vnext/mcp/bad_drv.go",
-			content:  "package mcp\nimport _ \"github.com/lose4578/nerv-swarm/internal/drivers/codex\"\n",
+			name:     "vnext/mcp 禁止直接导入 localstore",
+			relFile:  "vnext/mcp/bad_ls.go",
+			content:  "package mcp\nimport _ \"github.com/lose4578/nerv-swarm/internal/platform/localstore\"\n",
 			wantRule: "VNEXT_INNER_BOUNDARY",
 		},
 		{
@@ -890,46 +752,16 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 			wantRule: "SWARM_FORBIDDEN_THIRD_PARTY",
 		},
 		{
+			name:     "cmd/nerv-swarm 禁止导入 google.golang.org/protobuf",
+			relFile:  "cmd/nerv-swarm/bad_pb.go",
+			content:  "package main\nimport _ \"google.golang.org/protobuf/proto\"\n",
+			wantRule: "SWARM_FORBIDDEN_THIRD_PARTY",
+		},
+		{
 			name:     "cmd/nerv-swarm 禁止导入 clients/cli-tui",
 			relFile:  "cmd/nerv-swarm/bad_tui.go",
 			content:  "package main\nimport _ \"github.com/lose4578/nerv-swarm/clients/cli-tui\"\n",
 			wantRule: "CMD_SWARM_BOUNDARY",
-		},
-		{
-			name:     "驱动隔离：internal/drivers/codex 禁止互导兄弟驱动 claude",
-			relFile:  "internal/drivers/codex/bad_peer.go",
-			content:  "package codex\nimport _ \"github.com/lose4578/nerv-swarm/internal/drivers/claude\"\n",
-			wantRule: "DRIVER_ISOLATION",
-		},
-		{
-			name:     "驱动隔离：internal/drivers/shared 禁止反向导入具体驱动 codex",
-			relFile:  "internal/drivers/shared/bad_rev.go",
-			content:  "package shared\nimport _ \"github.com/lose4578/nerv-swarm/internal/drivers/codex\"\n",
-			wantRule: "DRIVER_ISOLATION",
-		},
-		{
-			name:     "驱动零存储：internal/drivers/codex 禁止导入 localstore",
-			relFile:  "internal/drivers/codex/bad_ls.go",
-			content:  "package codex\nimport _ \"github.com/lose4578/nerv-swarm/internal/platform/localstore\"\n",
-			wantRule: "DRIVER_NO_STORAGE",
-		},
-		{
-			name:     "驱动零通信：internal/drivers/codex 禁止导入 NATS",
-			relFile:  "internal/drivers/codex/bad_nats.go",
-			content:  "package codex\nimport _ \"github.com/nats-io/nats.go\"\n",
-			wantRule: "DRIVER_NO_STORAGE",
-		},
-		{
-			name:     "驱动禁 bufio.Scanner：含反引号与别名导入",
-			relFile:  "internal/drivers/codex/bad_scan.go",
-			content:  "package codex\nimport (b `bufio`; \"io\")\nfunc f(r io.Reader){ _ = b.NewScanner(r) }\n",
-			wantRule: "DRIVER_NO_BUFIO_SCANNER",
-		},
-		{
-			name:     "生产代码禁止导入驱动合规测试辅助包",
-			relFile:  "internal/drivers/codex/bad_comp.go",
-			content:  "package codex\nimport _ \"github.com/lose4578/nerv-swarm/internal/drivers/shared/compliance\"\n",
-			wantRule: "PROD_NO_TEST_HELPER",
 		},
 		{
 			name:     "单向隔离：internal/platform/localstore 禁止反向导入 vnext/core",
@@ -938,16 +770,10 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 			wantRule: "ONE_WAY_ISOLATION",
 		},
 		{
-			name:     "pkg/nervpb 禁止导入 connectrpc",
-			relFile:  "pkg/nervpb/nerv/v1/bad.go",
-			content:  "package v1\nimport _ \"connectrpc.com/connect\"\n",
-			wantRule: "PKG_NERVPB_PURE",
-		},
-		{
-			name:     "pkg/spi 禁止导入 internal/drivers",
-			relFile:  "pkg/spi/bad.go",
-			content:  "package spi\nimport _ \"github.com/lose4578/nerv-swarm/internal/drivers/codex\"\n",
-			wantRule: "PKG_SPI_PURE",
+			name:     "localstore 禁止导入 protobuf",
+			relFile:  "internal/platform/localstore/bad_pb.go",
+			content:  "package localstore\nimport _ \"google.golang.org/protobuf/proto\"\n",
+			wantRule: "LOCALSTORE_PURE_BASE",
 		},
 		{
 			name:     "Headless 隔离：clients/cli-tui 禁止导入 vnext/core",
@@ -956,33 +782,15 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 			wantRule: "HEADLESS_CLIENT_ISOLATION",
 		},
 		{
-			name:     "Headless 隔离：clients/cli-tui 禁止导入 internal/drivers",
-			relFile:  "clients/cli-tui/bad_internal.go",
-			content:  "package clitui\nimport _ \"github.com/lose4578/nerv-swarm/internal/drivers/codex\"\n",
-			wantRule: "HEADLESS_CLIENT_ISOLATION",
-		},
-		{
-			name:     "Headless 隔离：clients/cli-tui 禁止导入 pkg/spi",
-			relFile:  "clients/cli-tui/bad_spi.go",
-			content:  "package clitui\nimport _ \"github.com/lose4578/nerv-swarm/pkg/spi\"\n",
-			wantRule: "HEADLESS_CLIENT_ISOLATION",
-		},
-		{
-			name:     "Headless 隔离：clients/cli-tui 禁止导入 pkg/nervpb",
-			relFile:  "clients/cli-tui/bad_pb.go",
-			content:  "package clitui\nimport _ \"github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1\"\n",
+			name:     "Headless 隔离：clients/cli-tui 禁止导入 localstore",
+			relFile:  "clients/cli-tui/bad_ls.go",
+			content:  "package clitui\nimport _ \"github.com/lose4578/nerv-swarm/internal/platform/localstore\"\n",
 			wantRule: "HEADLESS_CLIENT_ISOLATION",
 		},
 		{
 			name:     "Headless 隔离：clients/cli-tui 禁止导入 connectrpc",
 			relFile:  "clients/cli-tui/bad_connect.go",
 			content:  "package clitui\nimport _ \"connectrpc.com/connect\"\n",
-			wantRule: "HEADLESS_CLIENT_ISOLATION",
-		},
-		{
-			name:     "Headless 隔离：cmd/nerv-board 禁止导入 pkg/nervpb",
-			relFile:  "cmd/nerv-board/bad_pb.go",
-			content:  "package main\nimport _ \"github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1\"\n",
 			wantRule: "HEADLESS_CLIENT_ISOLATION",
 		},
 		{
@@ -998,16 +806,34 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 			wantRule: "UNCLASSIFIED_PACKAGE",
 		},
 		{
+			name:     "反僵尸守卫：禁止恢复 internal/drivers",
+			relFile:  "internal/drivers/codex/driver.go",
+			content:  "package codex\n",
+			wantRule: "ANTI_ZOMBIE",
+		},
+		{
+			name:     "反僵尸守卫：禁止恢复 vnext/driverbridge",
+			relFile:  "vnext/driverbridge/bridge.go",
+			content:  "package driverbridge\n",
+			wantRule: "ANTI_ZOMBIE",
+		},
+		{
+			name:     "反僵尸守卫：禁止恢复 pkg/spi",
+			relFile:  "pkg/spi/driver.go",
+			content:  "package spi\n",
+			wantRule: "ANTI_ZOMBIE",
+		},
+		{
+			name:     "反僵尸守卫：禁止恢复 pkg/nervpb",
+			relFile:  "pkg/nervpb/nerv/v1/swarm.pb.go",
+			content:  "package v1\n",
+			wantRule: "ANTI_ZOMBIE",
+		},
+		{
 			name:     "反僵尸守卫：禁止恢复 cmd/nerv-next",
 			relFile:  "cmd/nerv-next/main.go",
 			content:  "package main\n",
 			wantRule: "ANTI_ZOMBIE",
-		},
-		{
-			name:     "SPI 禁止重引已废除的 ApprovalRouter",
-			relFile:  "pkg/spi/banned.go",
-			content:  "package spi\ntype ApprovalRouter interface{}\n",
-			wantRule: "SPI_BANNED_SYMBOL",
 		},
 	}
 
@@ -1039,23 +865,23 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 		})
 	}
 
-	// 正向白名单校验：合法三窄桥、cmd/nerv-swarm 与 cmd/nerv-board 组装零违规
+	// 正向白名单校验：合法纯标准库核心 + 两窄桥 + cmd/nerv-swarm 与 cmd/nerv-board 组装零违规
 	t.Run("ValidTopologyZeroViolations", func(t *testing.T) {
 		tmp := t.TempDir()
 		files := map[string]string{
-			"vnext/core/a.go":         "package core\nimport _ \"context\"\n",
-			"vnext/worktree/a.go":     "package worktree\nimport _ \"github.com/lose4578/nerv-swarm/vnext/core\"\n",
-			"vnext/skills/a.go":       "package skills\nimport _ \"embed\"\n",
-			"vnext/driverbridge/a.go": "package driverbridge\nimport (\n\t_ \"github.com/lose4578/nerv-swarm/vnext/core\"\n\t_ \"github.com/lose4578/nerv-swarm/internal/drivers/codex\"\n\t_ \"github.com/lose4578/nerv-swarm/pkg/spi\"\n\t_ \"github.com/lose4578/nerv-swarm/pkg/nervpb/nerv/v1\"\n)\n",
-			"vnext/storage/a.go":      "package storage\nimport (\n\t_ \"github.com/lose4578/nerv-swarm/vnext/core\"\n\t_ \"github.com/lose4578/nerv-swarm/internal/platform/localstore\"\n)\n",
-			"vnext/transport/a.go":    "package transport\nimport (\n\t_ \"github.com/lose4578/nerv-swarm/vnext/core\"\n\t_ \"github.com/nats-io/nats.go\"\n)\n",
-			"vnext/mcp/a.go":          "package mcp\nimport _ \"github.com/lose4578/nerv-swarm/vnext/core\"\n",
-			"vnext/arbiter/a.go":      "package arbiter\nimport _ \"github.com/lose4578/nerv-swarm/vnext/core\"\n",
-			"vnext/api/a.go":          "package api\nimport _ \"github.com/lose4578/nerv-swarm/vnext/core\"\n",
-			"vnext/app/a.go":          "package app\nimport (\n\t_ \"github.com/lose4578/nerv-swarm/vnext/core\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/driverbridge\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/storage\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/transport\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/worktree\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/skills\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/mcp\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/arbiter\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/api\"\n)\n",
-			"cmd/nerv-swarm/main.go":  "package main\nimport _ \"github.com/lose4578/nerv-swarm/vnext/app\"\n",
-			"clients/cli-tui/tui.go":  "package clitui\nimport _ \"net/http\"\n",
-			"cmd/nerv-board/main.go":  "package main\nimport _ \"github.com/lose4578/nerv-swarm/clients/cli-tui\"\n",
+			"vnext/core/a.go":      "package core\nimport _ \"context\"\n",
+			"vnext/worktree/a.go":  "package worktree\nimport _ \"github.com/lose4578/nerv-swarm/vnext/core\"\n",
+			"vnext/skills/a.go":    "package skills\nimport _ \"embed\"\n",
+			"vnext/launcher/a.go":  "package launcher\nimport _ \"github.com/lose4578/nerv-swarm/vnext/core\"\n",
+			"vnext/storage/a.go":   "package storage\nimport (\n\t_ \"github.com/lose4578/nerv-swarm/vnext/core\"\n\t_ \"github.com/lose4578/nerv-swarm/internal/platform/localstore\"\n)\n",
+			"vnext/transport/a.go": "package transport\nimport (\n\t_ \"github.com/lose4578/nerv-swarm/vnext/core\"\n\t_ \"github.com/nats-io/nats.go\"\n)\n",
+			"vnext/mcp/a.go":       "package mcp\nimport _ \"github.com/lose4578/nerv-swarm/vnext/core\"\n",
+			"vnext/arbiter/a.go":   "package arbiter\nimport _ \"github.com/lose4578/nerv-swarm/vnext/core\"\n",
+			"vnext/api/a.go":       "package api\nimport _ \"github.com/lose4578/nerv-swarm/vnext/core\"\n",
+			"vnext/app/a.go":       "package app\nimport (\n\t_ \"github.com/lose4578/nerv-swarm/vnext/core\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/launcher\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/storage\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/transport\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/worktree\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/skills\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/mcp\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/arbiter\"\n\t_ \"github.com/lose4578/nerv-swarm/vnext/api\"\n)\n",
+			"cmd/nerv-swarm/main.go": "package main\nimport _ \"github.com/lose4578/nerv-swarm/vnext/app\"\n",
+			"clients/cli-tui/tui.go": "package clitui\nimport _ \"net/http\"\n",
+			"cmd/nerv-board/main.go": "package main\nimport _ \"github.com/lose4578/nerv-swarm/clients/cli-tui\"\n",
 		}
 		for rel, content := range files {
 			full := filepath.Join(tmp, filepath.FromSlash(rel))

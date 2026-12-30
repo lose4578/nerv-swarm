@@ -12,7 +12,6 @@ import (
 	"github.com/lose4578/nerv-swarm/vnext/api"
 	"github.com/lose4578/nerv-swarm/vnext/app"
 	"github.com/lose4578/nerv-swarm/vnext/core"
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
 	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
@@ -48,12 +47,12 @@ func TestSilentTurnEndWakesParentAndZeroNoiseOnNormalOrCancelledTurns(t *testing
 		return ch
 	}
 
-	mockRunner := driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	mockRunner := NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "codex", Available: true, Models: []string{"gpt-5.4"}},
 			{Name: "antigravity", Available: true, Models: []string{"gemini-3-pro"}},
 		}),
-		driverbridge.WithMockTurnHandler(func(tctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
+		WithMockTurnHandler(func(tctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
 			agentName := extractSelfNameFromPrompt(req.Prompt)
 			if ch := getStartedCh(agentName); ch != nil {
 				select {

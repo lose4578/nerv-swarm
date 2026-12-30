@@ -23,7 +23,7 @@ import (
 	"github.com/lose4578/nerv-swarm/vnext/api"
 	"github.com/lose4578/nerv-swarm/vnext/app"
 	"github.com/lose4578/nerv-swarm/vnext/core"
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
+	"github.com/lose4578/nerv-swarm/vnext/launcher"
 	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
@@ -40,17 +40,17 @@ func TestRound1P01AttributedMCPRoutesAndArbiterEndpoints(t *testing.T) {
 	defer httpClient.CloseIdleConnections()
 
 	var (
-		mockRunner    *driverbridge.MockBridgeRunner
+		mockRunner    *MockBridgeRunner
 		arbEndpointMu sync.Mutex
 		arbEndpoint   string
 		repEndpoint   string
 	)
-	mockRunner = driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	mockRunner = NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true, NativeFork: true},
 			{Name: "codex", Available: true, NativeSteer: true},
 		}),
-		driverbridge.WithMockTurnHandler(func(ctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
+		WithMockTurnHandler(func(ctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
 			var sp *core.SpawnRequest
 			for _, item := range mockRunner.RecordedSpawns() {
 				if item.AgentID == handle.AgentID {
@@ -302,7 +302,7 @@ func TestRound1P03StateTransitionsAndDeliveryPump(t *testing.T) {
 		enteredCh  = make(chan string, 32)
 		agentByID  = make(map[string]string)
 	)
-	var mockRunner *driverbridge.MockBridgeRunner
+	var mockRunner *MockBridgeRunner
 
 	setTurnGate := func(agentName string, turnNum int) chan error {
 		ch := make(chan error, 1)
@@ -317,12 +317,12 @@ func TestRound1P03StateTransitionsAndDeliveryPump(t *testing.T) {
 		return append([]string(nil), turnsByAg[agentName]...)
 	}
 
-	mockRunner = driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	mockRunner = NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true},
 			{Name: "codex", Available: true},
 		}),
-		driverbridge.WithMockTurnHandler(func(ctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
+		WithMockTurnHandler(func(ctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
 			mu.Lock()
 			agName := agentByID[handle.AgentID]
 			if agName == "" {
@@ -767,12 +767,12 @@ func TestRound1P12DebateContextRefsExpansion(t *testing.T) {
 		promptMu sync.Mutex
 		prompts  = make(map[string]string)
 	)
-	mockRunner := driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	mockRunner := NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true},
 			{Name: "codex", Available: true},
 		}),
-		driverbridge.WithMockTurnHandler(func(_ context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
+		WithMockTurnHandler(func(_ context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
 			if strings.HasPrefix(handle.AgentID, "debp-") {
 				promptMu.Lock()
 				prompts[handle.Harness] = req.Prompt
@@ -935,7 +935,7 @@ func TestRound1P12DebateContextRefsExpansion(t *testing.T) {
 }
 
 // TestRound1P04bHarnessEnvPassthrough 验证 P0-4b：
-// app.Config.HarnessEnv 透传给 driverbridge.Config，真实子进程可见 Set 变量、移除 Unset 变量且强制包含回环 NO_PROXY。
+// app.Config.HarnessEnv 与 CustomLaunchers 透传给 launcher.Config，真实子进程可见 Set 变量、移除 Unset 变量且强制包含回环 NO_PROXY。
 func TestRound1P04bHarnessEnvPassthrough(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -948,17 +948,22 @@ func TestRound1P04bHarnessEnvPassthrough(t *testing.T) {
 		DataDir:        t.TempDir(),
 		WorkDir:        repoDir,
 		ListenAddr:     "127.0.0.1:0",
-		DefaultHarness: "sdk",
-		DriverConfig: driverbridge.Config{
-			HolderBinary: exe,
-			SDKBinary:    exe,
+		DefaultHarness: "custom-env",
+		LauncherConfig: launcher.Config{
 			ExtraEnv: map[string]string{
-				envAppTestSDKWorker:  "1",
-				"NERV_P04B_ECHO_ENV": "1",
+				envAppTestLauncherWorker: "1",
+				"NERV_P04B_ECHO_ENV":     "1",
 			},
 		},
-		HarnessEnv: map[string]driverbridge.HarnessEnvSpec{
-			"sdk": {
+		CustomLaunchers: map[string]launcher.CustomSpec{
+			"custom-env": {
+				Command:   exe,
+				Args:      []string{"--mcp-url", "{{mcp_url}}", "--work-dir", "{{work_dir}}", "--prompt", "{{prompt}}"},
+				ProbeArgs: []string{"--version"},
+			},
+		},
+		HarnessEnv: map[string]launcher.HarnessEnvSpec{
+			"custom-env": {
 				Set:   map[string]string{"NERV_P04B_TEST_VAR": "injected-via-app-config"},
 				Unset: []string{"NERV_P04B_UNSET_VAR"},
 			},
@@ -987,19 +992,19 @@ func TestRound1P04bHarnessEnvPassthrough(t *testing.T) {
 		SwarmID:   swarmID,
 		AgentName: "coordinator",
 		Role:      mcp.RoleCoordinator,
-	}, "agent", json.RawMessage(`{"action":"spawn","name":"env-sdk","harness":"sdk","brief":"回显子进程环境变量"}`))
+	}, "agent", json.RawMessage(`{"action":"spawn","name":"env-worker","harness":"custom-env","brief":"回显子进程环境变量"}`))
 	if err != nil {
-		t.Fatalf("派生 env-sdk 失败: %v", err)
+		t.Fatalf("派生 env-worker 失败: %v", err)
 	}
 
 	var reportText string
-	waitUntil(t, 10*time.Second, "等待 env-sdk 上报环境变量探针结果", func() bool {
+	waitUntil(t, 10*time.Second, "等待 env-worker 上报环境变量探针结果", func() bool {
 		msgs, mErr := rt.Store().ReadMessages(context.Background(), core.ReadMessagesQuery{SwarmID: swarmID})
 		if mErr != nil {
 			return false
 		}
 		for _, m := range msgs.Messages {
-			if m.SenderName == "env-sdk" && strings.Contains(m.Text, "env_probe ") {
+			if m.SenderName == "env-worker" && strings.Contains(m.Text, "env_probe ") {
 				reportText = m.Text
 				return true
 			}
@@ -1090,7 +1095,7 @@ func TestRound1P11dFirstAvailableHarnessAndP21TouchedPaths(t *testing.T) {
 					DataDir:    t.TempDir(),
 					WorkDir:    t.TempDir(),
 					ListenAddr: "127.0.0.1:0",
-					Runner:     driverbridge.NewMockBridgeRunner(driverbridge.WithMockHarnesses(tc.caps)),
+					Runner:     NewMockBridgeRunner(WithMockHarnesses(tc.caps)),
 				})
 				if err != nil {
 					t.Fatalf("初始化 Runtime 失败: %v", err)
@@ -1122,7 +1127,7 @@ func TestRound1P11dFirstAvailableHarnessAndP21TouchedPaths(t *testing.T) {
 	t.Run("P2-1_touched_paths_相对化去重并过滤工作区外路径", func(t *testing.T) {
 		repoDir := initTempGitRepo(t)
 		outsideDir := t.TempDir()
-		mockRunner := driverbridge.NewMockBridgeRunner()
+		mockRunner := NewMockBridgeRunner()
 		rt, err := app.New(context.Background(), app.Config{
 			DataDir:         t.TempDir(),
 			WorkDir:         repoDir,

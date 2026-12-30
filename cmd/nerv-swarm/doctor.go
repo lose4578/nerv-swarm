@@ -9,23 +9,22 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/lose4578/nerv-swarm/vnext/app"
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
+	"github.com/lose4578/nerv-swarm/vnext/launcher"
 )
 
 // DoctorReport 是 `nerv-swarm doctor` 的结构化体检结果（同步用于中文文本渲染与 --json 输出）。
 type DoctorReport struct {
-	Version       string                     `json:"version"`
-	Overall       string                     `json:"overall"` // ok | warn | error
-	Binaries      []driverbridge.BinaryCheck `json:"binaries"`
-	RLimitAS      DoctorRLimitReport         `json:"rlimit_as"`
-	Proxy         DoctorProxyReport          `json:"proxy"`
-	HarnessEnv    DoctorHarnessEnvReport     `json:"harness_env"`
-	HolderSockets DoctorSocketsReport        `json:"holder_sockets"`
+	Version    string                 `json:"version"`
+	Overall    string                 `json:"overall"` // ok | warn | error
+	Binaries   []launcher.BinaryCheck `json:"binaries"`
+	RLimitAS   DoctorRLimitReport     `json:"rlimit_as"`
+	Proxy      DoctorProxyReport      `json:"proxy"`
+	HarnessEnv DoctorHarnessEnvReport `json:"harness_env"`
+	Launchers  DoctorLaunchersReport  `json:"launchers"`
 }
 
 // DoctorRLimitReport 描述 RLIMIT_AS 软硬限诊断状态。
@@ -66,32 +65,31 @@ type DoctorHarnessEnvReport struct {
 	Hint         string   `json:"hint,omitempty"`
 }
 
-// DoctorSocketsReport 描述默认 holder UDS 目录的套接字健康状态。
-type DoctorSocketsReport struct {
-	Status string `json:"status"` // ok | warn
-	Dir    string `json:"dir"`
-	Total  int    `json:"total"`
-	Live   int    `json:"live"`
-	Stale  int    `json:"stale"`
-	Detail string `json:"detail"`
-	Hint   string `json:"hint,omitempty"`
+// DoctorLaunchersReport 描述 launchers.json 自动探测或显式加载状态。
+type DoctorLaunchersReport struct {
+	Status       string   `json:"status"` // ok | error
+	Loaded       bool     `json:"loaded"`
+	Source       string   `json:"source"` // explicit | auto | none
+	Path         string   `json:"path,omitempty"`
+	Launchers    []string `json:"launchers,omitempty"`
+	CheckedPaths []string `json:"checked_paths,omitempty"`
+	Detail       string   `json:"detail"`
+	Error        string   `json:"error,omitempty"`
 }
 
 type doctorDeps struct {
 	defaultDataDir func() (string, error)
-	probeBinaries  func(context.Context) []driverbridge.BinaryCheck
-	queryRLimit    func() (driverbridge.AddressSpaceLimitStatus, error)
+	probeBinaries  func(context.Context) []launcher.BinaryCheck
+	queryRLimit    func() (launcher.AddressSpaceLimitStatus, error)
 	lookupEnv      func(string) (string, bool)
-	inspectSockets func() driverbridge.HolderSocketStatus
 }
 
 func defaultDoctorDeps() doctorDeps {
 	return doctorDeps{
 		defaultDataDir: app.DefaultDataDir,
-		probeBinaries:  driverbridge.ProbeDoctorBinaries,
-		queryRLimit:    driverbridge.QueryAddressSpaceLimitStatus,
+		probeBinaries:  launcher.ProbeDoctorBinaries,
+		queryRLimit:    launcher.QueryAddressSpaceLimitStatus,
 		lookupEnv:      os.LookupEnv,
-		inspectSockets: driverbridge.InspectHolderSockets,
 	}
 }
 
@@ -108,6 +106,7 @@ func runDoctorWithDeps(ctx context.Context, args []string, stdout, stderr io.Wri
 	fs.SetOutput(stderr)
 	dataDir := fs.String("data-dir", defaultData, "持久化状态与对象柜目录")
 	harnessEnvPath := fs.String("harness-env", "", "可选：按 Harness 隔离环境变量的 JSON 配置文件路径（默认自动探测 harnesses.json）")
+	launchersPath := fs.String("launchers", "", "可选：自定义 CLI 启动器模板 JSON 配置文件路径（默认自动探测 launchers.json）")
 	jsonOut := fs.Bool("json", false, "以 JSON 格式输出体检报告")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -121,7 +120,7 @@ func runDoctorWithDeps(ctx context.Context, args []string, stdout, stderr io.Wri
 		return err
 	}
 
-	report := collectDoctorReport(ctx, *harnessEnvPath, resolvedDataDir, defaultData, deps)
+	report := collectDoctorReport(ctx, *harnessEnvPath, *launchersPath, resolvedDataDir, defaultData, deps)
 	if *jsonOut {
 		enc := json.NewEncoder(stdout)
 		enc.SetEscapeHTML(false)
@@ -131,13 +130,13 @@ func runDoctorWithDeps(ctx context.Context, args []string, stdout, stderr io.Wri
 	return renderDoctorText(stdout, report)
 }
 
-func collectDoctorReport(ctx context.Context, explicitHarnessEnv, resolvedDataDir, defaultDataDir string, deps doctorDeps) DoctorReport {
+func collectDoctorReport(ctx context.Context, explicitHarnessEnv, explicitLaunchers, resolvedDataDir, defaultDataDir string, deps doctorDeps) DoctorReport {
 	binaries := deps.probeBinaries(ctx)
 	rlimitStatus, rlimitErr := deps.queryRLimit()
 	rlimitRep := evaluateDoctorRLimit(rlimitStatus, rlimitErr)
 	proxyRep := evaluateDoctorProxy(deps.lookupEnv)
 	harnessRep := inspectHarnessEnv(explicitHarnessEnv, resolvedDataDir, defaultDataDir, len(proxyRep.Conflicts) > 0)
-	socketRep := evaluateDoctorSockets(deps.inspectSockets())
+	launchersRep := inspectCustomLaunchers(explicitLaunchers, resolvedDataDir, defaultDataDir)
 
 	overall := "ok"
 	hasAnyBinary := false
@@ -147,7 +146,7 @@ func collectDoctorReport(ctx context.Context, explicitHarnessEnv, resolvedDataDi
 			break
 		}
 	}
-	statuses := []string{rlimitRep.Status, proxyRep.Status, harnessRep.Status, socketRep.Status}
+	statuses := []string{rlimitRep.Status, proxyRep.Status, harnessRep.Status, launchersRep.Status}
 	if !hasAnyBinary {
 		statuses = append(statuses, "warn")
 	}
@@ -162,17 +161,17 @@ func collectDoctorReport(ctx context.Context, explicitHarnessEnv, resolvedDataDi
 	}
 
 	return DoctorReport{
-		Version:       app.Version,
-		Overall:       overall,
-		Binaries:      binaries,
-		RLimitAS:      rlimitRep,
-		Proxy:         proxyRep,
-		HarnessEnv:    harnessRep,
-		HolderSockets: socketRep,
+		Version:    app.Version,
+		Overall:    overall,
+		Binaries:   binaries,
+		RLimitAS:   rlimitRep,
+		Proxy:      proxyRep,
+		HarnessEnv: harnessRep,
+		Launchers:  launchersRep,
 	}
 }
 
-func evaluateDoctorRLimit(st driverbridge.AddressSpaceLimitStatus, queryErr error) DoctorRLimitReport {
+func evaluateDoctorRLimit(st launcher.AddressSpaceLimitStatus, queryErr error) DoctorRLimitReport {
 	minGiB := st.MinBytes >> 30
 	if minGiB == 0 {
 		minGiB = 1600
@@ -382,7 +381,7 @@ func inspectHarnessEnv(explicitPath, resolvedDataDir, defaultDataDir string, has
 				Error:  err.Error(),
 			}
 		}
-		specs, err := driverbridge.LoadHarnessEnvFile(path)
+		specs, err := launcher.LoadHarnessEnvFile(path)
 		if err != nil {
 			return DoctorHarnessEnvReport{
 				Status: "error",
@@ -395,19 +394,7 @@ func inspectHarnessEnv(explicitPath, resolvedDataDir, defaultDataDir string, has
 		return loadedHarnessEnvReport("explicit", path, specs)
 	}
 
-	candidates := make([]string, 0, 2)
-	if strings.TrimSpace(resolvedDataDir) != "" {
-		candidates = append(candidates, filepath.Join(resolvedDataDir, defaultHarnessesFilename))
-	}
-	if strings.TrimSpace(defaultDataDir) != "" {
-		if defAbs, err := resolveLocalPath(defaultDataDir); err == nil {
-			cand := filepath.Join(defAbs, defaultHarnessesFilename)
-			if len(candidates) == 0 || cand != candidates[0] {
-				candidates = append(candidates, cand)
-			}
-		}
-	}
-
+	candidates := configDiscoveryCandidates(resolvedDataDir, defaultDataDir, defaultHarnessesFilename)
 	for _, cand := range candidates {
 		_, err := os.Stat(cand)
 		if err != nil {
@@ -423,7 +410,7 @@ func inspectHarnessEnv(explicitPath, resolvedDataDir, defaultDataDir string, has
 				Error:        err.Error(),
 			}
 		}
-		specs, err := driverbridge.LoadHarnessEnvFile(cand)
+		specs, err := launcher.LoadHarnessEnvFile(cand)
 		if err != nil {
 			return DoctorHarnessEnvReport{
 				Status:       "error",
@@ -452,7 +439,7 @@ func inspectHarnessEnv(explicitPath, resolvedDataDir, defaultDataDir string, has
 	return rep
 }
 
-func loadedHarnessEnvReport(source, path string, specs map[string]driverbridge.HarnessEnvSpec) DoctorHarnessEnvReport {
+func loadedHarnessEnvReport(source, path string, specs map[string]launcher.HarnessEnvSpec) DoctorHarnessEnvReport {
 	names := make([]string, 0, len(specs))
 	for name := range specs {
 		names = append(names, name)
@@ -473,22 +460,100 @@ func loadedHarnessEnvReport(source, path string, specs map[string]driverbridge.H
 	}
 }
 
-func evaluateDoctorSockets(st driverbridge.HolderSocketStatus) DoctorSocketsReport {
-	rep := DoctorSocketsReport{
-		Dir:   st.Dir,
-		Total: st.Total,
-		Live:  st.Live,
-		Stale: st.Stale,
+func inspectCustomLaunchers(explicitPath, resolvedDataDir, defaultDataDir string) DoctorLaunchersReport {
+	if explicit := strings.TrimSpace(explicitPath); explicit != "" {
+		path, err := resolveLocalPath(explicit)
+		if err != nil {
+			return DoctorLaunchersReport{
+				Status: "error",
+				Source: "explicit",
+				Path:   explicit,
+				Detail: "显式指定的 --launchers 路径解析失败",
+				Error:  err.Error(),
+			}
+		}
+		if _, err := os.Stat(path); err != nil {
+			return DoctorLaunchersReport{
+				Status: "error",
+				Source: "explicit",
+				Path:   path,
+				Detail: fmt.Sprintf("显式指定的 --launchers 文件不可用: %s", path),
+				Error:  err.Error(),
+			}
+		}
+		specs, err := launcher.LoadCustomLaunchersFile(path)
+		if err != nil {
+			return DoctorLaunchersReport{
+				Status: "error",
+				Source: "explicit",
+				Path:   path,
+				Detail: fmt.Sprintf("解析 launchers.json 失败: %s", path),
+				Error:  err.Error(),
+			}
+		}
+		return loadedCustomLaunchersReport("explicit", path, specs)
 	}
-	if st.Stale > 0 {
-		rep.Status = "warn"
-		rep.Detail = fmt.Sprintf("目录 %s 存在 %d 个陈旧 holder 套接字（总计 %d，存活 %d）", st.Dir, st.Stale, st.Total, st.Live)
-		rep.Hint = "启动 nerv-swarm serve 时将自动清理无法连上的陈旧 nh-*.sock"
+
+	candidates := configDiscoveryCandidates(resolvedDataDir, defaultDataDir, defaultLaunchersFilename)
+	for _, cand := range candidates {
+		_, err := os.Stat(cand)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return DoctorLaunchersReport{
+				Status:       "error",
+				Source:       "auto",
+				Path:         cand,
+				CheckedPaths: candidates,
+				Detail:       fmt.Sprintf("检查 launchers.json 失败: %s", cand),
+				Error:        err.Error(),
+			}
+		}
+		specs, err := launcher.LoadCustomLaunchersFile(cand)
+		if err != nil {
+			return DoctorLaunchersReport{
+				Status:       "error",
+				Source:       "auto",
+				Path:         cand,
+				CheckedPaths: candidates,
+				Detail:       fmt.Sprintf("解析 launchers.json 失败: %s", cand),
+				Error:        err.Error(),
+			}
+		}
+		rep := loadedCustomLaunchersReport("auto", cand, specs)
+		rep.CheckedPaths = candidates
 		return rep
 	}
-	rep.Status = "ok"
-	rep.Detail = fmt.Sprintf("目录 %s 共 %d 个 holder 套接字（存活 %d，陈旧 0）", st.Dir, st.Total, st.Live)
-	return rep
+
+	return DoctorLaunchersReport{
+		Status:       "ok",
+		Loaded:       false,
+		Source:       "none",
+		CheckedPaths: candidates,
+		Detail:       "未检测到 launchers.json（仅使用内置 6 套启动器）",
+	}
+}
+
+func loadedCustomLaunchersReport(source, path string, specs map[string]launcher.CustomSpec) DoctorLaunchersReport {
+	names := make([]string, 0, len(specs))
+	for name := range specs {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	detail := fmt.Sprintf("已加载 (%s): %s（未配置任何自定义启动器）", source, path)
+	if len(names) > 0 {
+		detail = fmt.Sprintf("已加载 (%s): %s（配置 %d 个自定义启动器: %s）", source, path, len(names), strings.Join(names, ", "))
+	}
+	return DoctorLaunchersReport{
+		Status:    "ok",
+		Loaded:    true,
+		Source:    source,
+		Path:      path,
+		Launchers: names,
+		Detail:    detail,
+	}
 }
 
 func renderDoctorText(w io.Writer, r DoctorReport) error {
@@ -542,10 +607,10 @@ func renderDoctorText(w io.Writer, r DoctorReport) error {
 		fmt.Fprintf(&b, "         建议: %s\n", r.HarnessEnv.Hint)
 	}
 
-	b.WriteString("\n[5/5] Holder UDS 套接字状态\n")
-	fmt.Fprintf(&b, "  [%s] %s\n", statusTag(r.HolderSockets.Status), r.HolderSockets.Detail)
-	if r.HolderSockets.Hint != "" {
-		fmt.Fprintf(&b, "         建议: %s\n", r.HolderSockets.Hint)
+	b.WriteString("\n[5/5] launchers.json 自定义启动器状态\n")
+	fmt.Fprintf(&b, "  [%s] %s\n", statusTag(r.Launchers.Status), r.Launchers.Detail)
+	if r.Launchers.Error != "" {
+		fmt.Fprintf(&b, "         错误: %s\n", r.Launchers.Error)
 	}
 
 	fmt.Fprintf(&b, "\n体检结论: %s\n", strings.ToUpper(r.Overall))

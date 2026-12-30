@@ -563,28 +563,22 @@ func TestP1_07_08_10_11_StateMachineAndWatchHardening(t *testing.T) {
 	}
 
 	// P1-11：NATS 通配 * 仅匹配单段（repo.* 不匹配 repo.x.y）、订阅者独立切片克隆与缓冲溢出通知。
-	spiKV := db.AsSPIKVStore()
+	kvGrants := db.KV("grants")
 	wCtx, wCancel := context.WithCancel(ctx)
 	defer wCancel()
-	ch1, err := spiKV.Watch(wCtx, "grants", "repo.*")
-	if err != nil {
-		t.Fatalf("Watch 1: %v", err)
-	}
-	ch2, err := spiKV.Watch(wCtx, "grants", "repo.*")
-	if err != nil {
-		t.Fatalf("Watch 2: %v", err)
-	}
-	_, _ = spiKV.Put(ctx, "grants", "repo.x.y", []byte("multi-token-must-not-match"))
-	_, _ = spiKV.Put(ctx, "grants", "repo.main", []byte("exact-single-token"))
+	ch1 := kvGrants.Watch(wCtx, "repo.*")
+	ch2 := kvGrants.Watch(wCtx, "repo.*")
+	_, _ = kvGrants.Put(ctx, "repo.x.y", []byte("multi-token-must-not-match"))
+	_, _ = kvGrants.Put(ctx, "repo.main", []byte("exact-single-token"))
 
 	ev1 := <-ch1
 	ev2 := <-ch2
-	if ev1.Entry.Key != "repo.main" || ev2.Entry.Key != "repo.main" {
-		t.Fatalf("P1-11 regression: repo.* matched wrong key: ev1=%q ev2=%q", ev1.Entry.Key, ev2.Entry.Key)
+	if ev1.Key != "repo.main" || ev2.Key != "repo.main" {
+		t.Fatalf("P1-11 regression: repo.* matched wrong key: ev1=%q ev2=%q", ev1.Key, ev2.Key)
 	}
-	// 修改 ev1.Entry.Value 绝不可污染 ev2.Entry.Value（独立克隆）。
-	ev1.Entry.Value[0] = 'X'
-	if ev2.Entry.Value[0] == 'X' {
+	// 修改 ev1.Value 绝不可污染 ev2.Value（独立克隆）。
+	ev1.Value[0] = 'X'
+	if ev2.Value[0] == 'X' {
 		t.Fatal("P1-11 regression: two Watch subscribers share the same Value backing array")
 	}
 
@@ -1174,58 +1168,29 @@ func TestRound2_P1_01_02_04_08_09_10_11_AllResidualFixes(t *testing.T) {
 		t.Fatalf("P1-10 regression: legacy DB upgrade recreated key rev=%d <= old=%d err=%v", rNew, rOld, err)
 	}
 
-	// P1-11: 无通配符字面量 "repo" 绝不误匹配 "repository"，且 SPIKVAdapter 溢出后立即清理底层订阅者。
-	spiKV := db.AsSPIKVStore()
+	// P1-11: 无通配符字面量 "repo" 绝不误匹配 "repository"，且取消订阅后立即清理底层 watcher。
+	kvLit := db.KV("lit")
 	wCtx, wCancel := context.WithCancel(ctx)
-	defer wCancel()
-	chLit, err := spiKV.Watch(wCtx, "lit", "repo")
-	if err != nil {
-		t.Fatalf("Watch literal: %v", err)
-	}
-	_, _ = spiKV.Put(ctx, "lit", "repository", []byte("must-not-match"))
-	_, _ = spiKV.Put(ctx, "lit", "repo", []byte("exact-match"))
+	chLit := kvLit.Watch(wCtx, "repo")
+	_, _ = kvLit.Put(ctx, "repository", []byte("must-not-match"))
+	_, _ = kvLit.Put(ctx, "repo", []byte("exact-match"))
 	select {
 	case ev := <-chLit:
-		if ev.Entry.Key != "repo" {
-			t.Fatalf("P1-11 regression: literal pattern 'repo' matched %q", ev.Entry.Key)
+		if ev.Key != "repo" {
+			wCancel()
+			t.Fatalf("P1-11 regression: literal pattern 'repo' matched %q", ev.Key)
 		}
 	case <-time.After(time.Second):
+		wCancel()
 		t.Fatal("timed out waiting for exact literal match")
 	}
-
-	// SPIKVAdapter 溢出退出后底层 watcher 数量必须回落清理（无长期残留泄漏）。
-	overflowCh, err := spiKV.Watch(wCtx, "leak", ">")
-	if err != nil {
-		t.Fatalf("Watch leak: %v", err)
-	}
-	for i := 0; i < 160; i++ {
-		_, _ = spiKV.Put(ctx, "leak", fmt.Sprintf("k.%d", i), []byte("v"))
-	}
-	// 等待转发协程检测到 OVERFLOW 关闭 overflowCh 并完成 defer subCancel() 清理。
-	deadline := time.Now().Add(2 * time.Second)
-	closed := false
-	for time.Now().Before(deadline) {
-		select {
-		case _, ok := <-overflowCh:
-			if !ok {
-				closed = true
-			}
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
-		if closed {
-			break
-		}
-	}
-	if !closed {
-		t.Fatal("P1-11 regression: SPIKVAdapter watch channel did not close on overflow")
-	}
+	wCancel()
 	time.Sleep(30 * time.Millisecond)
 	db.watchMu.Lock()
-	remaining := len(db.watchers["leak"])
+	remaining := len(db.watchers["lit"])
 	db.watchMu.Unlock()
 	if remaining != 0 {
-		t.Fatalf("P1-11 regression: leaked %d underlying watchers after SPIKVAdapter overflow close", remaining)
+		t.Fatalf("P1-11 regression: leaked %d underlying watchers after cancel", remaining)
 	}
 }
 
@@ -1781,10 +1746,9 @@ VALUES (1, 2, 0, 0, 1);`)
 		t.Fatalf("P1-10 regression: stale rev=1 CAS must fail after legacy upgrade, got: %v", err)
 	}
 
-	// P1-11：非法非末尾 '>' 或局部通配模式必须被 Watch 拒收且 matchWatchPattern 返回 false。
-	spiKV := db108.AsSPIKVStore()
+	// P1-11：非法非末尾 '>' 或局部通配模式必须被 ValidateWatchPattern 拒收且 matchWatchPattern 返回 false。
 	for _, badPat := range []string{">.foo", "a.>.b", "repo.*x", "a..b", "owner/*/"} {
-		if _, err := spiKV.Watch(ctx, "b", badPat); err == nil {
+		if err := ValidateWatchPattern(badPat); err == nil {
 			t.Fatalf("P1-11 regression: illegal watch pattern %q must be rejected", badPat)
 		}
 		if matchWatchPattern(badPat, "a.x.b") {
@@ -2182,25 +2146,6 @@ INSERT INTO _projection_checkpoints (stream_key, last_seq, last_event_digest, is
 	}
 	if _, err := rec108.KV("b").Update(ctx, "k1", []byte("stale"), 1); !errors.Is(err, ErrRevisionConflict) {
 		t.Fatalf("P1-10 regression: stale rev=1 CAS must fail after restore, got: %v", err)
-	}
-
-	// P1-11：SPIKVAdapter.Watch("owner/") 严格精确匹配，绝不自动扩展为前缀匹配 "owner/alice"（与 JetStream 一致）！
-	spiKV := rec108.AsSPIKVStore()
-	wCtx, wCancel := context.WithCancel(ctx)
-	defer wCancel()
-	chSPI, err := spiKV.Watch(wCtx, "spi", "owner/")
-	if err != nil {
-		t.Fatalf("SPI Watch owner/: %v", err)
-	}
-	_, _ = spiKV.Put(ctx, "spi", "owner/alice", []byte("must-not-match-spi"))
-	_, _ = spiKV.Put(ctx, "spi", "owner/", []byte("exact-match-spi"))
-	select {
-	case ev := <-chSPI:
-		if ev.Entry.Key != "owner/" {
-			t.Fatalf("P1-11 regression: SPIKVAdapter.Watch('owner/') matched non-exact key %q", ev.Entry.Key)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for exact SPI key 'owner/'")
 	}
 }
 

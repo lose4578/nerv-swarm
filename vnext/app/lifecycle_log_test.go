@@ -14,7 +14,6 @@ import (
 	"github.com/lose4578/nerv-swarm/vnext/app"
 	"github.com/lose4578/nerv-swarm/vnext/arbiter"
 	"github.com/lose4578/nerv-swarm/vnext/core"
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
 	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
@@ -45,8 +44,8 @@ func TestRuntimeLifecycleLogsWhenLogWriterConfigured(t *testing.T) {
 		DataDir:    t.TempDir(),
 		WorkDir:    t.TempDir(),
 		ListenAddr: "127.0.0.1:0",
-		Runner: driverbridge.NewMockBridgeRunner(
-			driverbridge.WithMockHarnesses([]core.HarnessCapability{{Name: "codex", Available: true}}),
+		Runner: NewMockBridgeRunner(
+			WithMockHarnesses([]core.HarnessCapability{{Name: "codex", Available: true}}),
 		),
 	})
 	if err != nil {
@@ -58,8 +57,8 @@ func TestRuntimeLifecycleLogsWhenLogWriterConfigured(t *testing.T) {
 
 	// 2. 注入 LogWriter，驱动完整生命周期并校验单行时间戳日志。
 	logBuf := &syncLogBuffer{}
-	mockRunner := driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	mockRunner := NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "codex", Available: true, Models: []string{"gpt-5.4"}},
 		}),
 	)

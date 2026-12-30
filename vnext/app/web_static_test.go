@@ -19,7 +19,6 @@ import (
 	"github.com/lose4578/nerv-swarm/vnext/api"
 	"github.com/lose4578/nerv-swarm/vnext/app"
 	"github.com/lose4578/nerv-swarm/vnext/core"
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
 	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
@@ -57,7 +56,7 @@ func newTestWebRuntime(t *testing.T, webDir, authToken string) *app.Runtime {
 		NodeID:     "web-static-node",
 		AuthToken:  authToken,
 		WebDir:     webDir,
-		Runner:     driverbridge.NewMockBridgeRunner(),
+		Runner:     NewMockBridgeRunner(),
 	})
 	if err != nil {
 		t.Fatalf("初始化 Runtime 失败 (webDir=%q): %v", webDir, err)
@@ -145,7 +144,7 @@ func TestWebStaticInvalidWebDirFailsFast(t *testing.T) {
 				WorkDir:    t.TempDir(),
 				ListenAddr: "127.0.0.1:0",
 				WebDir:     tc.webDir,
-				Runner:     driverbridge.NewMockBridgeRunner(),
+				Runner:     NewMockBridgeRunner(),
 			})
 			if err == nil {
 				_ = rt.Close(context.Background())

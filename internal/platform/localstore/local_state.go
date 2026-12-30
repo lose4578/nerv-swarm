@@ -120,10 +120,9 @@ type LocalStateDB struct {
 }
 
 type kvWatcher struct {
-	pattern   string
-	strictSPI bool
-	prefix    bool
-	ch        chan KVEvent
+	pattern string
+	prefix  bool
+	ch      chan KVEvent
 }
 
 var (

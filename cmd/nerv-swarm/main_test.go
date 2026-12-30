@@ -17,8 +17,31 @@ import (
 	"github.com/lose4578/nerv-swarm/vnext/api"
 	"github.com/lose4578/nerv-swarm/vnext/app"
 	"github.com/lose4578/nerv-swarm/vnext/core"
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
 )
+
+// noopTestRunner 仅供 CLI 单元测试装配轻量 Runtime（避免探测宿主外部 CLI 二进制）。
+type noopTestRunner struct{}
+
+func (noopTestRunner) Harnesses(context.Context) ([]core.HarnessCapability, error) {
+	return []core.HarnessCapability{{Name: "claude", Available: true, NativeFork: true}}, nil
+}
+func (noopTestRunner) SupportsNativeFork(string) bool { return false }
+func (noopTestRunner) Spawn(context.Context, core.SpawnRequest) (core.SessionHandle, error) {
+	return core.SessionHandle{}, core.ErrUnsupported
+}
+func (noopTestRunner) Fork(context.Context, core.ForkRequest) (core.SessionHandle, error) {
+	return core.SessionHandle{}, core.ErrUnsupported
+}
+func (noopTestRunner) SendTurn(context.Context, core.SessionHandle, core.TurnRequest) (string, error) {
+	return "", core.ErrUnsupported
+}
+func (noopTestRunner) CancelTurn(context.Context, core.SessionHandle, string) error {
+	return core.ErrUnsupported
+}
+func (noopTestRunner) Kill(context.Context, core.SessionHandle) error { return core.ErrUnsupported }
+func (noopTestRunner) Events(context.Context, core.SessionHandle) (<-chan core.RunnerEvent, error) {
+	return nil, core.ErrUnsupported
+}
 
 func TestCLISubcommands(t *testing.T) {
 	t.Run("version 与帮助输出", func(t *testing.T) {
@@ -34,9 +57,14 @@ func TestCLISubcommands(t *testing.T) {
 		if err := run(context.Background(), []string{"-h"}, strings.NewReader(""), &out, &errBuf); err != nil {
 			t.Fatalf("-h 执行失败: %v", err)
 		}
-		for _, kw := range []string{"serve", "join", "mcp", "status", "holder", "version"} {
+		for _, kw := range []string{"serve", "join", "mcp", "status", "doctor", "setup", "version", "--launchers"} {
 			if !strings.Contains(out.String(), kw) {
-				t.Fatalf("帮助输出缺少子命令 %q:\n%s", kw, out.String())
+				t.Fatalf("帮助输出缺少关键项 %q:\n%s", kw, out.String())
+			}
+		}
+		for _, banned := range []string{"holder", "--detach-on-exit"} {
+			if strings.Contains(out.String(), banned) {
+				t.Fatalf("帮助输出不应再包含已移除项 %q:\n%s", banned, out.String())
 			}
 		}
 	})
@@ -66,7 +94,7 @@ func TestCLISubcommands(t *testing.T) {
 			ListenAddr: "127.0.0.1:0",
 			NodeID:     "cli-status-node",
 			AuthToken:  "cli-secret-token",
-			Runner:     driverbridge.NewMockBridgeRunner(),
+			Runner:     noopTestRunner{},
 		})
 		if err != nil {
 			t.Fatalf("启动测试 Runtime 失败: %v", err)
@@ -172,7 +200,7 @@ func TestCLISubcommands(t *testing.T) {
 			PoolMode:       "hub",
 			LeafListenAddr: "127.0.0.1:0",
 			PoolToken:      "cli-pool-tok",
-			Runner:         driverbridge.NewMockBridgeRunner(),
+			Runner:         noopTestRunner{},
 		})
 		if err != nil {
 			t.Fatalf("启动 Hub Runtime 失败: %v", err)
@@ -242,9 +270,9 @@ func TestRound1P04bHarnessEnvDiscoveryAndValidation(t *testing.T) {
 			cmd   string
 			flags []string
 		}{
-			{"serve", []string{"-harness-env"}},
-			{"join", []string{"-harness-env"}},
-			{"mcp", []string{"-addr", "-token", "-static-tools", "-harness-env"}},
+			{"serve", []string{"-harness-env", "-launchers"}},
+			{"join", []string{"-harness-env", "-launchers"}},
+			{"mcp", []string{"-addr", "-token", "-static-tools", "-harness-env", "-launchers"}},
 		} {
 			var out, errBuf bytes.Buffer
 			if err := run(context.Background(), []string{tc.cmd, "--help"}, strings.NewReader(""), &out, &errBuf); err != nil {
@@ -319,6 +347,68 @@ func TestRound1P04bHarnessEnvDiscoveryAndValidation(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		if err := run(context.Background(), []string{"serve", "--listen", "127.0.0.1:0", "--data-dir", customData}, strings.NewReader(""), &out, &errBuf); err == nil {
 			t.Fatal("serve 加载非法 harnesses.json 必须返回错误")
+		}
+	})
+
+	t.Run("launchers.json 自动探测优先级、显式覆盖与错误处理", func(t *testing.T) {
+		defaultData := filepath.Join(t.TempDir(), ".nerv-swarm")
+		customData := filepath.Join(t.TempDir(), "custom-data")
+		if err := os.MkdirAll(defaultData, 0o755); err != nil {
+			t.Fatalf("创建默认目录失败: %v", err)
+		}
+		if err := os.MkdirAll(customData, 0o755); err != nil {
+			t.Fatalf("创建自定义目录失败: %v", err)
+		}
+
+		// 1. 均不存在时静默跳过。
+		got, err := resolveCustomLaunchers("", customData, defaultData)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("无 launchers.json 时应静默跳过，实际 got=%+v err=%v", got, err)
+		}
+
+		// 2. 仅 ~/.nerv-swarm/launchers.json 存在时回退加载。
+		defFile := filepath.Join(defaultData, defaultLaunchersFilename)
+		if err := os.WriteFile(defFile, []byte(`{"aider":{"command":"aider","args":["--message","{{prompt}}"]}}`), 0o600); err != nil {
+			t.Fatalf("写入默认 launchers.json 失败: %v", err)
+		}
+		got, err = resolveCustomLaunchers("", customData, defaultData)
+		if err != nil || got["aider"].Command != "aider" {
+			t.Fatalf("应回退加载 ~/.nerv-swarm/launchers.json，实际 got=%+v err=%v", got, err)
+		}
+
+		// 3. <dataDir>/launchers.json 存在时优先于默认目录。
+		dataFile := filepath.Join(customData, defaultLaunchersFilename)
+		if err := os.WriteFile(dataFile, []byte(`{"custom-x":{"command":"/bin/custom-x","args":["{{prompt}}"]}}`), 0o600); err != nil {
+			t.Fatalf("写入 dataDir launchers.json 失败: %v", err)
+		}
+		got, err = resolveCustomLaunchers("", customData, defaultData)
+		if err != nil || got["custom-x"].Command != "/bin/custom-x" {
+			t.Fatalf("应优先加载 <dataDir>/launchers.json，实际 got=%+v err=%v", got, err)
+		}
+
+		// 4. 显式 --launchers 优先；缺失或缺少 command 直接报错。
+		explicitFile := filepath.Join(t.TempDir(), "explicit-launchers.json")
+		if err := os.WriteFile(explicitFile, []byte(`{"override-cli":{"command":"override-bin","args":["run","{{prompt}}"]}}`), 0o600); err != nil {
+			t.Fatalf("写入显式 launchers.json 失败: %v", err)
+		}
+		got, err = resolveCustomLaunchers(explicitFile, customData, defaultData)
+		if err != nil || got["override-cli"].Command != "override-bin" {
+			t.Fatalf("显式 --launchers 应优先生效，实际 got=%+v err=%v", got, err)
+		}
+		if _, err := resolveCustomLaunchers(filepath.Join(t.TempDir(), "missing-launchers.json"), customData, defaultData); err == nil {
+			t.Fatal("显式指定不存在的 --launchers 文件必须直接报错")
+		}
+
+		// 5. 自动探测到非法 launchers.json（缺少 command）必须直接报错，且 serve 立即失败返回。
+		if err := os.WriteFile(dataFile, []byte(`{"broken":{"args":["{{prompt}}"]}}`), 0o600); err != nil {
+			t.Fatalf("写入非法 launchers.json 失败: %v", err)
+		}
+		if _, err := resolveCustomLaunchers("", customData, defaultData); err == nil {
+			t.Fatal("自动探测到非法 launchers.json 必须直接报错")
+		}
+		var out, errBuf bytes.Buffer
+		if err := run(context.Background(), []string{"serve", "--listen", "127.0.0.1:0", "--data-dir", customData}, strings.NewReader(""), &out, &errBuf); err == nil {
+			t.Fatal("serve 加载非法 launchers.json 必须返回错误")
 		}
 	})
 }
@@ -550,7 +640,7 @@ func TestRound1P05ServeAddrAndMCPProxyNoSplitBrain(t *testing.T) {
 		WorkDir:    workDir,
 		ListenAddr: "127.0.0.1:0",
 		AuthToken:  "proxy-secret-tok",
-		Runner:     driverbridge.NewMockBridgeRunner(),
+		Runner:     noopTestRunner{},
 	})
 	if err != nil {
 		t.Fatalf("启动鉴权测试 Runtime 失败: %v", err)
@@ -683,7 +773,7 @@ func TestMCPStaticToolsFlagProxyAndInProcess(t *testing.T) {
 			DataDir:    t.TempDir(),
 			WorkDir:    workDir,
 			ListenAddr: "127.0.0.1:0",
-			Runner:     driverbridge.NewMockBridgeRunner(),
+			Runner:     noopTestRunner{},
 		})
 		if err != nil {
 			t.Fatalf("启动测试 Runtime 失败: %v", err)

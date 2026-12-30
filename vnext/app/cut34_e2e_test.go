@@ -25,7 +25,6 @@ import (
 	"github.com/lose4578/nerv-swarm/vnext/app"
 	"github.com/lose4578/nerv-swarm/vnext/arbiter"
 	"github.com/lose4578/nerv-swarm/vnext/core"
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
 	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
@@ -181,18 +180,18 @@ func TestCut3ArbiterAndSSEObservationWindowE2E(t *testing.T) {
 	}
 	defer httpClient.CloseIdleConnections()
 
-	var mockRunner *driverbridge.MockBridgeRunner
+	var mockRunner *MockBridgeRunner
 	var arbiterTurnCount atomic.Int32
 	var arbiterErrCh = make(chan error, 4)
 	var arbiterToolsCh = make(chan []string, 2)
 	var arbiterHarnessCh = make(chan string, 2)
 
-	mockRunner = driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	mockRunner = NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true, NativeFork: true, Models: []string{"claude-sonnet"}},
 			{Name: "codex", Available: true, NativeSteer: true, Models: []string{"gpt-5.3-codex"}},
 		}),
-		driverbridge.WithMockTurnHandler(func(ctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
+		WithMockTurnHandler(func(ctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
 			// 查找本次会话的 SpawnRequest，判定是否为受管 Fresh Arbiter。
 			var spawnReq *core.SpawnRequest
 			for _, sp := range mockRunner.RecordedSpawns() {
@@ -568,8 +567,8 @@ func TestCut4MultiNodePoolChatAndAuthE2E(t *testing.T) {
 	defer httpClient.CloseIdleConnections()
 
 	// 1. 启动 Hub 节点（仅具备 claude 能力）。
-	hubRunner := driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	hubRunner := NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true, NativeFork: true, Models: []string{"claude-sonnet"}},
 		}),
 	)
@@ -611,11 +610,11 @@ func TestCut4MultiNodePoolChatAndAuthE2E(t *testing.T) {
 	var leafRTPtr atomic.Pointer[app.Runtime]
 	artifactWrittenCh := make(chan string, 2)
 
-	leafRunner := driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	leafRunner := NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "codex", Available: true, NativeSteer: true, Models: []string{"gpt-5.3-codex"}},
 		}),
-		driverbridge.WithMockTurnHandler(func(ctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
+		WithMockTurnHandler(func(ctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
 			lrt := leafRTPtr.Load()
 			if lrt == nil {
 				return errors.New("leaf Runtime 尚未绑定")
@@ -887,7 +886,7 @@ func TestCut34WiringContracts(t *testing.T) {
 		DataDir:  t.TempDir(),
 		WorkDir:  t.TempDir(),
 		PoolMode: "invalid-mode",
-		Runner:   driverbridge.NewMockBridgeRunner(),
+		Runner:   NewMockBridgeRunner(),
 	}); !errors.Is(err, core.ErrInvalidArgument) {
 		t.Fatalf("非法 PoolMode 应返回 ErrInvalidArgument，实际: %v", err)
 	}
@@ -898,7 +897,7 @@ func TestCut34WiringContracts(t *testing.T) {
 		WorkDir:    workDir,
 		ListenAddr: "127.0.0.1:0",
 		NodeID:     "contract-node",
-		Runner:     driverbridge.NewMockBridgeRunner(),
+		Runner:     NewMockBridgeRunner(),
 	})
 	if err != nil {
 		t.Fatalf("初始化 Runtime 失败: %v", err)
@@ -986,7 +985,7 @@ func TestCut34WiringContracts(t *testing.T) {
 
 // sigkillOnKillRunner 模拟真实驱动 CloseTerminateOwned 在 Kill 时发出非零 ExitCode + signal:killed 退出事件。
 type sigkillOnKillRunner struct {
-	*driverbridge.MockBridgeRunner
+	*MockBridgeRunner
 }
 
 func (r *sigkillOnKillRunner) Kill(ctx context.Context, handle core.SessionHandle) error {
@@ -1004,7 +1003,7 @@ func (r *sigkillOnKillRunner) Kill(ctx context.Context, handle core.SessionHandl
 // 主动 agent(kill) 与 POST /v1/swarms/{id}/stop 在底层发出 ExitCode=137 / signal:killed 时，
 // 绝不会在 Arbiter Monitor 中复活僵尸追踪项，更不会误触发 SignalAbnormalExit 拉起 Fresh Arbiter。
 func TestBug2KillAndStopSwarmNoZombieArbiter(t *testing.T) {
-	mock := driverbridge.NewMockBridgeRunner()
+	mock := NewMockBridgeRunner()
 	runner := &sigkillOnKillRunner{MockBridgeRunner: mock}
 
 	var arbiterInvoked atomic.Int32
@@ -1112,8 +1111,8 @@ func TestBug3ExplicitNodeRoutingAndErrorContract(t *testing.T) {
 	sameCodexCap := []core.HarnessCapability{
 		{Name: "codex", Available: true, NativeSteer: true, Models: []string{"gpt-5.3-codex"}},
 	}
-	hubRunner := driverbridge.NewMockBridgeRunner(driverbridge.WithMockHarnesses(sameCodexCap))
-	leafRunner := driverbridge.NewMockBridgeRunner(driverbridge.WithMockHarnesses(sameCodexCap))
+	hubRunner := NewMockBridgeRunner(WithMockHarnesses(sameCodexCap))
+	leafRunner := NewMockBridgeRunner(WithMockHarnesses(sameCodexCap))
 
 	hubRT, err := app.New(context.Background(), app.Config{
 		DataDir:              filepath.Join(t.TempDir(), "b3-hub"),
@@ -1250,7 +1249,7 @@ func TestBug3ExplicitNodeRoutingAndErrorContract(t *testing.T) {
 		WorkDir:    t.TempDir(),
 		ListenAddr: "127.0.0.1:0",
 		NodeID:     "solo-node",
-		Runner:     driverbridge.NewMockBridgeRunner(),
+		Runner:     NewMockBridgeRunner(),
 	})
 	if err != nil {
 		t.Fatalf("启动单机 Runtime 失败: %v", err)

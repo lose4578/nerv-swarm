@@ -4,25 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
+	"github.com/lose4578/nerv-swarm/vnext/launcher"
 )
-
-func createShortRuntimeDir(t *testing.T) string {
-	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "nv-cli-*")
-	if err != nil {
-		t.Fatalf("创建短临时目录失败: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
-}
 
 // TestDoctorSubcommandAndReports 验证 nerv-swarm doctor 的帮助、中文体检报告与 --json 输出覆盖全部 5 项检查。
 func TestDoctorSubcommandAndReports(t *testing.T) {
@@ -40,7 +29,7 @@ func TestDoctorSubcommandAndReports(t *testing.T) {
 		if err := run(context.Background(), []string{"doctor", "--help"}, strings.NewReader(""), &out, &errBuf); err != nil {
 			t.Fatalf("doctor --help 执行失败: %v", err)
 		}
-		for _, f := range []string{"-harness-env", "-data-dir", "-json"} {
+		for _, f := range []string{"-harness-env", "-launchers", "-data-dir", "-json"} {
 			if !strings.Contains(errBuf.String(), f) {
 				t.Fatalf("doctor --help 缺少标志 %s:\n%s", f, errBuf.String())
 			}
@@ -54,18 +43,22 @@ func TestDoctorSubcommandAndReports(t *testing.T) {
 		if err := os.WriteFile(harnessFile, []byte(`{"claude":{"unset":["ALL_PROXY"]},"codex":{"set":{"HTTP_PROXY":"http://127.0.0.1:17848"}}}`), 0o600); err != nil {
 			t.Fatalf("写入 harnesses.json 失败: %v", err)
 		}
+		launchersFile := filepath.Join(dataDir, defaultLaunchersFilename)
+		if err := os.WriteFile(launchersFile, []byte(`{"aider":{"command":"aider","args":["--message","{{prompt}}"]},"my-cli":{"command":"my-cli","args":["{{prompt}}"]}}`), 0o600); err != nil {
+			t.Fatalf("写入 launchers.json 失败: %v", err)
+		}
 
 		deps := doctorDeps{
 			defaultDataDir: func() (string, error) { return defaultDir, nil },
-			probeBinaries: func(context.Context) []driverbridge.BinaryCheck {
-				return []driverbridge.BinaryCheck{
+			probeBinaries: func(context.Context) []launcher.BinaryCheck {
+				return []launcher.BinaryCheck{
 					{Harness: "claude", Binary: "claude", Available: true, Path: "/usr/bin/claude", Version: "2.1.358"},
 					{Harness: "codex", Binary: "codex", Available: true, Path: "/usr/bin/codex", Version: "0.180.0"},
 					{Harness: "antigravity", Binary: "agy", Available: true, Path: "/usr/bin/agy", Version: "1.6.5"},
 				}
 			},
-			queryRLimit: func() (driverbridge.AddressSpaceLimitStatus, error) {
-				return driverbridge.AddressSpaceLimitStatus{
+			queryRLimit: func() (launcher.AddressSpaceLimitStatus, error) {
+				return launcher.AddressSpaceLimitStatus{
 					Supported:     true,
 					SoftUnlimited: true,
 					HardUnlimited: true,
@@ -74,9 +67,6 @@ func TestDoctorSubcommandAndReports(t *testing.T) {
 				}, nil
 			},
 			lookupEnv: func(string) (string, bool) { return "", false },
-			inspectSockets: func() driverbridge.HolderSocketStatus {
-				return driverbridge.HolderSocketStatus{Dir: "/run/user/1001/nerv", Total: 1, Live: 1, Stale: 0}
-			},
 		}
 
 		// JSON 模式
@@ -100,8 +90,8 @@ func TestDoctorSubcommandAndReports(t *testing.T) {
 		if !rep.HarnessEnv.Loaded || rep.HarnessEnv.Status != "ok" || rep.HarnessEnv.Source != "auto" || len(rep.HarnessEnv.Harnesses) != 2 {
 			t.Fatalf("HarnessEnv 报告不符: %+v", rep.HarnessEnv)
 		}
-		if rep.HolderSockets.Status != "ok" || rep.HolderSockets.Stale != 0 || rep.HolderSockets.Live != 1 {
-			t.Fatalf("HolderSockets 报告不符: %+v", rep.HolderSockets)
+		if !rep.Launchers.Loaded || rep.Launchers.Status != "ok" || rep.Launchers.Source != "auto" || !slices.Equal(rep.Launchers.Launchers, []string{"aider", "my-cli"}) {
+			t.Fatalf("Launchers 报告不符: %+v", rep.Launchers)
 		}
 
 		// 中文文本模式
@@ -115,7 +105,8 @@ func TestDoctorSubcommandAndReports(t *testing.T) {
 			"RLIMIT_AS 软硬限状态",
 			"代理环境变量冲突检查",
 			"harnesses.json 加载状态",
-			"Holder UDS 套接字状态",
+			"launchers.json 自定义启动器状态",
+			"aider, my-cli",
 			"体检结论: OK",
 		} {
 			if !strings.Contains(textOut.String(), kw) {
@@ -124,7 +115,7 @@ func TestDoctorSubcommandAndReports(t *testing.T) {
 		}
 	})
 
-	t.Run("硬限受阻、socks5 代理冲突（含密钥脱敏）、未配置 harnesses.json 与陈旧套接字告警", func(t *testing.T) {
+	t.Run("硬限受阻、socks5 代理冲突（含密钥脱敏）与未配置 harnesses.json/launchers.json", func(t *testing.T) {
 		dataDir := t.TempDir()
 		defaultDir := filepath.Join(t.TempDir(), ".nerv-swarm")
 		lowBytes := uint64(1050000000) * 1024
@@ -137,14 +128,14 @@ func TestDoctorSubcommandAndReports(t *testing.T) {
 
 		deps := doctorDeps{
 			defaultDataDir: func() (string, error) { return defaultDir, nil },
-			probeBinaries: func(context.Context) []driverbridge.BinaryCheck {
-				return []driverbridge.BinaryCheck{
+			probeBinaries: func(context.Context) []launcher.BinaryCheck {
+				return []launcher.BinaryCheck{
 					{Harness: "claude", Binary: "claude", Available: true, Path: "/usr/bin/claude", Version: "2.1.358"},
 					{Harness: "codex", Binary: "codex", Available: false},
 				}
 			},
-			queryRLimit: func() (driverbridge.AddressSpaceLimitStatus, error) {
-				return driverbridge.AddressSpaceLimitStatus{
+			queryRLimit: func() (launcher.AddressSpaceLimitStatus, error) {
+				return launcher.AddressSpaceLimitStatus{
 					Supported:     true,
 					SoftUnlimited: false,
 					SoftBytes:     lowBytes,
@@ -158,9 +149,6 @@ func TestDoctorSubcommandAndReports(t *testing.T) {
 			lookupEnv: func(k string) (string, bool) {
 				v, ok := envMap[k]
 				return v, ok
-			},
-			inspectSockets: func() driverbridge.HolderSocketStatus {
-				return driverbridge.HolderSocketStatus{Dir: "/run/user/1001/nerv", Total: 5, Live: 1, Stale: 4}
 			},
 		}
 
@@ -187,8 +175,8 @@ func TestDoctorSubcommandAndReports(t *testing.T) {
 		if rep.HarnessEnv.Loaded || rep.HarnessEnv.Source != "none" || rep.HarnessEnv.Hint == "" {
 			t.Fatalf("无 harnesses.json 且有代理冲突时应给出配置建议，实际: %+v", rep.HarnessEnv)
 		}
-		if rep.HolderSockets.Status != "warn" || rep.HolderSockets.Stale != 4 {
-			t.Fatalf("陈旧套接字诊断不符: %+v", rep.HolderSockets)
+		if rep.Launchers.Loaded || rep.Launchers.Source != "none" || rep.Launchers.Status != "ok" {
+			t.Fatalf("无 launchers.json 时应返回 ok/none，实际: %+v", rep.Launchers)
 		}
 
 		if err := runDoctorWithDeps(context.Background(), []string{"--data-dir", dataDir}, &textOut, &errBuf, deps); err != nil {
@@ -202,18 +190,22 @@ func TestDoctorSubcommandAndReports(t *testing.T) {
 		}
 	})
 
-	t.Run("软限偏低但硬限充足标为可自动拉高，非法 --harness-env 标为 error", func(t *testing.T) {
-		badFile := filepath.Join(t.TempDir(), "bad.json")
-		if err := os.WriteFile(badFile, []byte(`{not-json`), 0o600); err != nil {
-			t.Fatalf("写入非法 JSON 失败: %v", err)
+	t.Run("软限偏低但硬限充足标为可自动拉高，非法 --harness-env 与 --launchers 标为 error", func(t *testing.T) {
+		badHarnessFile := filepath.Join(t.TempDir(), "bad-harness.json")
+		if err := os.WriteFile(badHarnessFile, []byte(`{not-json`), 0o600); err != nil {
+			t.Fatalf("写入非法 harnesses.json 失败: %v", err)
+		}
+		badLaunchersFile := filepath.Join(t.TempDir(), "bad-launchers.json")
+		if err := os.WriteFile(badLaunchersFile, []byte(`{"broken":{"args":["--prompt","{{prompt}}"]}}`), 0o600); err != nil {
+			t.Fatalf("写入缺少 command 的 launchers.json 失败: %v", err)
 		}
 		deps := doctorDeps{
 			defaultDataDir: func() (string, error) { return t.TempDir(), nil },
-			probeBinaries: func(context.Context) []driverbridge.BinaryCheck {
-				return []driverbridge.BinaryCheck{{Harness: "claude", Binary: "claude", Available: true, Path: "/usr/bin/claude"}}
+			probeBinaries: func(context.Context) []launcher.BinaryCheck {
+				return []launcher.BinaryCheck{{Harness: "claude", Binary: "claude", Available: true, Path: "/usr/bin/claude"}}
 			},
-			queryRLimit: func() (driverbridge.AddressSpaceLimitStatus, error) {
-				return driverbridge.AddressSpaceLimitStatus{
+			queryRLimit: func() (launcher.AddressSpaceLimitStatus, error) {
+				return launcher.AddressSpaceLimitStatus{
 					Supported:     true,
 					SoftUnlimited: false,
 					SoftBytes:     uint64(1050000000) * 1024,
@@ -224,14 +216,11 @@ func TestDoctorSubcommandAndReports(t *testing.T) {
 				}, nil
 			},
 			lookupEnv: func(string) (string, bool) { return "", false },
-			inspectSockets: func() driverbridge.HolderSocketStatus {
-				return driverbridge.HolderSocketStatus{Dir: "/tmp/nerv-0"}
-			},
 		}
 
 		var out, errBuf bytes.Buffer
-		if err := runDoctorWithDeps(context.Background(), []string{"--harness-env", badFile, "--json"}, &out, &errBuf, deps); err != nil {
-			t.Fatalf("doctor 遇到非法 --harness-env 应输出完整错误报告而非中断: %v", err)
+		if err := runDoctorWithDeps(context.Background(), []string{"--harness-env", badHarnessFile, "--launchers", badLaunchersFile, "--json"}, &out, &errBuf, deps); err != nil {
+			t.Fatalf("doctor 遇到非法配置文件应输出完整错误报告而非中断: %v", err)
 		}
 		var rep DoctorReport
 		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
@@ -240,93 +229,11 @@ func TestDoctorSubcommandAndReports(t *testing.T) {
 		if rep.Overall != "error" || rep.HarnessEnv.Status != "error" || rep.HarnessEnv.Error == "" {
 			t.Fatalf("非法 --harness-env 应标记 error: %+v", rep)
 		}
+		if rep.Launchers.Status != "error" || rep.Launchers.Source != "explicit" || rep.Launchers.Error == "" {
+			t.Fatalf("非法 --launchers 应标记 error: %+v", rep.Launchers)
+		}
 		if !rep.RLimitAS.CanAutoRaise || !strings.Contains(rep.RLimitAS.Detail, "自动尝试拉高") {
 			t.Fatalf("硬限充足时应标记可自动拉高: %+v", rep.RLimitAS)
 		}
 	})
-}
-
-// TestServeCleansUpStaleHolderSocketsOnStartup 验证 nerv-swarm serve 启动时自动清理陈旧 nh-*.sock 且不误删活套接字。
-func TestServeCleansUpStaleHolderSocketsOnStartup(t *testing.T) {
-	xdgDir := createShortRuntimeDir(t)
-	t.Setenv("XDG_RUNTIME_DIR", xdgDir)
-	t.Setenv("HOME", t.TempDir())
-
-	udsDir := driverbridge.HolderUDSDir()
-	if err := os.MkdirAll(udsDir, 0o700); err != nil {
-		t.Fatalf("创建 UDS 目录失败: %v", err)
-	}
-
-	// 1. 活套接字
-	liveSock := filepath.Join(udsDir, "nh-servelive0000001.sock")
-	ln, err := net.Listen("unix", liveSock)
-	if err != nil {
-		t.Fatalf("监听活套接字失败: %v", err)
-	}
-	defer func() { _ = ln.Close() }()
-	go func() {
-		for {
-			c, aErr := ln.Accept()
-			if aErr != nil {
-				return
-			}
-			_ = c.Close()
-		}
-	}()
-
-	// 2. 陈旧死套接字
-	staleSock := filepath.Join(udsDir, "nh-servestale000001.sock")
-	staleLn, err := net.Listen("unix", staleSock)
-	if err != nil {
-		t.Fatalf("创建陈旧套接字失败: %v", err)
-	}
-	if uln, ok := staleLn.(*net.UnixListener); ok {
-		uln.SetUnlinkOnClose(false)
-	}
-	_ = staleLn.Close()
-
-	dataDir := t.TempDir()
-	workDir := t.TempDir()
-	addrFile := filepath.Join(dataDir, serveAddrFilename)
-
-	serveCtx, serveCancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	var outBuf, errBuf bytes.Buffer
-	go func() {
-		errCh <- run(serveCtx, []string{
-			"serve",
-			"--listen", "127.0.0.1:0",
-			"--data-dir", dataDir,
-			"--work-dir", workDir,
-		}, strings.NewReader(""), &outBuf, &errBuf)
-	}()
-
-	deadline := time.Now().Add(5 * time.Second)
-	started := false
-	for time.Now().Before(deadline) {
-		if _, ok := readServeAddrFile(addrFile); ok {
-			started = true
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	serveCancel()
-	if err := <-errCh; err != nil {
-		t.Fatalf("serve 退出异常: %v (stderr=%s)", err, errBuf.String())
-	}
-	if !started {
-		t.Fatalf("serve 未在超时内启动 (stderr=%s)", errBuf.String())
-	}
-
-	if _, err := os.Stat(staleSock); !os.IsNotExist(err) {
-		t.Fatalf("serve 启动后应已清理陈旧套接字 %s，stat err=%v", staleSock, err)
-	}
-	if conn, err := net.DialTimeout("unix", liveSock, 200*time.Millisecond); err != nil {
-		t.Fatalf("serve 不应误删活套接字 %s: %v", liveSock, err)
-	} else {
-		_ = conn.Close()
-	}
-	if !strings.Contains(errBuf.String(), "已清理 1 个陈旧 holder 套接字") {
-		t.Fatalf("serve stderr 应记录陈旧套接字清理数量，实际:\n%s", errBuf.String())
-	}
 }

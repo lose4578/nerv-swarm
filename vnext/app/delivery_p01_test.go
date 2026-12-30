@@ -12,7 +12,6 @@ import (
 	"github.com/lose4578/nerv-swarm/vnext/api"
 	"github.com/lose4578/nerv-swarm/vnext/app"
 	"github.com/lose4578/nerv-swarm/vnext/core"
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
 	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
@@ -28,7 +27,7 @@ func TestP01FilteredReadPreservesUnreadQueueAndHTTPDMACL(t *testing.T) {
 		gateByTurn = make(map[string]chan struct{})
 		agentByID  = make(map[string]string)
 	)
-	var mockRunner *driverbridge.MockBridgeRunner
+	var mockRunner *MockBridgeRunner
 
 	setGate := func(agentName string, turn int) chan struct{} {
 		ch := make(chan struct{})
@@ -43,11 +42,11 @@ func TestP01FilteredReadPreservesUnreadQueueAndHTTPDMACL(t *testing.T) {
 		return append([]string(nil), turnsByAg[agentName]...)
 	}
 
-	mockRunner = driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	mockRunner = NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true},
 		}),
-		driverbridge.WithMockTurnHandler(func(ctx context.Context, handle core.SessionHandle, _ string, req core.TurnRequest, _ func(core.RunnerEvent)) error {
+		WithMockTurnHandler(func(ctx context.Context, handle core.SessionHandle, _ string, req core.TurnRequest, _ func(core.RunnerEvent)) error {
 			mu.Lock()
 			name := agentByID[handle.AgentID]
 			if name == "" {

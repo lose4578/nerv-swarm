@@ -24,7 +24,7 @@ import (
 	"github.com/lose4578/nerv-swarm/vnext/api"
 	"github.com/lose4578/nerv-swarm/vnext/arbiter"
 	"github.com/lose4578/nerv-swarm/vnext/core"
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
+	"github.com/lose4578/nerv-swarm/vnext/launcher"
 	"github.com/lose4578/nerv-swarm/vnext/mcp"
 	"github.com/lose4578/nerv-swarm/vnext/storage"
 	"github.com/lose4578/nerv-swarm/vnext/transport"
@@ -59,8 +59,9 @@ type Config struct {
 	TempDir            string
 	VerdictHandler     mcp.VerdictHandler
 	PoolProvider       mcp.PoolProvider
-	DriverConfig       driverbridge.Config
-	HarnessEnv         map[string]driverbridge.HarnessEnvSpec
+	LauncherConfig     launcher.Config
+	HarnessEnv         map[string]launcher.HarnessEnvSpec
+	CustomLaunchers    map[string]launcher.CustomSpec
 
 	// Cut 3：Fresh Arbiter 动态裁决装配选项。
 	ArbiterConfig       arbiter.Config
@@ -129,7 +130,7 @@ func DefaultDataDir() (string, error) {
 }
 
 // Runtime 是 NERV vNext 纯 Headless 运行时的极薄组合根，统一装配存储、事件总线、
-// 工作树隔离、异构驱动桥、透明单机/多机资源池、Fresh Arbiter、MCP 内核与观测 API。
+// 工作树隔离、纯标准库超薄执行器、透明单机/多机资源池、Fresh Arbiter、MCP 内核与观测 API。
 type Runtime struct {
 	dataDir              string
 	workDir              string
@@ -152,10 +153,10 @@ type Runtime struct {
 	delivery     *deliveryPump
 	wtAdapter    *WorktreeAdapter
 	worktree     core.WorktreeManager
-	rawRunner    core.Runner
-	poolRunner   core.Runner
-	ownedBridge  *driverbridge.BridgeRunner
-	runner       *observingRunner
+	rawRunner     core.Runner
+	poolRunner    core.Runner
+	ownedLauncher *launcher.Launcher
+	runner        *observingRunner
 	pool         transport.Pool
 	localPool    *transport.LocalPool
 	meshPool     *transport.MeshPool
@@ -260,34 +261,37 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	wtAdapter := NewWorktreeAdapter(worktree.NewManager(cfg.WorktreeBaseDir))
 
 	rawRunner := cfg.Runner
-	var ownedBridge *driverbridge.BridgeRunner
+	var ownedLauncher *launcher.Launcher
 	if rawRunner == nil {
-		dcfg := cfg.DriverConfig
-		if strings.TrimSpace(dcfg.StateDir) == "" {
-			dcfg.StateDir = filepath.Join(dataDir, "runtime")
+		lcfg := cfg.LauncherConfig
+		if strings.TrimSpace(lcfg.StateDir) == "" {
+			lcfg.StateDir = filepath.Join(dataDir, "runtime")
 		}
-		if strings.TrimSpace(dcfg.OwnerID) == "" {
-			dcfg.OwnerID = ownerID
-		}
-		if strings.TrimSpace(dcfg.NodeID) == "" {
-			dcfg.NodeID = nodeID
+		if strings.TrimSpace(lcfg.NodeID) == "" {
+			lcfg.NodeID = nodeID
 		}
 		if len(cfg.HarnessEnv) > 0 {
-			mergedEnv := make(map[string]driverbridge.HarnessEnvSpec, len(dcfg.HarnessEnv)+len(cfg.HarnessEnv))
-			maps.Copy(mergedEnv, dcfg.HarnessEnv)
+			mergedEnv := make(map[string]launcher.HarnessEnvSpec, len(lcfg.HarnessEnv)+len(cfg.HarnessEnv))
+			maps.Copy(mergedEnv, lcfg.HarnessEnv)
 			maps.Copy(mergedEnv, cfg.HarnessEnv)
-			dcfg.HarnessEnv = mergedEnv
+			lcfg.HarnessEnv = mergedEnv
 		}
-		ownedBridge, err = driverbridge.NewBridgeRunner(dcfg)
+		if len(cfg.CustomLaunchers) > 0 {
+			mergedCustom := make(map[string]launcher.CustomSpec, len(lcfg.CustomSpecs)+len(cfg.CustomLaunchers))
+			maps.Copy(mergedCustom, lcfg.CustomSpecs)
+			maps.Copy(mergedCustom, cfg.CustomLaunchers)
+			lcfg.CustomSpecs = mergedCustom
+		}
+		ownedLauncher, err = launcher.New(lcfg)
 		if err != nil {
-			return nil, fmt.Errorf("初始化驱动桥失败: %w", err)
+			return nil, fmt.Errorf("初始化执行器失败: %w", err)
 		}
-		rawRunner = ownedBridge
+		rawRunner = ownedLauncher
 	}
-	cleanupBridge := true
+	cleanupLauncher := true
 	defer func() {
-		if cleanupBridge && ownedBridge != nil {
-			_ = ownedBridge.Close(context.Background())
+		if cleanupLauncher && ownedLauncher != nil {
+			_ = ownedLauncher.Close(context.Background())
 		}
 	}()
 
@@ -345,7 +349,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		wtAdapter:            wtAdapter,
 		worktree:             wtAdapter,
 		rawRunner:            rawRunner,
-		ownedBridge:          ownedBridge,
+		ownedLauncher:        ownedLauncher,
 		poolProvider:         cfg.PoolProvider,
 		auth:                 auth,
 		authz:                authz,
@@ -634,7 +638,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 
 	cleanupWebStatic = false
 	cleanupStore = false
-	cleanupBridge = false
+	cleanupLauncher = false
 	cleanupListener = false
 	cleanupWatch = false
 
@@ -815,15 +819,9 @@ func (r *Runtime) closeInternal(ctx context.Context, detachHolders bool) error {
 				errs = append(errs, fmt.Errorf("关闭资源池失败: %w", err))
 			}
 		}
-		if r.ownedBridge != nil {
-			if detachHolders {
-				if err := r.ownedBridge.CloseDetach(ctx); err != nil {
-					errs = append(errs, err)
-				}
-			} else {
-				if err := r.ownedBridge.Close(ctx); err != nil {
-					errs = append(errs, err)
-				}
+		if r.ownedLauncher != nil {
+			if err := r.ownedLauncher.Close(ctx); err != nil {
+				errs = append(errs, err)
 			}
 		}
 		if r.rawStore != nil {

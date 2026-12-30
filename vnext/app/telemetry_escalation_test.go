@@ -12,7 +12,6 @@ import (
 	"github.com/lose4578/nerv-swarm/vnext/api"
 	"github.com/lose4578/nerv-swarm/vnext/app"
 	"github.com/lose4578/nerv-swarm/vnext/core"
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
 	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
@@ -31,14 +30,14 @@ func TestP03DualScopeTelemetryLedgerEstimationAndDedupE2E(t *testing.T) {
 		mu       sync.Mutex
 		spawnsBy = make(map[string]core.SpawnRequest)
 	)
-	var mockRunner *driverbridge.MockBridgeRunner
-	mockRunner = driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	var mockRunner *MockBridgeRunner
+	mockRunner = NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true},
 			{Name: "codex", Available: true},
 			{Name: "sdk", Available: true},
 		}),
-		driverbridge.WithMockTurnHandler(func(_ context.Context, handle core.SessionHandle, turnID string, _ core.TurnRequest, emit func(core.RunnerEvent)) error {
+		WithMockTurnHandler(func(_ context.Context, handle core.SessionHandle, turnID string, _ core.TurnRequest, emit func(core.RunnerEvent)) error {
 			mu.Lock()
 			sp, ok := spawnsBy[handle.AgentID]
 			if !ok {
@@ -269,7 +268,7 @@ func TestP03DualScopeTelemetryLedgerEstimationAndDedupE2E(t *testing.T) {
 		WorkDir:    workDir,
 		ListenAddr: "127.0.0.1:0",
 		NodeID:     "p03-node",
-		Runner:     driverbridge.NewMockBridgeRunner(),
+		Runner:     NewMockBridgeRunner(),
 	})
 	if err != nil {
 		t.Fatalf("重启 Runtime 2 失败: %v", err)
@@ -296,7 +295,7 @@ func TestP04EscalationSelectiveResolveRuntimeE2E(t *testing.T) {
 		WorkDir:    t.TempDir(),
 		ListenAddr: "127.0.0.1:0",
 		NodeID:     "p04-node",
-		Runner:     driverbridge.NewMockBridgeRunner(),
+		Runner:     NewMockBridgeRunner(),
 	})
 	if err != nil {
 		t.Fatalf("初始化 Runtime 失败: %v", err)

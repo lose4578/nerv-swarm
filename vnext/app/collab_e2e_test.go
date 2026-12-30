@@ -14,12 +14,11 @@ import (
 	"github.com/lose4578/nerv-swarm/vnext/api"
 	"github.com/lose4578/nerv-swarm/vnext/app"
 	"github.com/lose4578/nerv-swarm/vnext/core"
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
 	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
 type countingCancelRunner struct {
-	*driverbridge.MockBridgeRunner
+	*MockBridgeRunner
 	cancelCalls atomic.Int64
 }
 
@@ -46,12 +45,12 @@ func TestAppCollabBlindRoomHumanRESTAndNonBlockingDeliveryPumpE2E(t *testing.T) 
 		turn1Once   sync.Once
 	)
 
-	baseMock := driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	baseMock := NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true, Models: []string{"claude-sonnet-4"}},
 			{Name: "codex", Available: true, Models: []string{"gpt-5.4"}},
 		}),
-		driverbridge.WithMockTurnHandler(func(tctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
+		WithMockTurnHandler(func(tctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
 			turnMu.Lock()
 			turnPrompts = append(turnPrompts, req.Prompt)
 			idx := len(turnPrompts)

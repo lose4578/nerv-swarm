@@ -21,14 +21,16 @@ disable-slash-command: true
  "workspace": "worktree", "brief": "..."}
 ```
 
-## 2. 实测跨驱动能力矩阵（绝不虚报能力）
+## 2. 实测跨驱动能力矩阵（内置 6 套 CLI + `launchers.json` 自定义模板）
+
+内置超薄 CLI 启动器（`claude`/`codex`/`antigravity`/`opencode`/`pi`/`dsh`）+ `launchers.json` 自定义模板：
 
 | 能力维度 | 实测支持情况 | 编排守则 |
 | :--- | :--- | :--- |
-| **原生会话 `fork_from`** | 仅 **`claude`**（`--fork-session`）与 **`opencode`**（`/session/{id}/fork`）同驱动原生支持 `native_session` | 其余 6 驱动（`codex`/`acp`/`antigravity`/`dsh`/`pi`/`sdk`）或跨驱动调用自动退化为 `ground_truth_handoff`；务必以回包 `fork_mode` 为准，勿假定全历史克隆 |
-| **回合中断与改向** | 8 套驱动全量支持 `cancel`；部分驱动不支持中途 `steer` | 跨驱动统一用 `agent(action="cancel")` 终止当前回合，再用 `@name` 下发新指令，绝不依赖 `steer` |
-| **Compact / Token 用量遥测** | `claude`/`codex` 增量上报原生遥测；其余驱动返回 `unknown` | 旁路腐化监测对全部 8 驱动通用（依赖 `age_turns`/同指纹 `error_streak`/diff 停滞），`unknown` 属正常诚实上报 |
-| **跨重启保活** | 全驱动复用 `nerv-swarm holder` OS 级保活 | 守护进程重启后直接 `agent(status)` 查看状态并 `@name` 唤醒 `stopped`/`waiting` 成员 |
+| **原生 `fork_from`** | 仅 **`claude`**（`--fork-session`）与 **`codex`**（`codex exec fork`）支持 `native_session` | 其余（`antigravity`/`opencode`/`pi`/`dsh`/自定义）及跨驱动自动退化为 `ground_truth_handoff`；以回包 `fork_mode` 为准 |
+| **中断与改向** | 全量支持进程组 `cancel`，无中途 `steer` | 统一用 `agent(action="cancel")` 终止当前回合再 `@name` 下发新指令，勿依赖 `steer` |
+| **用量遥测** | `claude`/`codex`/`antigravity`/`opencode` 上报原生遥测，其余返回 `unknown` | 旁路监测全量通用（`age_turns`/同指纹 `error_streak`/diff 停滞），`unknown` 属诚实上报 |
+| **跨重启复活** | 零常驻 holder，按回合拉起 + 原生会话 ID 持久化 | 重启后 `agent(status)` 查看并 `@name` 唤醒 `stopped` 成员（优先 `--resume` 续聊，否则 `ground_truth_handoff` 重建） |
 
 ## 3. 异构路由与模型分级实证指引
 

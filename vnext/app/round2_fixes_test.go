@@ -19,21 +19,20 @@ import (
 	"github.com/lose4578/nerv-swarm/vnext/app"
 	"github.com/lose4578/nerv-swarm/vnext/arbiter"
 	"github.com/lose4578/nerv-swarm/vnext/core"
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
 	"github.com/lose4578/nerv-swarm/vnext/mcp"
 )
 
 // liveSessionRunner 包装 MockBridgeRunner，模拟 claude Spawn 先返回占位 session_id、
 // 首回合异步 system/init 到达后经 SessionHandle(agentID) 暴露真实 UUID 的行为。
 type liveSessionRunner struct {
-	*driverbridge.MockBridgeRunner
+	*MockBridgeRunner
 
 	mu             sync.Mutex
 	liveSessionIDs map[string]string
 	forkRequests   []core.ForkRequest
 }
 
-func newLiveSessionRunner(mock *driverbridge.MockBridgeRunner) *liveSessionRunner {
+func newLiveSessionRunner(mock *MockBridgeRunner) *liveSessionRunner {
 	return &liveSessionRunner{
 		MockBridgeRunner: mock,
 		liveSessionIDs:   make(map[string]string),
@@ -89,11 +88,11 @@ func TestRound2R22ClaudeAsyncSessionIDWriteBackAndRestartFork(t *testing.T) {
 	workDir := t.TempDir()
 
 	var runner *liveSessionRunner
-	mock := driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	mock := NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true, NativeFork: true},
 		}),
-		driverbridge.WithMockTurnHandler(func(_ context.Context, handle core.SessionHandle, turnID string, _ core.TurnRequest, emit func(core.RunnerEvent)) error {
+		WithMockTurnHandler(func(_ context.Context, handle core.SessionHandle, turnID string, _ core.TurnRequest, emit func(core.RunnerEvent)) error {
 			// 模拟 claude 首回合中途到达 system/init 刷新真实 UUID，并随后发射 Usage + TurnDone。
 			runner.SetLiveSessionID(handle.AgentID, realUUID)
 			fill := 0.05
@@ -172,8 +171,8 @@ func TestRound2R22ClaudeAsyncSessionIDWriteBackAndRestartFork(t *testing.T) {
 	}
 	cancel()
 
-	mock2 := driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	mock2 := NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true, NativeFork: true},
 		}),
 	)
@@ -223,7 +222,7 @@ func TestRound2R23NoRedundantWakeupsOnSpawnBriefAndReadPost(t *testing.T) {
 		gateByTurn = make(map[string]chan struct{})
 		agentByID  = make(map[string]string)
 	)
-	var mockRunner *driverbridge.MockBridgeRunner
+	var mockRunner *MockBridgeRunner
 
 	setGate := func(agentName string, turn int) chan struct{} {
 		ch := make(chan struct{})
@@ -243,12 +242,12 @@ func TestRound2R23NoRedundantWakeupsOnSpawnBriefAndReadPost(t *testing.T) {
 		return append([]string(nil), turnsByAg[agentName]...)
 	}
 
-	mockRunner = driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	mockRunner = NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true},
 			{Name: "antigravity", Available: true},
 		}),
-		driverbridge.WithMockTurnHandler(func(ctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
+		WithMockTurnHandler(func(ctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
 			mu.Lock()
 			agName := agentByID[handle.AgentID]
 			if agName == "" {
@@ -447,8 +446,8 @@ func TestRound2R23NoRedundantWakeupsOnSpawnBriefAndReadPost(t *testing.T) {
 func TestRound2R25aAdvertiseHTTPAddrForMCPBaseURL(t *testing.T) {
 	const advertiseAddr = "http://100.64.10.20:7620"
 
-	mockRunner := driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	mockRunner := NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true},
 			{Name: "codex", Available: true},
 		}),
@@ -546,12 +545,12 @@ func TestRound2R26CommittedWorktreeDiffAndTruncatedWriteFootprint(t *testing.T) 
 		wtMu   sync.Mutex
 		wtDirs = make(map[string]string)
 	)
-	var mockRunner *driverbridge.MockBridgeRunner
-	mockRunner = driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	var mockRunner *MockBridgeRunner
+	mockRunner = NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true},
 		}),
-		driverbridge.WithMockTurnHandler(func(_ context.Context, handle core.SessionHandle, turnID string, _ core.TurnRequest, emit func(core.RunnerEvent)) error {
+		WithMockTurnHandler(func(_ context.Context, handle core.SessionHandle, turnID string, _ core.TurnRequest, emit func(core.RunnerEvent)) error {
 			wtMu.Lock()
 			workDir := wtDirs[handle.AgentID]
 			if workDir == "" {
@@ -695,13 +694,13 @@ func TestRound2R27SingleSSEArbiterEventAndR28DefaultMemoryProjectID(t *testing.T
 	httpClient := &http.Client{Timeout: 5 * time.Second}
 	arbiterErrCh := make(chan error, 1)
 
-	var mockRunner *driverbridge.MockBridgeRunner
-	mockRunner = driverbridge.NewMockBridgeRunner(
-		driverbridge.WithMockHarnesses([]core.HarnessCapability{
+	var mockRunner *MockBridgeRunner
+	mockRunner = NewMockBridgeRunner(
+		WithMockHarnesses([]core.HarnessCapability{
 			{Name: "claude", Available: true},
 			{Name: "codex", Available: true},
 		}),
-		driverbridge.WithMockTurnHandler(func(ctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
+		WithMockTurnHandler(func(ctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
 			var spawnReq core.SpawnRequest
 			for _, sp := range mockRunner.RecordedSpawns() {
 				if sp.AgentID == handle.AgentID {

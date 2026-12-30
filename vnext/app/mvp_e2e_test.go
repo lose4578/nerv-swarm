@@ -21,23 +21,18 @@ import (
 
 	"github.com/lose4578/nerv-swarm/vnext/app"
 	"github.com/lose4578/nerv-swarm/vnext/core"
-	"github.com/lose4578/nerv-swarm/vnext/driverbridge"
+	"github.com/lose4578/nerv-swarm/vnext/launcher"
 	"github.com/lose4578/nerv-swarm/vnext/mcp"
 	"github.com/lose4578/nerv-swarm/vnext/skills"
 	"github.com/lose4578/nerv-swarm/vnext/worktree"
 )
 
-const envAppTestSDKWorker = "NERV_APP_E2E_SDK_WORKER"
+const envAppTestLauncherWorker = "NERV_APP_E2E_LAUNCHER_WORKER"
 
 func TestMain(m *testing.M) {
-	if len(os.Args) >= 2 && os.Args[1] == "holder" {
-		if err := driverbridge.RunHolderCLI(os.Args[2:]); err != nil {
-			os.Exit(1)
-		}
-		os.Exit(0)
-	}
-	if os.Getenv(envAppTestSDKWorker) == "1" {
-		if err := runPureStdlibSDKWorker(os.Stdin, os.Stdout); err != nil {
+	if os.Getenv(envAppTestLauncherWorker) == "1" {
+		if err := runFakeLauncherWorker(os.Args[1:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -45,95 +40,60 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// runPureStdlibSDKWorker 零外部依赖实现 sdk 驱动子进程 NDJSON 协议，用于真实子进程 + nerv-holder + HTTP MCP 冒烟验证。
-func runPureStdlibSDKWorker(r io.Reader, w io.Writer) error {
-	br := bufio.NewReaderSize(r, 64*1024)
-	var writeMu sync.Mutex
-	send := func(msg map[string]any) error {
-		b, err := json.Marshal(msg)
-		if err != nil {
+// runFakeLauncherWorker 零外部依赖模拟受管 CLI 子进程，用于真实 vnext/launcher + HTTP 归因 MCP 端到端冒烟验证。
+func runFakeLauncherWorker(args []string, w io.Writer) error {
+	var mcpURL, workDir string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--version":
+			_, err := fmt.Fprintln(w, "fake-launcher 1.0.0")
 			return err
+		case "--mcp-url":
+			if i+1 < len(args) {
+				i++
+				mcpURL = strings.TrimSpace(args[i])
+			}
+		case "--work-dir":
+			if i+1 < len(args) {
+				i++
+				workDir = strings.TrimSpace(args[i])
+			}
 		}
-		b = append(b, '\n')
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		_, err = w.Write(b)
-		return err
 	}
 
-	var mcpURL string
-	for {
-		line, err := br.ReadBytes('\n')
-		if len(bytes.TrimSpace(line)) > 0 {
-			var down struct {
-				Type           string `json:"type"`
-				InstanceID     string `json:"instance_id"`
-				McpEndpointURL string `json:"mcp_endpoint_url"`
-				TurnID         string `json:"turn_id"`
-				Payload        string `json:"payload"`
-			}
-			if json.Unmarshal(line, &down) == nil {
-				switch down.Type {
-				case "init":
-					mcpURL = strings.TrimSpace(down.McpEndpointURL)
-					_ = send(map[string]any{
-						"type":       "ready",
-						"session_id": "sdk-e2e-" + down.InstanceID,
-					})
-				case "submit_turn":
-					_ = send(map[string]any{
-						"type":    "turn_opened",
-						"turn_id": down.TurnID,
-					})
-					_ = send(map[string]any{
-						"type":             "surface_chunk",
-						"turn_id":          down.TurnID,
-						"chunk_kind":       "tool_call",
-						"chunk_payload":    `{"path":"pkg/sdk_smoke.go"}`,
-						"activity_title":   "Edit",
-						"activity_summary": "修改 pkg/sdk_smoke.go",
-						"activity_status":  "ok",
-					})
-					if mcpURL != "" && os.Getenv("NERV_SWARM_ID") != "" {
-						report := "@coordinator 真实 sdk 子进程冒烟汇报完成"
-						if os.Getenv("NERV_P04B_ECHO_ENV") == "1" {
-							_, hasUnset := os.LookupEnv("NERV_P04B_UNSET_VAR")
-							report = fmt.Sprintf(
-								"@coordinator env_probe test=%s unset_exists=%v no_proxy=%s",
-								os.Getenv("NERV_P04B_TEST_VAR"),
-								hasUnset,
-								os.Getenv("NO_PROXY"),
-							)
-						}
-						_ = postFromSDKSubprocess(mcpURL, os.Getenv("NERV_SWARM_ID"), os.Getenv("NERV_AGENT_NAME"), report)
-					}
-					_ = send(map[string]any{
-						"type":          "surface_chunk",
-						"turn_id":       down.TurnID,
-						"chunk_kind":    "token_delta",
-						"chunk_payload": "sdk-worker-completed",
-					})
-					_ = send(map[string]any{
-						"type":         "turn_closed",
-						"turn_id":      down.TurnID,
-						"close_reason": "completed",
-						"output":       "sdk-worker-completed",
-					})
-				case "close":
-					return nil
-				}
-			}
+	if touchRel := strings.TrimSpace(os.Getenv("NERV_E2E_TOUCH_FILE")); touchRel != "" && workDir != "" {
+		target := filepath.Join(workDir, filepath.FromSlash(touchRel))
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
 		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
+		if err := os.WriteFile(target, []byte("package smoke\n"), 0o644); err != nil {
 			return err
 		}
 	}
+
+	if mcpURL != "" && os.Getenv("NERV_SWARM_ID") != "" {
+		report := "@coordinator 真实 launcher 子进程冒烟汇报完成"
+		if os.Getenv("NERV_P04B_ECHO_ENV") == "1" {
+			_, hasUnset := os.LookupEnv("NERV_P04B_UNSET_VAR")
+			report = fmt.Sprintf(
+				"@coordinator env_probe test=%s unset_exists=%v no_proxy=%s",
+				os.Getenv("NERV_P04B_TEST_VAR"),
+				hasUnset,
+				os.Getenv("NO_PROXY"),
+			)
+		}
+		if err := postFromLauncherSubprocess(mcpURL, report); err != nil {
+			return err
+		}
+	}
+
+	return json.NewEncoder(w).Encode(map[string]any{
+		"session_id": "launcher-e2e-" + os.Getenv("NERV_AGENT_ID"),
+		"result":     "launcher-worker-completed",
+	})
 }
 
-func postFromSDKSubprocess(endpoint, swarmID, agentName, text string) error {
+func postFromLauncherSubprocess(endpoint, text string) error {
 	payload := map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
@@ -154,16 +114,19 @@ func postFromSDKSubprocess(endpoint, swarmID, agentName, text string) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(mcp.HeaderSwarm, swarmID)
-	req.Header.Set(mcp.HeaderAgent, agentName)
-	req.Header.Set(mcp.HeaderRole, "worker")
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{Proxy: nil},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("子进程调用 MCP 返回状态码 %d", resp.StatusCode)
+	}
 	return nil
 }
 
@@ -395,7 +358,7 @@ func TestMVPEndToEndLoop(t *testing.T) {
 	debatePrompts := make(map[string]string)
 	debateAgentIDs := make([]string, 0, 2)
 
-	mockRunner := driverbridge.NewMockBridgeRunner(driverbridge.WithMockTurnHandler(
+	mockRunner := NewMockBridgeRunner(WithMockTurnHandler(
 		func(ctx context.Context, handle core.SessionHandle, turnID string, req core.TurnRequest, emit func(core.RunnerEvent)) error {
 			if strings.HasPrefix(handle.AgentID, "debp-") {
 				debateMu.Lock()
@@ -935,41 +898,49 @@ func TestMVPEndToEndLoop(t *testing.T) {
 	})
 }
 
-// TestRuntimeRealSDKSubprocessSmoke 使用真实 driverbridge.BridgeRunner + nerv-holder + 真实 sdk 子进程
-// 验证全栈拉起、子进程回调真实 HTTP /mcp/worker、旁路 ContextFootprint 更新与优雅关停。
-func TestRuntimeRealSDKSubprocessSmoke(t *testing.T) {
+// TestRuntimeRealLauncherSubprocessSmoke 使用真实 vnext/launcher.Launcher + 自定义模板真实子进程
+// 验证全栈拉起、子进程回调真实 HTTP 归因端点、Git DiffStat 旁路 ContextFootprint 更新与优雅关停。
+func TestRuntimeRealLauncherSubprocessSmoke(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("获取测试可执行文件路径失败: %v", err)
 	}
 	repoDir := initTempGitRepo(t)
-	dataDir := filepath.Join(t.TempDir(), "sdk-data")
+	dataDir := filepath.Join(t.TempDir(), "launcher-data")
 
 	rt, err := app.New(context.Background(), app.Config{
 		DataDir:        dataDir,
 		WorkDir:        repoDir,
 		ListenAddr:     "127.0.0.1:0",
-		NodeID:         "sdk-smoke-node",
-		DefaultHarness: "sdk",
-		DriverConfig: driverbridge.Config{
-			HolderBinary: exe,
-			SDKBinary:    exe,
-			ExtraEnv:     map[string]string{envAppTestSDKWorker: "1"},
+		NodeID:         "launcher-smoke-node",
+		DefaultHarness: "custom-smoke",
+		LauncherConfig: launcher.Config{
+			ExtraEnv: map[string]string{
+				envAppTestLauncherWorker: "1",
+				"NERV_E2E_TOUCH_FILE":    "pkg/launcher_smoke.go",
+			},
+		},
+		CustomLaunchers: map[string]launcher.CustomSpec{
+			"custom-smoke": {
+				Command:   exe,
+				Args:      []string{"--mcp-url", "{{mcp_url}}", "--work-dir", "{{work_dir}}", "--prompt", "{{prompt}}"},
+				ProbeArgs: []string{"--version"},
+			},
 		},
 	})
 	if err != nil {
-		t.Fatalf("初始化真实 BridgeRunner Runtime 失败: %v", err)
+		t.Fatalf("初始化真实 Launcher Runtime 失败: %v", err)
 	}
 	defer func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := rt.Close(closeCtx); err != nil {
-			t.Errorf("关闭真实 sdk Runtime 失败: %v", err)
+			t.Errorf("关闭真实 launcher Runtime 失败: %v", err)
 		}
 	}()
 
 	coordCtx := mcp.CallContext{Role: mcp.RolePreSwarm, AgentName: "coordinator", WorkDir: repoDir}
-	startRaw, err := rt.Engine().InvokeTool(context.Background(), coordCtx, "nerv", json.RawMessage(`{"action":"start","title":"SDK真实子进程冒烟"}`))
+	startRaw, err := rt.Engine().InvokeTool(context.Background(), coordCtx, "nerv", json.RawMessage(`{"action":"start","title":"Launcher真实子进程冒烟"}`))
 	if err != nil {
 		t.Fatalf("启动冒烟蜂群失败: %v", err)
 	}
@@ -979,20 +950,20 @@ func TestRuntimeRealSDKSubprocessSmoke(t *testing.T) {
 		SwarmID:   swarmID,
 		AgentName: "coordinator",
 		Role:      mcp.RoleCoordinator,
-	}, "agent", json.RawMessage(`{"action":"spawn","name":"sdk-worker","harness":"sdk","brief":"执行真实子进程冒烟"}`))
+	}, "agent", json.RawMessage(`{"action":"spawn","name":"launcher-worker","harness":"custom-smoke","brief":"执行真实子进程冒烟"}`))
 	if err != nil {
-		t.Fatalf("派生真实 sdk 子进程 Worker 失败: %v", err)
+		t.Fatalf("派生真实 launcher 子进程 Worker 失败: %v", err)
 	}
 
-	// 验证真实子进程通过 HTTP /mcp/worker 回写群板，且旁路 Runner.Events 真实采集了 AgeTurns 与 TouchedPaths。
-	waitUntil(t, 10*time.Second, "等待真实 sdk 子进程回写群板并更新 ContextFootprint", func() bool {
+	// 验证真实子进程通过归因 HTTP MCP 回写群板，且旁路 Runner.Events + worktree DiffStat 真实采集了 AgeTurns 与 TouchedPaths。
+	waitUntil(t, 10*time.Second, "等待真实 launcher 子进程回写群板并更新 ContextFootprint", func() bool {
 		msgs, mErr := rt.Store().ReadMessages(context.Background(), core.ReadMessagesQuery{SwarmID: swarmID})
 		if mErr != nil {
 			return false
 		}
 		foundPost := false
 		for _, m := range msgs.Messages {
-			if m.SenderName == "sdk-worker" && strings.Contains(m.Text, "真实 sdk 子进程冒烟汇报完成") {
+			if m.SenderName == "launcher-worker" && strings.Contains(m.Text, "真实 launcher 子进程冒烟汇报完成") {
 				foundPost = true
 				break
 			}
@@ -1000,12 +971,12 @@ func TestRuntimeRealSDKSubprocessSmoke(t *testing.T) {
 		if !foundPost {
 			return false
 		}
-		ag, aErr := rt.Store().GetAgent(context.Background(), swarmID, "sdk-worker")
+		ag, aErr := rt.Store().GetAgent(context.Background(), swarmID, "launcher-worker")
 		if aErr != nil || ag.Footprint == nil {
 			return false
 		}
 		return ag.Footprint.AgeTurns >= 1 &&
-			slices.Contains(ag.Footprint.TouchedPaths, "pkg/sdk_smoke.go") &&
+			slices.Contains(ag.Footprint.TouchedPaths, "pkg/launcher_smoke.go") &&
 			ag.Footprint.Badge == core.HealthBadgeWarm &&
 			ag.Footprint.CompactCount == nil &&
 			ag.Footprint.FillRatio == nil
