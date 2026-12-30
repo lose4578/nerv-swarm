@@ -535,9 +535,10 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		WorktreeDiff:       wtAdapter,
 		WorktreePatch:      wtAdapter,
 		Pool:               api.PoolReaderFunc(rt.PoolNodes),
-		Arbiter:            api.ArbiterReaderFunc(rt.listArbiterRecords),
-		Escalations:        api.EscalationReaderFunc(rt.listEscalations),
-		ResolveEscalations: api.EscalationResolverFunc(rt.resolveEscalationsBefore),
+		Arbiter:                 api.ArbiterReaderFunc(rt.listArbiterRecords),
+		Escalations:             api.EscalationReaderFunc(rt.listEscalations),
+		ResolveEscalations:      api.EscalationResolverFunc(rt.resolveEscalationsBefore),
+		ResolveEscalationsByIDs: rt.resolveEscalationsByIDs,
 		StartBlindRoom: func(sctx context.Context, req api.StartBlindRoomRequest) (core.Room, error) {
 			room, _, sErr := eng.StartBlindRoom(sctx, mcp.StartBlindRoomRequest{
 				SwarmID:      req.SwarmID,
@@ -894,6 +895,13 @@ func (r *Runtime) resolveEscalationsBefore(ctx context.Context, swarmID string, 
 		return 0, nil
 	}
 	return r.store.ResolveEscalationsBefore(ctx, swarmID, before)
+}
+
+func (r *Runtime) resolveEscalationsByIDs(ctx context.Context, swarmID string, ids []string) (int, error) {
+	if r.rawStore == nil {
+		return 0, nil
+	}
+	return r.rawStore.ResolveEscalationsByIDs(ctx, swarmID, ids)
 }
 
 func (r *Runtime) buildHTTPHandler(artifactAuth core.Authenticator, artifactAuthz core.Authorizer) http.Handler {
@@ -1607,7 +1615,17 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 	if agentID == "" {
 		agentID = handle.AgentID
 	}
-	o.rt.tracker.reset(req.SwarmID, req.AgentName, agentID)
+	harness := strings.TrimSpace(handle.Harness)
+	if harness == "" {
+		harness = strings.TrimSpace(req.Harness)
+	}
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		if q, ok := o.Runner.(sessionModelQuerier); ok {
+			model = strings.TrimSpace(q.SessionModel(agentID))
+		}
+	}
+	o.rt.tracker.reset(req.SwarmID, req.AgentName, agentID, harness, model)
 
 	// 同步登记受管 Worker 到 Fresh Arbiter（换血派生由 arbiter.Engine 自行保留 SliceID 登记，避免覆写切片标识）。
 	if o.rt.arbiter != nil &&

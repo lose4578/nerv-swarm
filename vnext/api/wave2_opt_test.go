@@ -46,7 +46,7 @@ func (f *fakeWorktreePatcher) DiffPatch(_ context.Context, worktreeDir, _, file 
 // 1. SwarmSummary 含 project_id、working_agents、waiting_agents、pending_escalations；
 // 2. GET /v1/swarms?include=agents 1 次 RTT 返回轻量全量成员且不跑 git diff（不传时兼容省略 agents）；
 // 3. GET /v1/swarms/{id} 返回持久化 escalations 与 arbiter_records；
-// 4. POST /v1/swarms/{id}/chat 自动消解该群之前的旧升级项，其他群不受影响。
+// 4. POST /v1/swarms/{id}/chat 不传 resolve_escalation_ids 时不暴力清空升级项，传指定 ID 仅消解对应升级项。
 func TestWave2SwarmSummaryIncludeAgentsEscalationsAndChatResolve(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
@@ -153,9 +153,10 @@ func TestWave2SwarmSummaryIncludeAgentsEscalationsAndChatResolve(t *testing.T) {
 		t.Fatalf("escalations 不匹配: %+v", detail.Escalations)
 	}
 
-	// 4. POST /v1/swarms/sw-a/chat 成功后自动消解 sw-a 旧升级项，sw-b 保持未解决。
+	// 4. POST /v1/swarms/sw-a/chat 不传 resolve_escalation_ids 时保留未回复升级项；
+	//    显式传入 resolve_escalation_ids 仅消解指定升级项，sw-b 保持未解决。
 	rec = httptest.NewRecorder()
-	chatReq := httptest.NewRequest(http.MethodPost, "/v1/swarms/sw-a/chat", bytes.NewBufferString(`{"text":"同意调整接口，继续推进"}`))
+	chatReq := httptest.NewRequest(http.MethodPost, "/v1/swarms/sw-a/chat", bytes.NewBufferString(`{"text":"普通对话，不消解升级项"}`))
 	srv.ServeHTTP(rec, chatReq)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("POST /v1/swarms/sw-a/chat 失败: %d %s", rec.Code, rec.Body.String())
@@ -163,10 +164,25 @@ func TestWave2SwarmSummaryIncludeAgentsEscalationsAndChatResolve(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/swarms", nil))
+	var afterPlainChat ListSwarmsResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &afterPlainChat)
+	if afterPlainChat.Swarms[0].PendingEscalations != 1 {
+		t.Fatalf("未传 resolve_escalation_ids 时不应暴力清空升级项，期望 1，实际 %d", afterPlainChat.Swarms[0].PendingEscalations)
+	}
+
+	rec = httptest.NewRecorder()
+	chatResolveReq := httptest.NewRequest(http.MethodPost, "/v1/swarms/sw-a/chat", bytes.NewBufferString(`{"text":"同意调整接口，继续推进","resolve_escalation_ids":["esc-a1"]}`))
+	srv.ServeHTTP(rec, chatResolveReq)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("带 resolve_escalation_ids 的 POST /chat 失败: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/swarms", nil))
 	var afterChat ListSwarmsResponse
 	_ = json.Unmarshal(rec.Body.Bytes(), &afterChat)
 	if afterChat.Swarms[0].PendingEscalations != 0 {
-		t.Fatalf("chat 后 sw-a pending_escalations 应归零，实际 %d", afterChat.Swarms[0].PendingEscalations)
+		t.Fatalf("指定消解 esc-a1 后 sw-a pending_escalations 应归零，实际 %d", afterChat.Swarms[0].PendingEscalations)
 	}
 	if afterChat.Swarms[1].PendingEscalations != 1 {
 		t.Fatalf("chat 不得误消解其他群 sw-b 升级项，实际 %d", afterChat.Swarms[1].PendingEscalations)
@@ -177,7 +193,7 @@ func TestWave2SwarmSummaryIncludeAgentsEscalationsAndChatResolve(t *testing.T) {
 	var detailAfter SwarmDetailResponse
 	_ = json.Unmarshal(rec.Body.Bytes(), &detailAfter)
 	if len(detailAfter.Escalations) != 1 || !detailAfter.Escalations[0].Resolved || detailAfter.Escalations[0].ResolvedAt == nil {
-		t.Fatalf("chat 后 sw-a 升级项应标记 resolved=true 且含 resolved_at: %+v", detailAfter.Escalations)
+		t.Fatalf("指定消解后 sw-a 升级项应标记 resolved=true 且含 resolved_at: %+v", detailAfter.Escalations)
 	}
 }
 

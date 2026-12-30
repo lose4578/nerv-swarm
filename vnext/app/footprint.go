@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,9 +19,35 @@ import (
 	"github.com/lose4578/nerv-swarm/vnext/storage"
 )
 
+type turnUsageState struct {
+	turnID               string
+	harness              string
+	model                string
+	startedAt            time.Time
+	completed            bool
+	failed               bool
+	durationMs           int64
+	usageReported        bool
+	billableInputTokens  int64
+	billableOutputTokens int64
+	cacheReadTokens      int64
+	cacheWriteTokens     int64
+	costUSD              *float64
+	costSource           string
+	createdAt            time.Time
+	updatedAt            time.Time
+}
+
 type footprintEntry struct {
 	agentID            string
+	harness            string
+	model              string
 	fp                 core.ContextFootprint
+	hasUsage           bool
+	usage              core.UsageSummary
+	activeTurnID       string
+	syntheticTurnSeq   int
+	turns              map[string]*turnUsageState
 	hasState           bool
 	state              core.AgentState
 	sessionID          string
@@ -52,14 +79,17 @@ func fpKey(swarmID, agentName string) string {
 	return swarmID + "\x00" + strings.ToLower(strings.TrimSpace(agentName))
 }
 
-func (t *footprintTracker) reset(swarmID, agentName, agentID string) {
+func (t *footprintTracker) reset(swarmID, agentName, agentID, harness, model string) {
 	if strings.TrimSpace(swarmID) == "" || strings.TrimSpace(agentName) == "" {
 		return
 	}
 	t.mu.Lock()
 	t.entries[fpKey(swarmID, agentName)] = &footprintEntry{
 		agentID: agentID,
+		harness: strings.TrimSpace(harness),
+		model:   strings.TrimSpace(model),
 		fp:      core.ContextFootprint{Badge: core.HealthBadgeFresh},
+		turns:   make(map[string]*turnUsageState),
 	}
 	t.mu.Unlock()
 }
@@ -91,21 +121,35 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 	key := fpKey(swarmID, agentName)
 	ent := t.entries[key]
 	if ent == nil {
-		ent = &footprintEntry{agentID: agentID, fp: core.ContextFootprint{Badge: core.HealthBadgeFresh}}
+		ent = &footprintEntry{
+			agentID: agentID,
+			harness: strings.TrimSpace(ev.Harness),
+			fp:      core.ContextFootprint{Badge: core.HealthBadgeFresh},
+			turns:   make(map[string]*turnUsageState),
+		}
 		t.entries[key] = ent
 	}
 	if ent.agentID != agentID {
 		t.mu.Unlock()
 		return diffSnap, nil
 	}
+	if ent.harness == "" && strings.TrimSpace(ev.Harness) != "" {
+		ent.harness = strings.TrimSpace(ev.Harness)
+	}
 
 	fpChanged := false
+	usageChanged := false
 	stateEvent := false
+	var usageRec *core.UsageRecord
 	switch ev.Kind {
 	case core.RunnerEventTurnStarted:
 		ent.turnHadToolError = false
 		ent.turnHadToolSuccess = false
 		ent.turnHadOutput = false
+		ts := resolveTurnUsageState(ent, ev.TurnID, observed, true)
+		if ts.startedAt.IsZero() {
+			ts.startedAt = observed
+		}
 		if !(ent.hasState && (ent.state == core.AgentStateKilled || ent.state == core.AgentStateStopped)) {
 			ent.state = core.AgentStateWorking
 			ent.hasState = true
@@ -130,6 +174,23 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 			ent.fp.TouchedPaths = mergePaths(ent.fp.TouchedPaths, diffFiles)
 		}
 		fpChanged = true
+
+		turnSt := resolveTurnUsageState(ent, ev.TurnID, observed, false)
+		turnSt.completed = true
+		turnSt.updatedAt = observed
+		if !turnSt.startedAt.IsZero() {
+			if dur := observed.Sub(turnSt.startedAt).Milliseconds(); dur > 0 {
+				turnSt.durationMs = dur
+			}
+		}
+		if ent.activeTurnID == turnSt.turnID {
+			ent.activeTurnID = ""
+		}
+		rec := buildUsageRecord(swarmID, agentName, agentID, turnSt)
+		usageRec = &rec
+		ent.usage, ent.hasUsage = rebuildUsageSummary(ent.turns)
+		usageChanged = true
+
 		if !(ent.hasState && (ent.state == core.AgentStateKilled || ent.state == core.AgentStateStopped)) {
 			ent.state = core.AgentStateWaiting
 			ent.hasState = true
@@ -143,6 +204,24 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 		ent.turnHadOutput = false
 		recordErrorFingerprint(&ent.fp, ev.Error)
 		fpChanged = true
+
+		turnSt := resolveTurnUsageState(ent, ev.TurnID, observed, false)
+		turnSt.completed = true
+		turnSt.failed = true
+		turnSt.updatedAt = observed
+		if !turnSt.startedAt.IsZero() {
+			if dur := observed.Sub(turnSt.startedAt).Milliseconds(); dur > 0 {
+				turnSt.durationMs = dur
+			}
+		}
+		if ent.activeTurnID == turnSt.turnID {
+			ent.activeTurnID = ""
+		}
+		rec := buildUsageRecord(swarmID, agentName, agentID, turnSt)
+		usageRec = &rec
+		ent.usage, ent.hasUsage = rebuildUsageSummary(ent.turns)
+		usageChanged = true
+
 		if !(ent.hasState && (ent.state == core.AgentStateKilled || ent.state == core.AgentStateStopped)) {
 			ent.state = core.AgentStateWaiting
 			ent.hasState = true
@@ -187,10 +266,42 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 		}
 
 	case core.RunnerEventUsage:
-		if ev.FillRatio != nil && *ev.FillRatio >= 0 && *ev.FillRatio <= 1 {
+		// 1. 仅上下文占用快照（或未标明口径的旧快照）更新 FillRatio，turn_total 绝不污染 FillRatio。
+		if ev.UsageScope != core.UsageScopeTurnTotal && ev.FillRatio != nil && *ev.FillRatio >= 0 && *ev.FillRatio <= 1 {
 			v := *ev.FillRatio
 			ent.fp.FillRatio = &v
 			fpChanged = true
+		}
+		// 2. turn_total 计费事实按 TurnID 去重覆写并落盘，防单回合多条事件双计。
+		if ev.UsageScope == core.UsageScopeTurnTotal {
+			turnSt := resolveTurnUsageState(ent, ev.TurnID, observed, false)
+			if h := strings.TrimSpace(ev.Harness); h != "" {
+				turnSt.harness = h
+			}
+			if turnSt.model == "" {
+				turnSt.model = ent.model
+			}
+			turnSt.usageReported = true
+			turnSt.billableInputTokens = ev.BillableInputTokens
+			turnSt.billableOutputTokens = ev.BillableOutputTokens
+			turnSt.cacheReadTokens = ev.CacheReadTokens
+			turnSt.cacheWriteTokens = ev.CacheWriteTokens
+			if ev.CostUSD != nil {
+				v := *ev.CostUSD
+				turnSt.costUSD = &v
+				turnSt.costSource = "native"
+			} else if est, ok := core.EstimateCost(turnSt.model, turnSt.billableInputTokens, turnSt.billableOutputTokens, turnSt.cacheReadTokens, turnSt.cacheWriteTokens); ok {
+				turnSt.costUSD = &est
+				turnSt.costSource = "estimated"
+			} else {
+				turnSt.costUSD = nil
+				turnSt.costSource = ""
+			}
+			turnSt.updatedAt = observed
+			rec := buildUsageRecord(swarmID, agentName, agentID, turnSt)
+			usageRec = &rec
+			ent.usage, ent.hasUsage = rebuildUsageSummary(ent.turns)
+			usageChanged = true
 		}
 	}
 
@@ -199,18 +310,21 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 	}
 	t.mu.Unlock()
 
-	if (!fpChanged && !stateEvent) || ctx.Err() != nil {
+	if (!fpChanged && !usageChanged && !stateEvent) || ctx.Err() != nil {
 		return diffSnap, nil
 	}
-	stateChanged := t.persist(ctx, swarmID, agentName, agentID, observed, stateEvent)
+	stateChanged := t.persist(ctx, swarmID, agentName, agentID, observed, stateEvent, usageRec)
 	return diffSnap, stateChanged
 }
 
-func (t *footprintTracker) persist(ctx context.Context, swarmID, agentName, agentID string, observed time.Time, stateEvent bool) *core.AgentInfo {
+func (t *footprintTracker) persist(ctx context.Context, swarmID, agentName, agentID string, observed time.Time, stateEvent bool, usageRec *core.UsageRecord) *core.AgentInfo {
 	t.persistMu.Lock()
 	defer t.persistMu.Unlock()
 	if ctx.Err() != nil {
 		return nil
+	}
+	if usageRec != nil && t.rawStore != nil {
+		_ = t.rawStore.RecordUsage(ctx, *usageRec)
 	}
 	agent, err := t.rawStore.GetAgent(ctx, swarmID, agentName)
 	if err != nil || agent.ID != agentID {
@@ -264,6 +378,10 @@ func (t *footprintTracker) overlayLocked(agent *core.AgentInfo) {
 	}
 	merged := mergeFootprint(agent.Footprint, &ent.fp)
 	agent.Footprint = &merged
+	if ent.hasUsage {
+		u := ent.usage
+		agent.Usage = &u
+	}
 	if ent.sessionID != "" && agent.SessionID != ent.sessionID {
 		agent.SessionID = ent.sessionID
 	}
@@ -345,6 +463,142 @@ type footprintStore struct {
 	onAgentSaved     func(core.AgentInfo)
 	onMessageDone    func(core.Message)
 	resolveAgentNode func(agentID string) (string, bool)
+}
+
+var _ core.UsageStore = (*footprintStore)(nil)
+
+func (s *footprintStore) RecordUsage(ctx context.Context, rec core.UsageRecord) error {
+	if s.tracker != nil && s.tracker.rawStore != nil {
+		return s.tracker.rawStore.RecordUsage(ctx, rec)
+	}
+	if us, ok := s.Store.(core.UsageStore); ok {
+		return us.RecordUsage(ctx, rec)
+	}
+	return nil
+}
+
+func (s *footprintStore) GetSwarmUsage(ctx context.Context, swarmID string) (core.UsageSummary, map[string]core.UsageSummary, error) {
+	if s.tracker != nil && s.tracker.rawStore != nil {
+		return s.tracker.rawStore.GetSwarmUsage(ctx, swarmID)
+	}
+	if us, ok := s.Store.(core.UsageStore); ok {
+		return us.GetSwarmUsage(ctx, swarmID)
+	}
+	return core.UsageSummary{UsageCoverage: core.UsageCoverageNone}, map[string]core.UsageSummary{}, nil
+}
+
+func (s *footprintStore) ListUsageRecords(ctx context.Context, swarmID, agentName string) ([]core.UsageRecord, error) {
+	if s.tracker != nil && s.tracker.rawStore != nil {
+		return s.tracker.rawStore.ListUsageRecords(ctx, swarmID, agentName)
+	}
+	if us, ok := s.Store.(core.UsageStore); ok {
+		return us.ListUsageRecords(ctx, swarmID, agentName)
+	}
+	return nil, nil
+}
+
+func (s *footprintStore) ResolveEscalationsByIDs(ctx context.Context, swarmID string, ids []string) (int, error) {
+	if s.tracker != nil && s.tracker.rawStore != nil {
+		return s.tracker.rawStore.ResolveEscalationsByIDs(ctx, swarmID, ids)
+	}
+	type byIDResolver interface {
+		ResolveEscalationsByIDs(ctx context.Context, swarmID string, ids []string) (int, error)
+	}
+	if r, ok := s.Store.(byIDResolver); ok {
+		return r.ResolveEscalationsByIDs(ctx, swarmID, ids)
+	}
+	return 0, nil
+}
+
+func resolveTurnUsageState(ent *footprintEntry, rawTurnID string, observed time.Time, startNew bool) *turnUsageState {
+	if ent.turns == nil {
+		ent.turns = make(map[string]*turnUsageState)
+	}
+	tid := strings.TrimSpace(rawTurnID)
+	if startNew {
+		if tid == "" {
+			ent.syntheticTurnSeq++
+			tid = fmt.Sprintf("turn-%d", ent.syntheticTurnSeq)
+		}
+		ent.activeTurnID = tid
+	} else if tid == "" {
+		if ent.activeTurnID != "" {
+			tid = ent.activeTurnID
+		} else {
+			ent.syntheticTurnSeq++
+			tid = fmt.Sprintf("turn-%d", ent.syntheticTurnSeq)
+			ent.activeTurnID = tid
+		}
+	}
+	st := ent.turns[tid]
+	if st == nil {
+		st = &turnUsageState{
+			turnID:    tid,
+			harness:   ent.harness,
+			model:     ent.model,
+			createdAt: observed,
+			updatedAt: observed,
+		}
+		ent.turns[tid] = st
+	}
+	return st
+}
+
+func buildUsageRecord(swarmID, agentName, agentID string, ts *turnUsageState) core.UsageRecord {
+	var costPtr *float64
+	if ts.costUSD != nil {
+		v := *ts.costUSD
+		costPtr = &v
+	}
+	return core.UsageRecord{
+		SwarmID:              swarmID,
+		AgentName:            agentName,
+		AgentID:              agentID,
+		TurnID:               ts.turnID,
+		Harness:              ts.harness,
+		Model:                ts.model,
+		UsageReported:        ts.usageReported,
+		BillableInputTokens:  ts.billableInputTokens,
+		BillableOutputTokens: ts.billableOutputTokens,
+		CacheReadTokens:      ts.cacheReadTokens,
+		CacheWriteTokens:     ts.cacheWriteTokens,
+		CostUSD:              costPtr,
+		CostSource:           ts.costSource,
+		DurationMs:           ts.durationMs,
+		Failed:               ts.failed,
+		CreatedAt:            ts.createdAt,
+		UpdatedAt:            ts.updatedAt,
+	}
+}
+
+func rebuildUsageSummary(turns map[string]*turnUsageState) (core.UsageSummary, bool) {
+	var sum core.UsageSummary
+	for _, ts := range turns {
+		if !ts.completed && !ts.usageReported {
+			continue
+		}
+		sum.Turns++
+		if ts.usageReported {
+			sum.UsageReportedTurns++
+			sum.BillableInputTokens += ts.billableInputTokens
+			sum.BillableOutputTokens += ts.billableOutputTokens
+			sum.CacheReadTokens += ts.cacheReadTokens
+			sum.CacheWriteTokens += ts.cacheWriteTokens
+		}
+		if ts.costUSD != nil {
+			sum.KnownCostUSD += *ts.costUSD
+			sum.CostKnownTurns++
+		} else {
+			sum.CostUnknownTurns++
+		}
+		sum.TotalDurationMs += ts.durationMs
+	}
+	if sum.Turns == 0 {
+		return core.UsageSummary{UsageCoverage: core.UsageCoverageNone}, false
+	}
+	sum.AvgDurationMs = sum.TotalDurationMs / int64(sum.Turns)
+	sum.UsageCoverage = core.ComputeUsageCoverage(sum.Turns, sum.UsageReportedTurns)
+	return sum, true
 }
 
 func (s *footprintStore) SaveSwarm(ctx context.Context, swarm core.SwarmInfo) error {

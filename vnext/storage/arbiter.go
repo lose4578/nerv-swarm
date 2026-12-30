@@ -280,6 +280,62 @@ WHERE swarm_id = ? AND resolved = 0 AND created_at <= ?`,
 	return affected, nil
 }
 
+// ResolveEscalationsByIDs 按指定升级项 ID 列表逐条消解该蜂群中尚未解决的升级事项，
+// 返回本次实际状态变更的条数（已解决、重复 ID 或不属于该蜂群的 ID 均不重复计数）。
+func (s *SQLiteStore) ResolveEscalationsByIDs(ctx context.Context, swarmID string, ids []string) (int, error) {
+	swarmID = strings.TrimSpace(swarmID)
+	if swarmID == "" {
+		return 0, fmt.Errorf("%w: swarm_id 不能为空", core.ErrInvalidArgument)
+	}
+	cleanIDs := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		cleanIDs = append(cleanIDs, id)
+	}
+	if len(cleanIDs) == 0 {
+		return 0, nil
+	}
+
+	nowNS := time.Now().UTC().UnixNano()
+	placeholders := strings.Repeat("?,", len(cleanIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, 0, 2+len(cleanIDs))
+	args = append(args, nowNS, swarmID)
+	for _, id := range cleanIDs {
+		args = append(args, id)
+	}
+	query := fmt.Sprintf(`
+UPDATE vnext_escalations
+SET resolved = 1, resolved_at = ?
+WHERE swarm_id = ? AND resolved = 0 AND id IN (%s)`, placeholders)
+
+	var affected int
+	err := s.proj.ApplyBatch(ctx, func(tx *localstore.ProjectionTx) error {
+		res, err := tx.Exec(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		affected = int(n)
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return affected, nil
+}
+
 func scanArbiterRecordRow(rows *sql.Rows) (core.ArbiterRecord, error) {
 	var (
 		rec         core.ArbiterRecord

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -788,11 +789,12 @@ type claudeTokenUsage struct {
 }
 
 type claudeModelUsageEntry struct {
-	InputTokens              int64 `json:"inputTokens"`
-	OutputTokens             int64 `json:"outputTokens"`
-	CacheCreationInputTokens int64 `json:"cacheCreationInputTokens"`
-	CacheReadInputTokens     int64 `json:"cacheReadInputTokens"`
-	ContextWindow            int64 `json:"contextWindow"`
+	InputTokens              int64    `json:"inputTokens"`
+	OutputTokens             int64    `json:"outputTokens"`
+	CacheCreationInputTokens int64    `json:"cacheCreationInputTokens"`
+	CacheReadInputTokens     int64    `json:"cacheReadInputTokens"`
+	ContextWindow            int64    `json:"contextWindow"`
+	CostUSD                  *float64 `json:"costUSD,omitempty"`
 }
 
 func (s *claudeSession) handleCompactBoundary(frameOffset uint64) {
@@ -856,8 +858,10 @@ func (s *claudeSession) handleAssistantUsage(frameOffset uint64, raw []byte) {
 
 func (s *claudeSession) handleResultUsage(frameOffset uint64, turnID spi.TurnID, raw []byte, lastAssistantValid bool, lastAssistantIn, lastAssistantOut int64) {
 	var frame struct {
-		Usage      *claudeTokenUsage                `json:"usage"`
-		ModelUsage map[string]claudeModelUsageEntry `json:"modelUsage"`
+		Usage        *claudeTokenUsage                `json:"usage"`
+		ModelUsage   map[string]claudeModelUsageEntry `json:"modelUsage"`
+		TotalCostUSD *float64                         `json:"total_cost_usd"`
+		CostUSD      *float64                         `json:"cost_usd"`
 	}
 	if json.Unmarshal(raw, &frame) != nil {
 		return
@@ -868,24 +872,31 @@ func (s *claudeSession) handleResultUsage(frameOffset uint64, turnID spi.TurnID,
 
 	contextWindow := s.recordAndSelectClaudeContextWindow(preferredModel, frame.ModelUsage)
 
-	var inTokens, outTokens int64
-	var ok bool
-	// result.usage 为整回合多步 API 调用累计计费口径，不能直接代表单次上下文占用；
-	// 优先使用本回合最后一次单请求 assistant.message.usage，仅当本回合无 assistant usage 时回退 result.usage。
+	// 1. 上下文占用快照（用于 FillRatio）：优先使用本回合最后一次单请求 assistant.message.usage，
+	// 仅当本回合无 assistant usage 时回退 result.usage/modelUsage，避免多步工具回合虚高。
+	var snapIn, snapOut int64
+	var snapOK bool
 	if lastAssistantValid {
-		inTokens, outTokens, ok = lastAssistantIn, lastAssistantOut, true
+		snapIn, snapOut, snapOK = lastAssistantIn, lastAssistantOut, true
 	} else {
 		if frame.Usage != nil {
-			inTokens, outTokens, ok = computeClaudeUsageTokens(*frame.Usage)
+			snapIn, snapOut, snapOK = computeClaudeUsageTokens(*frame.Usage)
 		}
-		if !ok && len(frame.ModelUsage) > 0 {
-			inTokens, outTokens, ok = extractClaudeModelUsageTokens(preferredModel, frame.ModelUsage)
+		if !snapOK && len(frame.ModelUsage) > 0 {
+			snapIn, snapOut, snapOK = extractClaudeModelUsageTokens(preferredModel, frame.ModelUsage)
 		}
 	}
-	if !ok {
-		return
+	if snapOK {
+		s.emitUsageFact(frameOffset, turnID, snapIn, snapOut, contextWindow)
 	}
-	s.emitUsageFact(frameOffset, turnID, inTokens, outTokens, contextWindow)
+
+	// 2. 整回合累计计费口径（turn_total）：无论 lastAssistantValid 是否为 true 均独立发射，
+	// 完整保留非缓存输入、缓存建、缓存读、输出及原生美元费用，绝不污染 FillRatio。
+	billableIn, billableOut, cacheRead, cacheWrite, hasBilling := extractClaudeTurnBilling(frame.Usage, frame.ModelUsage)
+	costUSD := extractClaudeResultCostUSD(frame.TotalCostUSD, frame.CostUSD, frame.ModelUsage)
+	if hasBilling || (costUSD != nil && *costUSD > 0) {
+		s.emitTurnTotalUsageFact(frameOffset, turnID, billableIn, billableOut, cacheRead, cacheWrite, costUSD)
+	}
 }
 
 func (s *claudeSession) emitUsageFact(frameOffset uint64, turnID spi.TurnID, inTokens, outTokens, contextWindow int64) {
@@ -896,11 +907,104 @@ func (s *claudeSession) emitUsageFact(frameOffset uint64, turnID spi.TurnID, inT
 		RunEpoch:      s.runEpoch,
 		ConnEpoch:     s.connEpoch,
 		TurnID:        turnID,
+		UsageScope:    spi.UsageScopeContextSnapshot,
 		InputTokens:   inTokens,
 		OutputTokens:  outTokens,
 		ContextWindow: contextWindow,
 		ObservedAt:    time.Now(),
 	})
+}
+
+func (s *claudeSession) emitTurnTotalUsageFact(frameOffset uint64, turnID spi.TurnID, billableIn, billableOut, cacheRead, cacheWrite int64, costUSD *float64) {
+	s.emitFact(spi.DriverFact{
+		Offset:               s.nextOffset(frameOffset),
+		Kind:                 spi.DriverFactUsage,
+		InstanceID:           s.instanceID,
+		RunEpoch:             s.runEpoch,
+		ConnEpoch:            s.connEpoch,
+		TurnID:               turnID,
+		UsageScope:           spi.UsageScopeTurnTotal,
+		BillableInputTokens:  billableIn,
+		BillableOutputTokens: billableOut,
+		CacheReadTokens:      cacheRead,
+		CacheWriteTokens:     cacheWrite,
+		CostUSD:              costUSD,
+		ObservedAt:           time.Now(),
+	})
+}
+
+func extractClaudeTurnBilling(usage *claudeTokenUsage, modelUsage map[string]claudeModelUsageEntry) (billableIn, billableOut, cacheRead, cacheWrite int64, ok bool) {
+	if usage != nil {
+		if usage.InputTokens >= 0 && usage.OutputTokens >= 0 &&
+			usage.CacheReadInputTokens >= 0 && usage.CacheCreationInputTokens >= 0 {
+			total := usage.InputTokens + usage.OutputTokens + usage.CacheReadInputTokens + usage.CacheCreationInputTokens
+			if total > 0 {
+				return usage.InputTokens, usage.OutputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens, true
+			}
+		}
+	}
+	if len(modelUsage) == 0 {
+		return 0, 0, 0, 0, false
+	}
+	keys := make([]string, 0, len(modelUsage))
+	for k := range modelUsage {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		e := modelUsage[k]
+		if e.InputTokens < 0 || e.OutputTokens < 0 || e.CacheReadInputTokens < 0 || e.CacheCreationInputTokens < 0 {
+			continue
+		}
+		if e.InputTokens+e.OutputTokens+e.CacheReadInputTokens+e.CacheCreationInputTokens == 0 {
+			continue
+		}
+		billableIn += e.InputTokens
+		billableOut += e.OutputTokens
+		cacheRead += e.CacheReadInputTokens
+		cacheWrite += e.CacheCreationInputTokens
+		ok = true
+	}
+	return billableIn, billableOut, cacheRead, cacheWrite, ok
+}
+
+func extractClaudeResultCostUSD(totalCost, legacyCost *float64, modelUsage map[string]claudeModelUsageEntry) *float64 {
+	if v, ok := validNonNegCost(totalCost); ok {
+		return &v
+	}
+	if v, ok := validNonNegCost(legacyCost); ok {
+		return &v
+	}
+	if len(modelUsage) == 0 {
+		return nil
+	}
+	var sum float64
+	hasAny := false
+	for _, e := range modelUsage {
+		hasTokens := e.InputTokens > 0 || e.OutputTokens > 0 || e.CacheReadInputTokens > 0 || e.CacheCreationInputTokens > 0
+		if v, ok := validNonNegCost(e.CostUSD); ok {
+			sum += v
+			hasAny = true
+		} else if hasTokens {
+			// 若存在有效 Token 用量的模型未上报费用，则不拼装残缺总价，保持 nil。
+			return nil
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+	return &sum
+}
+
+func validNonNegCost(ptr *float64) (float64, bool) {
+	if ptr == nil {
+		return 0, false
+	}
+	v := *ptr
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0, false
+	}
+	return v, true
 }
 
 func computeClaudeUsageTokens(u claudeTokenUsage) (inputTokens, outputTokens int64, ok bool) {

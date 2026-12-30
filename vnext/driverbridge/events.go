@@ -3,6 +3,7 @@ package driverbridge
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -128,11 +129,35 @@ func translateDriverFact(agentID, harness string, fact spi.DriverFact) (core.Run
 		return base, true
 
 	case spi.DriverFactUsage:
-		if fact.InputTokens < 0 || fact.OutputTokens < 0 || fact.ContextWindow < 0 {
+		if fact.InputTokens < 0 || fact.OutputTokens < 0 || fact.ContextWindow < 0 ||
+			fact.BillableInputTokens < 0 || fact.BillableOutputTokens < 0 ||
+			fact.CacheReadTokens < 0 || fact.CacheWriteTokens < 0 {
+			return core.RunnerEvent{}, false
+		}
+		var costPtr *float64
+		if fact.CostUSD != nil {
+			v := *fact.CostUSD
+			if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+				return core.RunnerEvent{}, false
+			}
+			costPtr = &v
+		}
+		scope := core.UsageScope(strings.TrimSpace(fact.UsageScope))
+		if scope != "" && scope != core.UsageScopeContextSnapshot && scope != core.UsageScopeTurnTotal {
 			return core.RunnerEvent{}, false
 		}
 		base.Kind = core.RunnerEventUsage
-		if fact.ContextWindow > 0 && fact.InputTokens > 0 {
+		base.UsageScope = scope
+		base.InputTokens = fact.InputTokens
+		base.OutputTokens = fact.OutputTokens
+		base.ContextWindow = fact.ContextWindow
+		base.BillableInputTokens = fact.BillableInputTokens
+		base.BillableOutputTokens = fact.BillableOutputTokens
+		base.CacheReadTokens = fact.CacheReadTokens
+		base.CacheWriteTokens = fact.CacheWriteTokens
+		base.CostUSD = costPtr
+		// 仅上下文占用快照（或未标明口径的旧快照）参与 FillRatio 计算，turn_total 绝不污染 FillRatio。
+		if scope != core.UsageScopeTurnTotal && fact.ContextWindow > 0 && fact.InputTokens > 0 {
 			ratio := float64(fact.InputTokens) / float64(fact.ContextWindow)
 			if ratio > 1 {
 				ratio = 1
