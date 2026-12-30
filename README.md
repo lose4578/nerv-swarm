@@ -1,63 +1,80 @@
-# nerv-swarm
+<div align="center">
 
-> **纯 Go 双二进制** ｜ **Apache 2.0** ｜ **Go 1.27+**
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
+  <img alt="nerv-swarm" src="assets/hero-light.svg" width="480">
+</picture>
 
-**面向异构编码 Agent 的轻量级多机蜂群协作内核**——你只需与一个干净的主 Agent 对话，后台自动按需编排异构模型与多台机器并行拆解、盲评辩论、自监督交付。
+<p>
+  <strong>Talk to one clean agent. Orchestrate a heterogeneous, multi-machine swarm behind the scenes.</strong>
+</p>
 
----
+<p>
+  <img alt="Go 1.27+" src="https://img.shields.io/badge/Go-1.27%2B-0969da?style=flat-square&logo=go&logoColor=white">
+  <img alt="Apache 2.0" src="https://img.shields.io/badge/License-Apache--2.0-24292f?style=flat-square">
+  <img alt="8 Native Harnesses" src="https://img.shields.io/badge/Harnesses-8%20Native-1a7f37?style=flat-square">
+  <img alt="Pure Go Dual-Binary" src="https://img.shields.io/badge/Runtime-Pure%20Go-6e40c9?style=flat-square">
+</p>
 
-## 核心特性
+<p>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-- **单窗口干净对话，后台自主蜂群**：不靠写死状态机，模型通过极简渐进式 MCP 原语（`1 → 6/5/2`）动态拉人、分工、并行与收口，主对话窗口始终清爽聚焦。
-- **异构多 Harness × 跨机协作，零行为干预**：原生驱动 8 套编码 Agent（`claude`、`codex`、`antigravity`、`opencode`、`acp`、`pi`、`dsh`、`sdk`），**尊重原生行为（绝不劫持个人 MCP、记忆、工具发现与原生 Auto-Compact）**；单机零额外开销，多机靠嵌入式 NATS LeafNode 一行 `join` 透明池化调度。
-- **Clean Context Economy（干净上下文经济）**：隔离 Git Worktree、超 4KB 自动 Spill-to-Artifact CAS 按需读取、项目级 CJK FTS5 活记忆与客观 `ContextFootprint` 画像，从源头保持每个 Agent 上下文干净低噪。
-- **Fresh Arbiter 自监督 + 逐级管理升格**：检测到异常退出、空转或上下文腐化时，按需拉起空白上下文的独立只读 `Fresh Arbiter`，基于 Git 客观快照裁决（继续 / 纠偏 / 带快照换人 / 按 `Helper → Parent → Coordinator` 逐级向上升格，不写死人工阻塞卡点）。
-- **异构盲评辩论（Blind Debate）+ 可选 3D 终端观察窗**：一键发起多模型/多 Harness 隔离上下文独立盲评对抗，打破单模型盲区；默认无头运行（可选轻鉴权，外层可配 Tailscale / WireGuard），附零内核耦合的 3D 分层终端玻璃窗 `nerv-board` 随时透视全局。
+<p>
+  <a href="#why-nerv-swarm">Highlights</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#mcp-primitives">MCP Primitives</a> ·
+  <a href="#supported-harnesses">Harnesses</a>
+</p>
 
----
-
-## 架构概览
-
-```text
-你 (单窗口主对话) ──▶ 主 Agent
-                         │ MCP (stdio: nerv-swarm mcp / HTTP: /mcp/coordinator)
-                         ▼
-             ┌───────────────────────────────────────────────┐
-             │            nerv-swarm 无头协作内核            │
-             │  Board · Spill CAS (>4KB) · CJK FTS5 活记忆   │
-             │  Git Worktree · Blind Debate · Fresh Arbiter  │
-             └────────┬─────────────────────────────┬────────┘
-       HTTP + SSE     │                             │ 驱动桥 / NATS LeafNode
-       (/v1/*)        ▼                             ▼
-          ┌──────────────────────┐     ┌────────────────────────────────┐
-          │  nerv-board (可选)   │     │   本地 & 跨机 8 套 Harness 池  │
-          │ 零耦合 3D 终端观察窗 │     │ claude · codex · antigravity   │
-          └──────────────────────┘     │ opencode · acp · pi · dsh · sdk│
-                                       └────────────────────────────────┘
-```
+</div>
 
 ---
 
-## 3 分钟快速开始
+## Why nerv-swarm
 
-### 1. 构建二进制（纯 Go，零前端 / Node / Rust 依赖）
+- **One Clean Chat, Autonomous Swarm** — Give goals and review deliverables in a single conversation. Behind the scenes, models dynamically spawn workers, parallelize, debate, and finish via minimal MCP primitives (`1 → 6/5/2`) — zero hardcoded workflows.
+- **8 Native Harnesses, Zero Interference** — Natively drives `claude`, `codex`, `antigravity`, `opencode`, `acp`, `pi`, `dsh`, and `sdk` across machines via embedded NATS LeafNode. Never hijacks personal MCP servers, memories, tool discovery, or native auto-compact.
+- **Clean Context Economy** — Every worker gets an isolated Git worktree and only the context it needs. Outputs `>4 KB` auto-spill to SHA-256 artifacts for on-demand recall; shared knowledge lives in CJK-ready FTS5 project memory.
+- **Fresh Arbiter & Hierarchical Escalation** — On crash, stall, or context rot, a blank-slate read-only Arbiter judges from Git ground truth (`continue` / `nudge` / `replace` / escalate up `Helper → Parent → Coordinator`) — never hardcoding human blockers.
+- **Blind Debate & Optional 3D Glass TUI** — Break single-model blind spots with isolated multi-model blind debates. Runs headless by default (lightweight optional auth), paired with a zero-coupling 3D layered terminal viewer (`nerv-board`) whenever you want to look inside.
+
+---
+
+## Architecture
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/arch-en-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/arch-en-light.svg">
+  <img alt="nerv-swarm architecture" src="assets/arch-en-light.svg" width="840">
+</picture>
+</div>
+
+---
+
+## Quick Start
+
+### 1. Build (Pure Go — zero Node, Rust, or web toolchain)
 
 ```bash
-make build        # 编译 bin/nerv-swarm 与 bin/nerv-board
-make install      # 可选：安装到 ~/.local/bin（可通过 PREFIX 覆写）
+make build          # Builds bin/nerv-swarm (kernel) and bin/nerv-board (optional 3D TUI)
+make install        # Optional: installs to ~/.local/bin (override with PREFIX=...)
 ```
 
-### 2. 环境体检与启动无头内核
+### 2. Inspect Environment & Start Headless Kernel
 
 ```bash
-./bin/nerv-swarm doctor    # 探测本机 Harness、RLIMIT_AS、代理与 holder 套接字（支持 --json）
-./bin/nerv-swarm serve     # 默认监听 127.0.0.1:7620，并写入 ~/.nerv-swarm/serve.addr（可选 --auth-token）
-./bin/nerv-swarm status    # 查看当前运行中的蜂群、成员与节点状态快照
+./bin/nerv-swarm doctor    # Checks installed harnesses, RLIMIT_AS, proxy env & stale sockets (--json)
+./bin/nerv-swarm serve     # Listens on 127.0.0.1:7620, writes ~/.nerv-swarm/serve.addr (optional --auth-token)
+./bin/nerv-swarm status    # Prints live swarms, agents & pool nodes
 ```
 
-### 3. 接入你的主 Agent（标准 MCP）
+### 3. Connect Your Primary Agent (MCP)
 
-在支持 MCP 的主 Agent 中配置 `nerv-swarm mcp`（自动探测 `~/.nerv-swarm/serve.addr` 共享运行中控制面；未启动 `serve` 时自动回退为进程内独立运行时；亦可直连 HTTP `http://127.0.0.1:7620/mcp/coordinator`）：
+Point any MCP-capable host to `nerv-swarm mcp`. It auto-discovers `~/.nerv-swarm/serve.addr` to share the running daemon (or falls back to an in-process runtime when `serve` is not running). Direct HTTP is also available at `http://127.0.0.1:7620/mcp/coordinator`.
 
 ```json
 {
@@ -70,85 +87,86 @@ make install      # 可选：安装到 ~/.local/bin（可通过 PREFIX 覆写）
 }
 ```
 
-### 4. 多机一键入网（可选，单机默认零 NATS 开销）
+### 4. Observe with the Optional 3D Terminal Glass Window
 
 ```bash
-# Hub 节点（开启嵌入式 NATS LeafNode，推荐配合 Tailscale / WireGuard 组网）
+./bin/nerv-board                # Auto-discovers ~/.nerv-swarm/serve.addr and streams dual SSE
+./bin/nerv-board --demo         # Instant zero-backend interactive preview of the 3D layered TUI
+./bin/nerv-board --json --watch # Scriptable NDJSON stream for CI or piping
+```
+
+> **Keybindings:** `1`–`4` Agents / Chat / Arbiter & Delivery / Blind Debates · `v` Artifacts & Spills · `d` Unified Diff · `F` Project Memory · `M` Node Topology · `I` Escalations · `m` Chat `@coordinator` · `Space` Palette
+
+### 5. Multi-Machine Pool (Optional — zero NATS overhead in local mode)
+
+```bash
+# Hub node (pair with Tailscale / WireGuard for private mesh networking)
 ./bin/nerv-swarm serve --mode hub --leaf-listen 0.0.0.0:7422 --pool-token <token>
 
-# Worker 节点一行接入异构算力池
+# Worker node joins the heterogeneous compute pool in one command
 ./bin/nerv-swarm join --hub nats-leaf://<hub>:7422 --pool-token <token>
 ```
 
-### 5. 可选 3D 终端观察窗 `nerv-board`
+---
 
-```bash
-./bin/nerv-board                # 自动发现 ~/.nerv-swarm/serve.addr 并接入实时 SSE
-./bin/nerv-board --demo         # 零服务离线一键预览 3D 分层玻璃观察窗
-./bin/nerv-board --json --watch # 非交互管道模式：按周期输出 NDJSON 快照
-```
+## MCP Primitives
 
-常用键位：
-- `1`~`4`：切换 成员画像 / 聊天 / 裁决与交付 / 盲评辩论
-- `v` / `d`：展开 `artifact://` 归档原文 / 查看成员 Worktree Unified Diff
-- `F` / `M` / `I`：项目 CJK FTS5 活记忆 / 全局拓扑与节点能力矩阵 / 待人工介入队列
-- `m` / `Space`：主对话直达 `@coordinator` / 打开中文操作菜单
+Tools are disclosed progressively by stage and role — keeping every model's schema surface minimal and deterministic (enforced by CI token budgets and Golden SHA-256).
+
+| Stage / Role | Tools | Primitives | L1 Budget |
+| :--- | :---: | :--- | :---: |
+| **Pre-swarm** | `1` | `nerv` | ≤ 250 tok |
+| **Coordinator** | `6` | `agent` · `post` · `read` · `wait` · `recall` · `debate` | ≤ 1200 tok |
+| **Worker / Verifier** | `5` | `agent` · `post` · `read` · `wait` · `recall` | ≤ 900 tok |
+| **Fresh Arbiter** | `2` | `recall` · `verdict` | ≤ 350 tok |
 
 ---
 
-## 核心速查
+## Supported Harnesses
 
-### 渐进式 MCP 原语（`1 → 6 / 5 / 2`）
-
-| 阶段 / 角色 | 工具数 | 暴露原语 | 职责与 L1 Schema 硬预算 |
-| :--- | :---: | :--- | :--- |
-| **未启群** (`pre_swarm`) | 1 | `nerv` | 启停/附着蜂群，`start`/`attach` 后动态解锁（≤ 250 tok） |
-| **Coordinator** | 6 | `agent` · `post` · `read` · `wait` · `recall` · `debate` | 动态拉人、发帖唤醒、游标读板、静默阻塞、召回与盲评（≤ 1200 tok） |
-| **Worker / Verifier** | 5 | `agent` · `post` · `read` · `wait` · `recall` | 专注交付，可拉 Helper（`depth < 2`），免疫编排重 Schema（≤ 900 tok） |
-| **Fresh Arbiter** | 2 | `recall` · `verdict` | 空白上下文只读裁判，基于客观快照提交四选一裁决（≤ 350 tok） |
-
-### 支持的 8 套原生 Harness 后端
-
-| Harness | 默认二进制 / 协议 | 关键能力 |
+| Harness | Transport | Highlights |
 | :--- | :--- | :--- |
-| `claude` | `claude` (`stream-json`) | 支持原生会话分叉（`--resume --fork-session`）、推理强度与细粒度权限 |
-| `codex` | `codex` (`app-server`) | Worktree 沙箱隔离、自动检测并按需提升 `RLIMIT_AS` |
-| `antigravity` | `agy acp --stdio` | 隔离 `--gemini-dir` 零修改宿主配置、`session/new` 原生透传 MCP |
-| `opencode` | `opencode` (HTTP + SSE) | 支持原生会话分叉（`POST /session/{id}/fork`）与多模型切换 |
-| `acp` | 通用 Zed ACP (`--stdio`) | 适配任意标准 ACP 服务端 |
-| `pi` | `pi --mode rpc` | NDJSON RPC 与宿主扩展双形态，支持原生 `steer` / `abort` |
-| `dsh` | `dsh --profile acp` | ACP 托管与插件桥接双形态 |
-| `sdk` | 自定义 Worker 二进制 | 标准协议接口，便于接入自研或脚本化 Agent |
+| **`claude`** | `claude` (`stream-json`) | Native session fork (`--resume --fork-session`), effort control, fine-grained permissions |
+| **`codex`** | `codex` (`app-server`) | Linked worktree sandbox roots, automatic `RLIMIT_AS` soft-limit raising |
+| **`antigravity`** | `agy acp --stdio` | Isolated `--gemini-dir` (untouched host config), native MCP passthrough |
+| **`opencode`** | `opencode` (HTTP + SSE) | Native session fork (`POST /session/{id}/fork`), multi-model switching |
+| **`acp`** | Generic Zed ACP (`--stdio`) | Compatible with any standard ACP agent server |
+| **`pi`** | `pi --mode rpc` | NDJSON RPC & host extension support, native `steer` / `abort` |
+| **`dsh`** | `dsh --profile acp` | Managed ACP and bridge execution |
+| **`sdk`** | Custom Worker binary | Standard protocol interface for in-house or scripted agents |
 
 ---
 
-## 仓库结构与开发测试
+<details>
+<summary><strong>Repository Layout & Development</strong></summary>
 
 ```text
 cmd/
-  nerv-swarm/              # Headless 协作内核入口（serve | join | mcp | status | doctor | holder | version）
-  nerv-board/              # 零内核耦合 3D 分层终端观察窗入口
+  nerv-swarm/              # Headless runtime binary (serve | join | mcp | status | doctor | holder | version)
+  nerv-board/              # Zero-coupling 3D layered terminal glass window
 vnext/
-  core/ worktree/ skills/  # 100% 纯 Go 标准库核心与唯一 Skill/角色卡真源
-  driverbridge/ storage/ transport/  # 严格三窄桥（8 驱动 / SQLite+FTS5 / 嵌入式 NATS）
-  mcp/ arbiter/ api/ app/  # 渐进式 MCP 内核、Fresh Arbiter、Headless REST+SSE 与组合根
-clients/cli-tui/           # 严格无头隔离的 3D 分层玻璃 TUI 实现（仅依赖 HTTP/JSON + SSE）
+  core/ worktree/ skills/  # 100% pure Go stdlib core & single source of truth for role/skill guides
+  driverbridge/ storage/ transport/  # Three narrow bridges (8 drivers / SQLite+FTS5 / embedded NATS)
+  mcp/ arbiter/ api/ app/  # Progressive MCP engine, Fresh Arbiter, Headless REST+SSE & composition root
+clients/cli-tui/           # Strictly headless 3D layered TUI (HTTP/JSON + SSE only)
 internal/
-  drivers/                 # 8 套原生 Harness 驱动与跨重启保活 OS holder
-  platform/localstore/     # 零业务双 SQLite 底座
-  archtest/                # 静态架构守卫（纯标准库、三窄桥、无环 DAG、依赖闭包与反僵尸）
+  drivers/                 # 8 native Harness drivers + restart-safe OS holder
+  platform/localstore/     # Business-free SQLite storage foundation
+  archtest/                # Static architecture guard (stdlib purity, narrow bridges, DAG & closure)
 ```
-
-常用验证命令（协作铁尺与架构分层细则见 [AGENTS.md](AGENTS.md)）：
 
 ```bash
-make test-arch    # 静态架构守卫（go test -v ./internal/archtest/...）
-make test         # 全仓竞态测试（go test -race -count=1 ./...）
-make build        # 构建 bin/nerv-swarm 与 bin/nerv-board
+make test-arch    # Static architecture guard (go test -v ./internal/archtest/...)
+make test         # Full repository race-checked suite (go test -race -count=1 ./...)
+make build        # Build bin/nerv-swarm and bin/nerv-board
 ```
+
+Engineering guidelines and architecture invariants are documented in [AGENTS.md](AGENTS.md).
+
+</details>
 
 ---
 
-## 开源协议
+## License
 
-本项目基于 [Apache License 2.0](LICENSE) 开源。
+Licensed under the [Apache License 2.0](LICENSE).
