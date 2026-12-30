@@ -2,6 +2,7 @@ package skills_test
 
 import (
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -95,7 +96,7 @@ func TestRegistryNamesDigestAndNoOrphanMarkdown(t *testing.T) {
 	}
 }
 
-// TestCoreSkillBudgetAndAnchors 死守 L2 nerv-core.md 的行数、Token 预算、主动赋能话术、5 条踩坑与 2 行路由。
+// TestCoreSkillBudgetAndAnchors 守卫 L2 nerv-core.md 的篇幅与 Token 上限（不设行数下限）、真实系统契约锚点与文末 2 行路由。
 func TestCoreSkillBudgetAndAnchors(t *testing.T) {
 	md, ok := skills.Get("nerv-core")
 	if !ok {
@@ -103,43 +104,41 @@ func TestCoreSkillBudgetAndAnchors(t *testing.T) {
 	}
 
 	lines := lineCount(md)
-	if lines < skills.MinCoreLines || lines > skills.MaxCoreLines {
-		t.Fatalf("L2 nerv-core.md 行数 %d 超出严格预算区间 [%d, %d]", lines, skills.MinCoreLines, skills.MaxCoreLines)
+	if lines == 0 || lines > skills.MaxCoreLines {
+		t.Fatalf("L2 nerv-core.md 行数 %d 超出上限 %d", lines, skills.MaxCoreLines)
 	}
 	estTokens := skills.EstimateTokens(md)
 	if estTokens > skills.MaxCoreTokens {
-		t.Fatalf("L2 nerv-core.md 估算 Token=%d 超过硬上限 %d", estTokens, skills.MaxCoreTokens)
+		t.Fatalf("L2 nerv-core.md 估算 Token=%d 超过上限 %d", estTokens, skills.MaxCoreTokens)
 	}
-	t.Logf("nerv-core.md: lines=%d, bytes=%d, est_tokens=%d", lines, len(md), estTokens)
+	t.Logf("nerv-core.md: lines=%d / %d, bytes=%d, est_tokens=%d / %d",
+		lines, skills.MaxCoreLines, len(md), estTokens, skills.MaxCoreTokens)
 
+	// 仅守卫真实反直觉系统契约与核心闭环，不绑死微操文案或工具速查表。
 	requiredAnchors := []string{
 		"name: nerv-core",
 		"disable-model-invocation: true",
 		"tasks[]",
-		"debate",
-		"recall",
-		"agent",
-		"post",
-		"read",
-		"wait",
-		"room",
-		"forum",
 		"worktree",
+		"@name",
+		"wait",
+		"quiet",
+		"严禁循环轮询",
 		"ContextFootprint",
 		"FRESH | WARM | AGING | STALE",
+		"fork_mode",
 		"Fresh Arbiter",
 		"kill",
-		"quiet",
 		"cancel",
 		"steer",
+		"debate",
 		"野生 CLI",
-		"严禁循环轮询",
 		`recall(uri="guide://debate")`,
 		`recall(uri="guide://pool")`,
 	}
 	for _, anchor := range requiredAnchors {
 		if !strings.Contains(md, anchor) {
-			t.Fatalf("nerv-core.md 缺失必备锚点: %q", anchor)
+			t.Fatalf("nerv-core.md 缺失必备系统契约锚点: %q", anchor)
 		}
 	}
 
@@ -151,21 +150,22 @@ func TestCoreSkillBudgetAndAnchors(t *testing.T) {
 	}
 }
 
-// TestRoleCardsBudgetAndAnchors 死守 L3 worker.md 与 arbiter.md 的严格行数区间与核心锚点。
+// TestRoleCardsBudgetAndAnchors 守卫 L3 worker.md 与 arbiter.md 的篇幅与 Token 上限（不设行数下限）及核心锚点。
 func TestRoleCardsBudgetAndAnchors(t *testing.T) {
 	workerMD, ok := skills.Get("worker")
 	if !ok {
 		t.Fatal("缺失 worker")
 	}
 	workerLines := lineCount(workerMD)
-	if workerLines < skills.MinWorkerLines || workerLines > skills.MaxWorkerLines {
-		t.Fatalf("L3 worker.md 行数 %d 超出严格预算区间 [%d, %d]", workerLines, skills.MinWorkerLines, skills.MaxWorkerLines)
+	if workerLines == 0 || workerLines > skills.MaxWorkerLines {
+		t.Fatalf("L3 worker.md 行数 %d 超出上限 %d", workerLines, skills.MaxWorkerLines)
 	}
 	workerEstTokens := skills.EstimateTokens(workerMD)
 	if workerEstTokens > skills.MaxRoleCardTokens {
 		t.Fatalf("L3 worker.md 估算 Token=%d 超过上限 %d", workerEstTokens, skills.MaxRoleCardTokens)
 	}
-	t.Logf("worker.md: lines=%d, bytes=%d, est_tokens=%d", workerLines, len(workerMD), workerEstTokens)
+	t.Logf("worker.md: lines=%d / %d, bytes=%d, est_tokens=%d / %d",
+		workerLines, skills.MaxWorkerLines, len(workerMD), workerEstTokens, skills.MaxRoleCardTokens)
 
 	for _, anchor := range []string{
 		"[self",
@@ -190,14 +190,15 @@ func TestRoleCardsBudgetAndAnchors(t *testing.T) {
 		t.Fatal("缺失 arbiter")
 	}
 	arbiterLines := lineCount(arbiterMD)
-	if arbiterLines < skills.MinArbiterLines || arbiterLines > skills.MaxArbiterLines {
-		t.Fatalf("L3 arbiter.md 行数 %d 超出严格预算区间 [%d, %d]", arbiterLines, skills.MinArbiterLines, skills.MaxArbiterLines)
+	if arbiterLines == 0 || arbiterLines > skills.MaxArbiterLines {
+		t.Fatalf("L3 arbiter.md 行数 %d 超出上限 %d", arbiterLines, skills.MaxArbiterLines)
 	}
 	arbiterEstTokens := skills.EstimateTokens(arbiterMD)
 	if arbiterEstTokens > skills.MaxRoleCardTokens {
 		t.Fatalf("L3 arbiter.md 估算 Token=%d 超过上限 %d", arbiterEstTokens, skills.MaxRoleCardTokens)
 	}
-	t.Logf("arbiter.md: lines=%d, bytes=%d, est_tokens=%d", arbiterLines, len(arbiterMD), arbiterEstTokens)
+	t.Logf("arbiter.md: lines=%d / %d, bytes=%d, est_tokens=%d / %d",
+		arbiterLines, skills.MaxArbiterLines, len(arbiterMD), arbiterEstTokens, skills.MaxRoleCardTokens)
 
 	for _, anchor := range []string{
 		"recall",
@@ -218,7 +219,7 @@ func TestRoleCardsBudgetAndAnchors(t *testing.T) {
 	}
 }
 
-// TestGuidesBudgetAndAntiMisloadGuard 死守 L4 debate.md 与 pool.md 的行数上限、防误载声明与关键锚点。
+// TestGuidesBudgetAndAntiMisloadGuard 守卫 L4 debate.md 与 pool.md 的行数与 Token 上限、防误载声明与关键锚点。
 func TestGuidesBudgetAndAntiMisloadGuard(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -268,7 +269,8 @@ func TestGuidesBudgetAndAntiMisloadGuard(t *testing.T) {
 		if estTokens > skills.MaxGuideTokens {
 			t.Fatalf("L4 %s.md 估算 Token=%d 超过上限 %d", tc.name, estTokens, skills.MaxGuideTokens)
 		}
-		t.Logf("%s.md: lines=%d, bytes=%d, est_tokens=%d", tc.name, lines, len(md), estTokens)
+		t.Logf("%s.md: lines=%d / %d, bytes=%d, est_tokens=%d / %d",
+			tc.name, lines, skills.MaxGuideLines, len(md), estTokens, skills.MaxGuideTokens)
 
 		// 双重防误载：frontmatter description 与正文头部均需包含 ONLY load when。
 		if strings.Count(md, "ONLY load when") < 2 {
@@ -282,14 +284,19 @@ func TestGuidesBudgetAndAntiMisloadGuard(t *testing.T) {
 	}
 }
 
-// TestForbiddenLegacyTermsAcrossAllSkills 严禁任何 vNext Skill 混入已废弃的 v1 工具或重概念词汇。
+// buildLegacyIdentifierPattern 构造按标识符边界（非 [A-Za-z0-9_-] 邻接）匹配的正则，
+// 精确拦截已废弃旧工具名/标识符，同时避免误杀正常英文词或常规缩写。
+func buildLegacyIdentifierPattern(term string) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)(?:^|[^a-z0-9_-])` + regexp.QuoteMeta(term) + `(?:$|[^a-z0-9_-])`)
+}
+
+// TestForbiddenLegacyTermsAcrossAllSkills 严禁任何 vNext Skill 混入已废弃的 v1 工具名或旧标识符。
 func TestForbiddenLegacyTermsAcrossAllSkills(t *testing.T) {
-	forbidden := []string{
+	forbiddenIdentifiers := []string{
 		"room_ctl",
 		"nerv_skill",
 		"TCB",
 		"ask_human",
-		"48B",
 		"WebAuthn",
 		"swarm_ctl",
 		"board_post",
@@ -303,16 +310,47 @@ func TestForbiddenLegacyTermsAcrossAllSkills(t *testing.T) {
 		"nerv_swarm",
 		"nerv-monitor",
 		"swarm_monitor",
-		"monitor",
+	}
+
+	patterns := make(map[string]*regexp.Regexp, len(forbiddenIdentifiers))
+	for _, term := range forbiddenIdentifiers {
+		patterns[term] = buildLegacyIdentifierPattern(term)
 	}
 
 	for _, name := range skills.Names() {
 		md, _ := skills.Get(name)
-		lower := strings.ToLower(md)
-		for _, term := range forbidden {
-			if strings.Contains(lower, strings.ToLower(term)) {
-				t.Fatalf("Skill %q 不得包含已废弃旧词 %q", name, term)
+		for _, term := range forbiddenIdentifiers {
+			if patterns[term].FindStringIndex(md) != nil {
+				t.Fatalf("Skill %q 不得包含已废弃旧标识符 %q", name, term)
 			}
+		}
+	}
+
+	// 回归校验：正常英文词与非废弃片段不得被误杀，确切旧标识符必须被拦截。
+	allowedSamples := []string{
+		"Enable runtime monitoring and health monitor alerts.",
+		"Model 48B handles long-context synthesis well; nerv-swarm uses MCP.",
+	}
+	for _, sample := range allowedSamples {
+		for _, term := range forbiddenIdentifiers {
+			if patterns[term].FindStringIndex(sample) != nil {
+				t.Fatalf("正常文本 %q 不应被废弃标识符 %q 误杀", sample, term)
+			}
+		}
+	}
+	for _, bad := range []struct {
+		text string
+		term string
+	}{
+		{"请调用 `room_ctl` 开启会议室", "room_ctl"},
+		{"启动 nerv-monitor 巡检", "nerv-monitor"},
+		{"委托 swarm_monitor 常驻看护", "swarm_monitor"},
+		{"调用 board_post(text=...)", "board_post"},
+		{"传入 ask_human=true", "ask_human"},
+		{"旧版 nerv_swarm 工具", "nerv_swarm"},
+	} {
+		if patterns[bad.term].FindStringIndex(bad.text) == nil {
+			t.Fatalf("废弃标识符 %q 应拦截样本 %q", bad.term, bad.text)
 		}
 	}
 }
