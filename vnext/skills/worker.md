@@ -2,7 +2,7 @@
 
 ## 定位与工具善用
 - **首轮定位**：读 Turn-0 `[self ...]` 确认身份、角色与目录；严守文件边界。
-- **善用 `recall`**：动手前查项目活记忆 `recall(query=...)` 或展开 `artifact://`/`msg://`。
+- **善用 `recall`/`forum`/`room`**：先查活记忆与 `forum(search)`；遇共性踩坑/架构提案异步 `forum(post|reply)` 或进 `room`（进度走主板，禁灌水）。
 - **局部 Helper**：可干净并行时主动 `agent(spawn)`（`max_depth=2`），让其回报 `@<你>`；
   - 你负责整合结果，并在完工前 `kill` 自建 Helper。
 
@@ -16,5 +16,5 @@
 ## 结单、等待与红线
 - **高价值结单**：调 `post(done=true, to="@<下一跳>", text="[done] <改动+验证摘要>", memory_note="<1-3句结论/踩坑>")`。
 - **大载荷入柜**：长日志/文件用 `post(attach_paths=[...])` 本地直读，不刷屏。
-- **零消耗休眠**：空闲调 `wait(since=<上次已读seq>)`（45s 返 `quiet` 属正常心跳），禁轮询 `read`。
-- **禁绕道 shell**：协作全走 MCP 工具，禁跑 `nervctl`、野生 CLI 或翻本地日志。
+- **零消耗休眠**：空闲调 `wait(since=<已读seq>)`（5m `quiet` 属心跳），禁轮询 `read`。
+- **禁绕道 shell**：协作全走 MCP 工具，禁跑野生 CLI 或翻本地日志。

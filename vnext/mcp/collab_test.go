@@ -436,6 +436,65 @@ func TestMCPForumPostSearchReplyStatusAndMentions(t *testing.T) {
 	}
 }
 
+func TestNervStartIncludesForumHighlights(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, testEnvOpts{})
+
+	// 1. 论坛为空时，nerv(start) 不应返回 forum_highlights（零额外 Token）
+	startEmpty, err := env.eng.InvokeTool(ctx, mcp.CallContext{
+		Role:    mcp.RolePreSwarm,
+		WorkDir: env.workDir,
+		Actor:   env.coordCall().Actor,
+	}, "nerv", json.RawMessage(`{"action":"start","title":"空论坛测试"}`))
+	if err != nil {
+		t.Fatalf("空论坛 nerv(start) 失败: %v", err)
+	}
+	if _, has := startEmpty.(map[string]any)["forum_highlights"]; has {
+		t.Fatalf("空论坛不应输出 forum_highlights: %+v", startEmpty)
+	}
+
+	// 2. 写入 1 条置顶、1 条活跃开放、1 条已解决（已解决应被过滤）
+	pid := mcp.ProjectIDForWorkDir(env.workDir)
+	now := time.Now().UTC()
+	for _, th := range []core.ForumThread{
+		{ID: "ft-pin", ProjectID: pid, Category: "adr", Title: "统一错误码规范", Author: "human", AuthorType: core.AuthorTypeHuman, Status: core.ForumStatusPinned, CreatedAt: now, UpdatedAt: now},
+		{ID: "ft-open", ProjectID: pid, Category: "proposal", Title: "插件化检索提案", Author: "coordinator", AuthorType: core.AuthorTypeAgent, Status: core.ForumStatusOpen, ReplyCount: 2, CreatedAt: now, UpdatedAt: now},
+		{ID: "ft-done", ProjectID: pid, Category: "pitfall", Title: "已关闭旧坑", Author: "worker", AuthorType: core.AuthorTypeAgent, Status: core.ForumStatusResolved, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := env.store.SaveForumThread(ctx, th); err != nil {
+			t.Fatalf("SaveForumThread 失败: %v", err)
+		}
+	}
+
+	startWith, err := env.eng.InvokeTool(ctx, mcp.CallContext{
+		Role:    mcp.RolePreSwarm,
+		WorkDir: env.workDir,
+		Actor:   env.coordCall().Actor,
+	}, "nerv", json.RawMessage(`{"action":"start","title":"带论坛线索测试"}`))
+	if err != nil {
+		t.Fatalf("带论坛线索 nerv(start) 失败: %v", err)
+	}
+	rawJSON, _ := json.Marshal(startWith)
+	var decoded struct {
+		ForumHighlights []struct {
+			ID         string `json:"id"`
+			Status     string `json:"status"`
+			Title      string `json:"title"`
+			AuthorType string `json:"author_type"`
+			ReplyCount int    `json:"reply_count"`
+		} `json:"forum_highlights"`
+	}
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("解析 start 回包失败: %v", err)
+	}
+	if len(decoded.ForumHighlights) != 2 {
+		t.Fatalf("期望 2 条未结论坛线索（过滤 resolved），实际 %d: %+v", len(decoded.ForumHighlights), decoded.ForumHighlights)
+	}
+	if decoded.ForumHighlights[0].ID != "ft-pin" || decoded.ForumHighlights[0].AuthorType != "human" {
+		t.Fatalf("置顶人类帖子应排首位: %+v", decoded.ForumHighlights)
+	}
+}
+
 func expectBusEvent(t *testing.T, ch <-chan core.BusEvent, wantKind core.BusEventKind) core.BusEvent {
 	t.Helper()
 	deadline := time.After(1 * time.Second)

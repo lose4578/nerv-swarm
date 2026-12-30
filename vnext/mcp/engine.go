@@ -546,10 +546,48 @@ func (e *Engine) handleNervStart(ctx context.Context, call CallContext, args ner
 		"status":         swarm.Status,
 		"unlocked_tools": []string{"agent", "post", "read", "wait", "recall", "room", "forum", "debate"},
 	}
+	if highlights := e.buildForumHighlights(ctx, ProjectIDForWorkDir(swarm.WorkDir), 5); len(highlights) > 0 {
+		resp["forum_highlights"] = highlights
+	}
 	if coreGuide, ok := skills.Get("nerv-core"); ok {
 		resp["guide"] = coreGuide
 	}
 	return resp, nil
+}
+
+type forumHighlight struct {
+	ID         string                 `json:"id"`
+	Status     core.ForumThreadStatus `json:"status"`
+	Category   string                 `json:"category"`
+	Title      string                 `json:"title"`
+	AuthorType core.AuthorType        `json:"author_type"`
+	ReplyCount int                    `json:"reply_count"`
+}
+
+// buildForumHighlights 在启群首回合返回项目/全局置顶与未结活跃论坛摘要（空则省略，零 Token 浪费）。
+func (e *Engine) buildForumHighlights(ctx context.Context, projectID string, limit int) []forumHighlight {
+	threads, err := e.store.ListForumThreads(ctx, projectID, "", "", limit*2)
+	if err != nil || len(threads) == 0 {
+		return nil
+	}
+	out := make([]forumHighlight, 0, min(limit, len(threads)))
+	for _, th := range threads {
+		if th.Status == core.ForumStatusResolved {
+			continue
+		}
+		out = append(out, forumHighlight{
+			ID:         th.ID,
+			Status:     th.Status,
+			Category:   th.Category,
+			Title:      th.Title,
+			AuthorType: th.AuthorType,
+			ReplyCount: th.ReplyCount,
+		})
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
 }
 
 func (e *Engine) handleNervAttach(ctx context.Context, call CallContext, args nervArgs) (any, error) {

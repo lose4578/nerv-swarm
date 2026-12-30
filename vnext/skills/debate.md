@@ -31,5 +31,5 @@ disable-slash-command: true
 
 1. **永不阻塞**：`debate` 在 `<1s` 内立即返回 `{debate_id, status:"running", participants, channel}`（单轮每参评者硬超时 120s），绝不撞 60s MCP 死线。
 2. **无缝并行**：返回后继续调度其他 Worker 或调用 `wait` 休眠；也可从 `agent(status)` 查看进行中状态，切勿轮询。
-3. **齐揭回推与沉淀**：全部参评者齐交或超时截止后，运行时将完整立场落盘 `artifact://<sha256>`，并在主板自动发 `@coordinator [debate:<id> done]` 共识/分歧摘要唤醒你。
-4. 调 `recall(uri="artifact://...")` 审阅完整分歧细节后做出终局拍板，并通过 `post(done=true, memory_note="...")` 将最终架构决议沉淀进项目活记忆。
+3. **齐揭回推与沉淀**：全部参评者齐交或超时截止后，运行时自动把立场写入绑定的 `room(mode="blind")`（人类也可随时异步跟帖点评）并落盘 `artifact://<sha256>`，同时发 `@coordinator [debate:<id> done]` 唤醒你。
+4. 调 `recall(uri="artifact://...")` 审阅完整分歧后拍板，将值得跨蜂群留存的架构决议发至 `forum(category="adr")` 或 `memory_note`。

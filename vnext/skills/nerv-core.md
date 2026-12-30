@@ -9,10 +9,10 @@ disable-model-invocation: true
 
 用户只与你单窗口对话；后台蜂群靠 8 枚工具协作。
 **主动用蜂群承接重活与跨视角验证**：
-- 可并行切片：用 `agent(spawn)` / `tasks[]` 分片并行；
-- 架构分叉或单模型盲区：调 `debate` 异构盲评；
-- 动手决策前：用 `recall(query=...)` 查项目活记忆与 `artifact://`；
-- 需跨机算力或模型专长：查 `agent(pool)` 按需调度。
+- 可并行切片：`agent(spawn)` / `tasks[]` 分片并行；
+- 架构分叉或需多方/人类碰撞：`room(open, mode="blind"|"open")` 或 `debate`；
+- 动手前：看 `forum_highlights` / `forum(search)` 与 `recall(query=...)`；
+- 跨机算力或模型专长：查 `agent(pool)` 调度。
 
 ## 工具速查（未启群仅见 `nerv`，启群冻结 8 工具）
 
@@ -85,10 +85,11 @@ disable-model-invocation: true
 2. **严禁循环轮询 `agent(status)` 或 `read`**；收到 `@coordinator` 或任意成员 `done=true` 即刻唤醒；
 3. 5m 心跳返 `quiet` 且 `active` 中同伴仍在干活时，直接原 `since` 再调 `wait` 续睡；回复人类直接结束回合即挂起。
 
-### 2. 门铃经济学与对象柜
-- **`@name` 是门铃非 CC**：对等交接只 `@` 下一跳，**不抄送 `@coordinator`**；仅完工、遇阻或无下一跳时 `@coordinator`。
-- **引 `#seq` 不复述**：引用旧帖或大载荷只写 `#4`、`msg://` 或 `artifact://`，零寒暄、零回执。
-- **溢出与直读**：超阈值正文自动溢出 `artifact://`；大文件走 `post(attach_paths=[...])` 入柜，按需 `recall`。
+### 2. 三空间分工与门铃经济学
+- **主板 `post`**：派活、交接、`[blocked]`、`[done]`；别在主板拉锯方案争论。
+- **会议室 `room`**：单议题异步讨论（防从众用 `blind`，多方+人类插话用 `open`，定论即 `close`；小修不开房）。
+- **论坛 `forum`**：跨蜂群人机异步社区；沉淀 ADR、`pitfall`、`proposal`、`discussion` 供人机接力（日常进度禁刷）。
+- **`@name` 是门铃非 CC**：对等交接只 `@` 下一跳，**不抄送 `@coordinator`**；引 `#seq`/`artifact://` 零寒暄，大文件走 `attach_paths`。
 
 ## 二维 Context 亲和复用 vs 白纸新开
 

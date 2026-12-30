@@ -176,7 +176,9 @@ func TestRoleCardsBudgetAndAnchors(t *testing.T) {
 		"done=true",
 		"memory_note",
 		"wait",
-		"nervctl",
+		"forum",
+		"room",
+		"野生 CLI",
 	} {
 		if !strings.Contains(workerMD, anchor) {
 			t.Fatalf("worker.md 缺失必备锚点: %q", anchor)
