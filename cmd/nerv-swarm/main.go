@@ -96,6 +96,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 	corsOrigin := fs.String("cors-origin", "", "可选 HTTP API CORS Allow-Origin（如 http://localhost:5173）")
 	advertiseHTTP := fs.String("advertise-http", "", "多机模式下本节点对外可达对象拉取 HTTP 地址（留空自动推导）")
 	harnessEnvPath := fs.String("harness-env", "", "可选：按 Harness 隔离环境变量的 JSON 配置文件路径（默认自动探测 harnesses.json）")
+	webDir := fs.String("web-dir", "", "可选：本地静态前端构建目录（留空则保持纯 Headless 模式）")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -128,6 +129,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 		PoolToken:         *poolToken,
 		AuthToken:         *authToken,
 		CORSAllowOrigin:   *corsOrigin,
+		WebDir:            *webDir,
 		AdvertiseHTTPAddr: *advertiseHTTP,
 		HarnessEnv:        harnessEnv,
 		LogWriter:         syncStderr,
@@ -149,6 +151,9 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 		fmt.Fprintf(syncStderr, "nerv-swarm Headless Hub 已启动: %s (leaf=%s, data-dir=%s)\n", rt.BaseURL(), leafURL, resolvedDataDir)
 	} else {
 		fmt.Fprintf(syncStderr, "nerv-swarm Headless 服务已启动: %s (mode=%s, data-dir=%s)\n", rt.BaseURL(), *mode, resolvedDataDir)
+	}
+	if servedWebDir := rt.WebDir(); servedWebDir != "" {
+		fmt.Fprintf(syncStderr, "静态前端已挂载: %s (web-dir=%s)\n", rt.BaseURL(), servedWebDir)
 	}
 
 	<-ctx.Done()
@@ -615,7 +620,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, `nerv-swarm (%s) — NERV Swarm 纯 Headless 多智能体协作运行时
 
 用法:
-  nerv-swarm serve  [--listen 127.0.0.1:7620] [--mode local|hub|leaf] [--leaf-listen ...] [--hub ...] [--pool-token ...] [--auth-token ...] [--cors-origin ...] [--harness-env ...] [--data-dir ~/.nerv-swarm] [--work-dir .]
+  nerv-swarm serve  [--listen 127.0.0.1:7620] [--mode local|hub|leaf] [--leaf-listen ...] [--hub ...] [--pool-token ...] [--auth-token ...] [--cors-origin ...] [--harness-env ...] [--web-dir ...] [--data-dir ~/.nerv-swarm] [--work-dir .]
   nerv-swarm join   --hub <nats-leaf-url> [--listen 127.0.0.1:0] [--node-id ...] [--pool-token ...] [--harness-env ...] [--data-dir ~/.nerv-swarm]
   nerv-swarm mcp    [--addr http://127.0.0.1:7620] [--token ...] [--static-tools] [--harness-env ...] [--data-dir ~/.nerv-swarm] [--work-dir .]
   nerv-swarm status [--addr http://127.0.0.1:7620] [--token ...]

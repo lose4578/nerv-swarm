@@ -70,6 +70,7 @@ type Config struct {
 	// Cut 4：纯 Headless 玻璃观察窗 API 与可插拔 Auth 配置。
 	AuthToken       string
 	CORSAllowOrigin string
+	WebDir          string    // 可选：本地静态前端构建目录路径（留空则保持纯 Headless 零改动）
 	LogWriter       io.Writer // 可选简洁运维生命周期日志输出（默认 io.Discard，确保测试与 mcp stdio 静默）
 
 	// Cut 4：单机默认零开销或嵌入式 NATS/LeafNode 透明多机池配置。
@@ -161,6 +162,8 @@ type Runtime struct {
 	arbiter      *arbiter.Engine
 	engine       *mcp.Engine
 	apiServer    *api.Server
+	webDir       string
+	webStatic    *webStaticServer
 	handler      http.Handler
 	httpServer   *http.Server
 	httpWG       sync.WaitGroup
@@ -204,6 +207,16 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
+	webStatic, err := newWebStaticServer(cfg.WebDir)
+	if err != nil {
+		return nil, err
+	}
+	cleanupWebStatic := true
+	defer func() {
+		if cleanupWebStatic && webStatic != nil {
+			_ = webStatic.Close()
+		}
+	}()
 
 	nodeID := strings.TrimSpace(cfg.NodeID)
 	if nodeID == "" {
@@ -564,6 +577,10 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		return nil, fmt.Errorf("初始化观测 API 服务失败: %w", err)
 	}
 	rt.apiServer = apiSrv
+	rt.webStatic = webStatic
+	if webStatic != nil {
+		rt.webDir = webStatic.Dir()
+	}
 
 	rt.handler = rt.buildHTTPHandler(artifactAuth, artifactAuthz)
 	rt.httpServer = &http.Server{
@@ -571,6 +588,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	cleanupWebStatic = false
 	cleanupStore = false
 	cleanupBridge = false
 	cleanupListener = false
@@ -613,6 +631,9 @@ func (r *Runtime) Arbiter() *arbiter.Engine { return r.arbiter }
 
 // APIServer 返回装配好的纯 Headless 玻璃观察窗 HTTP/SSE API 实例。
 func (r *Runtime) APIServer() *api.Server { return r.apiServer }
+
+// WebDir 返回已挂载的静态前端构建目录绝对路径（未启用时返回空字符串）。
+func (r *Runtime) WebDir() string { return r.webDir }
 
 // Pool 返回底层单机 LocalPool 或多机 MeshPool 门面。
 func (r *Runtime) Pool() transport.Pool { return r.pool }
@@ -697,6 +718,11 @@ func (r *Runtime) Close(ctx context.Context) error {
 				errs = append(errs, fmt.Errorf("关闭 HTTP 服务失败: %w", err))
 			}
 			r.httpWG.Wait()
+		}
+		if r.webStatic != nil {
+			if err := r.webStatic.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("关闭静态前端目录句柄失败: %w", err))
+			}
 		}
 		if r.engine != nil {
 			if err := r.engine.Close(); err != nil {
@@ -907,6 +933,9 @@ func (r *Runtime) buildHTTPHandler(artifactAuth core.Authenticator, artifactAuth
 		mux.Handle(transport.ArtifactHTTPPathPrefix, r.meshPool.ArtifactHandler(artifactAuth, artifactAuthz))
 	}
 	mux.Handle("/", r.apiServer)
+	if r.webStatic != nil {
+		return wrapWithWebStatic(mux, r.webStatic)
+	}
 	return mux
 }
 

@@ -9,3 +9,8 @@ coverage.out
 *.test
 *.out
 .DS_Store
+
+# Frontend & Tauri dependencies / build artifacts
+clients/**/node_modules/
+clients/**/dist/
+clients/app-tauri/src-tauri/target/
