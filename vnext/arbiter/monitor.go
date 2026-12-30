@@ -216,6 +216,7 @@ type agentTrack struct {
 	lastErrorCommand         string
 	turnHadError             bool
 	donePosted               bool
+	doneAt                   time.Time
 	exited                   bool
 	hardTriggered            bool
 	recentErrors             []ErrorEvidence
@@ -330,11 +331,13 @@ func (m *Monitor) UnregisterAgent(swarmID, agentName string) {
 }
 
 // MarkDonePosted 标记指定成员已通过 post(done=true) 正式结单；
-// 后续若该成员正常退出将静默归档不误报 SignalAbnormalExit，下次新回合启动时自动重置。
+// 已结单待机期间不触发停滞或定期抽检告警，正常退出将静默归档不误报 SignalAbnormalExit，
+// 下次新回合启动时自动扣除空闲待机时长并重置结单状态。
 func (m *Monitor) MarkDonePosted(swarmID, agentName string) {
 	m.mu.Lock()
 	if tr := m.agents[monitorAgentKey(swarmID, agentName)]; tr != nil {
 		tr.donePosted = true
+		tr.doneAt = m.cfg.Now().UTC()
 	}
 	m.mu.Unlock()
 }
@@ -555,7 +558,15 @@ func (m *Monitor) Observe(swarmID, agentName string, ev core.RunnerEvent) (*Aler
 	switch ev.Kind {
 	case core.RunnerEventTurnStarted:
 		tr.turnHadError = false
+		if tr.donePosted && !tr.doneAt.IsZero() {
+			idleDur := max(observed.Sub(tr.doneAt), time.Duration(0))
+			tr.softDurationBudget += idleDur
+			tr.auditAnchor = tr.auditAnchor.Add(idleDur)
+			tr.lastEffectiveProgressAt = observed
+			tr.turnsSinceEffectiveProg = 0
+		}
 		tr.donePosted = false
+		tr.doneAt = time.Time{}
 		tr.exited = false
 
 	case core.RunnerEventTurnDone:
@@ -848,6 +859,9 @@ func (tr *agentTrack) recordEditActivityLocked(cfg MonitorConfig, ev core.Runner
 }
 
 func (tr *agentTrack) checkBudgetAndAuditLocked(cfg MonitorConfig, now time.Time) []Signal {
+	if tr.donePosted || tr.exited {
+		return nil
+	}
 	var out []Signal
 	elapsed := now.Sub(tr.startedAt)
 	sinceProgress := now.Sub(tr.lastEffectiveProgressAt)

@@ -117,6 +117,21 @@ func TestExtractMentions(t *testing.T) {
 			text: "whenever @alice posts, why not @bob, No @carol I disagree, not only @dave, don't forget to notify @eve, mapping @frank",
 			want: []string{"alice", "bob", "carol", "dave", "eve", "frank"},
 		},
+		{
+			name: "跳过 7 到 40 位 Git Commit SHA 假点名",
+			text: "修复见 @5cd2d59、@90cd3cb、@dcfee5e、大写 @5CD2D59、12位 @5cd2d59a1b2c 与 40位 @0123456789abcdef0123456789abcdef01234567，请 @verifier 验收",
+			want: []string{"verifier"},
+		},
+		{
+			name: "仅含 Git Commit SHA 时返回 nil",
+			text: "合并 commit @5cd2d59 与 @90cd3cb 完成",
+			want: nil,
+		},
+		{
+			name: "非 Git Commit SHA 的短名与边界名不被误杀",
+			text: "通知 @abc123、@worker1、@deadbeef、@1234567、@a1b2-c3d 与超长41位 @a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c",
+			want: []string{"abc123", "worker1", "deadbeef", "1234567", "a1b2-c3d", "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c"},
+		},
 	}
 
 	for _, tc := range cases {

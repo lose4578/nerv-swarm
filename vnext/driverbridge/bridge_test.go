@@ -1085,6 +1085,7 @@ type recordedPermReply struct {
 type stubDriver struct {
 	name          string
 	probeBinary   string
+	probeOverride func(spec spi.ProbeSpec) (*nervv1.CapabilityEvidence, error)
 	mu            sync.Mutex
 	spawns        []spi.SpawnSpec
 	forks         []spi.HandoffSpawnSpec
@@ -1114,6 +1115,9 @@ func (s *stubDriver) NativeSessionID(instanceID string) string {
 }
 
 func (s *stubDriver) Probe(_ context.Context, spec spi.ProbeSpec) (*nervv1.CapabilityEvidence, error) {
+	if s.probeOverride != nil {
+		return s.probeOverride(spec)
+	}
 	entries := []*nervv1.CapabilityEntry{
 		shared.CapEntry("Spawn", nervv1.CapabilityStatus_CAPABILITY_STATUS_VERIFIED, "", "stub"),
 		shared.CapEntry("Steer", nervv1.CapabilityStatus_CAPABILITY_STATUS_UNSUPPORTED, "", "stub"),
@@ -1706,14 +1710,26 @@ func TestHarnessesHonestProbeAndDeduplication(t *testing.T) {
 	if byName1["sdk"].Available {
 		t.Fatalf("SDKBinary 为空时 sdk 必须返回 Available=false: %+v", byName1["sdk"])
 	}
+	if byName1["sdk"].UnavailableReason != "未配置 sdk worker 二进制" {
+		t.Fatalf("sdk 不可用原因不匹配: got=%q", byName1["sdk"].UnavailableReason)
+	}
 	if byName1["codex"].Available {
 		t.Fatalf("RLIMIT_AS 不达标时 codex 必须返回 Available=false: %+v", byName1["codex"])
+	}
+	if byName1["codex"].UnavailableReason != "RLIMIT_AS 过低" {
+		t.Fatalf("codex 不可用原因应保留 codexRlimitCheck 错误，实际: %q", byName1["codex"].UnavailableReason)
 	}
 	if !byName1["antigravity"].Available {
 		t.Fatalf("antigravity 应保留 Available=true: %+v", byName1["antigravity"])
 	}
+	if byName1["antigravity"].UnavailableReason != "" {
+		t.Fatalf("可用驱动不应填充 UnavailableReason，实际: %q", byName1["antigravity"].UnavailableReason)
+	}
 	if byName1["acp"].Available {
 		t.Fatalf("acp 与可用 antigravity 同指 agy 时必须去重标 Available=false: %+v", byName1["acp"])
+	}
+	if byName1["acp"].UnavailableReason != "已由原生 antigravity 驱动接管（同一二进制）" {
+		t.Fatalf("acp 去重不可用原因不匹配: got=%q", byName1["acp"].UnavailableReason)
 	}
 
 	// 场景 2：有 SDKBinary + RLIMIT_AS 达标 + acp 指向独立 codex-acp 二进制 -> 全部真实可用
@@ -1731,6 +1747,52 @@ func TestHarnessesHonestProbeAndDeduplication(t *testing.T) {
 		if !byName2[name].Available {
 			t.Fatalf("场景 2 下 %s 应为 Available=true，实际: %+v", name, byName2[name])
 		}
+		if byName2[name].UnavailableReason != "" {
+			t.Fatalf("场景 2 下可用驱动 %s 不应携带 UnavailableReason，实际: %q", name, byName2[name].UnavailableReason)
+		}
+	}
+
+	// 场景 3：二进制未安装/探活未通过时的 UnavailableReason 兜底与具体错误保留
+	reg3 := shared.NewRegistry()
+	claudeMissing := newStubDriver("claude")
+	claudeMissing.probeOverride = func(spec spi.ProbeSpec) (*nervv1.CapabilityEvidence, error) {
+		entries := []*nervv1.CapabilityEntry{
+			shared.CapEntry("Spawn", nervv1.CapabilityStatus_CAPABILITY_STATUS_UNVERIFIED, "", "claude -p stream-json 受管派生"),
+		}
+		return shared.BuildCapabilityEvidence(spec, "claude", "not-installed", "stream-json", entries), nil
+	}
+	piMissing := newStubDriver("pi")
+	piMissing.probeOverride = func(spec spi.ProbeSpec) (*nervv1.CapabilityEvidence, error) {
+		entries := []*nervv1.CapabilityEntry{
+			shared.CapEntry("Spawn", nervv1.CapabilityStatus_CAPABILITY_STATUS_UNVERIFIED, "", "二进制 pi 未安装"),
+		}
+		return shared.BuildCapabilityEvidence(spec, "pi", "not-installed", "rpc", entries), nil
+	}
+	dshNilEv := newStubDriver("dsh")
+	dshNilEv.probeOverride = func(_ spi.ProbeSpec) (*nervv1.CapabilityEvidence, error) {
+		return nil, nil
+	}
+	_ = reg3.Register("claude", claudeMissing)
+	_ = reg3.Register("pi", piMissing)
+	_ = reg3.Register("dsh", dshNilEv)
+
+	r3 := newBridgeRunnerWithRegistry(Config{OwnerID: "local", NodeID: "n3"}, reg3)
+	caps3, err := r3.Harnesses(ctx)
+	if err != nil {
+		t.Fatalf("场景 3 Harnesses() 失败: %v", err)
+	}
+	byName3 := make(map[string]core.HarnessCapability, len(caps3))
+	for _, c := range caps3 {
+		byName3[c.Name] = c
+	}
+	if byName3["claude"].Available || byName3["claude"].UnavailableReason != "CLI 未安装或不可执行" {
+		t.Fatalf("无具体错误说明的未安装驱动应填默认中文原因，实际: %+v", byName3["claude"])
+	}
+	if byName3["pi"].Available || byName3["pi"].UnavailableReason != "二进制 pi 未安装" {
+		t.Fatalf("已有具体错误说明的未安装驱动应保留原说明，实际: %+v", byName3["pi"])
+	}
+	if byName3["dsh"].Available || byName3["dsh"].UnavailableReason != "CLI 未安装或不可执行" {
+		t.Fatalf("空 CapabilityEvidence 应填默认中文原因，实际: %+v", byName3["dsh"])
 	}
 }
 

@@ -417,13 +417,14 @@ type ArbiterEscalation struct {
 
 // HarnessCapability 描述单个节点上某个异构 Harness 的实测可用能力。
 type HarnessCapability struct {
-	Name        string   `json:"name"`
-	Available   bool     `json:"available"`
-	Binary      string   `json:"binary,omitempty"`
-	Version     string   `json:"version,omitempty"`
-	Models      []string `json:"models,omitempty"`
-	NativeFork  bool     `json:"native_fork"`
-	NativeSteer bool     `json:"native_steer"`
+	Name              string   `json:"name"`
+	Available         bool     `json:"available"`
+	UnavailableReason string   `json:"unavailable_reason,omitempty"`
+	Binary            string   `json:"binary,omitempty"`
+	Version           string   `json:"version,omitempty"`
+	Models            []string `json:"models,omitempty"`
+	NativeFork        bool     `json:"native_fork"`
+	NativeSteer       bool     `json:"native_steer"`
 }
 
 // PoolNode 描述本机或跨机透明算力池中的一个执行节点。

@@ -70,6 +70,7 @@ type Config struct {
 	// Cut 4：纯 Headless 玻璃观察窗 API 与可插拔 Auth 配置。
 	AuthToken       string
 	CORSAllowOrigin string
+	LogWriter       io.Writer // 可选简洁运维生命周期日志输出（默认 io.Discard，确保测试与 mcp stdio 静默）
 
 	// Cut 4：单机默认零开销或嵌入式 NATS/LeafNode 透明多机池配置。
 	PoolMode             string // "" / "local"（默认零 NATS 开销）| "hub" | "leaf"
@@ -165,6 +166,10 @@ type Runtime struct {
 	httpWG       sync.WaitGroup
 
 	tracker *footprintTracker
+
+	logMu      sync.Mutex
+	logWriter  io.Writer
+	seenSwarms map[string]struct{}
 
 	watchCtx    context.Context
 	watchCancel context.CancelFunc
@@ -292,6 +297,11 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		}
 	}()
 
+	logWriter := cfg.LogWriter
+	if logWriter == nil {
+		logWriter = io.Discard
+	}
+
 	tracker := newFootprintTracker(rawStore, wtAdapter)
 	bus.tracker = tracker
 	rt := &Runtime{
@@ -317,6 +327,8 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		auth:           auth,
 		authz:          authz,
 		tracker:        tracker,
+		logWriter:      logWriter,
+		seenSwarms:     make(map[string]struct{}),
 		watchCtx:       watchCtx,
 		watchCancel:    watchCancel,
 	}
@@ -347,6 +359,13 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		tracker:          tracker,
 		resolveAgentNode: resolveAgentNode,
 		onSwarmSaved: func(sw core.SwarmInfo) {
+			if rt.markSwarmSeen(sw.ID) {
+				if title := strings.TrimSpace(sw.Title); title != "" {
+					rt.logf("新建蜂群 swarm=%s title=%q work_dir=%s", sw.ID, title, sw.WorkDir)
+				} else {
+					rt.logf("新建蜂群 swarm=%s work_dir=%s", sw.ID, sw.WorkDir)
+				}
+			}
 			if rt.arbiter != nil && strings.TrimSpace(sw.Title) != "" {
 				rt.arbiter.SetSwarmGoal(sw.ID, sw.Title)
 			}
@@ -446,6 +465,9 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	if arbCfg.Executor == nil {
 		arbCfg.Executor = cfg.ArbiterExecutor
 	}
+	if arbCfg.Logger == nil {
+		arbCfg.Logger = rt.logf
+	}
 	arbEngine, err := arbiter.NewEngine(arbCfg)
 	if err != nil {
 		return nil, fmt.Errorf("初始化 Fresh Arbiter 引擎失败: %w", err)
@@ -453,6 +475,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	rt.arbiter = arbEngine
 	if existingSwarms, listErr := rawStore.ListSwarms(ctx); listErr == nil {
 		for _, sw := range existingSwarms {
+			rt.markSwarmSeen(sw.ID)
 			if strings.TrimSpace(sw.Title) != "" {
 				arbEngine.SetSwarmGoal(sw.ID, sw.Title)
 			}
@@ -569,7 +592,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	}
 
 	rt.delivery.Start()
-	rt.startArbiterLoop(evalInterval)
+	rt.startArbiterLoop(evalInterval, arbCfg.Now)
 	return rt, nil
 }
 
@@ -713,7 +736,7 @@ func (r *Runtime) Close(ctx context.Context) error {
 	return r.closeErr
 }
 
-func (r *Runtime) startArbiterLoop(interval time.Duration) {
+func (r *Runtime) startArbiterLoop(interval time.Duration, nowFn func() time.Time) {
 	if r.arbiter == nil || interval <= 0 {
 		return
 	}
@@ -727,7 +750,16 @@ func (r *Runtime) startArbiterLoop(interval time.Duration) {
 			case <-r.watchCtx.Done():
 				return
 			case <-ticker.C:
-				_, _ = r.arbiter.EvaluateDue(r.watchCtx)
+				var at time.Time
+				if nowFn != nil {
+					at = nowFn().UTC()
+				}
+				alerts := r.arbiter.Monitor().EvaluateAll(at)
+				for _, alert := range alerts {
+					r.logArbiterAlert(alert)
+					res, err := r.arbiter.HandleAlert(r.watchCtx, alert)
+					r.logArbiterResult(alert.SwarmID, alert.AgentName, res, err)
+				}
 			}
 		}
 	}()
@@ -737,11 +769,89 @@ func (r *Runtime) dispatchArbiterAlert(alert arbiter.Alert) {
 	if r.arbiter == nil || r.watchCtx.Err() != nil {
 		return
 	}
+	r.logArbiterAlert(alert)
 	r.watchWG.Add(1)
 	go func() {
 		defer r.watchWG.Done()
-		_, _ = r.arbiter.HandleAlert(r.watchCtx, alert)
+		res, err := r.arbiter.HandleAlert(r.watchCtx, alert)
+		r.logArbiterResult(alert.SwarmID, alert.AgentName, res, err)
 	}()
+}
+
+var singleLineReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+
+func (r *Runtime) logf(format string, args ...any) {
+	if r == nil || r.logWriter == nil || r.logWriter == io.Discard {
+		return
+	}
+	msg := singleLineReplacer.Replace(strings.TrimSpace(fmt.Sprintf(format, args...)))
+	if msg == "" {
+		return
+	}
+	ts := time.Now().Format("2006-01-02 15:04:05")
+	r.logMu.Lock()
+	_, _ = fmt.Fprintf(r.logWriter, "[nerv-swarm] %s %s\n", ts, msg)
+	r.logMu.Unlock()
+}
+
+func (r *Runtime) markSwarmSeen(swarmID string) bool {
+	id := strings.TrimSpace(swarmID)
+	if id == "" {
+		return false
+	}
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
+	if _, exists := r.seenSwarms[id]; exists {
+		return false
+	}
+	r.seenSwarms[id] = struct{}{}
+	return true
+}
+
+func (r *Runtime) logArbiterAlert(alert arbiter.Alert) {
+	parts := make([]string, 0, len(alert.Signals))
+	for _, s := range alert.Signals {
+		parts = append(parts, fmt.Sprintf("%s/%s", s.Layer, s.Kind))
+	}
+	r.logf("Arbiter 触发告警 swarm=%s agent=%s signals=%s", alert.SwarmID, alert.AgentName, strings.Join(parts, ","))
+}
+
+func (r *Runtime) logArbiterResult(swarmID, agentName string, res arbiter.HandleResult, err error) {
+	if res.Record != nil {
+		rec := res.Record
+		sw := rec.SwarmID
+		if sw == "" {
+			sw = swarmID
+		}
+		ag := rec.TargetAgent
+		if ag == "" {
+			ag = agentName
+		}
+		decision := string(rec.Decision)
+		if decision == "" {
+			decision = string(res.Status)
+		}
+		var extra strings.Builder
+		if rec.ReplacementAgent != "" {
+			fmt.Fprintf(&extra, " replacement=%s", rec.ReplacementAgent)
+		}
+		if rec.EscalatedTo != "" {
+			fmt.Fprintf(&extra, " escalated_to=%s", rec.EscalatedTo)
+		}
+		if rec.Error != "" {
+			fmt.Fprintf(&extra, " err=%s", rec.Error)
+		}
+		r.logf("Arbiter 裁决结果 swarm=%s agent=%s decision=%s status=%s duration=%dms%s",
+			sw, ag, decision, res.Status, rec.DurationMs, extra.String())
+		return
+	}
+	if err != nil {
+		r.logf("Arbiter 裁决失败 swarm=%s agent=%s err=%v", swarmID, agentName, err)
+		return
+	}
+	if res.Suppressed {
+		r.logf("Arbiter 护栏抑制告警 swarm=%s agent=%s action=%s reason=%s", swarmID, agentName, res.Action, res.Reason)
+	}
 }
 
 func (r *Runtime) listArbiterRecords(ctx context.Context, swarmID string) ([]core.ArbiterRecord, error) {
@@ -1286,6 +1396,15 @@ func (o *observingRunner) Spawn(ctx context.Context, req core.SpawnRequest) (cor
 	if strings.TrimSpace(handle.NodeID) == "" {
 		handle.NodeID = o.rt.nodeID
 	}
+	harness := strings.TrimSpace(handle.Harness)
+	if harness == "" {
+		harness = strings.TrimSpace(req.Harness)
+	}
+	if model := strings.TrimSpace(req.Model); model != "" {
+		o.rt.logf("派生成员 swarm=%s agent=%s role=%s harness=%s model=%s node=%s", req.SwarmID, req.AgentName, req.Role, harness, model, handle.NodeID)
+	} else {
+		o.rt.logf("派生成员 swarm=%s agent=%s role=%s harness=%s node=%s", req.SwarmID, req.AgentName, req.Role, harness, handle.NodeID)
+	}
 	if req.Role == core.AgentRoleArbiter {
 		o.mu.Lock()
 		o.sessions[handle.AgentID] = trackedSession{
@@ -1312,6 +1431,15 @@ func (o *observingRunner) Fork(ctx context.Context, req core.ForkRequest) (core.
 	}
 	if strings.TrimSpace(handle.NodeID) == "" {
 		handle.NodeID = o.rt.nodeID
+	}
+	harness := strings.TrimSpace(handle.Harness)
+	if harness == "" {
+		harness = strings.TrimSpace(req.Spawn.Harness)
+	}
+	if model := strings.TrimSpace(req.Spawn.Model); model != "" {
+		o.rt.logf("派生成员 swarm=%s agent=%s role=%s harness=%s model=%s fork_mode=%s node=%s", req.Spawn.SwarmID, req.Spawn.AgentName, req.Spawn.Role, harness, model, handle.ForkMode, handle.NodeID)
+	} else {
+		o.rt.logf("派生成员 swarm=%s agent=%s role=%s harness=%s fork_mode=%s node=%s", req.Spawn.SwarmID, req.Spawn.AgentName, req.Spawn.Role, harness, handle.ForkMode, handle.NodeID)
 	}
 	o.startWatching(req.Spawn, handle)
 	return handle, nil
@@ -1346,7 +1474,11 @@ func (o *observingRunner) Kill(ctx context.Context, handle core.SessionHandle) e
 		o.rt.arbiter.UntrackAgent(ts.swarmID, ts.agentName)
 	}
 
-	return o.Runner.Kill(ctx, handle)
+	err := o.Runner.Kill(ctx, handle)
+	if err == nil && ok {
+		o.rt.logf("终止成员 swarm=%s agent=%s role=%s id=%s", ts.swarmID, ts.agentName, ts.role, handle.AgentID)
+	}
+	return err
 }
 
 func (o *observingRunner) sessionForAgent(agentID string) (core.SessionHandle, bool) {
@@ -1392,6 +1524,8 @@ func (o *observingRunner) killAll(ctx context.Context) error {
 		}
 		if err := o.Runner.Kill(ctx, ts.handle); err != nil && !errors.Is(err, core.ErrNotFound) {
 			errs = append(errs, err)
+		} else if err == nil {
+			o.rt.logf("终止成员 swarm=%s agent=%s role=%s id=%s", ts.swarmID, ts.agentName, ts.role, ts.handle.AgentID)
 		}
 	}
 	return errors.Join(errs...)
@@ -1571,6 +1705,11 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 				case core.RunnerEventExited:
 					if o.rt.delivery != nil {
 						o.rt.delivery.unregister(req.SwarmID, req.AgentName, agentID)
+					}
+					if errMsg := strings.TrimSpace(ev.Error); errMsg != "" {
+						o.rt.logf("成员退出 swarm=%s agent=%s exit_code=%d err=%s", req.SwarmID, req.AgentName, ev.ExitCode, errMsg)
+					} else {
+						o.rt.logf("成员退出 swarm=%s agent=%s exit_code=%d", req.SwarmID, req.AgentName, ev.ExitCode)
 					}
 				}
 

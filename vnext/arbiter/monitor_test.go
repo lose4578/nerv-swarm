@@ -518,3 +518,113 @@ func hasSignal(signals []Signal, layer SignalLayer, kind SignalKind) bool {
 	}
 	return false
 }
+
+// TestMonitorDonePostedIdleSuppressesStallAndDeductsIdleBudget 验证 P1-2：
+// 1. 已通过 post(done=true) 结单待机 35m+ 的成员调用 Evaluate/EvaluateAll 零告警（不误报 L2/budget_stalled 与 L3/periodic_audit）；
+// 2. 待机 35m 后收到新回合 RunnerEventTurnStarted 自动扣除空闲时长，不立刻误报，仅在实际活跃超时且无新进展后才正常告警；
+// 3. 已正常退出（exited=true）的成员同样不触发时间类预算或抽检告警。
+func TestMonitorDonePostedIdleSuppressesStallAndDeductsIdleBudget(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 30, 8, 0, 0, 0, time.UTC))
+	mon, err := NewMonitor(MonitorConfig{
+		SoftTurnBudget:     20,
+		SoftDurationBudget: 20 * time.Minute,
+		StallDuration:      10 * time.Minute,
+		StallTurns:         3,
+		AuditDuration:      20 * time.Minute,
+		Now:                clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("创建 Monitor 失败: %v", err)
+	}
+	mon.RegisterAgent(AgentMeta{
+		SwarmID:   "sw-idle",
+		AgentID:   "ag-audit-1",
+		AgentName: "audit-1",
+		Role:      core.AgentRoleWorker,
+		Harness:   "claude",
+		StartedAt: clk.Now(),
+	})
+
+	// 先运行 5 分钟并达到 L1 compact_count=2，随后正式结单。
+	clk.Advance(5 * time.Minute)
+	if alert, triggered := mon.Observe("sw-idle", "audit-1", core.RunnerEvent{
+		Kind:         core.RunnerEventCompacted,
+		AgentID:      "ag-audit-1",
+		CompactCount: intPtr(2),
+		ObservedAt:   clk.Now(),
+	}); triggered || alert != nil {
+		t.Fatalf("纯 L1 compact_count=2 不应触发告警: %+v", alert)
+	}
+	mon.MarkDonePosted("sw-idle", "audit-1")
+
+	// 结单紧随其后的 TurnDone 也不得触发任何告警。
+	if alert, triggered := mon.Observe("sw-idle", "audit-1", core.RunnerEvent{
+		Kind:       core.RunnerEventTurnDone,
+		AgentID:    "ag-audit-1",
+		ObservedAt: clk.Now(),
+	}); triggered || alert != nil {
+		t.Fatalf("已结单成员 TurnDone 不得触发告警: %+v", alert)
+	}
+
+	// 已结单待机累计超过 35 分钟（含 15m/25m/35m/40m 多个检查点）：Evaluate 与 EvaluateAll 必须零告警。
+	for _, step := range []time.Duration{15 * time.Minute, 10 * time.Minute, 10 * time.Minute, 5 * time.Minute} {
+		clk.Advance(step)
+		if alert, triggered := mon.Evaluate("sw-idle", "audit-1", clk.Now()); triggered || alert != nil {
+			t.Fatalf("已结单待机期间 Evaluate 不得误报告警: %+v", alert)
+		}
+		if alerts := mon.EvaluateAll(clk.Now()); len(alerts) != 0 {
+			t.Fatalf("已结单待机期间 EvaluateAll 不得误报告警，实际: %+v", alerts)
+		}
+	}
+
+	// 待机 40 分钟后接到新任务（RunnerEventTurnStarted）：扣除 40 分钟空闲时长，绝不立刻误报。
+	if alert, triggered := mon.Observe("sw-idle", "audit-1", core.RunnerEvent{
+		Kind:       core.RunnerEventTurnStarted,
+		AgentID:    "ag-audit-1",
+		ObservedAt: clk.Now(),
+	}); triggered || alert != nil {
+		t.Fatalf("待机后收到 TurnStarted 不应触发告警: %+v", alert)
+	}
+	clk.Advance(1 * time.Second)
+	if alert, triggered := mon.Evaluate("sw-idle", "audit-1", clk.Now()); triggered || alert != nil {
+		t.Fatalf("待机后新回合启动 1 秒内绝不得误报超时: %+v", alert)
+	}
+
+	// 新回合活跃运行 10 分钟（累计实际活跃仅 15 分钟 < 20 分钟预算）：仍不应误报。
+	clk.Advance(10 * time.Minute)
+	if alert, triggered := mon.Evaluate("sw-idle", "audit-1", clk.Now()); triggered || alert != nil {
+		t.Fatalf("累计实际活跃仅 15 分钟不应提前触发超时告警: %+v", alert)
+	}
+
+	// 再推进 5 分钟（累计实际活跃满 20 分钟且无有效进展 15 分钟 >= 10 分钟）：必须正常触发 L2/budget_stalled。
+	clk.Advance(5 * time.Minute)
+	alert, triggered := mon.Evaluate("sw-idle", "audit-1", clk.Now())
+	if !triggered || alert == nil {
+		t.Fatal("恢复活跃并实际超过软时长预算后必须正常触发告警")
+	}
+	if !hasSignal(alert.Signals, SignalLayerL2, SignalBudgetStalled) {
+		t.Fatalf("期望包含 L2/budget_stalled 信号，实际: %+v", alert.Signals)
+	}
+
+	// 已正常退出（exited=true 且未结单、exit_code=0）成员待机 35 分钟后 EvaluateAll 也必须零告警。
+	mon.RegisterAgent(AgentMeta{
+		SwarmID:   "sw-idle",
+		AgentID:   "ag-exited",
+		AgentName: "worker-exited",
+		Role:      core.AgentRoleWorker,
+		Harness:   "codex",
+		StartedAt: clk.Now(),
+	})
+	if alert, triggered := mon.Observe("sw-idle", "worker-exited", core.RunnerEvent{
+		Kind:       core.RunnerEventExited,
+		AgentID:    "ag-exited",
+		ExitCode:   0,
+		ObservedAt: clk.Now(),
+	}); triggered || alert != nil {
+		t.Fatalf("exit_code=0 正常退出不应触发告警: %+v", alert)
+	}
+	clk.Advance(35 * time.Minute)
+	if alert, triggered := mon.Evaluate("sw-idle", "worker-exited", clk.Now()); triggered || alert != nil {
+		t.Fatalf("已退出成员 Evaluate 不应触发停滞或抽检告警: %+v", alert)
+	}
+}

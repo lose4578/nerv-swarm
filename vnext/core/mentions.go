@@ -20,8 +20,8 @@ const (
 )
 
 // ExtractMentions 从文本中精准提取 @name 列表（去重、小写、保首次出现顺序）。
-// 自动跳过围栏代码块（``` / ~~~）、行内代码（`...`）、邮箱地址、@scope/pkg 包名
-// 以及否定前缀语境中的 @name（如「勿抄送 @coordinator」「don't cc @coordinator」）。
+// 自动跳过围栏代码块（``` / ~~~）、行内代码（`...`）、邮箱地址、@scope/pkg 包名、
+// 7–40 位 Git Commit SHA 以及否定前缀语境中的 @name（如「勿抄送 @coordinator」「don't cc @coordinator」）。
 func ExtractMentions(text string) []string {
 	if !strings.ContainsRune(text, '@') {
 		return nil
@@ -174,6 +174,10 @@ func extractMentionsFromSegment(s string, seen map[string]struct{}, out *[]strin
 			}
 			lastNegatedEnd = -1
 			name := strings.ToLower(s[i+1 : end])
+			if isGitCommitSHA(name) {
+				i = end
+				continue
+			}
 			if _, exists := seen[name]; !exists {
 				seen[name] = struct{}{}
 				*out = append(*out, name)
@@ -491,6 +495,28 @@ func isMentionBodyByte(b byte) bool {
 
 func isScopedPkgByte(b byte) bool {
 	return isASCIIAlphaNum(b) || b == '.' || b == '_' || b == '-'
+}
+
+// isGitCommitSHA 判断小写归一化后的候选名是否形如 7–40 位 Git Commit SHA
+// （长度 7..40、全为 [0-9a-f]，且同时包含至少一个数字与至少一个十六进制字母）。
+func isGitCommitSHA(name string) bool {
+	if len(name) < 7 || len(name) > 40 {
+		return false
+	}
+	hasDigit := false
+	hasHexAlpha := false
+	for i := 0; i < len(name); i++ {
+		b := name[i]
+		switch {
+		case b >= '0' && b <= '9':
+			hasDigit = true
+		case b >= 'a' && b <= 'f':
+			hasHexAlpha = true
+		default:
+			return false
+		}
+	}
+	return hasDigit && hasHexAlpha
 }
 
 // SpillOptions 配置 Inline & Spill 溢出阈值与头尾摘要参数（0 值采用默认常量，负数直接报错）。

@@ -604,13 +604,18 @@ func (b *BridgeRunner) Harnesses(ctx context.Context) ([]core.HarnessCapability,
 			case "sdk":
 				if b.sdkBinary == "" {
 					capItem.Available = false
+					capItem.UnavailableReason = "未配置 sdk worker 二进制"
 				}
 			case "codex":
 				if capItem.Available && b.codexRlimitCheck != nil {
 					if err := b.codexRlimitCheck(); err != nil {
 						capItem.Available = false
+						capItem.UnavailableReason = strings.TrimSpace(err.Error())
 					}
 				}
+			}
+			if !capItem.Available && strings.TrimSpace(capItem.UnavailableReason) == "" {
+				capItem.UnavailableReason = "CLI 未安装或不可执行"
 			}
 			results[idx] = capItem
 		}(i, name, drv)
@@ -637,6 +642,7 @@ func (b *BridgeRunner) Harnesses(ctx context.Context) ([]core.HarnessCapability,
 	if acpIdx >= 0 && agyIdx >= 0 && results[agyIdx].Available && results[acpIdx].Available &&
 		sameHarnessBinary(results[acpIdx].Binary, results[agyIdx].Binary) {
 		results[acpIdx].Available = false
+		results[acpIdx].UnavailableReason = "已由原生 antigravity 驱动接管（同一二进制）"
 	}
 
 	if b.probeModels {
@@ -990,26 +996,54 @@ func capabilityFromEvidence(harness string, ev *nervv1.CapabilityEvidence) core.
 		NativeFork: SupportsNativeFork(harness),
 	}
 	if ev == nil {
+		out.UnavailableReason = "CLI 未安装或不可执行"
 		return out
 	}
 	out.Binary = strings.TrimSpace(ev.GetBinary())
 	out.Version = strings.TrimSpace(ev.GetVersion())
 	spawnVerified := false
+	var spawnStatus nervv1.CapabilityStatus
+	var spawnNote string
 	for _, entry := range ev.GetEntries() {
 		if entry == nil {
 			continue
 		}
 		capName := strings.TrimSpace(entry.GetCapability())
 		verified := entry.GetStatus() == nervv1.CapabilityStatus_CAPABILITY_STATUS_VERIFIED
-		if capName == "Spawn" && verified {
-			spawnVerified = true
+		if capName == "Spawn" {
+			spawnVerified = verified
+			spawnStatus = entry.GetStatus()
+			spawnNote = strings.TrimSpace(entry.GetNote())
 		}
 		if (capName == "Steer" || capName == "NativeSteer") && verified {
 			out.NativeSteer = true
 		}
 	}
 	out.Available = spawnVerified && out.Version != "" && !strings.EqualFold(out.Version, "not-installed")
+	if !out.Available {
+		if spawnNote != "" && (spawnStatus == nervv1.CapabilityStatus_CAPABILITY_STATUS_UNSUPPORTED || isUnavailableReasonNote(spawnNote)) {
+			out.UnavailableReason = spawnNote
+		} else {
+			out.UnavailableReason = "CLI 未安装或不可执行"
+		}
+	}
 	return out
+}
+
+func isUnavailableReasonNote(note string) bool {
+	lower := strings.ToLower(strings.TrimSpace(note))
+	if lower == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"未安装", "不可执行", "不可用", "不支持", "未配置", "失败", "错误", "缺失",
+		"not installed", "not found", "unavailable", "unsupported", "failed", "error", "missing",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func injectGroundTruthHandoff(req core.SpawnRequest, src core.SessionHandle, handoffBrief string) core.SpawnRequest {
