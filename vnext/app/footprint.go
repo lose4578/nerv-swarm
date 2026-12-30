@@ -44,6 +44,7 @@ type footprintEntry struct {
 	model              string
 	fp                 core.ContextFootprint
 	hasUsage           bool
+	baseUsage          core.UsageSummary
 	usage              core.UsageSummary
 	activeTurnID       string
 	syntheticTurnSeq   int
@@ -95,7 +96,7 @@ func (t *footprintTracker) reset(swarmID, agentName, agentID, harness, model str
 }
 
 // reactivate 在启动恢复重附着或 stopped 复活时切回活跃态，防止旧 stopped 内存条目覆盖新状态，
-// 并按需保留已有 ContextFootprint 与 Usage 快照。
+// 同时以历史累计 Usage 为基线、同步推进 syntheticTurnSeq 防止无 TurnID 驱动撞覆旧台账主键。
 func (t *footprintTracker) reactivate(
 	swarmID, agentName, agentID, harness, model string,
 	state core.AgentState,
@@ -109,17 +110,33 @@ func (t *footprintTracker) reactivate(
 	if seedFootprint != nil {
 		fp = mergeFootprint(seedFootprint, nil)
 	}
-	ent := &footprintEntry{
-		agentID:  agentID,
-		harness:  strings.TrimSpace(harness),
-		model:    strings.TrimSpace(model),
-		fp:       fp,
-		turns:    make(map[string]*turnUsageState),
-		hasState: state.Valid(),
-		state:    state,
-	}
+	var baseUsage core.UsageSummary
 	if seedUsage != nil && seedUsage.Turns > 0 {
-		ent.usage = *seedUsage
+		baseUsage = *seedUsage
+	} else if t.rawStore != nil {
+		if _, byAgent, err := t.rawStore.GetSwarmUsage(context.Background(), swarmID); err == nil {
+			if u, ok := byAgent[agentName]; ok && u.Turns > 0 {
+				baseUsage = u
+			}
+		}
+	}
+	baseSeq := baseUsage.Turns
+	if seedFootprint != nil && seedFootprint.AgeTurns > baseSeq {
+		baseSeq = seedFootprint.AgeTurns
+	}
+	ent := &footprintEntry{
+		agentID:          agentID,
+		harness:          strings.TrimSpace(harness),
+		model:            strings.TrimSpace(model),
+		fp:               fp,
+		baseUsage:        baseUsage,
+		turns:            make(map[string]*turnUsageState),
+		syntheticTurnSeq: baseSeq,
+		hasState:         state.Valid(),
+		state:            state,
+	}
+	if baseUsage.Turns > 0 {
+		ent.usage = baseUsage
 		ent.hasUsage = true
 	}
 	t.mu.Lock()
@@ -221,7 +238,7 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 		}
 		rec := buildUsageRecord(swarmID, agentName, agentID, turnSt)
 		usageRec = &rec
-		ent.usage, ent.hasUsage = rebuildUsageSummary(ent.turns)
+		ent.usage, ent.hasUsage = rebuildUsageSummary(ent.baseUsage, ent.turns)
 		usageChanged = true
 
 		if !(ent.hasState && (ent.state == core.AgentStateKilled || ent.state == core.AgentStateStopped)) {
@@ -252,7 +269,7 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 		}
 		rec := buildUsageRecord(swarmID, agentName, agentID, turnSt)
 		usageRec = &rec
-		ent.usage, ent.hasUsage = rebuildUsageSummary(ent.turns)
+		ent.usage, ent.hasUsage = rebuildUsageSummary(ent.baseUsage, ent.turns)
 		usageChanged = true
 
 		if !(ent.hasState && (ent.state == core.AgentStateKilled || ent.state == core.AgentStateStopped)) {
@@ -333,7 +350,7 @@ func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, a
 			turnSt.updatedAt = observed
 			rec := buildUsageRecord(swarmID, agentName, agentID, turnSt)
 			usageRec = &rec
-			ent.usage, ent.hasUsage = rebuildUsageSummary(ent.turns)
+			ent.usage, ent.hasUsage = rebuildUsageSummary(ent.baseUsage, ent.turns)
 			usageChanged = true
 		}
 	}
@@ -604,8 +621,8 @@ func buildUsageRecord(swarmID, agentName, agentID string, ts *turnUsageState) co
 	}
 }
 
-func rebuildUsageSummary(turns map[string]*turnUsageState) (core.UsageSummary, bool) {
-	var sum core.UsageSummary
+func rebuildUsageSummary(base core.UsageSummary, turns map[string]*turnUsageState) (core.UsageSummary, bool) {
+	sum := base
 	for _, ts := range turns {
 		if !ts.completed && !ts.usageReported {
 			continue

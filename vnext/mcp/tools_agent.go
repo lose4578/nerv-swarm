@@ -530,8 +530,10 @@ func (e *Engine) handleAgentCancel(ctx context.Context, call CallContext, args a
 		if !ok {
 			handle = core.SessionHandle{
 				AgentID:   target.ID,
+				NodeID:    target.NodeID,
 				Harness:   target.Harness,
 				SessionID: target.SessionID,
+				HolderUDS: target.HolderUDS,
 			}
 		}
 		if err := e.runner.CancelTurn(ctx, handle, ""); err != nil {
@@ -588,8 +590,10 @@ func (e *Engine) handleAgentKill(ctx context.Context, call CallContext, args age
 		if !ok {
 			handle = core.SessionHandle{
 				AgentID:   target.ID,
+				NodeID:    target.NodeID,
 				Harness:   target.Harness,
 				SessionID: target.SessionID,
+				HolderUDS: target.HolderUDS,
 			}
 		}
 		if err := e.runner.Kill(ctx, handle); err != nil && !errors.Is(err, core.ErrNotFound) {

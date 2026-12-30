@@ -320,6 +320,27 @@ func (e *Engine) RevokeAgentTokens(swarmID, agentName string) {
 	e.revokeAgentTokens(swarmID, agentName)
 }
 
+// RevokeAgentTokensExcept 吊销指定成员除 keepToken 外的全部旧非 Arbiter 归因令牌，
+// 确保新进程启动成功后再原子吊销旧令牌，避免启动失败或 Reattach 存活进程时误伤。
+func (e *Engine) RevokeAgentTokensExcept(swarmID, agentName, keepToken string) {
+	sid := strings.TrimSpace(swarmID)
+	name := strings.TrimSpace(agentName)
+	keep := strings.TrimSpace(keepToken)
+	if sid == "" || name == "" {
+		return
+	}
+	e.mu.Lock()
+	for tok, b := range e.sessionTokens {
+		if tok == keep {
+			continue
+		}
+		if b.SwarmID == sid && strings.EqualFold(b.AgentName, name) && b.Role != core.AgentRoleArbiter {
+			delete(e.sessionTokens, tok)
+		}
+	}
+	e.mu.Unlock()
+}
+
 func (e *Engine) revokeAgentTokens(swarmID, agentName string) {
 	sid := strings.TrimSpace(swarmID)
 	name := strings.TrimSpace(agentName)

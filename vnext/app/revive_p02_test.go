@@ -886,3 +886,158 @@ func TestStartupRecoveryAndDetachHoldersOnCloseBoundary(t *testing.T) {
 		t.Fatalf("显式 CloseDetach 应 Detach=1 且 Kill=0，实际 detach=%d kill=%d", expDetachN, expKillN)
 	}
 }
+
+// TestReviveReattachPreservesOriginalTokenAndAccumulatesUsage 回归验证审查指出的两项关键缺陷：
+//  1. Reattach 复活存活进程时不提前吊销旧归因令牌（原端点继续返回 HTTP 200，且不泄漏冗余新令牌）；三路均失败也不破坏旧令牌；
+//  2. 复活/重附着后首回合无 TurnID 事件在历史 Usage 基线上正确累加（不冲零历史 Turns/Tokens/Cost），
+//     且 syntheticTurnSeq 续号生成 turn-2，绝不撞覆 vnext_usage_ledger 中的历史 turn-1 记录。
+func TestReviveReattachPreservesOriginalTokenAndAccumulatesUsage(t *testing.T) {
+	ctx := context.Background()
+	runner := newP02FakeRunner()
+	var turnIdx atomic.Int32
+	runner.sendTurnFn = func(_ context.Context, handle core.SessionHandle, _ core.TurnRequest) (string, error) {
+		n := turnIdx.Add(1)
+		// 刻意传空 TurnID 模拟未上报原生 TurnID 的驱动，检验 syntheticTurnSeq 续号防撞覆。
+		runner.emit(handle.AgentID, core.RunnerEvent{
+			Kind:       core.RunnerEventTurnStarted,
+			ObservedAt: time.Now().UTC(),
+		})
+		cost := 0.01
+		inTok, outTok := int64(100), int64(40)
+		if n >= 2 {
+			cost = 0.025
+			inTok, outTok = 250, 90
+		}
+		runner.emit(handle.AgentID, core.RunnerEvent{
+			Kind:                 core.RunnerEventUsage,
+			UsageScope:           core.UsageScopeTurnTotal,
+			BillableInputTokens:  inTok,
+			BillableOutputTokens: outTok,
+			CostUSD:              &cost,
+			ObservedAt:           time.Now().UTC(),
+		})
+		runner.emit(handle.AgentID, core.RunnerEvent{
+			Kind:       core.RunnerEventTurnDone,
+			Text:       fmt.Sprintf("ok-%d", n),
+			ObservedAt: time.Now().UTC(),
+		})
+		return fmt.Sprintf("ret-%d", n), nil
+	}
+
+	rt, err := New(ctx, Config{
+		DataDir:        t.TempDir(),
+		WorkDir:        t.TempDir(),
+		ListenAddr:     "127.0.0.1:0",
+		NodeID:         "p02-reattach-node",
+		Runner:         runner,
+		DefaultHarness: "claude",
+	})
+	if err != nil {
+		t.Fatalf("创建 Runtime 失败: %v", err)
+	}
+	defer rt.Close(context.Background())
+
+	startRaw, err := rt.Engine().InvokeTool(ctx, mcp.CallContext{
+		AgentName: "coordinator", Role: mcp.RolePreSwarm,
+	}, "nerv", json.RawMessage(`{"action":"start","title":"Reattach 令牌与遥测累加回归"}`))
+	if err != nil {
+		t.Fatalf("启群失败: %v", err)
+	}
+	swarmID := startRaw.(map[string]any)["swarm_id"].(string)
+	coordCall := mcp.CallContext{SwarmID: swarmID, AgentName: "coordinator", Role: mcp.RoleCoordinator}
+
+	if _, err := rt.Engine().InvokeTool(ctx, coordCall, "agent", json.RawMessage(`{
+		"action":"spawn","name":"worker-1","workspace":"inherit","brief":"初始回合"
+	}`)); err != nil {
+		t.Fatalf("派生 worker-1 失败: %v", err)
+	}
+
+	waitUntilApp(t, 2*time.Second, "worker-1 首回合完成并落盘 Usage", func() bool {
+		ag, e := rt.Store().GetAgent(ctx, swarmID, "worker-1")
+		return e == nil && ag.State == core.AgentStateWaiting && ag.Usage != nil && ag.Usage.Turns == 1
+	})
+
+	runner.mu.Lock()
+	origMCPURL := runner.spawnCalls[0].MCPEndpointURL
+	runner.mu.Unlock()
+	if code := postJSONRPCStatus(t, origMCPURL); code != http.StatusOK {
+		t.Fatalf("初始归因令牌应有效返回 200，实际 %d", code)
+	}
+	origAg, err := rt.Store().GetAgent(ctx, swarmID, "worker-1")
+	if err != nil {
+		t.Fatalf("读取 worker-1 失败: %v", err)
+	}
+
+	// 模拟同进程因投递通道短暂失联转入 stopped，但底层 holder.sock 仍存活可 Reattach。
+	rt.runner.dropDeadSession(origAg.ID)
+	rt.delivery.markDormant(swarmID, "worker-1", origAg.ID)
+	origAg.State = core.AgentStateStopped
+	if err := rt.Store().SaveAgent(ctx, origAg); err != nil {
+		t.Fatalf("标记 stopped 失败: %v", err)
+	}
+
+	// 1. 先验证三路复活全部失败时不会提前吊销原令牌。
+	runner.reattachFn = func(context.Context, core.ReattachRequest) (core.SessionHandle, error) {
+		return core.SessionHandle{}, fmt.Errorf("%w: transient reattach err", core.ErrNotFound)
+	}
+	runner.resumeFn = func(context.Context, core.ResumeRequest) (core.SessionHandle, error) {
+		return core.SessionHandle{}, fmt.Errorf("%w: transient resume err", core.ErrUnsupported)
+	}
+	runner.spawnFn = func(context.Context, core.SpawnRequest) (core.SessionHandle, error) {
+		return core.SessionHandle{}, errors.New("transient spawn err")
+	}
+	if err := rt.reviveAgent(ctx, swarmID, "worker-1"); err == nil {
+		t.Fatal("三路全部失败时 reviveAgent 应返回错误")
+	}
+	if code := postJSONRPCStatus(t, origMCPURL); code != http.StatusOK {
+		t.Fatalf("三路复活失败不应提前吊销原令牌，期望 200 实际 %d", code)
+	}
+
+	// 2. 启用 Reattach 成功，经 @worker-1 触发复活，验证原归因令牌继续返回 HTTP 200 且不走 Resume/Spawn。
+	runner.spawnFn = nil
+	runner.reattachFn = func(_ context.Context, req core.ReattachRequest) (core.SessionHandle, error) {
+		return core.SessionHandle{
+			AgentID:   req.AgentID,
+			Harness:   req.Harness,
+			SessionID: req.SessionID,
+			HolderUDS: req.HolderUDS,
+		}, nil
+	}
+	if _, err := rt.Engine().InvokeTool(ctx, coordCall, "post", json.RawMessage(`{
+		"to":"@worker-1","text":"@worker-1 经 Reattach 复活执行第二回合"
+	}`)); err != nil {
+		t.Fatalf("发送 @worker-1 失败: %v", err)
+	}
+
+	waitUntilApp(t, 2*time.Second, "Reattach 复活并完成第二回合遥测累加", func() bool {
+		ag, e := rt.Store().GetAgent(ctx, swarmID, "worker-1")
+		return e == nil && ag.State == core.AgentStateWaiting && ag.Usage != nil && ag.Usage.Turns == 2
+	})
+
+	if code := postJSONRPCStatus(t, origMCPURL); code != http.StatusOK {
+		t.Fatalf("Reattach 复活存活进程后，原归因 MCP 令牌必须保持 HTTP 200，实际 %d", code)
+	}
+
+	afterAg, err := rt.Store().GetAgent(ctx, swarmID, "worker-1")
+	if err != nil {
+		t.Fatalf("读取复活后 worker-1 失败: %v", err)
+	}
+	if afterAg.Usage == nil || afterAg.Usage.Turns != 2 || afterAg.Usage.UsageReportedTurns != 2 ||
+		afterAg.Usage.BillableInputTokens != 350 || afterAg.Usage.BillableOutputTokens != 130 ||
+		afterAg.Usage.KnownCostUSD < 0.034 || afterAg.Usage.KnownCostUSD > 0.036 {
+		t.Fatalf("复活后 AgentInfo.Usage 应在历史基线上累加（2 turns / 350 in / 130 out / $0.035），实际: %+v", afterAg.Usage)
+	}
+
+	recs, err := rt.rawStore.ListUsageRecords(ctx, swarmID, "worker-1")
+	if err != nil {
+		t.Fatalf("读取 vnext_usage_ledger 失败: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("无 TurnID 驱动复活后不应撞覆历史 turn-1 台账，期望 2 条记录，实际 %d 条: %+v", len(recs), recs)
+	}
+	turnIDs := []string{recs[0].TurnID, recs[1].TurnID}
+	slices.Sort(turnIDs)
+	if !slices.Equal(turnIDs, []string{"turn-1", "turn-2"}) {
+		t.Fatalf("期望台账包含 [turn-1 turn-2]，实际: %v", turnIDs)
+	}
+}

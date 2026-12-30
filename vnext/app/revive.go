@@ -292,33 +292,13 @@ func (r *Runtime) doReviveAgent(ctx context.Context, swarmID, agentName string) 
 		return nil
 	}
 
-	// ① 吊销旧令牌并重签 /mcp/a/{token}/{role}
+	// ① 准备复活元数据，优先尝试 Reattach 存活 holder（保持原进程 MCP 归因令牌不断链，避免误吊销）；
+	// 仅当 Reattach 跳过或失败、即将以 Resume/Spawn 拉起新进程时，才重签新归因令牌并在提交后原子吊销旧令牌。
 	ownerID := firstNonEmptyStr(ag.OwnerID, sw.OwnerID, r.ownerID)
 	effRole := ag.Role
 	if effRole != core.AgentRoleVerifier {
 		effRole = core.AgentRoleWorker
 	}
-	var newToken, mcpURL string
-	if r.engine != nil {
-		r.engine.RevokeAgentTokens(swarmID, ag.Name)
-		if r.mcpBaseURL != "" {
-			newToken = r.engine.RegisterSessionToken(mcp.SessionBinding{
-				SwarmID:   swarmID,
-				AgentName: ag.Name,
-				Role:      effRole,
-				OwnerID:   ownerID,
-			})
-			mcpURL = r.mcpBaseURL + mcp.AttributedHTTPPath(newToken, mcp.RoleWorker)
-		}
-	}
-	committed := false
-	defer func() {
-		if !committed && newToken != "" && r.engine != nil {
-			r.engine.RevokeSessionToken(newToken)
-		}
-	}()
-
-	// ② 依次尝试 Reattach → Resume(SessionID)（保缓存）→ 原 WorkDir/WorktreeBranch + ground_truth_handoff 重新 Spawn
 	workDir := firstNonEmptyStr(ag.WorkDir, sw.WorkDir, r.workDir)
 	harness := firstNonEmptyStr(ag.Harness, r.firstAvailableHarness(ctx))
 	readOnly := ag.Role == core.AgentRoleVerifier
@@ -334,8 +314,17 @@ func (r *Runtime) doReviveAgent(ctx context.Context, swarmID, agentName string) 
 		reviveMode     string
 		agentID        string
 		initialWorking bool
+		newToken       string
+		mcpURL         string
 	)
+	committed := false
+	defer func() {
+		if !committed && newToken != "" && r.engine != nil {
+			r.engine.RevokeSessionToken(newToken)
+		}
+	}()
 
+	// ② 依次尝试 Reattach → 重签新令牌 + Resume(SessionID)（保缓存）→ 原 WorkDir/WorktreeBranch + ground_truth_handoff 重新 Spawn
 	resumer, hasResumer := r.sessionResumerForNode(targetNode)
 	if hasResumer && strings.TrimSpace(ag.HolderUDS) != "" {
 		h, rErr := resumer.Reattach(ctx, core.ReattachRequest{
@@ -356,6 +345,16 @@ func (r *Runtime) doReviveAgent(ctx context.Context, swarmID, agentName string) 
 		} else {
 			r.logf("复活 Reattach 失败，继续降级 Resume/Spawn swarm=%s agent=%s err=%v", swarmID, ag.Name, rErr)
 		}
+	}
+
+	if reviveMode == "" && r.engine != nil && r.mcpBaseURL != "" {
+		newToken = r.engine.RegisterSessionToken(mcp.SessionBinding{
+			SwarmID:   swarmID,
+			AgentName: ag.Name,
+			Role:      effRole,
+			OwnerID:   ownerID,
+		})
+		mcpURL = r.mcpBaseURL + mcp.AttributedHTTPPath(newToken, mcp.RoleWorker)
 	}
 
 	if reviveMode == "" && hasResumer && strings.TrimSpace(ag.SessionID) != "" {
@@ -488,6 +487,10 @@ func (r *Runtime) doReviveAgent(ctx context.Context, swarmID, agentName string) 
 		return fmt.Errorf("复活保存成员 %s 状态失败: %w", ag.Name, saveErr)
 	}
 	committed = true
+	if reviveMode != "reattach" && r.engine != nil {
+		// 仅新进程（Resume/Spawn）落盘生效后原子吊销旧归因令牌；Reattach 保留原进程持有的旧令牌不断链。
+		r.engine.RevokeAgentTokensExcept(swarmID, ag.Name, newToken)
+	}
 
 	if r.engine != nil {
 		r.engine.BindSession(swarmID, ag.Name, handle)
