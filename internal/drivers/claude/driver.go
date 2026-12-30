@@ -941,7 +941,9 @@ func buildHolderSpawnSpec(spec spi.SpawnSpec, runEpoch uint64, mcpConfigPath, re
 	}
 	switch spec.PermissionMode {
 	case nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY:
-		args = append(args, "--permission-mode", "plan")
+		// 严禁使用 --permission-mode plan（会诱导 Claude 写入宿主 ~/.claude/plans/ 并误以为不能调 mcp__nerv__post）；
+		// 改用 default + --permission-prompt-tool stdio 回调硬拦截，同时原生禁用写工具与计划退出工具。
+		args = append(args, "--permission-mode", "default", "--disallowed-tools=Edit,Write,NotebookEdit,ExitPlanMode")
 	case nervv1alpha1.PermissionMode_PERMISSION_MODE_ASK:
 		// 默认经 --permission-prompt-tool stdio 逐项询问，不追加模式参数以兼容全版本
 	case nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE:

@@ -38,8 +38,8 @@ func TestClaude_PermissionModeAndEffortArgs(t *testing.T) {
 			name:         "READ_ONLY + effort",
 			mode:         nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY,
 			effort:       "xhigh",
-			wantContains: []string{"--verbose", "--permission-prompt-tool", "stdio", "--effort", "xhigh", "--permission-mode", "plan"},
-			wantAbsent:   []string{"--dangerously-skip-permissions"},
+			wantContains: []string{"--verbose", "--permission-prompt-tool", "stdio", "--effort", "xhigh", "--permission-mode", "default", "--disallowed-tools=Edit,Write,NotebookEdit,ExitPlanMode"},
+			wantAbsent:   []string{"--dangerously-skip-permissions", "plan"},
 		},
 		{
 			name:         "ASK 不追加模式参数",

@@ -598,10 +598,14 @@ func (e *Engine) executeDebateRound(
 					part.Model = strings.TrimSpace(res.Model)
 				}
 				part.DurationMs = durMs
+				pos := strings.TrimSpace(res.Position)
+				if err == nil && pos == "" {
+					err = errors.New("参评者返回空立场（可能受只读权限拒绝提前结束）")
+				}
 				records[idx] = debateRoundRecord{
 					Round:       round,
 					Participant: part,
-					Position:    strings.TrimSpace(res.Position),
+					Position:    pos,
 					DurationMs:  durMs,
 					Err:         err,
 					TimedOut:    errors.Is(err, context.DeadlineExceeded),
@@ -641,6 +645,9 @@ func (e *Engine) executeDebateRound(
 		}
 		part.DurationMs = durMs
 		pos := strings.TrimSpace(res.Position)
+		if err == nil && pos == "" {
+			err = errors.New("参评者返回空立场（可能受只读权限拒绝提前结束）")
+		}
 		records[i] = debateRoundRecord{
 			Round:       round,
 			Participant: part,
