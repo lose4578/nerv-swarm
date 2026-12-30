@@ -1267,9 +1267,9 @@ func (s *stubDriver) Lookup(_ context.Context, key *nervv1.OpKey) (*nervv1.OpRes
 	return shared.NewRejectedResult(key, nervv1.ErrorCode_ERROR_CODE_NOT_FOUND, "not found"), nil
 }
 
-// TestBridgeRunnerHeadlessPermissionAutoReply 验证 P0-2：
+// TestBridgeRunnerHeadlessPermissionAutoReply 验证无头权限自动回送极简边界：
 // 1. claude 首次调用 mcp__nerv__recall 自动回 allow_always（即使 ReadOnly=true）；
-// 2. agy/acp 在 ReadOnly=true 下对 run_command/外部 MCP 毫秒级回 DENY（选 exact reject_once_id），对 read_file/list_resources(nerv) 回 allow_once；
+// 2. ReadOnly=true 仅拦截显式写文件工具（Write/write_file），正常放行 Shell 测试/查验命令与其他工具；
 // 3. ReadOnly=false 可写受管工作区 Worker 自动批准 Bash/Write 工具调用；
 // 4. AskUserQuestion / BLOCKED_KIND_QUESTION 自动回 DENY，绝不挂起；
 // 5. 真实 sdk 子进程触发 require_permission 在 BridgeRunner 下零死锁完成回合。
@@ -1346,21 +1346,21 @@ func TestBridgeRunnerHeadlessPermissionAutoReply(t *testing.T) {
 		t.Fatalf("Claude 调 mcp__nerv__recall 应自动批准 allow_always，实际: %+v", r1.decision)
 	}
 
-	// 1b. Claude ReadOnly 调 Bash -> 必须立即 DENY
+	// 1b. Claude ReadOnly 调显式写文件工具 Write -> 必须立即 DENY
 	fbClaudeRO.Emit(spi.DriverFact{
 		Kind:       spi.FactNativeRequestPending,
 		InstanceID: hClaudeRO.AgentID,
 		PendingRequest: &spi.PendingNativeRequest{
-			RequestKey: &nervv1.RequestKey{InstanceId: hClaudeRO.AgentID, NativeRequestId: "req-ro-bash", RequestGeneration: 2},
+			RequestKey: &nervv1.RequestKey{InstanceId: hClaudeRO.AgentID, NativeRequestId: "req-ro-write", RequestGeneration: 2},
 			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
-			Summary:    "can_use_tool: Bash",
-			RawPayload: []byte(`{"type":"control_request","request_id":"req-ro-bash","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf x"}}}`),
+			Summary:    "can_use_tool: Write",
+			RawPayload: []byte(`{"type":"control_request","request_id":"req-ro-write","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"a.go"}}}`),
 			Options:    claudeOpts,
 		},
 	})
-	r2 := waitReply(claudeStub.permReplyCh, "req-ro-bash")
+	r2 := waitReply(claudeStub.permReplyCh, "req-ro-write")
 	if r2.decision.OptionID != "deny" || r2.decision.Scope != nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_DENY {
-		t.Fatalf("ReadOnly 会话调 Bash 必须立即 DENY，实际: %+v", r2.decision)
+		t.Fatalf("ReadOnly 会话调显式 Write 必须立即 DENY，实际: %+v", r2.decision)
 	}
 
 	// 1c. Claude ReadOnly=false 可写 Worker 调 Bash -> 必须自动批准
@@ -1397,7 +1397,7 @@ func TestBridgeRunnerHeadlessPermissionAutoReply(t *testing.T) {
 		t.Fatalf("无头会话 AskUserQuestion 必须 DENY，实际: %+v", r4.decision)
 	}
 
-	// 2. ACP/Antigravity ReadOnly=true：安全只读命令（ls -la）放行 acp_allow_once_id；危险命令与外部 MCP 回精确 acp_reject_once_id；list_resources(nerv) 回 acp_allow_once_id
+	// 2. ACP/Antigravity ReadOnly=true：Shell 查验/测试命令与 list_resources 正常放行，显式 write_file 回精确 acp_reject_once_id
 	agyStub.mu.Lock()
 	fbAgyRO := agyStub.facts[hAgyRO.AgentID]
 	agyStub.mu.Unlock()
@@ -1408,46 +1408,30 @@ func TestBridgeRunnerHeadlessPermissionAutoReply(t *testing.T) {
 		PendingRequest: &spi.PendingNativeRequest{
 			RequestKey: &nervv1.RequestKey{InstanceId: hAgyRO.AgentID, NativeRequestId: "acp-exec-safe", RequestGeneration: 1},
 			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
-			Summary:    "ls -la",
-			RawPayload: []byte(`{"jsonrpc":"2.0","id":"acp-exec-safe","method":"session/request_permission","params":{"toolCall":{"name":"run_command","kind":"execute","rawInput":{"command":"ls -la"}}}}`),
+			Summary:    "mamba run -n ni-rua pytest",
+			RawPayload: []byte(`{"jsonrpc":"2.0","id":"acp-exec-safe","method":"session/request_permission","params":{"toolCall":{"name":"run_command","kind":"execute","rawInput":{"command":"mamba run -n ni-rua pytest"}}}}`),
 			Options:    acpOpts,
 		},
 	})
 	rAgyExecSafe := waitReply(agyStub.permReplyCh, "acp-exec-safe")
 	if rAgyExecSafe.decision.OptionID != "acp_allow_once_id" || rAgyExecSafe.decision.Scope != nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_ONCE {
-		t.Fatalf("ACP ReadOnly 下安全只读 run_command(ls -la) 应放行 allow_once，实际: %+v", rAgyExecSafe.decision)
+		t.Fatalf("ACP ReadOnly 下 run_command 测试命令应放行，实际: %+v", rAgyExecSafe.decision)
 	}
 
 	fbAgyRO.Emit(spi.DriverFact{
 		Kind:       spi.FactNativeRequestPending,
 		InstanceID: hAgyRO.AgentID,
 		PendingRequest: &spi.PendingNativeRequest{
-			RequestKey: &nervv1.RequestKey{InstanceId: hAgyRO.AgentID, NativeRequestId: "acp-exec-deny", RequestGeneration: 2},
+			RequestKey: &nervv1.RequestKey{InstanceId: hAgyRO.AgentID, NativeRequestId: "acp-write-deny", RequestGeneration: 2},
 			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
-			Summary:    "rm -rf /tmp/x",
-			RawPayload: []byte(`{"jsonrpc":"2.0","id":"acp-exec-deny","method":"session/request_permission","params":{"toolCall":{"name":"run_command","kind":"execute","rawInput":{"CommandLine":"rm -rf /tmp/x"}}}}`),
+			Summary:    "write_file",
+			RawPayload: []byte(`{"jsonrpc":"2.0","id":"acp-write-deny","method":"session/request_permission","params":{"toolCall":{"name":"write_file","kind":"edit","rawInput":{"path":"foo.go"}}}}`),
 			Options:    acpOpts,
 		},
 	})
-	rAgyExecDeny := waitReply(agyStub.permReplyCh, "acp-exec-deny")
-	if rAgyExecDeny.decision.OptionID != "acp_reject_once_id" || rAgyExecDeny.decision.Scope != nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_DENY {
-		t.Fatalf("ACP ReadOnly 下危险 run_command 必须回精确 reject_once OptionID，实际: %+v", rAgyExecDeny.decision)
-	}
-
-	fbAgyRO.Emit(spi.DriverFact{
-		Kind:       spi.FactNativeRequestPending,
-		InstanceID: hAgyRO.AgentID,
-		PendingRequest: &spi.PendingNativeRequest{
-			RequestKey: &nervv1.RequestKey{InstanceId: hAgyRO.AgentID, NativeRequestId: "acp-ext-mcp", RequestGeneration: 3},
-			Kind:       nervv1.BlockedKind_BLOCKED_KIND_PERMISSION,
-			Summary:    "MCP Tool drop_db",
-			RawPayload: []byte(`{"jsonrpc":"2.0","id":"acp-ext-mcp","method":"session/request_permission","params":{"toolCall":{"name":"call_mcp_tool","kind":"execute","args":{"ServerName":"external","ToolName":"drop_db"}}}}`),
-			Options:    acpOpts,
-		},
-	})
-	rAgyExt := waitReply(agyStub.permReplyCh, "acp-ext-mcp")
-	if rAgyExt.decision.OptionID != "acp_reject_once_id" {
-		t.Fatalf("ACP ReadOnly 下非 nerv 外部 MCP 必须拒绝，实际: %+v", rAgyExt.decision)
+	rAgyWriteDeny := waitReply(agyStub.permReplyCh, "acp-write-deny")
+	if rAgyWriteDeny.decision.OptionID != "acp_reject_once_id" || rAgyWriteDeny.decision.Scope != nervv1.PermissionOptionScope_PERMISSION_OPTION_SCOPE_DENY {
+		t.Fatalf("ACP ReadOnly 下显式 write_file 必须回精确 reject_once OptionID，实际: %+v", rAgyWriteDeny.decision)
 	}
 
 	fbAgyRO.Emit(spi.DriverFact{

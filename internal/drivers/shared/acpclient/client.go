@@ -2209,7 +2209,9 @@ func matchACPPermissionMode(mode nervv1alpha1.PermissionMode, available map[stri
 	var candidates []string
 	switch mode {
 	case nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY:
-		candidates = []string{"plan"}
+		// 严禁切入 plan 模式（会向只读 verifier/arbiter/debate 每轮注入 /plan 与计划审批提示干扰正常验收与发帖），
+		// 统一使用 default 模式并由上层极简权限回调拦截显式写文件工具。
+		candidates = []string{"default"}
 	case nervv1alpha1.PermissionMode_PERMISSION_MODE_ASK:
 		candidates = []string{"default"}
 	case nervv1alpha1.PermissionMode_PERMISSION_MODE_AUTO_WORKSPACE:

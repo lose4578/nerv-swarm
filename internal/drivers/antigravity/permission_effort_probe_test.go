@@ -30,10 +30,9 @@ func TestAntigravity_PermissionFlagsAndProbeModels(t *testing.T) {
 		absentFlag string
 	}{
 		{
-			name:       "READ_ONLY 追加 --sandbox",
+			name:       "READ_ONLY 不强加 --sandbox（避免触发 /plan 注入与测试阻断）",
 			mode:       nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY,
-			wantFlag:   "--sandbox",
-			absentFlag: "--dangerously-skip-permissions",
+			absentFlag: "--sandbox",
 		},
 		{
 			name:       "FULL_AUTO 追加 --dangerously-skip-permissions",

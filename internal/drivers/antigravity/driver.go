@@ -184,8 +184,6 @@ func (d *Driver) buildExtraArgs(spec spi.SpawnSpec) []string {
 
 	args = append(args, "--gemini-dir", geminiDir)
 	switch spec.PermissionMode {
-	case nervv1alpha1.PermissionMode_PERMISSION_MODE_READ_ONLY:
-		args = append(args, "--sandbox")
 	case nervv1alpha1.PermissionMode_PERMISSION_MODE_FULL_AUTO:
 		args = append(args, "--dangerously-skip-permissions")
 	}

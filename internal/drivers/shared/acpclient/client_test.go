@@ -528,7 +528,7 @@ func TestEngine_WorkDirHolderSpecAndModelBeforeEffortOrdering(t *testing.T) {
 	if rec.PermissionEnv != "read_only" {
 		t.Fatalf("NERV_PERMISSION_MODE 期望 read_only，实际: %q", rec.PermissionEnv)
 	}
-	if rec.FinalModel != "claude-opus-5-5" || rec.FinalThought != "low" || rec.FinalMode != "plan" {
+	if rec.FinalModel != "claude-opus-5-5" || rec.FinalThought != "low" || rec.FinalMode != "default" {
 		t.Fatalf("最终会话配置不符（若 thought_level 在 model 之前会被重置为 high）: %+v", rec)
 	}
 
