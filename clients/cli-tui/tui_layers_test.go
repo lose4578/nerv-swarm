@@ -169,7 +169,7 @@ func TestTUIEveryCardZeroOverflow(t *testing.T) {
 		{"本群协作星图", []string{"g"}, "worker-r1 ↶"},
 		{"成员详情放大", []string{"enter"}, "Context 画像"},
 		{"聊天原文放大", []string{"2", "v"}, "依赖隔离与渲染压测报告"},
-		{"Worktree Diff 浮层", []string{"3", "j", "enter"}, "交付 Diff：worker-r1"},
+		{"Worktree Diff 浮层", []string{"3", "j", "j", "enter"}, "交付 Diff：worker-r1"},
 		{"开放会议室详情悬浮卡", []string{"4", "enter"}, "时间序人机异步讨论流"},
 		{"盲评会议室详情悬浮卡", []string{"4", "j", "enter"}, "claude-reviewer"},
 		{"新建会议室表单", []string{"4", "n"}, "open 自由讨论"},
@@ -317,8 +317,11 @@ func TestTUIDemoInteractiveFullLoop(t *testing.T) {
 	m, _ := newDemoTestModel(t, clitui.BoardTUIConfig{Width: 140, Height: 38})
 
 	plain0 := stripANSIForTest(m.Render(140, 38))
-	if !strings.Contains(plain0, "◆ NERV-SWARM") || !strings.Contains(plain0, "◆ DEMO") || !strings.Contains(plain0, "[I ▲1 待介入]") {
-		t.Fatalf("--demo 顶栏缺少品牌、DEMO 标识或升级红点\n%s", plain0)
+	if !strings.Contains(plain0, "◆ NERV-SWARM") || !strings.Contains(plain0, "◆ DEMO") || !strings.Contains(plain0, "[I ▲2 待介入]") {
+		t.Fatalf("--demo 顶栏缺少品牌、DEMO 标识或双升级红点\n%s", plain0)
+	}
+	if !strings.Contains(plain0, "Tok 23.8k/6.7k") || !strings.Contains(plain0, "$0.363+") || !strings.Contains(plain0, "[部分]") {
+		t.Fatalf("--demo 顶栏缺少紧凑遥测摘要\n%s", plain0)
 	}
 
 	// 1. 点击左栏切换到「已结束」分组并展开
@@ -331,14 +334,20 @@ func TestTUIDemoInteractiveFullLoop(t *testing.T) {
 		t.Fatalf("点击活跃蜂群应切回 sw-demo-main，实际 %q", m.SelectedSwarm)
 	}
 
-	// 2. 通过 I 回复待介入升级，验证红点自动消解
+	// 2. 通过 I 队列先按 r 逐条消解第 1 条升级（▲2 → ▲1），再按 Enter 回复主控定向消解第 2 条升级（▲1 → 清零）
 	runVNextKey(m, "I")
+	runVNextKey(m, "r")
+	plainAfterOne := stripANSIForTest(m.Render(140, 38))
+	if !strings.Contains(plainAfterOne, "第 1 / 1 项") {
+		t.Fatalf("逐条消解第 1 条升级后 I 队列应保留剩余 1 条升级\n%s", plainAfterOne)
+	}
 	runVNextKey(m, "enter")
 	runVNextText(m, "批准合并，确认使用 ~/.nerv-swarm")
 	runVNextKey(m, "ctrl+s")
 	runVNextKey(m, "esc")
-	if strings.Contains(stripANSIForTest(m.Render(140, 38)), "[I ▲1 待介入]") {
-		t.Fatal("演示模式下回复主对话后升级红点应自动消解")
+	plainAfterAll := stripANSIForTest(m.Render(140, 38))
+	if strings.Contains(plainAfterAll, "待介入]") {
+		t.Fatalf("演示模式下两条升级逐条处理完后红点应清零\n%s", plainAfterAll)
 	}
 
 	// 3. F 论坛与记忆：先测试论坛发新帖/异步回帖/置顶轮换，再 Tab 切到活记忆全文搜索

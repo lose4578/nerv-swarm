@@ -279,18 +279,19 @@ type vnextPoolNodeWire struct {
 }
 
 type vnextSwarmSummaryWire struct {
-	ID                 string     `json:"id"`
-	Title              string     `json:"title"`
-	WorkDir            string     `json:"work_dir"`
-	ProjectID          string     `json:"project_id"`
-	OwnerID            string     `json:"owner_id"`
-	Status             string     `json:"status"`
-	ActiveAgents       int        `json:"active_agents"`
-	WorkingAgents      int        `json:"working_agents"`
-	WaitingAgents      int        `json:"waiting_agents"`
-	PendingEscalations int        `json:"pending_escalations"`
-	Head               int64      `json:"head"`
-	UpdatedAt          *time.Time `json:"updated_at"`
+	ID                 string        `json:"id"`
+	Title              string        `json:"title"`
+	WorkDir            string        `json:"work_dir"`
+	ProjectID          string        `json:"project_id"`
+	OwnerID            string        `json:"owner_id"`
+	Status             string        `json:"status"`
+	ActiveAgents       int           `json:"active_agents"`
+	WorkingAgents      int           `json:"working_agents"`
+	WaitingAgents      int           `json:"waiting_agents"`
+	PendingEscalations int           `json:"pending_escalations"`
+	Usage              *UsageSummary `json:"usage"`
+	Head               int64         `json:"head"`
+	UpdatedAt          *time.Time    `json:"updated_at"`
 }
 
 type vnextSwarmInfoWire struct {
@@ -347,10 +348,12 @@ type vnextAgentWire struct {
 	WorkDir           string                 `json:"work_dir"`
 	WorktreeBranch    string                 `json:"worktree_branch"`
 	SessionID         string                 `json:"session_id"`
+	HolderUDS         string                 `json:"holder_uds"`
 	ForkFrom          string                 `json:"fork_from"`
 	ForkMode          string                 `json:"fork_mode"`
 	Brief             string                 `json:"brief"`
 	Footprint         *vnextFootprintWire    `json:"footprint"`
+	Usage             *UsageSummary          `json:"usage"`
 	LastSeq           int64                  `json:"last_seq"`
 	CreatedAt         *time.Time             `json:"created_at"`
 	UpdatedAt         *time.Time             `json:"updated_at"`
@@ -556,7 +559,15 @@ type vnextSwarmDetailResponse struct {
 	Rooms          []vnextRoomWire          `json:"rooms"`
 	ArbiterRecords []vnextArbiterRecordWire `json:"arbiter_records"`
 	Escalations    []vnextEscalationWire    `json:"escalations"`
+	Usage          *UsageSummary            `json:"usage"`
 	Head           int64                    `json:"head"`
+}
+
+type vnextResolveEscalationResponse struct {
+	SwarmID       string              `json:"swarm_id"`
+	EscalationID  string              `json:"escalation_id"`
+	ResolvedCount int                 `json:"resolved_count"`
+	Escalation    vnextEscalationWire `json:"escalation"`
 }
 
 type vnextMessageWire struct {
@@ -848,6 +859,7 @@ func (b *VNextBackend) FetchSnapshot(ctx context.Context, requestedSwarmID, cwd 
 			return snap, msgErr
 		}
 		snap.Head = max(detailResp.Head, msgResp.Head)
+		snap.Usage = cloneUsageSummary(detailResp.Usage)
 
 		// 用带 WorktreeDiff 的完整 AgentView 替换选中蜂群的轻量成员，同时保留其余蜂群轻量成员供 M 全局拓扑。
 		richAgents := make([]BoardAgentItem, 0, len(detailResp.Agents))
@@ -914,6 +926,11 @@ func (b *VNextBackend) FetchSnapshot(ctx context.Context, requestedSwarmID, cwd 
 				}
 				if detailResp.Swarm.Status != "" {
 					snap.Swarms[i].Status = detailResp.Swarm.Status
+				}
+				if detailResp.Usage != nil {
+					snap.Swarms[i].Usage = cloneUsageSummary(detailResp.Usage)
+				} else if snap.Usage == nil && snap.Swarms[i].Usage != nil {
+					snap.Usage = cloneUsageSummary(snap.Swarms[i].Usage)
 				}
 				break
 			}
@@ -1104,8 +1121,9 @@ func (b *VNextBackend) StopSwarm(ctx context.Context, swarmID string) error {
 	return b.doJSON(ctx, http.MethodPost, "/v1/swarms/"+url.PathEscape(sid)+"/stop", nil, nil)
 }
 
-// SendChat 调用 POST /v1/swarms/{id}/chat 发送唯一干净人类主对话，自动 @coordinator 并消解旧升级红点。
-func (b *VNextBackend) SendChat(ctx context.Context, swarmID, text string, refs []string) (BoardMessageItem, int64, error) {
+// SendChat 调用 POST /v1/swarms/{id}/chat 发送唯一干净人类主对话，自动 @coordinator；
+// 仅当显式传入 resolveEscalationIDs 时定向消解对应升级项。
+func (b *VNextBackend) SendChat(ctx context.Context, swarmID, text string, refs []string, resolveEscalationIDs ...string) (BoardMessageItem, int64, error) {
 	sid := strings.TrimSpace(swarmID)
 	if sid == "" {
 		return BoardMessageItem{}, 0, errors.New("swarm_id 不能为空")
@@ -1116,11 +1134,40 @@ func (b *VNextBackend) SendChat(ctx context.Context, swarmID, text string, refs 
 	if len(refs) > 0 {
 		payload["refs"] = refs
 	}
+	var cleanIDs []string
+	for _, rawID := range resolveEscalationIDs {
+		if id := strings.TrimSpace(rawID); id != "" && !slices.Contains(cleanIDs, id) {
+			cleanIDs = append(cleanIDs, id)
+		}
+	}
+	if len(cleanIDs) > 0 {
+		payload["resolve_escalation_ids"] = cleanIDs
+	}
 	var resp vnextChatResponse
 	if err := b.doJSON(ctx, http.MethodPost, "/v1/swarms/"+url.PathEscape(sid)+"/chat", payload, &resp); err != nil {
 		return BoardMessageItem{}, 0, err
 	}
 	return mapVNextMessage(resp.Message), resp.Head, nil
+}
+
+// ResolveEscalation 调用 POST /v1/swarms/{id}/escalations/{esc_id}/resolve 逐条标记升级事项已处理。
+func (b *VNextBackend) ResolveEscalation(ctx context.Context, swarmID, escID string) (BoardResolveEscalationResult, error) {
+	sid := strings.TrimSpace(swarmID)
+	eid := strings.TrimSpace(escID)
+	if sid == "" || eid == "" {
+		return BoardResolveEscalationResult{}, errors.New("swarm_id 与 esc_id 不能为空")
+	}
+	path := fmt.Sprintf("/v1/swarms/%s/escalations/%s/resolve", url.PathEscape(sid), url.PathEscape(eid))
+	var resp vnextResolveEscalationResponse
+	if err := b.doJSON(ctx, http.MethodPost, path, nil, &resp); err != nil {
+		return BoardResolveEscalationResult{}, err
+	}
+	return BoardResolveEscalationResult{
+		SwarmID:       firstNonEmpty(resp.SwarmID, sid),
+		EscalationID:  firstNonEmpty(resp.EscalationID, eid),
+		ResolvedCount: resp.ResolvedCount,
+		Escalation:    mapVNextEscalation(resp.Escalation),
+	}, nil
 }
 
 // ListRooms 调用 GET /v1/rooms?swarm_id= 获取会议室列表。
@@ -1468,6 +1515,7 @@ func mapVNextSwarmSummary(sw vnextSwarmSummaryWire, normCWD string) BoardSwarmIt
 		WorkingAgents:      uint32(max(0, working)),
 		WaitingAgents:      uint32(max(0, waiting)),
 		PendingEscalations: max(0, sw.PendingEscalations),
+		Usage:              cloneUsageSummary(sw.Usage),
 		Head:               sw.Head,
 		RepoPaths:          nonEmptySlice(sw.WorkDir),
 		CWDMatched:         pathMatchesCWD(normCWD, sw.WorkDir),
@@ -1493,9 +1541,11 @@ func mapVNextAgent(ag vnextAgentWire) BoardAgentItem {
 		WorkDir:           ag.WorkDir,
 		WorktreeBranch:    ag.WorktreeBranch,
 		SessionID:         ag.SessionID,
+		HolderUDS:         ag.HolderUDS,
 		ForkFrom:          ag.ForkFrom,
 		ForkMode:          ag.ForkMode,
 		Brief:             ag.Brief,
+		Usage:             cloneUsageSummary(ag.Usage),
 		LastSeq:           ag.LastSeq,
 		WorktreeDiffError: ag.WorktreeDiffError,
 	}

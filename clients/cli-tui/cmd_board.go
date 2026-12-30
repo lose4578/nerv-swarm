@@ -62,6 +62,7 @@ type BoardSnapshot struct {
 	ArbiterRecords  []BoardArbiterRecord     `json:"arbiter_records,omitempty"`
 	Escalations     []BoardArbiterEscalation `json:"escalations,omitempty"`
 	MemoryEntries   []BoardMemoryEntry       `json:"memory_entries,omitempty"`
+	Usage           *UsageSummary            `json:"usage,omitempty"`
 	Head            int64                    `json:"head,omitempty"`
 	Demo            bool                     `json:"demo,omitempty"`
 }
@@ -118,8 +119,9 @@ type BoardSwarmItem struct {
 	OwnerID            string   `json:"owner_id,omitempty"`
 	WorkingAgents      uint32   `json:"working_agents"`
 	WaitingAgents      uint32   `json:"waiting_agents"`
-	PendingEscalations int      `json:"pending_escalations,omitempty"`
-	Head               int64    `json:"head,omitempty"`
+	PendingEscalations int           `json:"pending_escalations,omitempty"`
+	Usage              *UsageSummary `json:"usage,omitempty"`
+	Head               int64         `json:"head,omitempty"`
 	RepoPaths          []string `json:"repo_paths,omitempty"`
 	CWDMatched         bool     `json:"cwd_matched"`
 	UpdatedAt          string   `json:"updated_at,omitempty"`
@@ -144,10 +146,12 @@ type BoardAgentItem struct {
 	Worktree          string                 `json:"worktree,omitempty"`
 	WorktreeBranch    string                 `json:"worktree_branch,omitempty"`
 	SessionID         string                 `json:"session_id,omitempty"`
+	HolderUDS         string                 `json:"holder_uds,omitempty"`
 	ForkFrom          string                 `json:"fork_from,omitempty"`
 	ForkMode          string                 `json:"fork_mode,omitempty"`
 	Brief             string                 `json:"brief,omitempty"`
 	Footprint         *BoardContextFootprint `json:"footprint,omitempty"`
+	Usage             *UsageSummary          `json:"usage,omitempty"`
 	WorktreeDiff      *BoardWorktreeDiff     `json:"worktree_diff,omitempty"`
 	WorktreeDiffError string                 `json:"worktree_diff_error,omitempty"`
 	LastSeq           int64                  `json:"last_seq,omitempty"`

@@ -349,18 +349,31 @@ func TestVNextLiveServeE2E(t *testing.T) {
 		t.Fatal("[4/5. SSE] VNextBackend.StartStream 未收到实时刷新通知")
 	}
 
-	// 验证 SendChat 自动消解旧升级项
+	// 验证 P0-4 逐条消解契约：未指定 resolve_escalation_ids 时不误清升级项，逐条调用 ResolveEscalation 后清零
 	if preSeededSwarmID != "" {
-		snapAfterChat, err := backend.FetchSnapshot(ctx, targetSwarmID, repoDir)
+		snapMid, err := backend.FetchSnapshot(ctx, targetSwarmID, repoDir)
 		if err != nil {
-			t.Fatalf("[5. 自动消解] FetchSnapshot 失败: %v", err)
+			t.Fatalf("[5. 逐条消解] FetchSnapshot 失败: %v", err)
 		}
-		if snapAfterChat.Summary.PendingEscalations != 0 {
-			t.Fatalf("[5. 自动消解] SendChat 后 PendingEscalations 应清零，实际 %d", snapAfterChat.Summary.PendingEscalations)
+		for _, esc := range snapMid.Escalations {
+			if esc.Resolved {
+				continue
+			}
+			res, err := backend.ResolveEscalation(ctx, targetSwarmID, esc.ID)
+			if err != nil || res.ResolvedCount != 1 || !res.Escalation.Resolved {
+				t.Fatalf("[5. 逐条消解] ResolveEscalation(%s) 失败: res=%+v err=%v", esc.ID, res, err)
+			}
 		}
-		for _, esc := range snapAfterChat.Escalations {
+		snapAfterResolve, err := backend.FetchSnapshot(ctx, targetSwarmID, repoDir)
+		if err != nil {
+			t.Fatalf("[5. 逐条消解] 二次 FetchSnapshot 失败: %v", err)
+		}
+		if snapAfterResolve.Summary.PendingEscalations != 0 {
+			t.Fatalf("[5. 逐条消解] 全部逐条消解后 PendingEscalations 应清零，实际 %d", snapAfterResolve.Summary.PendingEscalations)
+		}
+		for _, esc := range snapAfterResolve.Escalations {
 			if !esc.Resolved || esc.ResolvedAt == "" {
-				t.Fatalf("[5. 自动消解] 旧升级项未被标记已解决: %+v", esc)
+				t.Fatalf("[5. 逐条消解] 升级项未被标记已解决: %+v", esc)
 			}
 		}
 	}

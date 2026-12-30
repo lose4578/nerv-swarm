@@ -438,6 +438,11 @@ func (m *BoardTUIModel) readerKey(ly *overlayLayer, ks string) tea.Cmd {
 		ly.scroll = max(0, ly.scroll+delta)
 		return nil
 	}
+	if ly.kind == layerDetail && ks == "r" {
+		if esc, ok := ly.subject.(BoardArbiterEscalation); ok && !esc.Resolved {
+			return m.triggerResolveEscalation(esc)
+		}
+	}
 	if cmd, ok := m.globalKey(ks); ok {
 		return cmd
 	}

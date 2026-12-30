@@ -47,6 +47,9 @@ func swarmHeadcount(sw BoardSwarmItem) string {
 	if sw.PendingEscalations > 0 {
 		text += fmt.Sprintf(" · 待介入 %d", sw.PendingEscalations)
 	}
+	if usageTxt := formatUsageInline(sw.Usage, false, true); usageTxt != "" {
+		text += " · " + usageTxt
+	}
 	return text
 }
 

@@ -772,6 +772,12 @@ func (m *BoardTUIModel) handleKey(ks string) tea.Cmd {
 			return m.showToast(toastInfo, "请先选中一个会议室")
 		}
 	}
+	// 在「3 裁决与交付」页签选中未决升级项时，r 优先执行逐条消解（不让全局 r 刷新抢占）。
+	if ks == "r" && m.focus != paneSidebar {
+		if esc, ok := m.currentSubject().(BoardArbiterEscalation); ok && !esc.Resolved {
+			return m.triggerResolveEscalation(esc)
+		}
+	}
 	if cmd, ok := m.globalKey(ks); ok {
 		return cmd
 	}
@@ -851,7 +857,7 @@ func (m *BoardTUIModel) actionKey(ks string, subject any) tea.Cmd {
 		if esc, ok := subject.(BoardArbiterEscalation); ok {
 			return m.openVNextEscalationReplyForm(esc)
 		}
-		return m.openVNextChatForm(m.SelectedSwarm, "")
+		return m.openVNextChatForm(m.SelectedSwarm, "", "")
 	case "d":
 		return m.openVNextDiffForSubject(subject)
 	case "v":

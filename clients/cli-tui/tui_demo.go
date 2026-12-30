@@ -110,11 +110,25 @@ func NewDemoBackend(cwd string, nowFn func() time.Time) *DemoBackend {
 				OwnerID:            "demo",
 				WorkingAgents:      2,
 				WaitingAgents:      1,
-				PendingEscalations: 1,
-				Head:               3,
-				RepoPaths:          []string{workMain},
-				CWDMatched:         true,
-				UpdatedAt:          now.Format(time.RFC3339),
+				PendingEscalations: 2,
+				Usage: &UsageSummary{
+					Turns:                24,
+					UsageReportedTurns:   18,
+					BillableInputTokens:  23800,
+					BillableOutputTokens: 6670,
+					CacheReadTokens:      116600,
+					CacheWriteTokens:     9500,
+					KnownCostUSD:         0.363,
+					CostKnownTurns:       12,
+					CostUnknownTurns:     12,
+					TotalDurationMs:      85600,
+					AvgDurationMs:        3566,
+					UsageCoverage:        "partial",
+				},
+				Head:       3,
+				RepoPaths:  []string{workMain},
+				CWDMatched: true,
+				UpdatedAt:  now.Format(time.RFC3339),
 			},
 			{
 				SwarmID:       "sw-demo-archived",
@@ -126,10 +140,24 @@ func NewDemoBackend(cwd string, nowFn func() time.Time) *DemoBackend {
 				OwnerID:       "demo",
 				WorkingAgents: 0,
 				WaitingAgents: 0,
-				Head:          2,
-				RepoPaths:     []string{workMain},
-				CWDMatched:    true,
-				UpdatedAt:     now.Add(-2 * time.Hour).Format(time.RFC3339),
+				Usage: &UsageSummary{
+					Turns:                8,
+					UsageReportedTurns:   8,
+					BillableInputTokens:  9400,
+					BillableOutputTokens: 2800,
+					CacheReadTokens:      31000,
+					CacheWriteTokens:     2600,
+					KnownCostUSD:         0.168,
+					CostKnownTurns:       8,
+					CostUnknownTurns:     0,
+					TotalDurationMs:      29600,
+					AvgDurationMs:        3700,
+					UsageCoverage:        "full",
+				},
+				Head:       2,
+				RepoPaths:  []string{workMain},
+				CWDMatched: true,
+				UpdatedAt:  now.Add(-2 * time.Hour).Format(time.RFC3339),
 			},
 			{
 				SwarmID:       "sw-demo-docs",
@@ -141,9 +169,23 @@ func NewDemoBackend(cwd string, nowFn func() time.Time) *DemoBackend {
 				OwnerID:       "demo",
 				WorkingAgents: 0,
 				WaitingAgents: 1,
-				Head:          1,
-				RepoPaths:     []string{workDocs},
-				UpdatedAt:     now.Add(-15 * time.Minute).Format(time.RFC3339),
+				Usage: &UsageSummary{
+					Turns:                2,
+					UsageReportedTurns:   2,
+					BillableInputTokens:  2100,
+					BillableOutputTokens: 740,
+					CacheReadTokens:      12400,
+					CacheWriteTokens:     1200,
+					KnownCostUSD:         0.042,
+					CostKnownTurns:       2,
+					CostUnknownTurns:     0,
+					TotalDurationMs:      5400,
+					AvgDurationMs:        2700,
+					UsageCoverage:        "full",
+				},
+				Head:      1,
+				RepoPaths: []string{workDocs},
+				UpdatedAt: now.Add(-15 * time.Minute).Format(time.RFC3339),
 			},
 		},
 		agents: []BoardAgentItem{
@@ -161,6 +203,7 @@ func NewDemoBackend(cwd string, nowFn func() time.Time) *DemoBackend {
 				Workspace: "inherit",
 				WorkDir:   workMain,
 				SessionID: "sess-demo-coord",
+				HolderUDS: "/tmp/nerv-swarm/holders/ag-demo-coord.sock",
 				Brief:     "统筹 nerv-swarm 玻璃观察窗拆分与端到端回归",
 				Footprint: &BoardContextFootprint{
 					OwnedScope:     "orchestration",
@@ -169,6 +212,20 @@ func NewDemoBackend(cwd string, nowFn func() time.Time) *DemoBackend {
 					ErrorStreak:    0,
 					LastProgressAt: now.Add(-1 * time.Minute).Format(time.RFC3339),
 					Badge:          "FRESH",
+				},
+				Usage: &UsageSummary{
+					Turns:                4,
+					UsageReportedTurns:   4,
+					BillableInputTokens:  6200,
+					BillableOutputTokens: 1850,
+					CacheReadTokens:      48200,
+					CacheWriteTokens:     4100,
+					KnownCostUSD:         0.148,
+					CostKnownTurns:       4,
+					CostUnknownTurns:     0,
+					TotalDurationMs:      18400,
+					AvgDurationMs:        4600,
+					UsageCoverage:        "full",
 				},
 			},
 			{
@@ -187,6 +244,7 @@ func NewDemoBackend(cwd string, nowFn func() time.Time) *DemoBackend {
 				WorkDir:        filepath.Join(workMain, ".wt", "worker-r1"),
 				Worktree:       filepath.Join(workMain, ".wt", "worker-r1"),
 				WorktreeBranch: "nerv-swarm/worker-r1-board",
+				HolderUDS:      "/tmp/nerv-swarm/holders/ag-demo-worker.sock",
 				ForkFrom:       "worker-0",
 				ForkMode:       "ground_truth_handoff",
 				Brief:          "实现纯标准库 HTTP + 双路 SSE 观察窗并清理旧代码",
@@ -201,6 +259,20 @@ func NewDemoBackend(cwd string, nowFn func() time.Time) *DemoBackend {
 					CompactCount:         &compact2,
 					FillRatio:            &fill72,
 					Badge:                "STALE",
+				},
+				Usage: &UsageSummary{
+					Turns:                12,
+					UsageReportedTurns:   12,
+					BillableInputTokens:  14800,
+					BillableOutputTokens: 3900,
+					CacheReadTokens:      62000,
+					CacheWriteTokens:     5400,
+					KnownCostUSD:         0.215,
+					CostKnownTurns:       8,
+					CostUnknownTurns:     4,
+					TotalDurationMs:      46800,
+					AvgDurationMs:        3900,
+					UsageCoverage:        "full",
 				},
 				WorktreeDiff: &BoardWorktreeDiff{
 					ChangedFiles: 3,
@@ -233,6 +305,53 @@ func NewDemoBackend(cwd string, nowFn func() time.Time) *DemoBackend {
 					LastProgressAt: now.Add(-30 * time.Second).Format(time.RFC3339),
 					Badge:          "WARM",
 				},
+				Usage: &UsageSummary{
+					Turns:              6,
+					UsageReportedTurns: 0,
+					CostKnownTurns:     0,
+					CostUnknownTurns:   6,
+					TotalDurationMs:    14200,
+					AvgDurationMs:      2366,
+					UsageCoverage:      "none",
+				},
+			},
+			{
+				AgentID:    "ag-demo-researcher",
+				SwarmID:    "sw-demo-main",
+				Name:       "researcher",
+				Role:       "worker",
+				Harness:    "opencode",
+				Model:      "deepseek-r1",
+				NodeID:     "node-gpu-01",
+				State:      "stopped",
+				ParentName: "coordinator",
+				Depth:      1,
+				Workspace:  "inherit",
+				WorkDir:    workMain,
+				SessionID:  "sess-demo-researcher",
+				HolderUDS:  "/tmp/nerv-swarm/holders/ag-demo-researcher.sock",
+				Brief:      "负责回环代理压测调研（已暂停，随时可复活续跑）",
+				Footprint: &BoardContextFootprint{
+					OwnedScope:     "benchmarks",
+					ActiveChannels: []string{"main"},
+					AgeTurns:       2,
+					ErrorStreak:    0,
+					LastProgressAt: now.Add(-8 * time.Minute).Format(time.RFC3339),
+					Badge:          "FRESH",
+				},
+				Usage: &UsageSummary{
+					Turns:                2,
+					UsageReportedTurns:   2,
+					BillableInputTokens:  2800,
+					BillableOutputTokens: 920,
+					CacheReadTokens:      6400,
+					KnownCostUSD:         0,
+					CostKnownTurns:       0,
+					CostUnknownTurns:     2,
+					TotalDurationMs:      6200,
+					AvgDurationMs:        3100,
+					UsageCoverage:        "full",
+				},
 			},
 			{
 				AgentID:   "ag-demo-docs",
@@ -250,6 +369,20 @@ func NewDemoBackend(cwd string, nowFn func() time.Time) *DemoBackend {
 					OwnedScope: "docs",
 					AgeTurns:   2,
 					Badge:      "FRESH",
+				},
+				Usage: &UsageSummary{
+					Turns:                2,
+					UsageReportedTurns:   2,
+					BillableInputTokens:  2100,
+					BillableOutputTokens: 740,
+					CacheReadTokens:      12400,
+					CacheWriteTokens:     1200,
+					KnownCostUSD:         0.042,
+					CostKnownTurns:       2,
+					CostUnknownTurns:     0,
+					TotalDurationMs:      5400,
+					AvgDurationMs:        2700,
+					UsageCoverage:        "full",
 				},
 			},
 		},
@@ -484,11 +617,23 @@ func NewDemoBackend(cwd string, nowFn func() time.Time) *DemoBackend {
 					SliceID:      "slice-board",
 					TargetAgent:  "worker-r1",
 					EscalatedTo:  "human",
-					Question:     "演示升级：是否批准合并 worker-r1 的 nerv-board 交付分支？（按 Enter 或 m 回复即可体验红点自动消解）",
+					Question:     "演示升级 #1：是否批准合并 worker-r1 的 nerv-board 交付分支？（Enter 回复并消解，或按 r 直接标记已处理）",
 					Reason:       "发布前需人类确认开源默认配置目录为 ~/.nerv-swarm",
 					ArtifactRefs: []string{"artifact://" + demoSnapshotSHA},
 					Resolved:     false,
 					CreatedAt:    now.Add(-2 * time.Minute).Format(time.RFC3339),
+				},
+				{
+					ID:           "esc-demo-2",
+					SwarmID:      "sw-demo-main",
+					SliceID:      "slice-bench",
+					TargetAgent:  "researcher",
+					EscalatedTo:  "human",
+					Question:     "演示升级 #2：是否复活 stopped 成员 researcher 补充代理绕过压测？（按 r 逐条消解，不影响其他升级项）",
+					Reason:       "researcher 已暂停但保留 Holder 保活通道，等待人类拍板是否续跑",
+					ArtifactRefs: []string{"artifact://" + demoMemRefSHA},
+					Resolved:     false,
+					CreatedAt:    now.Add(-5 * time.Minute).Format(time.RFC3339),
 				},
 			},
 		},
@@ -694,7 +839,13 @@ func (d *DemoBackend) FetchSnapshot(_ context.Context, swarmID, cwd string) (Boa
 
 	normCWD := normalizeMatchPath(cwd)
 	swarms := slices.Clone(d.swarms)
+	for i := range swarms {
+		swarms[i].Usage = cloneUsageSummary(swarms[i].Usage)
+	}
 	agents := slices.Clone(d.agents)
+	for i := range agents {
+		agents[i].Usage = cloneUsageSummary(agents[i].Usage)
+	}
 	nodes := slices.Clone(d.nodes)
 
 	projects := aggregateBoardProjects(nil, swarms, agents, normCWD)
@@ -722,6 +873,7 @@ func (d *DemoBackend) FetchSnapshot(_ context.Context, swarmID, cwd string) (Boa
 	for _, sw := range swarms {
 		if sw.SwarmID == selectedID {
 			snap.Head = sw.Head
+			snap.Usage = cloneUsageSummary(sw.Usage)
 			for _, m := range d.memories {
 				if m.ProjectID == sw.ProjectID {
 					snap.MemoryEntries = append(snap.MemoryEntries, m)
@@ -873,8 +1025,8 @@ func (d *DemoBackend) StopSwarm(_ context.Context, swarmID string) error {
 	return fmt.Errorf("演示蜂群 %s 不存在", swarmID)
 }
 
-// SendChat 在内存中向演示蜂群追加人类主对话并自动消解旧升级红点。
-func (d *DemoBackend) SendChat(_ context.Context, swarmID, text string, refs []string) (BoardMessageItem, int64, error) {
+// SendChat 在内存中向演示蜂群追加人类主对话；仅当显式指定 resolveEscalationIDs 时定向消解对应升级项。
+func (d *DemoBackend) SendChat(_ context.Context, swarmID, text string, refs []string, resolveEscalationIDs ...string) (BoardMessageItem, int64, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := d.nowFn().UTC().Format(time.RFC3339)
@@ -890,18 +1042,78 @@ func (d *DemoBackend) SendChat(_ context.Context, swarmID, text string, refs []s
 		CreatedAt: now,
 	}
 	d.messages[swarmID] = append(d.messages[swarmID], msg)
-	for i := range d.escalations[swarmID] {
-		d.escalations[swarmID][i].Resolved = true
-		d.escalations[swarmID][i].ResolvedAt = now
+	if len(resolveEscalationIDs) > 0 {
+		want := make(map[string]struct{}, len(resolveEscalationIDs))
+		for _, id := range resolveEscalationIDs {
+			if clean := strings.TrimSpace(id); clean != "" {
+				want[clean] = struct{}{}
+			}
+		}
+		for i := range d.escalations[swarmID] {
+			if _, ok := want[d.escalations[swarmID][i].ID]; ok && !d.escalations[swarmID][i].Resolved {
+				d.escalations[swarmID][i].Resolved = true
+				d.escalations[swarmID][i].ResolvedAt = now
+			}
+		}
 	}
+	pending := d.countDemoPendingLocked(swarmID)
 	for i := range d.swarms {
 		if d.swarms[i].SwarmID == swarmID {
-			d.swarms[i].PendingEscalations = 0
+			d.swarms[i].PendingEscalations = pending
 			d.swarms[i].Head = int64(seq)
 			d.swarms[i].UpdatedAt = now
 		}
 	}
 	return msg, int64(seq), nil
+}
+
+// ResolveEscalation 在内存中逐条标记指定演示升级事项为已处理（幂等）。
+func (d *DemoBackend) ResolveEscalation(_ context.Context, swarmID, escID string) (BoardResolveEscalationResult, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	sid := strings.TrimSpace(swarmID)
+	eid := strings.TrimSpace(escID)
+	if sid == "" || eid == "" {
+		return BoardResolveEscalationResult{}, fmt.Errorf("swarm_id 与 esc_id 不能为空")
+	}
+	escs := d.escalations[sid]
+	for i := range escs {
+		if escs[i].ID != eid {
+			continue
+		}
+		resolvedCount := 0
+		if !escs[i].Resolved {
+			now := d.nowFn().UTC().Format(time.RFC3339)
+			escs[i].Resolved = true
+			escs[i].ResolvedAt = now
+			resolvedCount = 1
+			pending := d.countDemoPendingLocked(sid)
+			for j := range d.swarms {
+				if d.swarms[j].SwarmID == sid {
+					d.swarms[j].PendingEscalations = pending
+					d.swarms[j].UpdatedAt = now
+					break
+				}
+			}
+		}
+		return BoardResolveEscalationResult{
+			SwarmID:       sid,
+			EscalationID:  eid,
+			ResolvedCount: resolvedCount,
+			Escalation:    escs[i],
+		}, nil
+	}
+	return BoardResolveEscalationResult{}, fmt.Errorf("演示升级事项 %s 不存在", eid)
+}
+
+func (d *DemoBackend) countDemoPendingLocked(swarmID string) int {
+	n := 0
+	for _, esc := range d.escalations[swarmID] {
+		if !esc.Resolved {
+			n++
+		}
+	}
+	return n
 }
 
 // StartStream 在离线演示模式下无需真实网络连接，返回 nil。

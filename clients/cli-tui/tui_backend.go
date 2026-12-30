@@ -37,8 +37,11 @@ type BoardBackend interface {
 	StartSwarm(ctx context.Context, workDir, title string) (BoardSwarmItem, error)
 	// StopSwarm 停止整个蜂群（POST /v1/swarms/{id}/stop）。
 	StopSwarm(ctx context.Context, swarmID string) error
-	// SendChat 通过唯一干净人类主对话向 Coordinator 投递消息（POST /v1/swarms/{id}/chat）。
-	SendChat(ctx context.Context, swarmID, text string, refs []string) (BoardMessageItem, int64, error)
+	// SendChat 通过唯一干净人类主对话向 Coordinator 投递消息（POST /v1/swarms/{id}/chat）；
+	// 传入 resolveEscalationIDs 时仅定向消解对应升级项，留空不清空其他待处理升级。
+	SendChat(ctx context.Context, swarmID, text string, refs []string, resolveEscalationIDs ...string) (BoardMessageItem, int64, error)
+	// ResolveEscalation 逐条标记指定升级事项已处理（POST /v1/swarms/{id}/escalations/{esc_id}/resolve）。
+	ResolveEscalation(ctx context.Context, swarmID, escID string) (BoardResolveEscalationResult, error)
 	// ListRooms 列出指定蜂群的全部会议室（GET /v1/rooms?swarm_id=）。
 	ListRooms(ctx context.Context, swarmID string) ([]BoardRoom, error)
 	// CreateRoom 异步创建会议室，支持 open 自由讨论与 blind 盲评对抗（POST /v1/rooms）。
@@ -107,6 +110,30 @@ type PostForumReplyRequest struct {
 	Text   string   `json:"text"`
 	Author string   `json:"author,omitempty"`
 	Refs   []string `json:"refs,omitempty"`
+}
+
+// UsageSummary 描述单个成员或整个蜂群的双口径无损遥测台账（与 vnext/core.UsageSummary 1:1 对齐）。
+type UsageSummary struct {
+	Turns                int     `json:"turns"`
+	UsageReportedTurns   int     `json:"usage_reported_turns"`
+	BillableInputTokens  int64   `json:"billable_input_tokens"`
+	BillableOutputTokens int64   `json:"billable_output_tokens"`
+	CacheReadTokens      int64   `json:"cache_read_tokens"`
+	CacheWriteTokens     int64   `json:"cache_write_tokens"`
+	KnownCostUSD         float64 `json:"known_cost_usd"`
+	CostKnownTurns       int     `json:"cost_known_turns"`
+	CostUnknownTurns     int     `json:"cost_unknown_turns"`
+	TotalDurationMs      int64   `json:"total_duration_ms"`
+	AvgDurationMs        int64   `json:"avg_duration_ms"`
+	UsageCoverage        string  `json:"usage_coverage"`
+}
+
+// BoardResolveEscalationResult 描述单条升级事项逐条消解接口的回包。
+type BoardResolveEscalationResult struct {
+	SwarmID       string                 `json:"swarm_id"`
+	EscalationID  string                 `json:"escalation_id"`
+	ResolvedCount int                    `json:"resolved_count"`
+	Escalation    BoardArbiterEscalation `json:"escalation"`
 }
 
 // BoardContextFootprint 描述旁路采集的二维亲和性与上下文健康画像。

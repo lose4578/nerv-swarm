@@ -89,17 +89,22 @@ func (m *BoardTUIModel) renderTopBar(w int) string {
 	}
 	clock := shortClockTime(m.LastRefreshTime)
 	pending := m.vnextPendingEscalationCount()
+	usage := m.selectedSwarmUsage()
 
 	type variant struct {
 		long, fullBrand bool
+		usageMode       int // 2=含缓存与耗时, 1=精简(无缓存含耗时), 0=收起
 		clock           string
 	}
 	for _, v := range []variant{
-		{true, true, clock},
-		{true, false, clock},
-		{false, false, clock},
-		{false, false, clock[:len("15:04")]},
-		{false, false, ""},
+		{true, true, 2, clock},
+		{true, true, 1, clock},
+		{true, false, 1, clock},
+		{true, true, 0, clock},
+		{true, false, 0, clock},
+		{false, false, 0, clock},
+		{false, false, 0, clock[:len("15:04")]},
+		{false, false, 0, ""},
 	} {
 		pills := []topPill{{key: "M", text: "[M 总览]"}, {key: "F", text: "[F 论坛]"}}
 		if v.long {
@@ -132,7 +137,14 @@ func (m *BoardTUIModel) renderTopBar(w int) string {
 			hits = append(hits, keyHit{uiRect{visibleDisplayWidth(left), 0, displayWidth(p.text), 1}, p.key})
 			left += st.Render(p.text)
 		}
-		right := t.strong(live.tone).Render(live.String()) + " "
+		right := ""
+		if v.usageMode > 0 && hasUsageData(usage) {
+			if usageTxt := formatUsageInline(usage, v.usageMode == 2, true); usageTxt != "" {
+				_, _, covTone := usageCoverageView(usage)
+				right += t.pill(usageTxt, covTone) + " "
+			}
+		}
+		right += t.strong(live.tone).Render(live.String()) + " "
 		if v.clock != "" {
 			right += t.muted.Render(v.clock) + " "
 		}
@@ -199,6 +211,9 @@ func (m *BoardTUIModel) footerActions() (items []keyAction, drop []string) {
 	items = []keyAction{
 		actTab("切大块"), move, inner, actEnter("深入"),
 		{key: "space", hint: "Space", label: "操作菜单"}, act("M", "全局总览"), act("?", "帮助"),
+	}
+	if esc, ok := m.currentSubject().(BoardArbiterEscalation); ok && !esc.Resolved {
+		items = slices.Insert(items, 4, act("r", "标记已处理"))
 	}
 	hidden := func(a keyAction) bool {
 		return a.hint == "Tab" && m.tier() == layoutNarrow || // 窄屏只有一个大块

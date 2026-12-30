@@ -44,6 +44,7 @@ type vnextAPIStub struct {
 	forumReplies map[string][]map[string]any
 
 	chatCalls            []stubChatCall
+	resolveCalls         [][2]string // [swarmID, escID]
 	startCalls           []map[string]string
 	stopCalls            []string
 	memoryQueries        []string
@@ -70,9 +71,10 @@ type stubArtifact struct {
 }
 
 type stubChatCall struct {
-	swarmID string
-	text    string
-	refs    []string
+	swarmID              string
+	text                 string
+	refs                 []string
+	resolveEscalationIDs []string
 }
 
 const (
@@ -106,8 +108,22 @@ func newVNextAPIStub(token, workDirMain, workDirSide string) *vnextAPIStub {
 				"working_agents":      2,
 				"waiting_agents":      1,
 				"pending_escalations": 1,
-				"head":                4,
-				"updated_at":          now.Format(time.RFC3339),
+				"usage": map[string]any{
+					"turns":                  23,
+					"usage_reported_turns":   16,
+					"billable_input_tokens":  18200,
+					"billable_output_tokens": 4100,
+					"cache_read_tokens":      54000,
+					"cache_write_tokens":     3200,
+					"known_cost_usd":         0.192,
+					"cost_known_turns":       16,
+					"cost_unknown_turns":     7,
+					"total_duration_ms":      42600,
+					"avg_duration_ms":        1852,
+					"usage_coverage":         "partial",
+				},
+				"head":       4,
+				"updated_at": now.Format(time.RFC3339),
 			},
 			"sw-vnext-old": {
 				"id":                  "sw-vnext-old",
@@ -155,6 +171,7 @@ func newVNextAPIStub(token, workDirMain, workDirSide string) *vnextAPIStub {
 					"workspace":  "inherit",
 					"work_dir":   workDirMain,
 					"session_id": "sess-coord",
+					"holder_uds": "/tmp/nerv-swarm/holders/ag-coord.sock",
 					"brief":      "统筹 vNext 玻璃观察窗研发",
 					"footprint": map[string]any{
 						"owned_scope":      "orchestration",
@@ -165,6 +182,20 @@ func newVNextAPIStub(token, workDirMain, workDirSide string) *vnextAPIStub {
 						"compact_count":    nil, // 诚实表达未知
 						"fill_ratio":       nil, // 诚实表达驱动未上报，绝不伪造 0%
 						"badge":            "FRESH",
+					},
+					"usage": map[string]any{
+						"turns":                  4,
+						"usage_reported_turns":   4,
+						"billable_input_tokens":  5200,
+						"billable_output_tokens": 1100,
+						"cache_read_tokens":      22000,
+						"cache_write_tokens":     1200,
+						"known_cost_usd":         0.084,
+						"cost_known_turns":       4,
+						"cost_unknown_turns":     0,
+						"total_duration_ms":      11200,
+						"avg_duration_ms":        2800,
+						"usage_coverage":         "full",
 					},
 					"created_at": now.Add(-20 * time.Minute).Format(time.RFC3339),
 					"updated_at": now.Format(time.RFC3339),
@@ -185,6 +216,7 @@ func newVNextAPIStub(token, workDirMain, workDirSide string) *vnextAPIStub {
 					"workspace":       "worktree",
 					"work_dir":        filepath.Join(workDirMain, ".wt", "worker-r1"),
 					"worktree_branch": "nerv/worker-r1-tui",
+					"holder_uds":      "/tmp/nerv-swarm/holders/ag-worker-1.sock",
 					"fork_from":       "worker-0",
 					"fork_mode":       "ground_truth_handoff",
 					"brief":           "实现 vNext HTTP/SSE 后端适配器",
@@ -209,6 +241,20 @@ func newVNextAPIStub(token, workDirMain, workDirSide string) *vnextAPIStub {
 						"insertions": 120,
 						"deletions":  14,
 						"dirty":      true,
+					},
+					"usage": map[string]any{
+						"turns":                  12,
+						"usage_reported_turns":   12,
+						"billable_input_tokens":  13000,
+						"billable_output_tokens": 3000,
+						"cache_read_tokens":      32000,
+						"cache_write_tokens":     2000,
+						"known_cost_usd":         0.108,
+						"cost_known_turns":       12,
+						"cost_unknown_turns":     0,
+						"total_duration_ms":      21400,
+						"avg_duration_ms":        1783,
+						"usage_coverage":         "full",
 					},
 					"created_at": now.Add(-15 * time.Minute).Format(time.RFC3339),
 					"updated_at": now.Format(time.RFC3339),
@@ -236,6 +282,15 @@ func newVNextAPIStub(token, workDirMain, workDirSide string) *vnextAPIStub {
 						"compact_count": nil,
 						"fill_ratio":    nil,
 						"badge":         "WARM",
+					},
+					"usage": map[string]any{
+						"turns":                7,
+						"usage_reported_turns": 0,
+						"cost_known_turns":     0,
+						"cost_unknown_turns":   7,
+						"total_duration_ms":    10000,
+						"avg_duration_ms":      1428,
+						"usage_coverage":       "none",
 					},
 					"created_at": now.Add(-10 * time.Minute).Format(time.RFC3339),
 					"updated_at": now.Format(time.RFC3339),
@@ -832,6 +887,7 @@ func (s *vnextAPIStub) handler() http.Handler {
 			"rooms":           s.rooms[sid],
 			"arbiter_records": s.arbiters[sid],
 			"escalations":     s.escalations[sid],
+			"usage":           sw["usage"],
 			"head":            sw["head"],
 		})
 	})
@@ -859,8 +915,9 @@ func (s *vnextAPIStub) handler() http.Handler {
 		}
 		sid := r.PathValue("id")
 		var req struct {
-			Text string   `json:"text"`
-			Refs []string `json:"refs"`
+			Text                 string   `json:"text"`
+			Refs                 []string `json:"refs"`
+			ResolveEscalationIDs []string `json:"resolve_escalation_ids"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -868,7 +925,12 @@ func (s *vnextAPIStub) handler() http.Handler {
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.chatCalls = append(s.chatCalls, stubChatCall{swarmID: sid, text: req.Text, refs: req.Refs})
+		s.chatCalls = append(s.chatCalls, stubChatCall{
+			swarmID:              sid,
+			text:                 req.Text,
+			refs:                 req.Refs,
+			resolveEscalationIDs: req.ResolveEscalationIDs,
+		})
 		nextSeq := int64(len(s.messages[sid]) + 1)
 		msg := map[string]any{
 			"seq":         nextSeq,
@@ -883,18 +945,84 @@ func (s *vnextAPIStub) handler() http.Handler {
 			"created_at":  s.now.Add(1 * time.Minute).Format(time.RFC3339),
 		}
 		s.messages[sid] = append(s.messages[sid], msg)
-		// 人类主对话回复后自动消解本群未解决升级红点
-		for _, esc := range s.escalations[sid] {
-			esc["resolved"] = true
-			esc["resolved_at"] = s.now.Add(1 * time.Minute).Format(time.RFC3339)
+		// 对齐 P0-4 契约：仅当显式传入 resolve_escalation_ids 时定向消解对应升级项，不暴力全清。
+		if len(req.ResolveEscalationIDs) > 0 {
+			want := make(map[string]struct{}, len(req.ResolveEscalationIDs))
+			for _, id := range req.ResolveEscalationIDs {
+				want[strings.TrimSpace(id)] = struct{}{}
+			}
+			for _, esc := range s.escalations[sid] {
+				id, _ := esc["id"].(string)
+				if _, ok := want[id]; ok {
+					esc["resolved"] = true
+					esc["resolved_at"] = s.now.Add(1 * time.Minute).Format(time.RFC3339)
+				}
+			}
 		}
 		if sw, ok := s.swarms[sid]; ok {
-			sw["pending_escalations"] = 0
+			pending := 0
+			for _, esc := range s.escalations[sid] {
+				if resolved, _ := esc["resolved"].(bool); !resolved {
+					pending++
+				}
+			}
+			sw["pending_escalations"] = pending
 			sw["head"] = nextSeq
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{"message": msg, "head": nextSeq})
+	})
+
+	mux.HandleFunc("POST /v1/swarms/{id}/escalations/{esc_id}/resolve", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkAuth(w, r) {
+			return
+		}
+		sid := strings.TrimSpace(r.PathValue("id"))
+		eid := strings.TrimSpace(r.PathValue("esc_id"))
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.resolveCalls = append(s.resolveCalls, [2]string{sid, eid})
+		sw, ok := s.swarms[sid]
+		if !ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"code": "not_found", "error": "swarm not found"})
+			return
+		}
+		var target map[string]any
+		for _, esc := range s.escalations[sid] {
+			if id, _ := esc["id"].(string); id == eid {
+				target = esc
+				break
+			}
+		}
+		if target == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"code": "not_found", "error": "escalation not found"})
+			return
+		}
+		resolvedCount := 0
+		if already, _ := target["resolved"].(bool); !already {
+			target["resolved"] = true
+			target["resolved_at"] = s.now.Add(2 * time.Minute).Format(time.RFC3339)
+			resolvedCount = 1
+		}
+		pending := 0
+		for _, esc := range s.escalations[sid] {
+			if resolved, _ := esc["resolved"].(bool); !resolved {
+				pending++
+			}
+		}
+		sw["pending_escalations"] = pending
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"swarm_id":       sid,
+			"escalation_id":  eid,
+			"resolved_count": resolvedCount,
+			"escalation":     target,
+		})
 	})
 
 	mux.HandleFunc("GET /v1/swarms/{id}/agents/{name}/diff", func(w http.ResponseWriter, r *http.Request) {
@@ -1629,17 +1757,43 @@ func TestVNextBackendRESTAndLoopbackProxyBypass(t *testing.T) {
 		t.Fatalf("SearchMemory CJK/FTS5 检索异常: hits=%+v err=%v", memHits, err)
 	}
 
-	// 3. SendChat 自动消解升级红点 + StartSwarm + StopSwarm
-	msg, head, err := backend.SendChat(ctx, "sw-vnext-1", "同意自动探测 serve.addr", []string{"artifact://" + stubSnapshotSHA})
+	// 3. 普通 SendChat 不暴力清空未决升级，ResolveEscalation 逐条精确消解且幂等
+	msg, head, err := backend.SendChat(ctx, "sw-vnext-1", "普通主对话进度确认", []string{"artifact://" + stubSnapshotSHA})
 	if err != nil || head != 4 || msg.Seq != 4 {
 		t.Fatalf("SendChat 失败: msg=%+v head=%d err=%v", msg, head, err)
 	}
-	snapAfterChat, err := backend.FetchSnapshot(ctx, "sw-vnext-1", workMain)
+	snapAfterPlainChat, err := backend.FetchSnapshot(ctx, "sw-vnext-1", workMain)
 	if err != nil {
-		t.Fatalf("回复后重新拉取快照失败: %v", err)
+		t.Fatalf("普通主对话后重新拉取快照失败: %v", err)
 	}
-	if snapAfterChat.Summary.PendingEscalations != 0 || !snapAfterChat.Escalations[0].Resolved {
-		t.Fatalf("人类主对话回复后应自动消解待介入升级红点: pending=%d esc=%+v", snapAfterChat.Summary.PendingEscalations, snapAfterChat.Escalations)
+	if snapAfterPlainChat.Summary.PendingEscalations != 1 || snapAfterPlainChat.Escalations[0].Resolved {
+		t.Fatalf("未传 resolve_escalation_ids 时普通主对话不得误清升级项: pending=%d esc=%+v", snapAfterPlainChat.Summary.PendingEscalations, snapAfterPlainChat.Escalations)
+	}
+	// 校验 Usage 与 HolderUDS 已完整解码
+	if snapAfterPlainChat.Usage == nil || snapAfterPlainChat.Usage.Turns != 23 || snapAfterPlainChat.Usage.UsageCoverage != "partial" {
+		t.Fatalf("SwarmDetail.Usage 解码异常: %+v", snapAfterPlainChat.Usage)
+	}
+	if coord.HolderUDS != "/tmp/nerv-swarm/holders/ag-coord.sock" || coord.Usage == nil || coord.Usage.UsageCoverage != "full" {
+		t.Fatalf("coordinator 的 HolderUDS/Usage 解码异常: %+v", coord)
+	}
+
+	resEsc, err := backend.ResolveEscalation(ctx, "sw-vnext-1", "esc-1")
+	if err != nil || resEsc.ResolvedCount != 1 || !resEsc.Escalation.Resolved || resEsc.Escalation.ResolvedAt == "" {
+		t.Fatalf("ResolveEscalation 逐条消解失败: res=%+v err=%v", resEsc, err)
+	}
+	resAgain, err := backend.ResolveEscalation(ctx, "sw-vnext-1", "esc-1")
+	if err != nil || resAgain.ResolvedCount != 0 || !resAgain.Escalation.Resolved {
+		t.Fatalf("ResolveEscalation 幂等重调应返回 ResolvedCount=0: res=%+v err=%v", resAgain, err)
+	}
+	if _, err := backend.ResolveEscalation(ctx, "sw-vnext-1", "esc-missing"); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("不存在的升级项应返回 404 错误，实际: %v", err)
+	}
+	snapAfterResolve, err := backend.FetchSnapshot(ctx, "sw-vnext-1", workMain)
+	if err != nil {
+		t.Fatalf("逐条消解后重新拉取快照失败: %v", err)
+	}
+	if snapAfterResolve.Summary.PendingEscalations != 0 || !snapAfterResolve.Escalations[0].Resolved {
+		t.Fatalf("逐条消解后 PendingEscalations 应清零: pending=%d esc=%+v", snapAfterResolve.Summary.PendingEscalations, snapAfterResolve.Escalations)
 	}
 
 	created, err := backend.StartSwarm(ctx, workMain, "新建并发优化群")
@@ -2082,7 +2236,7 @@ func TestVNextTUIFourTabsAndContextFootprintHonesty(t *testing.T) {
 	runVNextKey(m, "esc")
 	runVNextKey(m, "esc")
 
-	// 按 m 打开纯净主对话输入框（绝无「频道」输入框）并提交，验证自动消解升级红点！
+	// 按 m 打开纯净主对话输入框（绝无「频道」输入框）并提交；普通主对话不应误清未决升级红点
 	runVNextKey(m, "m")
 	frameChatForm := stripANSIForTest(m.Render(140, 38))
 	if strings.Contains(frameChatForm, "留空为主频道") {
@@ -2094,12 +2248,25 @@ func TestVNextTUIFourTabsAndContextFootprintHonesty(t *testing.T) {
 	stub.mu.Lock()
 	chatCount := len(stub.chatCalls)
 	stub.mu.Unlock()
-	if chatCount != 1 || stub.chatCalls[0].text != "确认采用自动发现策略" {
-		t.Fatalf("主对话提交未直达 POST /v1/swarms/{id}/chat: %+v", stub.chatCalls)
+	if chatCount != 1 || stub.chatCalls[0].text != "确认采用自动发现策略" || len(stub.chatCalls[0].resolveEscalationIDs) != 0 {
+		t.Fatalf("普通主对话提交异常: %+v", stub.chatCalls)
 	}
 	frameAfterChat := stripANSIForTest(m.Render(140, 38))
-	if strings.Contains(frameAfterChat, "[I ▲1 待介入]") {
-		t.Fatalf("回复主对话后顶栏升级红点应自动消解\n%s", frameAfterChat)
+	if !strings.Contains(frameAfterChat, "[I ▲1 待介入]") {
+		t.Fatalf("普通主对话不应误清顶栏待介入升级红点\n%s", frameAfterChat)
+	}
+
+	// 切回 Tab 3 选中未决升级项，按 r 逐条标记已处理后红点清零
+	runVNextKey(m, "3")
+	runVNextKey(m, "g")
+	frameEscFooter := stripANSIForTest(m.Render(140, 38))
+	if !strings.Contains(frameEscFooter, "r 标记已处理") {
+		t.Fatalf("Tab 3 选中未决升级项时底栏/红框应提示 r 标记已处理\n%s", frameEscFooter)
+	}
+	runVNextKey(m, "r")
+	frameAfterResolve := stripANSIForTest(m.Render(140, 38))
+	if strings.Contains(frameAfterResolve, "[I ▲1 待介入]") {
+		t.Fatalf("按 r 逐条消解后顶栏升级红点应清零\n%s", frameAfterResolve)
 	}
 }
 
@@ -2931,6 +3098,204 @@ func TestVNextTUIForumHumanAsyncFlow(t *testing.T) {
 	runVNextKey(m, "tab")
 	if !strings.Contains(stripANSIForTest(m.Render(150, 42)), "ADR-02") {
 		t.Fatal("再次按 Tab 应切回论坛帖子子页")
+	}
+	runVNextKey(m, "esc")
+}
+
+// TestVNextUsageTelemetryStoppedRevivableAndSelectiveResolve 验证 P0 遥测台账、stopped 可复活提示与升级项逐条消解闭环：
+// 1. SwarmSummary / SwarmDetail / AgentView 的 Usage 与 HolderUDS 完整解码并在顶栏、蜂群详情与成员检视器渲染；
+// 2. cost_known_turns==0（含已上报 Token 与完全未上报两种场景）绝不伪造 $0.00；
+// 3. stopped 成员在成员列表与右侧检视器清晰展示可复活提示与 Holder UDS；
+// 4. 在 3 裁决与 I 队列中按 r 逐条调用 POST /v1/swarms/{id}/escalations/{esc_id}/resolve 并刷新红点计数。
+func TestVNextUsageTelemetryStoppedRevivableAndSelectiveResolve(t *testing.T) {
+	t.Parallel()
+	workMain := filepath.Join(t.TempDir(), "repo-p0-telemetry")
+	stub := newVNextAPIStub("tok-p0-telemetry", workMain, filepath.Join(t.TempDir(), "repo-side"))
+
+	// 追加 1 个 stopped 可复活成员（已报 Token 但 cost_known_turns==0，验证绝不伪造 $0.00）与第 2 条待处理升级项。
+	stub.agents["sw-vnext-1"] = append(stub.agents["sw-vnext-1"], map[string]any{
+		"id":          "ag-paused",
+		"swarm_id":    "sw-vnext-1",
+		"name":        "paused-researcher",
+		"role":        "worker",
+		"state":       "stopped",
+		"parent_name": "coordinator",
+		"depth":       1,
+		"owner_id":    "owner:alice",
+		"node_id":     "node-leaf-gpu",
+		"harness":     "opencode",
+		"model":       "deepseek-r1",
+		"workspace":   "inherit",
+		"work_dir":    workMain,
+		"session_id":  "sess-paused-1",
+		"holder_uds":  "/tmp/nerv-swarm/holders/ag-paused.sock",
+		"footprint": map[string]any{
+			"owned_scope": "bench",
+			"age_turns":   2,
+			"badge":       "FRESH",
+		},
+		"usage": map[string]any{
+			"turns":                  2,
+			"usage_reported_turns":   2,
+			"billable_input_tokens":  3500,
+			"billable_output_tokens": 800,
+			"cache_read_tokens":      12000,
+			"known_cost_usd":         0,
+			"cost_known_turns":       0,
+			"cost_unknown_turns":     2,
+			"total_duration_ms":      5400,
+			"avg_duration_ms":        2700,
+			"usage_coverage":         "full",
+		},
+		"created_at": stub.now.Add(-8 * time.Minute).Format(time.RFC3339),
+		"updated_at": stub.now.Add(-3 * time.Minute).Format(time.RFC3339),
+	})
+	stub.escalations["sw-vnext-1"] = append(stub.escalations["sw-vnext-1"], map[string]any{
+		"id":           "esc-2",
+		"swarm_id":     "sw-vnext-1",
+		"slice_id":     "slice-bench",
+		"target_agent": "paused-researcher",
+		"escalated_to": "human",
+		"question":     "是否复活 paused-researcher 补充压测？",
+		"reason":       "等待人工决定是否续跑",
+		"resolved":     false,
+		"created_at":   stub.now.Add(-4 * time.Minute).Format(time.RFC3339),
+	})
+	stub.swarms["sw-vnext-1"]["pending_escalations"] = 2
+
+	ts := httptest.NewServer(stub.handler())
+	defer ts.Close()
+
+	// 未携带令牌调用 ResolveEscalation 必须返回 401，绝不吞错。
+	unauth := clitui.NewVNextBackend(clitui.VNextBackendConfig{BaseURL: ts.URL})
+	if _, err := unauth.ResolveEscalation(context.Background(), "sw-vnext-1", "esc-1"); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("未授权调用 ResolveEscalation 期望返回 401，实际: %v", err)
+	}
+
+	backend := clitui.NewVNextBackend(clitui.VNextBackendConfig{
+		BaseURL: ts.URL,
+		Token:   "tok-p0-telemetry",
+		NowFn:   func() time.Time { return stub.now },
+	})
+	snap, err := backend.FetchSnapshot(context.Background(), "sw-vnext-1", workMain)
+	if err != nil {
+		t.Fatalf("FetchSnapshot 失败: %v", err)
+	}
+
+	m := clitui.NewBoardTUIModelWithConfig(context.Background(), clitui.BoardTUIConfig{
+		Backend:      backend,
+		InitialSwarm: "sw-vnext-1",
+		Cwd:          workMain,
+		FetchFn: func(ctx context.Context, sid string) (clitui.BoardSnapshot, error) {
+			return backend.FetchSnapshot(ctx, sid, workMain)
+		},
+		NowFn:  func() time.Time { return stub.now },
+		Width:  150,
+		Height: 42,
+	})
+	m.ApplySnapshot(snap, nil)
+
+	// 1. 顶栏展示紧凑遥测与 ▲2 待介入；成员表对 stopped 成员展示 ↺ 可复活
+	frame0 := stripANSIForTest(m.Render(150, 42))
+	for _, want := range []string{
+		"[I ▲2 待介入]",
+		"Tok 18.2k/4.1k", "$0.192+", "42.6s", "[部分]",
+		"paused-r", "↺ 可复活",
+		"用量与耗时", "完整 (4/4 轮)", "入 5.2k · 出 1.1k", "$0.084",
+	} {
+		if !strings.Contains(frame0, want) {
+			t.Fatalf("Tab 1 遥测与可复活展示缺少 %q\n%s", want, frame0)
+		}
+	}
+
+	// 2. 选中 paused-researcher（深度排序：coordinator → paused-researcher → verifier → worker-r1）
+	runVNextKey(m, "j")
+	framePaused := stripANSIForTest(m.Render(150, 42))
+	for _, want := range []string{
+		"paused-researcher",
+		"↺ 已停止 · 可复活恢复",
+		"Holder 保活通道",
+		"入 3.5k · 出 800",
+		"读 12k · 写 0",
+		"未知（0/2 轮上报计费）",
+		"总 5.4s · 均 2.7s/轮",
+	} {
+		if !strings.Contains(framePaused, want) {
+			t.Fatalf("stopped 成员检视器缺少 %q\n%s", want, framePaused)
+		}
+	}
+	if strings.Contains(framePaused, "$0.00") {
+		t.Fatalf("cost_known_turns==0 时绝不能伪造 $0.00\n%s", framePaused)
+	}
+	// 放大查看运行信息中的 Holder UDS
+	runVNextKey(m, "enter")
+	runVNextKey(m, "G")
+	framePausedZoom := stripANSIForTest(m.Render(150, 42))
+	if !strings.Contains(framePausedZoom, "ag-paused.sock") {
+		t.Fatalf("成员详情放大视图应展示 Holder UDS\n%s", framePausedZoom)
+	}
+	runVNextKey(m, "esc")
+
+	// 3. 切到 verifier（usage_coverage == "none", cost_known_turns == 0），核验诚实展示未上报且不伪造 $0.00
+	runVNextKey(m, "j")
+	frameVerifier := stripANSIForTest(m.Render(150, 42))
+	for _, want := range []string{"未上报 (0/7 轮)", "驱动未上报", "未知（0/7 轮上报计费）", "总 10.0s"} {
+		if !strings.Contains(frameVerifier, want) {
+			t.Fatalf("none 覆盖度成员检视器缺少 %q\n%s", want, frameVerifier)
+		}
+	}
+	if strings.Contains(frameVerifier, "$0.00") {
+		t.Fatalf("none 覆盖度成员绝不能伪造 $0.00\n%s", frameVerifier)
+	}
+
+	// 4. 在 Tab 3 选中第 1 条未决升级（esc-1），按 r 逐条消解，验证精确调用 POST /escalations/esc-1/resolve 且保留 esc-2
+	runVNextKey(m, "3")
+	frameTab3Before := stripANSIForTest(m.Render(150, 42))
+	for _, want := range []string{"2 项待人工介入", "r 标记已处理", "[r 标记已处理]"} {
+		if !strings.Contains(frameTab3Before, want) {
+			t.Fatalf("Tab 3 缺少逐条消解提示 %q\n%s", want, frameTab3Before)
+		}
+	}
+	runVNextKey(m, "r")
+
+	stub.mu.Lock()
+	callsAfterFirst := append([][2]string(nil), stub.resolveCalls...)
+	stub.mu.Unlock()
+	if len(callsAfterFirst) != 1 || callsAfterFirst[0] != [2]string{"sw-vnext-1", "esc-1"} {
+		t.Fatalf("Tab 3 按 r 未精确调用 ResolveEscalation(sw-vnext-1, esc-1): %+v", callsAfterFirst)
+	}
+	frameTab3AfterOne := stripANSIForTest(m.Render(150, 42))
+	if !strings.Contains(frameTab3AfterOne, "[I ▲1 待介入]") || !strings.Contains(frameTab3AfterOne, "是否复活 paused-researcher") {
+		t.Fatalf("逐条消解 esc-1 后应仅余 1 条升级（esc-2）\n%s", frameTab3AfterOne)
+	}
+
+	// 5. 打开 I 待人工介入浮层，按 r 逐条消解剩余的 esc-2，验证红点彻底清零
+	runVNextKey(m, "I")
+	frameInbox := stripANSIForTest(m.Render(150, 42))
+	if !strings.Contains(frameInbox, "第 1 / 1 项") || !strings.Contains(frameInbox, "[r 标记已处理]") {
+		t.Fatalf("I 浮层应展示剩余 1 项升级与 [r 标记已处理] 按钮\n%s", frameInbox)
+	}
+	runVNextKey(m, "r")
+	stub.mu.Lock()
+	callsAfterSecond := append([][2]string(nil), stub.resolveCalls...)
+	stub.mu.Unlock()
+	if len(callsAfterSecond) != 2 || callsAfterSecond[1] != [2]string{"sw-vnext-1", "esc-2"} {
+		t.Fatalf("I 浮层按 r 未精确调用 ResolveEscalation(sw-vnext-1, esc-2): %+v", callsAfterSecond)
+	}
+	frameInboxEmpty := stripANSIForTest(m.Render(150, 42))
+	if !strings.Contains(frameInboxEmpty, "当前没有待人工介入事项") {
+		t.Fatalf("全部升级逐条消解后 I 浮层应展示空态提示\n%s", frameInboxEmpty)
+	}
+	runVNextKey(m, "esc")
+	if strings.Contains(stripANSIForTest(m.Render(150, 42)), "待介入]") {
+		t.Fatal("全部升级消解后顶栏不应残留待介入红点")
+	}
+
+	// 6. 打开 ? 帮助浮层确认已写明 r 逐条标记已处理说明
+	runVNextKey(m, "?")
+	frameHelp := stripANSIForTest(m.Render(150, 42))
+	if !strings.Contains(frameHelp, "逐条标记已处理") {
+		t.Fatalf("帮助浮层缺少 r 逐条标记已处理说明\n%s", frameHelp)
 	}
 	runVNextKey(m, "esc")
 }

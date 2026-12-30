@@ -92,14 +92,14 @@ func cmdVNextSearchMemory(parent context.Context, backend BoardBackend, projectI
 	}
 }
 
-func cmdVNextSendChat(parent context.Context, backend BoardBackend, swarmID, text string, refs []string) tea.Cmd {
+func cmdVNextSendChat(parent context.Context, backend BoardBackend, swarmID, text string, refs []string, resolveEscalationIDs ...string) tea.Cmd {
 	return func() tea.Msg {
 		if backend == nil {
 			return actionDoneMsg{message: "未连接到 nerv-swarm 服务端"}
 		}
 		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
 		defer cancel()
-		msg, head, err := backend.SendChat(ctx, swarmID, text, refs)
+		msg, head, err := backend.SendChat(ctx, swarmID, text, refs, resolveEscalationIDs...)
 		if err != nil {
 			return actionDoneMsg{message: fmt.Sprintf("发送主对话失败: %v", err)}
 		}
@@ -107,14 +107,53 @@ func cmdVNextSendChat(parent context.Context, backend BoardBackend, swarmID, tex
 		if seq == 0 && head > 0 {
 			seq = uint64(head)
 		}
+		toastMsg := fmt.Sprintf("已发送到主对话 #%d（已自动 @coordinator）", seq)
+		if len(resolveEscalationIDs) > 0 {
+			toastMsg = fmt.Sprintf("已发送到主对话 #%d（已 @coordinator 并消解对应升级项）", seq)
+		}
 		return actionDoneMsg{
 			ok:         true,
 			refresh:    true,
 			selectList: tabBoard,
 			selectKey:  fmt.Sprintf("msg:%d", seq),
-			message:    fmt.Sprintf("已发送到主对话 #%d（已自动 @coordinator）", seq),
+			message:    toastMsg,
 		}
 	}
+}
+
+func cmdVNextResolveEscalation(parent context.Context, backend BoardBackend, swarmID, escID string) tea.Cmd {
+	return func() tea.Msg {
+		if backend == nil {
+			return actionDoneMsg{message: "未连接到 nerv-swarm 服务端"}
+		}
+		ctx, cancel := context.WithTimeout(parentOrBg(parent), tuiActionTimeout)
+		defer cancel()
+		res, err := backend.ResolveEscalation(ctx, swarmID, escID)
+		if err != nil {
+			return actionDoneMsg{message: fmt.Sprintf("标记升级项已处理失败: %v", err)}
+		}
+		msg := fmt.Sprintf("已标记升级项 %s 为已处理", escID)
+		if res.ResolvedCount == 0 {
+			msg = fmt.Sprintf("升级项 %s 已处于已处理状态", escID)
+		}
+		return actionDoneMsg{
+			ok:      true,
+			refresh: true,
+			message: msg,
+		}
+	}
+}
+
+func (m *BoardTUIModel) triggerResolveEscalation(esc BoardArbiterEscalation) tea.Cmd {
+	if esc.Resolved {
+		return m.showToast(toastInfo, "该升级项已处于已处理状态")
+	}
+	sid := firstNonEmpty(esc.SwarmID, m.SelectedSwarm)
+	if sid == "" || strings.TrimSpace(esc.ID) == "" {
+		return m.showToast(toastWarn, "无法确定目标升级项标识")
+	}
+	m.pending("正在标记升级项已处理…")
+	return cmdVNextResolveEscalation(m.ctx, m.cfg.Backend, sid, esc.ID)
 }
 
 func cmdVNextStartSwarm(parent context.Context, backend BoardBackend, workDir, title string) tea.Cmd {
@@ -395,7 +434,13 @@ func (m *BoardTUIModel) vnextAgentsDoc(items []any, w int) (*listDoc, string) {
 			if ag.WorktreeDiff.Dirty {
 				tn = toneWarn
 			}
-			last = span{formatWorktreeDiffShort(ag.WorktreeDiff), t.fg(tn)}
+			txt := formatWorktreeDiffShort(ag.WorktreeDiff)
+			if strings.EqualFold(ag.State, "stopped") {
+				txt += " · ↺可复活"
+			}
+			last = span{txt, t.fg(tn)}
+		case strings.EqualFold(ag.State, "stopped"):
+			last = span{"↺ 可复活", t.fg(toneInfo)}
 		}
 
 		rows[i] = []span{
@@ -477,7 +522,7 @@ func (m *BoardTUIModel) vnextInboxDoc(items []any, w int) *listDoc {
 
 	if escEnd > 0 {
 		border := t.fg(toneDanger)
-		doc.note(buildBorderLine("╭", "─", "╮", fmt.Sprintf("%s %d 项待人工介入 · Enter 回复主控", tuiIconBlocked, escEnd), "", w-2, border, t.tones[toneDanger].solid, t.muted))
+		doc.note(buildBorderLine("╭", "─", "╮", fmt.Sprintf("%s %d 项待人工介入 · Enter 回复主控 · r 标记已处理", tuiIconBlocked, escEnd), "", w-2, border, t.tones[toneDanger].solid, t.muted))
 		for i, it := range items[:escEnd] {
 			esc := it.(BoardArbiterEscalation)
 			spans := []span{
@@ -737,6 +782,7 @@ func (m *BoardTUIModel) vnextDescribeSwarm(d *docBuilder, sw BoardSwarmItem) doc
 	if sw.CWDMatched {
 		d.kv(kvPair{"目录匹配", "当前工作目录"})
 	}
+	renderUsageSection(d, "用量与耗时", sw.Usage)
 	if agents := m.agentsWhere(func(ag BoardAgentItem) bool { return ag.SwarmID == sw.SwarmID }); len(agents) > 0 {
 		d.section("成员", fmt.Sprint(len(agents)))
 		m.agentRoster(d, agents, func(ag BoardAgentItem) string { return firstNonEmpty(ag.NodeID, "local") })
@@ -779,6 +825,7 @@ func (m *BoardTUIModel) vnextDescribeAgent(d *docBuilder, ag BoardAgentItem, ful
 			d.callout(toneDanger, title, firstNonEmpty(fp.LastErrorFingerprint, "等待 Fresh Arbiter 评估或自动换血"))
 		}
 	}
+	renderStoppedAgentCallout(d, ag)
 
 	d.section("Context 画像", "")
 	if fp == nil {
@@ -852,6 +899,8 @@ func (m *BoardTUIModel) vnextDescribeAgent(d *docBuilder, ag BoardAgentItem, ful
 	}
 	d.kv(kvPair{"层级", depthDesc})
 
+	renderUsageSection(d, "用量与耗时", ag.Usage)
+
 	if fp != nil && len(fp.TouchedPaths) > 0 {
 		d.section("触达路径", fmt.Sprintf("%d 个", len(fp.TouchedPaths)))
 		limit := len(fp.TouchedPaths)
@@ -892,6 +941,7 @@ func (m *BoardTUIModel) vnextDescribeAgent(d *docBuilder, ag BoardAgentItem, ful
 		kvPair{"思考强度", ag.Effort},
 		kvPair{"节点", firstNonEmpty(ag.NodeID, "local")},
 		kvPair{"会话 ID", ag.SessionID},
+		kvPair{"Holder", ag.HolderUDS},
 		kvPair{"成员 ID", ag.AgentID},
 	)
 	if ag.Brief != "" {
@@ -968,6 +1018,7 @@ func (m *BoardTUIModel) vnextDescribeEscalation(d *docBuilder, esc BoardArbiterE
 		kvPair{"上报目标", firstNonEmpty(esc.EscalatedTo, "human")},
 		kvPair{"切片 ID", esc.SliceID},
 		kvPair{"时间", longWhen(esc.CreatedAt)},
+		kvPair{"处理时间", longWhen(esc.ResolvedAt)},
 	)
 	if len(esc.ArtifactRefs) > 0 {
 		d.section("现场证据引用", fmt.Sprint(len(esc.ArtifactRefs)))
@@ -975,14 +1026,20 @@ func (m *BoardTUIModel) vnextDescribeEscalation(d *docBuilder, esc BoardArbiterE
 			d.text(ref, d.t.fg(toneInfo))
 		}
 	}
-	actions := []keyAction{actEnter("回复主控")}
+	status := statusView{tuiIconBlocked, "需拍板", toneDanger}
+	var actions []keyAction
+	if esc.Resolved {
+		status = statusView{tuiIconDone, "已处理", toneOK}
+	} else {
+		actions = append(actions, actEnter("回复主控"), act("r", "标记已处理"))
+	}
 	if findArtifactURIForSubject(esc) != "" {
 		actions = append(actions, act("v", "展开引用"))
 	}
 	return docView{
 		title:   "待人工介入",
 		heading: firstNonEmpty(esc.TargetAgent, esc.ID),
-		status:  statusView{tuiIconBlocked, "需拍板", toneDanger},
+		status:  status,
 		actions: actions,
 	}
 }
@@ -1233,6 +1290,7 @@ func (m *BoardTUIModel) vnextDescribeHub(d *docBuilder) docView {
 		kvPair{"待介入", fmt.Sprint(m.vnextPendingEscalationCount())},
 		kvPair{"实时通道", stream},
 	)
+	renderUsageSection(d, "全集群用量", m.clusterUsageSummary())
 	return docView{title: "nerv-swarm 算力池", heading: firstNonEmpty(m.Snapshot.NodeID, "local"), status: statusView{tuiIconSwarm, "观察窗", toneAccent}}
 }
 
@@ -1536,6 +1594,11 @@ func (m *BoardTUIModel) vnextInboxKey(ly *overlayLayer, ks string) tea.Cmd {
 			return nil
 		}
 		return m.openVNextEscalationReplyForm(esc)
+	case "r":
+		if !hasEsc {
+			return nil
+		}
+		return m.triggerResolveEscalation(esc)
 	case "v":
 		if !hasEsc {
 			return nil
@@ -1558,18 +1621,23 @@ func (m *BoardTUIModel) vnextInboxKey(ly *overlayLayer, ks string) tea.Cmd {
 
 // ---------- vNext 极简表单（主对话 / 升级回复 / 2 字段建群 / 停止蜂群） ----------
 
-func (m *BoardTUIModel) openVNextChatForm(swarmID, introNote string) tea.Cmd {
+func (m *BoardTUIModel) openVNextChatForm(swarmID, introNote, resolveEscID string) tea.Cmd {
 	sid := firstNonEmpty(strings.TrimSpace(swarmID), m.SelectedSwarm)
 	if sid == "" {
 		return m.needSwarm()
 	}
+	escID := strings.TrimSpace(resolveEscID)
 	return m.openForm(toneAccent, formState{
 		title: "主对话 · 发送给主控",
 		intro: func(d *docBuilder) {
 			if introNote != "" {
 				d.callout(toneWarn, "正在答复待介入升级", introNote)
 			}
-			d.lines = append(d.lines, d.t.muted.Render("唯一人类主对话入口：发送后服务端自动 @coordinator 并消解旧升级红点"))
+			if escID != "" {
+				d.lines = append(d.lines, d.t.muted.Render("唯一人类主对话入口：发送后服务端自动 @coordinator，并定向消解该升级项"))
+			} else {
+				d.lines = append(d.lines, d.t.muted.Render("唯一人类主对话入口：发送后服务端自动 @coordinator（不误清其他待介入升级）"))
+			}
 		},
 		fields: []formField{
 			m.areaField("正文", "输入指令或回复内容（支持多行）", 5),
@@ -1583,6 +1651,9 @@ func (m *BoardTUIModel) openVNextChatForm(swarmID, introNote string) tea.Cmd {
 			}
 			refs := splitCSV(strings.ReplaceAll(v[1], "，", ","))
 			m.pending("正在发送到主对话…")
+			if escID != "" {
+				return cmdVNextSendChat(m.ctx, m.cfg.Backend, sid, v[0], refs, escID), ""
+			}
 			return cmdVNextSendChat(m.ctx, m.cfg.Backend, sid, v[0], refs), ""
 		},
 	})
@@ -1594,7 +1665,7 @@ func (m *BoardTUIModel) openVNextEscalationReplyForm(esc BoardArbiterEscalation)
 	if esc.TargetAgent != "" {
 		note = "[" + esc.TargetAgent + "] " + note
 	}
-	return m.openVNextChatForm(sid, note)
+	return m.openVNextChatForm(sid, note, esc.ID)
 }
 
 func (m *BoardTUIModel) openVNextNewSwarmForm() tea.Cmd {
@@ -1670,7 +1741,7 @@ func (m *BoardTUIModel) vnextCommonCommands() []command {
 		add(a, func() tea.Cmd { return m.handleKey(key) })
 	}
 	if m.SelectedSwarm != "" && len(out) < 3 {
-		add(act("m", "主对话"), func() tea.Cmd { return m.openVNextChatForm(m.SelectedSwarm, "") })
+		add(act("m", "主对话"), func() tea.Cmd { return m.openVNextChatForm(m.SelectedSwarm, "", "") })
 	}
 	return out[:min(6, len(out))]
 }
@@ -1679,7 +1750,7 @@ func (m *BoardTUIModel) vnextGlobalCommands() []command {
 	press := func(key string) func() tea.Cmd { return func() tea.Cmd { return m.handleKey(key) } }
 	return []command{
 		{"发起新蜂群", "指定工作目录与可选目标，启动一组自治成员", "N", func() tea.Cmd { return m.openVNextNewSwarmForm() }},
-		{"发主对话消息", "直发当前蜂群 @coordinator 并自动消解旧升级红点", "m", func() tea.Cmd { return m.openVNextChatForm(m.SelectedSwarm, "") }},
+		{"发主对话消息", "直发当前蜂群 @coordinator（不误清无关待介入升级）", "m", func() tea.Cmd { return m.openVNextChatForm(m.SelectedSwarm, "", "") }},
 		{"新建会议室", "在当前蜂群创建自由讨论或异构盲评对抗会议室", "4 n", func() tea.Cmd { return m.openVNextNewRoomForm() }},
 		{"打开全局总览图", "1 次拉齐全部算力节点、项目、蜂群与成员", "M", press("M")},
 		{"打开论坛与记忆", "浏览项目异步论坛（发帖/回帖/置顶/搜索）与活记忆", "F", press("F")},
@@ -1714,12 +1785,13 @@ func (m *BoardTUIModel) vnextHelpBody(d *docBuilder) {
 		{"全局入口", [][2]string{
 			{"M", "全局拓扑图与节点能力矩阵（按 Enter 直接跳转）"},
 			{"F", "论坛与记忆（Tab 切论坛/活记忆，/ 即时搜帖，Enter 看帖，n 发帖，r 回帖，p 置顶/结帖）"},
-			{"I", "待人工介入队列（仅 Arbiter 升级项，按 Enter 直回主对话）"},
+			{"I", "待人工介入队列（Arbiter 升级项：Enter 回复并消解，r 逐条标记已处理）"},
 			{"N", "发起新蜂群（仅需工作目录与可选标题）"},
 		}},
 		{"蜂群观察与人机协同", [][2]string{
 			{"1 2 3 4", "成员画像 / 聊天 / 裁决与交付 / 会议室（盲评与人机异步讨论）"},
-			{"m", "主对话：直接向 @coordinator 发送指令，自动消解升级红点"},
+			{"m", "主对话：直接向 @coordinator 发送指令（回复具体升级项时仅消解该项）"},
+			{"r", "在 3 裁决或 I 队列选中未决升级项时逐条标记已处理；其余视图手动刷新"},
 			{"n / r / c", "在 4 会议室或详情卡内：新建会议室 / 人类异步发言（支持 @name） / 关闭会议室"},
 			{"n / r / p", "在 F 论坛内：发新帖 / 人类异步回帖（支持 @name） / 轮换状态（开放→置顶→已解决）"},
 			{"d", "查看选中成员或交付分支的 Unified Diff 着色浮层"},
@@ -1728,7 +1800,7 @@ func (m *BoardTUIModel) vnextHelpBody(d *docBuilder) {
 			{"X", "安全阀：停止当前蜂群（需输入确认）"},
 			{", .", "在聊天视图切换频道（含明文私信 dm:<peer>）"},
 			{"/", "筛选当前列表；在 F 论坛/活记忆中触发 CJK FTS5 全文搜索"},
-			{"r ? q", "手动刷新（非会议室/论坛页） / 本帮助 / 退出"},
+			{"? q", "本帮助 / 退出"},
 		}},
 	}
 	const keyW = 15
