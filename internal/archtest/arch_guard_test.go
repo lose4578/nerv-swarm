@@ -5,7 +5,8 @@
 //  3. internal/drivers/* 零驱动互导、零 localstore/SQLite/NATS、协议读路径禁用 bufio.Scanner；
 //  4. cmd/nerv-swarm 发行二进制传递闭包严禁 charm.land / bubbletea / connectrpc / clients/** / testing；
 //  5. clients/cli-tui 与 cmd/nerv-board 严格无头隔离；
-//  6. 未归类生产包硬报错、全部生产包严格无环 DAG 与反僵尸目录守卫。
+//  6. 内层包 vnext/{mcp,arbiter,api} 禁止反向导入组合根 vnext/app，且 vnext/mcp 与 vnext/arbiter 零直接互导；
+//  7. 未归类生产包硬报错、全部生产包严格无环 DAG 与反僵尸目录守卫。
 package archtest
 
 import (
@@ -507,7 +508,20 @@ func checkLocalAllowMatrix(from, to pkgRole, isTest bool) (string, bool) {
 		}
 		return "VNEXT_BRIDGE_BOUNDARY", false
 
-	case "VNEXT_MCP", "VNEXT_ARBITER", "VNEXT_API", "VNEXT_APP":
+	case "VNEXT_MCP", "VNEXT_ARBITER", "VNEXT_API":
+		if to.Kind == "VNEXT_APP" {
+			return "VNEXT_NO_IMPORT_APP", false
+		}
+		if (from.Kind == "VNEXT_MCP" && to.Kind == "VNEXT_ARBITER") ||
+			(from.Kind == "VNEXT_ARBITER" && to.Kind == "VNEXT_MCP") {
+			return "VNEXT_MCP_ARBITER_ISOLATION", false
+		}
+		if isVNextInnerRole(to) {
+			return "", true
+		}
+		return "VNEXT_INNER_BOUNDARY", false
+
+	case "VNEXT_APP":
 		if isVNextInnerRole(to) {
 			return "", true
 		}
@@ -832,6 +846,36 @@ func TestArchGuardNegativeCounterExamples(t *testing.T) {
 			relFile:  "vnext/mcp/bad_drv.go",
 			content:  "package mcp\nimport _ \"github.com/lose4578/nerv-swarm/internal/drivers/codex\"\n",
 			wantRule: "VNEXT_INNER_BOUNDARY",
+		},
+		{
+			name:     "组合根隔离：vnext/mcp 禁止反向导入 vnext/app",
+			relFile:  "vnext/mcp/bad_app.go",
+			content:  "package mcp\nimport _ \"github.com/lose4578/nerv-swarm/vnext/app\"\n",
+			wantRule: "VNEXT_NO_IMPORT_APP",
+		},
+		{
+			name:     "组合根隔离：vnext/arbiter 禁止反向导入 vnext/app",
+			relFile:  "vnext/arbiter/bad_app.go",
+			content:  "package arbiter\nimport _ \"github.com/lose4578/nerv-swarm/vnext/app\"\n",
+			wantRule: "VNEXT_NO_IMPORT_APP",
+		},
+		{
+			name:     "组合根隔离：vnext/api 禁止反向导入 vnext/app",
+			relFile:  "vnext/api/bad_app.go",
+			content:  "package api\nimport _ \"github.com/lose4578/nerv-swarm/vnext/app\"\n",
+			wantRule: "VNEXT_NO_IMPORT_APP",
+		},
+		{
+			name:     "内层隔离：vnext/mcp 禁止直接导入 vnext/arbiter",
+			relFile:  "vnext/mcp/bad_arbiter.go",
+			content:  "package mcp\nimport _ \"github.com/lose4578/nerv-swarm/vnext/arbiter\"\n",
+			wantRule: "VNEXT_MCP_ARBITER_ISOLATION",
+		},
+		{
+			name:     "内层隔离：vnext/arbiter 禁止直接导入 vnext/mcp",
+			relFile:  "vnext/arbiter/bad_mcp.go",
+			content:  "package arbiter\nimport _ \"github.com/lose4578/nerv-swarm/vnext/mcp\"\n",
+			wantRule: "VNEXT_MCP_ARBITER_ISOLATION",
 		},
 		{
 			name:     "vnext/api 禁止导入 connectrpc",

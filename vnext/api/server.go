@@ -39,8 +39,17 @@ type StartSwarmRequest struct {
 
 // ChatRequest 描述人类通过唯一干净主对话入口投递给 Coordinator 的指令。
 type ChatRequest struct {
-	Text string   `json:"text"`
-	Refs []string `json:"refs,omitempty"`
+	Text                 string   `json:"text"`
+	Refs                 []string `json:"refs,omitempty"`
+	ResolveEscalationIDs []string `json:"resolve_escalation_ids,omitempty"`
+}
+
+// ResolveEscalationResponse 描述 POST /v1/swarms/{id}/escalations/{esc_id}/resolve 的逐条消解响应。
+type ResolveEscalationResponse struct {
+	SwarmID       string                 `json:"swarm_id"`
+	EscalationID  string                 `json:"escalation_id"`
+	ResolvedCount int                    `json:"resolved_count"`
+	Escalation    core.ArbiterEscalation `json:"escalation"`
 }
 
 // SwarmController 为可选的蜂群生命周期与人类主对话控制扩展接口。
@@ -120,21 +129,27 @@ func (f EscalationResolverFunc) ResolveEscalationsBefore(ctx context.Context, sw
 	return f(ctx, swarmID, before)
 }
 
+// EscalationByIDResolver 按指定 ID 列表逐条消解指定蜂群下尚未解决的升级事项。
+type EscalationByIDResolver interface {
+	ResolveEscalationsByIDs(ctx context.Context, swarmID string, ids []string) (int, error)
+}
+
 // Deps 聚合纯 Headless 玻璃观察窗与单对话控制 API 所需的极简可注入依赖。
 type Deps struct {
-	Store              core.Store
-	Bus                core.EventBus
-	Auth               core.Authenticator
-	Authorizer         core.Authorizer
-	SwarmController    SwarmController
-	WorktreeDiff       WorktreeDiffReader
-	WorktreePatch      WorktreePatchReader
-	Pool               PoolReader
-	Arbiter            ArbiterReader
-	Escalations        EscalationReader
-	ResolveEscalations EscalationResolver
-	StartBlindRoom     func(ctx context.Context, req StartBlindRoomRequest) (core.Room, error)
-	NotifyMentions     func(ctx context.Context, notice MentionNotice) error
+	Store                   core.Store
+	Bus                     core.EventBus
+	Auth                    core.Authenticator
+	Authorizer              core.Authorizer
+	SwarmController         SwarmController
+	WorktreeDiff            WorktreeDiffReader
+	WorktreePatch           WorktreePatchReader
+	Pool                    PoolReader
+	Arbiter                 ArbiterReader
+	Escalations             EscalationReader
+	ResolveEscalations      EscalationResolver
+	ResolveEscalationsByIDs func(ctx context.Context, swarmID string, ids []string) (int, error)
+	StartBlindRoom          func(ctx context.Context, req StartBlindRoomRequest) (core.Room, error)
+	NotifyMentions          func(ctx context.Context, notice MentionNotice) error
 
 	// 可选运行时展示与传输参数（零值均走安全默认值）。
 	Version          string
@@ -161,10 +176,11 @@ type SwarmSummary struct {
 	ActiveAgents       int              `json:"active_agents"`
 	WorkingAgents      int              `json:"working_agents"`
 	WaitingAgents      int              `json:"waiting_agents"`
-	PendingEscalations int              `json:"pending_escalations"`
-	DebateCount        int              `json:"debate_count"`
-	CreatedAt          time.Time        `json:"created_at"`
-	UpdatedAt          time.Time        `json:"updated_at"`
+	PendingEscalations int                `json:"pending_escalations"`
+	DebateCount        int                `json:"debate_count"`
+	Usage              *core.UsageSummary `json:"usage,omitempty"`
+	CreatedAt          time.Time          `json:"created_at"`
+	UpdatedAt          time.Time          `json:"updated_at"`
 }
 
 // StatusResponse 描述 GET /v1/status 的全局节点池与活跃蜂群摘要响应。
@@ -213,6 +229,7 @@ type SwarmDetailResponse struct {
 	Rooms          []core.Room              `json:"rooms"`
 	ArbiterRecords []core.ArbiterRecord     `json:"arbiter_records"`
 	Escalations    []core.ArbiterEscalation `json:"escalations"`
+	Usage          *core.UsageSummary       `json:"usage,omitempty"`
 	Head           int64                    `json:"head"`
 }
 
@@ -245,10 +262,11 @@ type Server struct {
 	worktreeDiff       WorktreeDiffReader
 	worktreePatch      WorktreePatchReader
 	pool               PoolReader
-	arbiter            ArbiterReader
-	escalations        EscalationReader
-	resolveEscalations EscalationResolver
-	startBlindRoom     func(ctx context.Context, req StartBlindRoomRequest) (core.Room, error)
+	arbiter                 ArbiterReader
+	escalations             EscalationReader
+	resolveEscalations      EscalationResolver
+	resolveEscalationsByIDs func(ctx context.Context, swarmID string, ids []string) (int, error)
+	startBlindRoom          func(ctx context.Context, req StartBlindRoomRequest) (core.Room, error)
 	notifyMentions     func(ctx context.Context, notice MentionNotice) error
 	version            string
 	nodeID             string
@@ -325,10 +343,11 @@ func NewServer(deps Deps) (*Server, error) {
 		worktreeDiff:       deps.WorktreeDiff,
 		worktreePatch:      worktreePatch,
 		pool:               deps.Pool,
-		arbiter:            deps.Arbiter,
-		escalations:        deps.Escalations,
-		resolveEscalations: deps.ResolveEscalations,
-		startBlindRoom:     deps.StartBlindRoom,
+		arbiter:                 deps.Arbiter,
+		escalations:             deps.Escalations,
+		resolveEscalations:      deps.ResolveEscalations,
+		resolveEscalationsByIDs: deps.ResolveEscalationsByIDs,
+		startBlindRoom:          deps.StartBlindRoom,
 		notifyMentions:     deps.NotifyMentions,
 		version:            strings.TrimSpace(deps.Version),
 		nodeID:             strings.TrimSpace(deps.NodeID),
@@ -377,6 +396,9 @@ func (s *Server) buildHandler() http.Handler {
 	agentDiffResource := func(r *http.Request) string {
 		return "swarm:" + strings.TrimSpace(r.PathValue("id")) + ":agent:" + strings.TrimSpace(r.PathValue("name")) + ":diff"
 	}
+	escalationResource := func(r *http.Request) string {
+		return "swarm:" + strings.TrimSpace(r.PathValue("id")) + ":escalation:" + strings.TrimSpace(r.PathValue("esc_id"))
+	}
 	artifactResource := func(r *http.Request) string {
 		raw := strings.TrimSpace(r.PathValue("sha256"))
 		if sha, err := core.ParseArtifactURI(raw); err == nil {
@@ -417,6 +439,8 @@ func (s *Server) buildHandler() http.Handler {
 		s.authMW.WrapFunc(ActionMessagesRead, swarmResource, swarmIDFromPath, s.handleGetMessages))
 	mux.Handle("POST /v1/swarms/{id}/chat",
 		s.authMW.WrapFunc(ActionChatSend, swarmResource, swarmIDFromPath, s.handlePostChat))
+	mux.Handle("POST /v1/swarms/{id}/escalations/{esc_id}/resolve",
+		s.authMW.WrapFunc(ActionEscalationsResolve, escalationResource, swarmIDFromPath, s.handleResolveEscalation))
 	mux.Handle("GET /v1/swarms/{id}/agents/{name}/diff",
 		s.authMW.WrapFunc(ActionAgentDiffRead, agentDiffResource, swarmIDFromPath, s.handleGetAgentDiff))
 	mux.Handle("GET /v1/swarms/{id}/events",
@@ -745,8 +769,14 @@ func (s *Server) handleGetSwarm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	swarmUsage, usageByAgent := s.resolveSwarmUsage(ctx, swarmID, agents)
+
 	agentViews := make([]AgentView, 0, len(agents))
 	for _, a := range agents {
+		if u, ok := usageByAgent[a.Name]; ok && u.Turns > 0 {
+			uCopy := u
+			a.Usage = &uCopy
+		}
 		view := AgentView{AgentInfo: a}
 		if s.shouldReadWorktreeDiff(a) {
 			diff, diffErr := s.worktreeDiff.DiffStat(ctx, a.WorkDir)
@@ -773,6 +803,7 @@ func (s *Server) handleGetSwarm(w http.ResponseWriter, r *http.Request) {
 		Rooms:          rooms,
 		ArbiterRecords: arbiterRecords,
 		Escalations:    escalations,
+		Usage:          &swarmUsage,
 		Head:           head,
 	})
 }
@@ -932,7 +963,6 @@ func (s *Server) handlePostChat(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, err)
 			return
 		}
-		s.resolveSwarmEscalations(ctx, swarmID, saved.CreatedAt)
 		writeJSON(w, http.StatusCreated, ChatResponse{
 			Message: saved,
 			Head:    saved.Seq,
@@ -1008,12 +1038,73 @@ func (s *Server) handlePostChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.resolveSwarmEscalations(ctx, swarmID, saved.CreatedAt)
+	if ids := dedupeStrings(req.ResolveEscalationIDs); len(ids) > 0 {
+		if _, err := s.resolveSwarmEscalationsByIDs(ctx, swarmID, ids); err != nil {
+			writeAPIError(w, fmt.Errorf("按指定 ID 消解升级事项失败: %w", err))
+			return
+		}
+	}
 	s.bus.Publish(core.NewMessageEvent(saved))
 
 	writeJSON(w, http.StatusCreated, ChatResponse{
 		Message: saved,
 		Head:    saved.Seq,
+	})
+}
+
+func (s *Server) handleResolveEscalation(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	swarmID := strings.TrimSpace(r.PathValue("id"))
+	escID := strings.TrimSpace(r.PathValue("esc_id"))
+	if swarmID == "" || escID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "swarm id 与 esc_id 不能为空")
+		return
+	}
+	if _, err := s.store.GetSwarm(ctx, swarmID); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+
+	allEscs, err := s.listEscalations(ctx, swarmID, true)
+	if err != nil {
+		writeAPIError(w, fmt.Errorf("读取蜂群升级事项失败: %w", err))
+		return
+	}
+	var target *core.ArbiterEscalation
+	for i := range allEscs {
+		if allEscs[i].ID == escID {
+			cp := allEscs[i]
+			target = &cp
+			break
+		}
+	}
+	if target == nil {
+		writeAPIError(w, fmt.Errorf("%w: 升级事项 %s 不存在", core.ErrNotFound, escID))
+		return
+	}
+
+	resolvedCount, err := s.resolveSwarmEscalationsByIDs(ctx, swarmID, []string{escID})
+	if err != nil {
+		writeAPIError(w, fmt.Errorf("消解升级事项 %s 失败: %w", escID, err))
+		return
+	}
+
+	// 回读最新状态以便返回准确 resolved_at。
+	updated := *target
+	if afterEscs, rErr := s.listEscalations(ctx, swarmID, true); rErr == nil {
+		for i := range afterEscs {
+			if afterEscs[i].ID == escID {
+				updated = afterEscs[i]
+				break
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, ResolveEscalationResponse{
+		SwarmID:       swarmID,
+		EscalationID:  escID,
+		ResolvedCount: resolvedCount,
+		Escalation:    updated,
 	})
 }
 
@@ -1145,16 +1236,80 @@ func (s *Server) listEscalations(ctx context.Context, swarmID string, includeRes
 	return escs, nil
 }
 
-func (s *Server) resolveSwarmEscalations(ctx context.Context, swarmID string, msgTime time.Time) {
-	before := s.now().UTC()
-	if !msgTime.IsZero() && msgTime.UTC().After(before) {
-		before = msgTime.UTC()
+func (s *Server) resolveSwarmEscalationsByIDs(ctx context.Context, swarmID string, ids []string) (int, error) {
+	cleanIDs := dedupeStrings(ids)
+	if len(cleanIDs) == 0 {
+		return 0, nil
 	}
-	if s.resolveEscalations != nil {
-		_, _ = s.resolveEscalations.ResolveEscalationsBefore(ctx, swarmID, before)
-		return
+	if s.resolveEscalationsByIDs != nil {
+		return s.resolveEscalationsByIDs(ctx, swarmID, cleanIDs)
 	}
-	_, _ = s.store.ResolveEscalationsBefore(ctx, swarmID, before)
+	if r, ok := s.store.(EscalationByIDResolver); ok {
+		return r.ResolveEscalationsByIDs(ctx, swarmID, cleanIDs)
+	}
+	// 兼容仅实现基础 core.Store 的极简测试存储：基于 ListEscalations + SaveEscalation 精确逐条消解。
+	pending, err := s.store.ListEscalations(ctx, swarmID, false)
+	if err != nil {
+		return 0, err
+	}
+	want := make(map[string]struct{}, len(cleanIDs))
+	for _, id := range cleanIDs {
+		want[id] = struct{}{}
+	}
+	now := s.now().UTC()
+	resolved := 0
+	for _, esc := range pending {
+		if _, ok := want[esc.ID]; !ok {
+			continue
+		}
+		esc.Resolved = true
+		rt := now
+		esc.ResolvedAt = &rt
+		if err := s.store.SaveEscalation(ctx, esc); err != nil {
+			return resolved, err
+		}
+		resolved++
+	}
+	return resolved, nil
+}
+
+func (s *Server) resolveSwarmUsage(ctx context.Context, swarmID string, agents []core.AgentInfo) (core.UsageSummary, map[string]core.UsageSummary) {
+	if us, ok := s.store.(core.UsageStore); ok {
+		if sum, byAgent, err := us.GetSwarmUsage(ctx, swarmID); err == nil && sum.Turns > 0 {
+			return sum, byAgent
+		}
+	}
+	byAgent := make(map[string]core.UsageSummary)
+	var total core.UsageSummary
+	for _, a := range agents {
+		if a.Usage == nil || a.Usage.Turns <= 0 {
+			continue
+		}
+		u := *a.Usage
+		if !u.UsageCoverage.Valid() {
+			u.UsageCoverage = core.ComputeUsageCoverage(u.Turns, u.UsageReportedTurns)
+		}
+		if u.AvgDurationMs == 0 && u.TotalDurationMs > 0 {
+			u.AvgDurationMs = u.TotalDurationMs / int64(u.Turns)
+		}
+		byAgent[a.Name] = u
+
+		total.Turns += u.Turns
+		total.UsageReportedTurns += u.UsageReportedTurns
+		total.BillableInputTokens += u.BillableInputTokens
+		total.BillableOutputTokens += u.BillableOutputTokens
+		total.CacheReadTokens += u.CacheReadTokens
+		total.CacheWriteTokens += u.CacheWriteTokens
+		total.KnownCostUSD += u.KnownCostUSD
+		total.CostKnownTurns += u.CostKnownTurns
+		total.CostUnknownTurns += u.CostUnknownTurns
+		total.TotalDurationMs += u.TotalDurationMs
+	}
+	if total.Turns > 0 {
+		total.AvgDurationMs = total.TotalDurationMs / int64(total.Turns)
+	}
+	total.UsageCoverage = core.ComputeUsageCoverage(total.Turns, total.UsageReportedTurns)
+	return total, byAgent
 }
 
 func (s *Server) buildSwarmSummary(ctx context.Context, sw core.SwarmInfo) (SwarmSummary, []core.AgentInfo, error) {
@@ -1184,6 +1339,13 @@ func (s *Server) buildSwarmSummary(ctx context.Context, sw core.SwarmInfo) (Swar
 			waitingAgents++
 		}
 	}
+	swarmUsage, usageByAgent := s.resolveSwarmUsage(ctx, sw.ID, agents)
+	for i := range agents {
+		if u, ok := usageByAgent[agents[i].Name]; ok && u.Turns > 0 {
+			uCopy := u
+			agents[i].Usage = &uCopy
+		}
+	}
 	return SwarmSummary{
 		ID:                 sw.ID,
 		Title:              sw.Title,
@@ -1198,6 +1360,7 @@ func (s *Server) buildSwarmSummary(ctx context.Context, sw core.SwarmInfo) (Swar
 		WaitingAgents:      waitingAgents,
 		PendingEscalations: len(pendingEscs),
 		DebateCount:        len(debates),
+		Usage:              &swarmUsage,
 		CreatedAt:          sw.CreatedAt,
 		UpdatedAt:          sw.UpdatedAt,
 	}, agents, nil

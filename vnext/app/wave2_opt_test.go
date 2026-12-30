@@ -446,18 +446,32 @@ func TestWave2SQLiteRestartRecoveryDiffPatchAndDebateModelE2E(t *testing.T) {
 		t.Fatalf("重启后 arbiter_records/escalations 未完整恢复: recs=%+v escs=%+v", detail.ArbiterRecords, detail.Escalations)
 	}
 
-	// POST /v1/swarms/{id}/chat 自动消解旧升级项。
+	// POST /v1/swarms/{id}/chat 不传 resolve_escalation_ids 时不暴力清空待处理升级项；
+	// 传入指定 resolve_escalation_ids 后精准消解对应升级项。
 	code, _, raw = doAPIJSON(t, httpClient, http.MethodPost, rt2.BaseURL()+"/v1/swarms/"+swarmID+"/chat", "", api.ChatRequest{
-		Text: "保留旧兼容接口，按此推进",
+		Text: "普通同步消息，不消解旧升级项",
 	}, nil)
 	if code != http.StatusCreated {
-		t.Fatalf("POST /chat 失败: %d %s", code, string(raw))
+		t.Fatalf("普通 POST /chat 失败: %d %s", code, string(raw))
+	}
+	var listMid api.ListSwarmsResponse
+	_, _, _ = doAPIJSON(t, httpClient, http.MethodGet, rt2.BaseURL()+"/v1/swarms", "", nil, &listMid)
+	if listMid.Swarms[0].PendingEscalations != 1 {
+		t.Fatalf("不传 resolve_escalation_ids 时 pending_escalations 应保持 1，实际 %d", listMid.Swarms[0].PendingEscalations)
+	}
+
+	code, _, raw = doAPIJSON(t, httpClient, http.MethodPost, rt2.BaseURL()+"/v1/swarms/"+swarmID+"/chat", "", api.ChatRequest{
+		Text:                 "保留旧兼容接口，按此推进",
+		ResolveEscalationIDs: []string{detail.Escalations[0].ID},
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("带 resolve_escalation_ids 的 POST /chat 失败: %d %s", code, string(raw))
 	}
 
 	var listAfter api.ListSwarmsResponse
 	_, _, _ = doAPIJSON(t, httpClient, http.MethodGet, rt2.BaseURL()+"/v1/swarms", "", nil, &listAfter)
 	if listAfter.Swarms[0].PendingEscalations != 0 {
-		t.Fatalf("chat 后 pending_escalations 应归零，实际 %d", listAfter.Swarms[0].PendingEscalations)
+		t.Fatalf("指定消解后 pending_escalations 应归零，实际 %d", listAfter.Swarms[0].PendingEscalations)
 	}
 }
 

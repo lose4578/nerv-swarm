@@ -79,6 +79,7 @@ type Config struct {
 	VerdictHandler        VerdictHandler
 	PoolProvider          PoolProvider
 	OnMemberCursorAdvance func(swarmID, agentName string, seq int64)
+	OnMemberSeqsSeen      func(swarmID, agentName string, seqs []int64)
 	OnAgentDone           func(swarmID, agentName string)
 	MCPBaseURL            string
 	LocalNodeID        string
@@ -125,6 +126,7 @@ type Engine struct {
 	verdictHandler        VerdictHandler
 	poolProvider          PoolProvider
 	onMemberCursorAdvance func(swarmID, agentName string, seq int64)
+	onMemberSeqsSeen      func(swarmID, agentName string, seqs []int64)
 	onAgentDone           func(swarmID, agentName string)
 	mcpBaseURL            string
 	localNodeID        string
@@ -143,6 +145,7 @@ type Engine struct {
 	sessions            map[string]core.SessionHandle
 	sessionTokens       map[string]SessionBinding
 	worktreeBaseCommits map[string]string
+	memberSeenSeq       map[string]int64
 
 	waitMu     sync.RWMutex
 	waitCounts map[string]int
@@ -222,6 +225,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 		verdictHandler:        cfg.VerdictHandler,
 		poolProvider:          cfg.PoolProvider,
 		onMemberCursorAdvance: cfg.OnMemberCursorAdvance,
+		onMemberSeqsSeen:      cfg.OnMemberSeqsSeen,
 		onAgentDone:           cfg.OnAgentDone,
 		mcpBaseURL:            strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
 		localNodeID:        localNode,
@@ -238,7 +242,8 @@ func NewEngine(cfg Config) (*Engine, error) {
 		sessions:            make(map[string]core.SessionHandle),
 		sessionTokens:       make(map[string]SessionBinding),
 		worktreeBaseCommits: make(map[string]string),
-		waitCounts:         make(map[string]int),
+		memberSeenSeq:       make(map[string]int64),
+		waitCounts:          make(map[string]int),
 		bgCtx:              bgCtx,
 		bgCancel:           bgCancel,
 	}, nil
@@ -310,6 +315,32 @@ func (e *Engine) lookupSessionToken(token string) (SessionBinding, bool) {
 	return b, ok
 }
 
+// RevokeAgentTokens 吊销指定成员的全部非 Arbiter 会话归因令牌（复活重签令牌前调用）。
+func (e *Engine) RevokeAgentTokens(swarmID, agentName string) {
+	e.revokeAgentTokens(swarmID, agentName)
+}
+
+// RevokeAgentTokensExcept 吊销指定成员除 keepToken 外的全部旧非 Arbiter 归因令牌，
+// 确保新进程启动成功后再原子吊销旧令牌，避免启动失败或 Reattach 存活进程时误伤。
+func (e *Engine) RevokeAgentTokensExcept(swarmID, agentName, keepToken string) {
+	sid := strings.TrimSpace(swarmID)
+	name := strings.TrimSpace(agentName)
+	keep := strings.TrimSpace(keepToken)
+	if sid == "" || name == "" {
+		return
+	}
+	e.mu.Lock()
+	for tok, b := range e.sessionTokens {
+		if tok == keep {
+			continue
+		}
+		if b.SwarmID == sid && strings.EqualFold(b.AgentName, name) && b.Role != core.AgentRoleArbiter {
+			delete(e.sessionTokens, tok)
+		}
+	}
+	e.mu.Unlock()
+}
+
 func (e *Engine) revokeAgentTokens(swarmID, agentName string) {
 	sid := strings.TrimSpace(swarmID)
 	name := strings.TrimSpace(agentName)
@@ -356,8 +387,24 @@ func (e *Engine) decWaitCount(swarmID, agentName string) {
 	e.waitMu.Unlock()
 }
 
+func (e *Engine) getMemberSeenSeq(ctx context.Context, swarmID, agentName string) int64 {
+	sid := strings.TrimSpace(swarmID)
+	name := strings.TrimSpace(agentName)
+	if sid == "" || name == "" {
+		return 0
+	}
+	k := sessionKey(sid, name)
+	e.mu.RLock()
+	seen := e.memberSeenSeq[k]
+	e.mu.RUnlock()
+	if a, found, err := e.lookupCallerAgent(ctx, sid, name); err == nil && found && a.LastSeq > seen {
+		seen = a.LastSeq
+	}
+	return seen
+}
+
 func (e *Engine) advanceMemberCursor(swarmID, agentName string, seq int64) {
-	if seq <= 0 || e.onMemberCursorAdvance == nil {
+	if seq <= 0 {
 		return
 	}
 	sid := strings.TrimSpace(swarmID)
@@ -365,7 +412,27 @@ func (e *Engine) advanceMemberCursor(swarmID, agentName string, seq int64) {
 	if sid == "" || name == "" {
 		return
 	}
-	e.onMemberCursorAdvance(sid, name, seq)
+	k := sessionKey(sid, name)
+	e.mu.Lock()
+	if seq > e.memberSeenSeq[k] {
+		e.memberSeenSeq[k] = seq
+	}
+	e.mu.Unlock()
+	if e.onMemberCursorAdvance != nil {
+		e.onMemberCursorAdvance(sid, name, seq)
+	}
+}
+
+func (e *Engine) markMemberSeqsSeen(swarmID, agentName string, seqs []int64) {
+	if len(seqs) == 0 || e.onMemberSeqsSeen == nil {
+		return
+	}
+	sid := strings.TrimSpace(swarmID)
+	name := strings.TrimSpace(agentName)
+	if sid == "" || name == "" {
+		return
+	}
+	e.onMemberSeqsSeen(sid, name, seqs)
 }
 
 // isToolCallPermitted 统一裁决端点角色是否允许调用指定工具：
@@ -801,6 +868,30 @@ func (e *Engine) requireSwarm(ctx context.Context, swarmID string) (core.SwarmIn
 
 func sessionKey(swarmID, agentName string) string {
 	return strings.TrimSpace(swarmID) + "\x00" + strings.ToLower(strings.TrimSpace(agentName))
+}
+
+// BindSession 登记或刷新成员对应的运行时会话句柄（供重启恢复与复活四表同步调用）。
+func (e *Engine) BindSession(swarmID, agentName string, handle core.SessionHandle) {
+	e.setSession(swarmID, agentName, handle)
+}
+
+// UnbindSession 注销成员对应的运行时会话句柄。
+func (e *Engine) UnbindSession(swarmID, agentName string) {
+	e.popSession(swarmID, agentName)
+}
+
+// UnbindSessionIfMatch 仅当当前绑定会话的 AgentID 一致时注销，防止迟到退出事件误删已复活的新会话。
+func (e *Engine) UnbindSessionIfMatch(swarmID, agentName, agentID string) {
+	id := strings.TrimSpace(agentID)
+	if id == "" {
+		return
+	}
+	k := sessionKey(swarmID, agentName)
+	e.mu.Lock()
+	if cur, ok := e.sessions[k]; ok && cur.AgentID == id {
+		delete(e.sessions, k)
+	}
+	e.mu.Unlock()
 }
 
 func (e *Engine) setSession(swarmID, agentName string, handle core.SessionHandle) {

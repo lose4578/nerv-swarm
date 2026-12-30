@@ -93,7 +93,7 @@ func (b *MemoryBus) Publish(event BusEvent) {
 		b.history[swarmID] = hist
 
 		for _, w := range b.waiters {
-			if matchesWaitFilter(ev, w.filter) {
+			if MatchesWaitFilter(ev, w.filter) {
 				select {
 				case w.ch <- struct{}{}:
 				default:
@@ -197,28 +197,56 @@ func (b *MemoryBus) Subscribe(swarmID string) (<-chan BusEvent, func()) {
 	return sub.ch, cancel
 }
 
+// MinBufferedSeq 返回内存总线当前为指定蜂群保留的最小消息事件 Seq；
+// 若该蜂群缓冲为空（冷启动）或不含任何消息事件，返回 0，供 wait 触发存储回查。
+func (b *MemoryBus) MinBufferedSeq(swarmID string) int64 {
+	id := strings.TrimSpace(swarmID)
+	if id == "" {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var minSeq int64
+	for _, ev := range b.history[id] {
+		if ev.Kind != BusEventMessage || ev.Seq <= 0 {
+			continue
+		}
+		if minSeq == 0 || ev.Seq < minSeq {
+			minSeq = ev.Seq
+		}
+	}
+	return minSeq
+}
+
 func (b *MemoryBus) collectMatchedLocked(filter WaitFilter) []BusEvent {
 	var matched []BusEvent
 	for _, ev := range b.history[filter.SwarmID] {
-		if matchesWaitFilter(ev, filter) {
+		if MatchesWaitFilter(ev, filter) {
 			matched = append(matched, cloneBusEvent(ev))
 		}
 	}
 	return matched
 }
 
-func matchesWaitFilter(ev BusEvent, f WaitFilter) bool {
+// MatchesWaitFilter 判定单条事件是否命中等待过滤条件（含 DM 参与者读侧隔离、组前缀匹配与主控结单唤醒）。
+func MatchesWaitFilter(ev BusEvent, f WaitFilter) bool {
 	if ev.Kind != BusEventMessage {
 		return false
 	}
 	if ev.SwarmID != f.SwarmID || ev.Seq <= f.Since {
 		return false
 	}
-	if f.Channel != "" && ev.Channel != f.Channel {
+	if f.Channel != "" && !channelMatchesWaitFilter(ev.Channel, ev.Sender, f.Channel) {
 		return false
 	}
 	if f.MemberName != "" && strings.EqualFold(ev.Sender, f.MemberName) {
 		return false
+	}
+	// 非主控成员绝不能通过 wait（含 mentions_only=false）窃听第三方私聊。
+	if IsDMChannel(ev.Channel) && f.MemberName != "" && !strings.EqualFold(f.MemberName, "coordinator") {
+		if !DMChannelInvolves(ev.Channel, ev.Sender, f.MemberName) {
+			return false
+		}
 	}
 	if !f.MentionsOnly {
 		return true
@@ -226,7 +254,7 @@ func matchesWaitFilter(ev BusEvent, f WaitFilter) bool {
 	if strings.EqualFold(f.MemberName, "coordinator") && ev.Message != nil && ev.Message.Done {
 		return true
 	}
-	if strings.EqualFold(ev.Channel, "dm:"+f.MemberName) {
+	if DMChannelInvolves(ev.Channel, ev.Sender, f.MemberName) {
 		return true
 	}
 	for _, m := range ev.Mentions {
@@ -235,6 +263,26 @@ func matchesWaitFilter(ev BusEvent, f WaitFilter) bool {
 		}
 	}
 	return false
+}
+
+// channelMatchesWaitFilter 判定事件频道是否命中等待过滤频道，支持规范双段私聊兼容历史单段行。
+func channelMatchesWaitFilter(evChannel, evSender, filterChannel string) bool {
+	if evChannel == filterChannel {
+		return true
+	}
+	a, b, canonical := ParseDMChannel(filterChannel)
+	if !canonical {
+		return false
+	}
+	ea, eb, ec := ParseDMChannel(evChannel)
+	if ea == "" {
+		return false
+	}
+	if ec {
+		return ea == a && eb == b
+	}
+	sender := strings.ToLower(strings.TrimSpace(evSender))
+	return (ea == a && sender == b) || (ea == b && sender == a)
 }
 
 // matchesGroupPrefix 判定形如 worker-1 的编号成员是否命中组前缀 @worker。

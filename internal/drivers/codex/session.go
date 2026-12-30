@@ -44,6 +44,12 @@ type pendingApproval struct {
 	req              spi.PendingNativeRequest
 }
 
+type codexUsageTotals struct {
+	input       int64
+	cachedInput int64
+	output      int64
+}
+
 type codexSession struct {
 	ownerID    string
 	nodeID     string
@@ -78,6 +84,11 @@ type codexSession struct {
 	compactCount            int
 	unpairedThreadCompacted map[spi.TurnID]int
 	unpairedItemCompacted   map[spi.TurnID]int
+	lastSeenTotal           codexUsageTotals
+	hasLastSeenTotal        bool
+	turnUsageTurnID         spi.TurnID
+	turnUsageBase           codexUsageTotals
+	turnUsageBaseSet        bool
 	pending                 map[string]*pendingApproval
 	resolvedWaiters         map[string]chan struct{}
 	facts                   *shared.FactBroadcaster
@@ -794,25 +805,34 @@ func truncateErrorDetail(s string) string {
 }
 
 type codexTokenBreakdown struct {
-	InputTokens       int64 `json:"inputTokens"`
-	InputTokensSnake  int64 `json:"input_tokens"`
-	OutputTokens      int64 `json:"outputTokens"`
-	OutputTokensSnake int64 `json:"output_tokens"`
+	InputTokens            int64 `json:"inputTokens"`
+	InputTokensSnake       int64 `json:"input_tokens"`
+	CachedInputTokens      int64 `json:"cachedInputTokens"`
+	CachedInputTokensSnake int64 `json:"cached_input_tokens"`
+	OutputTokens           int64 `json:"outputTokens"`
+	OutputTokensSnake      int64 `json:"output_tokens"`
 }
 
-func (b codexTokenBreakdown) normalized() (inputTokens, outputTokens int64, ok bool) {
+func (b codexTokenBreakdown) normalized() (inputTokens, cachedInputTokens, outputTokens int64, ok bool) {
 	in := b.InputTokens
 	if in == 0 {
 		in = b.InputTokensSnake
+	}
+	cached := b.CachedInputTokens
+	if cached == 0 {
+		cached = b.CachedInputTokensSnake
 	}
 	out := b.OutputTokens
 	if out == 0 {
 		out = b.OutputTokensSnake
 	}
-	if in < 0 || out < 0 || (in == 0 && out == 0) {
-		return 0, 0, false
+	if in < 0 || cached < 0 || out < 0 || (in == 0 && out == 0) {
+		return 0, 0, 0, false
 	}
-	return in, out, true
+	if cached > in {
+		cached = in
+	}
+	return in, cached, out, true
 }
 
 type codexThreadTokenUsage struct {
@@ -918,19 +938,6 @@ func (s *codexSession) handleCodexTokenUsageUpdated(frameOffset uint64, rawParam
 		return
 	}
 
-	// 优先采用 last（最近一次模型调用的实时上下文占用）；若缺失或全零再回退 total。
-	var inTokens, outTokens int64
-	var ok bool
-	if usage.Last != nil {
-		inTokens, outTokens, ok = usage.Last.normalized()
-	}
-	if !ok && usage.Total != nil {
-		inTokens, outTokens, ok = usage.Total.normalized()
-	}
-	if !ok {
-		return
-	}
-
 	var ctxWindow int64
 	if usage.ModelContextWindow != nil && *usage.ModelContextWindow > 0 {
 		ctxWindow = *usage.ModelContextWindow
@@ -948,16 +955,85 @@ func (s *codexSession) handleCodexTokenUsageUpdated(frameOffset uint64, rawParam
 		s.stateMu.Unlock()
 	}
 
-	s.emitFact(spi.DriverFact{
-		Offset:        s.nextOffset(frameOffset),
-		Kind:          spi.DriverFactUsage,
-		InstanceID:    s.instanceID,
-		RunEpoch:      s.runEpoch,
-		ConnEpoch:     s.connEpoch,
-		TurnID:        turnID,
-		InputTokens:   inTokens,
-		OutputTokens:  outTokens,
-		ContextWindow: ctxWindow,
-		ObservedAt:    time.Now(),
-	})
+	// 1. 上下文占用快照（context_snapshot）：优先采用 usage.Last（最近一次模型调用实时占用），
+	// 若 last 缺失或全零再回退 usage.Total。
+	var snapIn, snapOut int64
+	var snapOK bool
+	if usage.Last != nil {
+		snapIn, _, snapOut, snapOK = usage.Last.normalized()
+	}
+	var totIn, totCached, totOut int64
+	var totOK bool
+	if usage.Total != nil {
+		totIn, totCached, totOut, totOK = usage.Total.normalized()
+	}
+	if !snapOK && totOK {
+		snapIn, snapOut, snapOK = totIn, totOut, true
+	}
+	if snapOK {
+		s.emitFact(spi.DriverFact{
+			Offset:        s.nextOffset(frameOffset),
+			Kind:          spi.DriverFactUsage,
+			InstanceID:    s.instanceID,
+			RunEpoch:      s.runEpoch,
+			ConnEpoch:     s.connEpoch,
+			TurnID:        turnID,
+			UsageScope:    spi.UsageScopeContextSnapshot,
+			InputTokens:   snapIn,
+			OutputTokens:  snapOut,
+			ContextWindow: ctxWindow,
+			ObservedAt:    time.Now(),
+		})
+	}
+
+	// 2. 整回合累计计费口径（turn_total）：usage.Total 为线程累计值，按 turnID 基线求本回合增量，
+	// 同回合内多次更新以同一基线重算（供下游按 TurnID 覆盖），跨回合切基线防止双计。
+	if totOK {
+		s.stateMu.Lock()
+		if !s.turnUsageBaseSet || (turnID != "" && turnID != s.turnUsageTurnID) {
+			if s.hasLastSeenTotal && totIn >= s.lastSeenTotal.input && totOut >= s.lastSeenTotal.output {
+				s.turnUsageBase = s.lastSeenTotal
+			} else {
+				s.turnUsageBase = codexUsageTotals{}
+			}
+			s.turnUsageTurnID = turnID
+			s.turnUsageBaseSet = true
+		}
+		if totIn < s.turnUsageBase.input || totOut < s.turnUsageBase.output {
+			s.turnUsageBase = codexUsageTotals{}
+		}
+		deltaIn := totIn - s.turnUsageBase.input
+		deltaOut := totOut - s.turnUsageBase.output
+		deltaCached := totCached - s.turnUsageBase.cachedInput
+		if deltaCached < 0 {
+			deltaCached = 0
+		}
+		if deltaCached > deltaIn {
+			deltaCached = deltaIn
+		}
+		billableIn := deltaIn - deltaCached
+		s.lastSeenTotal = codexUsageTotals{
+			input:       totIn,
+			cachedInput: totCached,
+			output:      totOut,
+		}
+		s.hasLastSeenTotal = true
+		s.stateMu.Unlock()
+
+		if deltaIn > 0 || deltaOut > 0 {
+			s.emitFact(spi.DriverFact{
+				Offset:               s.nextOffset(frameOffset),
+				Kind:                 spi.DriverFactUsage,
+				InstanceID:           s.instanceID,
+				RunEpoch:             s.runEpoch,
+				ConnEpoch:            s.connEpoch,
+				TurnID:               turnID,
+				UsageScope:           spi.UsageScopeTurnTotal,
+				BillableInputTokens:  billableIn,
+				BillableOutputTokens: deltaOut,
+				CacheReadTokens:      deltaCached,
+				ObservedAt:           time.Now(),
+			})
+		}
+	}
 }

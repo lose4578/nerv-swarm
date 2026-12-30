@@ -32,7 +32,11 @@ import (
 	"github.com/lose4578/nerv-swarm/vnext/core"
 )
 
-var _ core.Runner = (*BridgeRunner)(nil)
+var (
+	_ core.Runner          = (*BridgeRunner)(nil)
+	_ core.SessionResumer  = (*BridgeRunner)(nil)
+	_ core.SessionDetacher = (*BridgeRunner)(nil)
+)
 
 // knownHarnesses 按字典序列出全仓 8 套原生异构 Harness 驱动名。
 var knownHarnesses = []string{
@@ -94,6 +98,7 @@ type managedSession struct {
 	handledPerms        map[string]struct{}
 
 	exited   atomic.Bool
+	detached atomic.Bool
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
 
@@ -828,7 +833,7 @@ func (b *BridgeRunner) removeSession(sess *managedSession) {
 }
 
 func (b *BridgeRunner) markSessionExited(sess *managedSession) {
-	if sess == nil {
+	if sess == nil || sess.detached.Load() {
 		return
 	}
 	sess.exited.Store(true)

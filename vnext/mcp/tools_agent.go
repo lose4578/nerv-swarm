@@ -94,14 +94,17 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 	if err != nil {
 		return nil, err
 	}
-	activeNames := make(map[string]bool, len(existingAgents))
+	existingStates := make(map[string]core.AgentState, len(existingAgents))
 	for _, a := range existingAgents {
 		if a.State != core.AgentStateKilled {
-			activeNames[strings.ToLower(a.Name)] = true
+			existingStates[strings.ToLower(a.Name)] = a.State
 		}
 	}
 	for _, t := range targets {
-		if activeNames[t.name] {
+		if st, exists := existingStates[t.name]; exists {
+			if st == core.AgentStateStopped {
+				return nil, fmt.Errorf("%w: 成员 %q 处于 stopped，可直接 @%s 复活或先 agent(kill) 后重建", core.ErrAlreadyExists, t.name, t.name)
+			}
 			return nil, fmt.Errorf("%w: 成员 %q 已存在且未终止", core.ErrAlreadyExists, t.name)
 		}
 	}
@@ -284,6 +287,7 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 			WorkDir:        actualWorkDir,
 			WorktreeBranch: worktreeBranch,
 			SessionID:      handle.SessionID,
+			HolderUDS:      handle.HolderUDS,
 			ForkMode:       forkMode,
 			Brief:          t.brief,
 			Footprint:      &core.ContextFootprint{Badge: core.HealthBadgeFresh},
@@ -387,6 +391,8 @@ func (e *Engine) handleAgentStatus(ctx context.Context, call CallContext) (any, 
 		return strings.Compare(a.Name, b.Name)
 	})
 
+	swarmUsage, usageByAgent := e.resolveStatusUsage(ctx, swarm.ID, agents)
+
 	members := make([]map[string]any, 0, len(agents))
 	for _, a := range agents {
 		fp := a.Footprint
@@ -406,6 +412,19 @@ func (e *Engine) handleAgentStatus(ctx context.Context, call CallContext) (any, 
 			"workspace":   a.Workspace,
 			"work_dir":    a.WorkDir,
 			"footprint":   fp,
+		}
+		if u, ok := usageByAgent[a.Name]; ok && u.Turns > 0 {
+			row["usage"] = u
+			row["usage_coverage"] = u.UsageCoverage
+		} else if a.Usage != nil && a.Usage.Turns > 0 {
+			uCopy := *a.Usage
+			if !uCopy.UsageCoverage.Valid() {
+				uCopy.UsageCoverage = core.ComputeUsageCoverage(uCopy.Turns, uCopy.UsageReportedTurns)
+			}
+			row["usage"] = uCopy
+			row["usage_coverage"] = uCopy.UsageCoverage
+		} else {
+			row["usage_coverage"] = core.UsageCoverageNone
 		}
 		if a.WorktreeBranch != "" {
 			row["branch"] = a.WorktreeBranch
@@ -438,14 +457,55 @@ func (e *Engine) handleAgentStatus(ctx context.Context, call CallContext) (any, 
 	}
 
 	return map[string]any{
-		"swarm_id": swarm.ID,
-		"title":    swarm.Title,
-		"status":   swarm.Status,
-		"work_dir": swarm.WorkDir,
-		"head":     head,
-		"members":  members,
-		"debates":  debateSummaries,
+		"swarm_id":       swarm.ID,
+		"title":          swarm.Title,
+		"status":         swarm.Status,
+		"work_dir":       swarm.WorkDir,
+		"head":           head,
+		"members":        members,
+		"debates":        debateSummaries,
+		"usage":          swarmUsage,
+		"usage_coverage": swarmUsage.UsageCoverage,
 	}, nil
+}
+
+func (e *Engine) resolveStatusUsage(ctx context.Context, swarmID string, agents []core.AgentInfo) (core.UsageSummary, map[string]core.UsageSummary) {
+	if us, ok := e.store.(core.UsageStore); ok {
+		if sum, byAgent, err := us.GetSwarmUsage(ctx, swarmID); err == nil && sum.Turns > 0 {
+			return sum, byAgent
+		}
+	}
+	byAgent := make(map[string]core.UsageSummary)
+	var total core.UsageSummary
+	for _, a := range agents {
+		if a.Usage == nil || a.Usage.Turns <= 0 {
+			continue
+		}
+		u := *a.Usage
+		if !u.UsageCoverage.Valid() {
+			u.UsageCoverage = core.ComputeUsageCoverage(u.Turns, u.UsageReportedTurns)
+		}
+		if u.AvgDurationMs == 0 && u.TotalDurationMs > 0 {
+			u.AvgDurationMs = u.TotalDurationMs / int64(u.Turns)
+		}
+		byAgent[a.Name] = u
+
+		total.Turns += u.Turns
+		total.UsageReportedTurns += u.UsageReportedTurns
+		total.BillableInputTokens += u.BillableInputTokens
+		total.BillableOutputTokens += u.BillableOutputTokens
+		total.CacheReadTokens += u.CacheReadTokens
+		total.CacheWriteTokens += u.CacheWriteTokens
+		total.KnownCostUSD += u.KnownCostUSD
+		total.CostKnownTurns += u.CostKnownTurns
+		total.CostUnknownTurns += u.CostUnknownTurns
+		total.TotalDurationMs += u.TotalDurationMs
+	}
+	if total.Turns > 0 {
+		total.AvgDurationMs = total.TotalDurationMs / int64(total.Turns)
+	}
+	total.UsageCoverage = core.ComputeUsageCoverage(total.Turns, total.UsageReportedTurns)
+	return total, byAgent
 }
 
 func (e *Engine) handleAgentCancel(ctx context.Context, call CallContext, args agentArgs) (any, error) {
@@ -470,8 +530,10 @@ func (e *Engine) handleAgentCancel(ctx context.Context, call CallContext, args a
 		if !ok {
 			handle = core.SessionHandle{
 				AgentID:   target.ID,
+				NodeID:    target.NodeID,
 				Harness:   target.Harness,
 				SessionID: target.SessionID,
+				HolderUDS: target.HolderUDS,
 			}
 		}
 		if err := e.runner.CancelTurn(ctx, handle, ""); err != nil {
@@ -528,11 +590,13 @@ func (e *Engine) handleAgentKill(ctx context.Context, call CallContext, args age
 		if !ok {
 			handle = core.SessionHandle{
 				AgentID:   target.ID,
+				NodeID:    target.NodeID,
 				Harness:   target.Harness,
 				SessionID: target.SessionID,
+				HolderUDS: target.HolderUDS,
 			}
 		}
-		if err := e.runner.Kill(ctx, handle); err != nil {
+		if err := e.runner.Kill(ctx, handle); err != nil && !errors.Is(err, core.ErrNotFound) {
 			return nil, fmt.Errorf("终止成员 %q 进程失败: %w", target.Name, err)
 		}
 	} else {
@@ -557,6 +621,7 @@ func (e *Engine) handleAgentKill(ctx context.Context, call CallContext, args age
 
 	now := e.now().UTC()
 	target.State = core.AgentStateKilled
+	target.HolderUDS = ""
 	target.UpdatedAt = now
 	if err := e.store.SaveAgent(ctx, target); err != nil {
 		return nil, err

@@ -63,18 +63,27 @@ const (
 
 // RunnerEvent 表示驱动运行时产出的标准化旁路事件。
 type RunnerEvent struct {
-	Kind         RunnerEventKind `json:"kind"`
-	AgentID      string          `json:"agent_id"`
-	Harness      string          `json:"harness"`
-	TurnID       string          `json:"turn_id,omitempty"`
-	Text         string          `json:"text,omitempty"`
-	Error        string          `json:"error,omitempty"`
-	ToolName     string          `json:"tool_name,omitempty"`
-	ToolArgs     string          `json:"tool_args,omitempty"`
-	ExitCode     int             `json:"exit_code,omitempty"`
-	CompactCount *int            `json:"compact_count,omitempty"`
-	FillRatio    *float64        `json:"fill_ratio,omitempty"`
-	ObservedAt   time.Time       `json:"observed_at"`
+	Kind                 RunnerEventKind `json:"kind"`
+	AgentID              string          `json:"agent_id"`
+	Harness              string          `json:"harness"`
+	TurnID               string          `json:"turn_id,omitempty"`
+	Text                 string          `json:"text,omitempty"`
+	Error                string          `json:"error,omitempty"`
+	ToolName             string          `json:"tool_name,omitempty"`
+	ToolArgs             string          `json:"tool_args,omitempty"`
+	ExitCode             int             `json:"exit_code,omitempty"`
+	CompactCount         *int            `json:"compact_count,omitempty"`
+	FillRatio            *float64        `json:"fill_ratio,omitempty"`
+	UsageScope           UsageScope      `json:"usage_scope,omitempty"`
+	InputTokens          int64           `json:"input_tokens,omitempty"`
+	OutputTokens         int64           `json:"output_tokens,omitempty"`
+	ContextWindow        int64           `json:"context_window,omitempty"`
+	BillableInputTokens  int64           `json:"billable_input_tokens,omitempty"`
+	BillableOutputTokens int64           `json:"billable_output_tokens,omitempty"`
+	CacheReadTokens      int64           `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens     int64           `json:"cache_write_tokens,omitempty"`
+	CostUSD              *float64        `json:"cost_usd,omitempty"`
+	ObservedAt           time.Time       `json:"observed_at"`
 }
 
 // Runner 是面向 vNext 上层屏蔽异构驱动与旧 SPI 细节的极简执行器接口。
@@ -89,14 +98,46 @@ type Runner interface {
 	Harnesses(ctx context.Context) ([]HarnessCapability, error)
 }
 
+// ReattachRequest 定义重附着存活 nerv-holder 套接字恢复受管会话的最小参数（零 SPI/protobuf 泄漏）。
+type ReattachRequest struct {
+	SwarmID   string    `json:"swarm_id"`
+	AgentID   string    `json:"agent_id"`
+	AgentName string    `json:"agent_name"`
+	Role      AgentRole `json:"role,omitempty"`
+	NodeID    string    `json:"node_id,omitempty"`
+	Harness   string    `json:"harness"`
+	SessionID string    `json:"session_id,omitempty"`
+	HolderUDS string    `json:"holder_uds"`
+	ReadOnly  bool      `json:"read_only,omitempty"`
+}
+
+// ResumeRequest 定义基于驱动原生 SessionID 恢复既有会话（保留 Prompt Cache）的参数。
+type ResumeRequest struct {
+	Spawn           SpawnRequest `json:"spawn"`
+	NativeSessionID string       `json:"native_session_id"`
+}
+
+// SessionResumer 为核心 Runner 的低侵入可选扩展接口，供支持 holder 跨重启重附着或原生会话恢复的执行器实现。
+type SessionResumer interface {
+	Reattach(ctx context.Context, req ReattachRequest) (SessionHandle, error)
+	Resume(ctx context.Context, req ResumeRequest) (SessionHandle, error)
+}
+
+// SessionDetacher 为核心 Runner 的低侵入可选扩展接口，支持热重启退出时仅断开 holder 控制连接并保留受管进程树存活。
+type SessionDetacher interface {
+	Detach(ctx context.Context, handle SessionHandle) error
+}
+
 // ReadMessagesQuery 定义顺序消息流的增量游标、定点回溯或尾部读取条件。
 type ReadMessagesQuery struct {
-	SwarmID string  `json:"swarm_id"`
-	Channel string  `json:"channel,omitempty"`
-	Since   int64   `json:"since,omitempty"`
-	Seqs    []int64 `json:"seqs,omitempty"`
-	Tail    int     `json:"tail,omitempty"`
-	Limit   int     `json:"limit,omitempty"`
+	SwarmID            string  `json:"swarm_id"`
+	Channel            string  `json:"channel,omitempty"`
+	ViewerName         string  `json:"viewer_name,omitempty"`
+	IncludeAllChannels bool    `json:"include_all_channels,omitempty"`
+	Since              int64   `json:"since,omitempty"`
+	Seqs               []int64 `json:"seqs,omitempty"`
+	Tail               int     `json:"tail,omitempty"`
+	Limit              int     `json:"limit,omitempty"`
 }
 
 // ReadMessagesResult 始终返回权威 Head 游标以遵循截断游标铁律。
@@ -151,6 +192,13 @@ type Store interface {
 	ListForumReplies(ctx context.Context, threadID string, sinceSeq uint64, limit int) ([]ForumReply, uint64, error)
 
 	Close() error
+}
+
+// UsageStore 为可选的遥测台账持久化扩展接口（独立于核心 Store，保持既有实现零破坏）。
+type UsageStore interface {
+	RecordUsage(ctx context.Context, rec UsageRecord) error
+	GetSwarmUsage(ctx context.Context, swarmID string) (UsageSummary, map[string]UsageSummary, error)
+	ListUsageRecords(ctx context.Context, swarmID, agentName string) ([]UsageRecord, error)
 }
 
 // WorktreeInfo 描述单个隔离 Git worktree 的路径与分支元信息。

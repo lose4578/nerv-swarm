@@ -136,6 +136,81 @@ type ContextFootprint struct {
 	Badge                HealthBadge `json:"badge"`
 }
 
+// UsageScope 区分驱动上报的上下文占用快照与整回合累计计费口径。
+type UsageScope string
+
+const (
+	UsageScopeContextSnapshot UsageScope = "context_snapshot"
+	UsageScopeTurnTotal       UsageScope = "turn_total"
+)
+
+// UsageCoverage 诚实描述遥测用量覆盖程度：绝不把未上报驱动伪装成完整统计。
+type UsageCoverage string
+
+const (
+	UsageCoverageFull    UsageCoverage = "full"
+	UsageCoveragePartial UsageCoverage = "partial"
+	UsageCoverageNone    UsageCoverage = "none"
+)
+
+// Valid 报告 UsageCoverage 是否有效。
+func (c UsageCoverage) Valid() bool {
+	switch c {
+	case UsageCoverageFull, UsageCoveragePartial, UsageCoverageNone:
+		return true
+	default:
+		return false
+	}
+}
+
+// ComputeUsageCoverage 根据总回合数与已上报原生用量的回合数计算诚实覆盖度枚举。
+func ComputeUsageCoverage(turns, reportedTurns int) UsageCoverage {
+	if turns <= 0 || reportedTurns <= 0 {
+		return UsageCoverageNone
+	}
+	if reportedTurns >= turns {
+		return UsageCoverageFull
+	}
+	return UsageCoveragePartial
+}
+
+// UsageSummary 聚合单个成员或整个蜂群的无损 Token、Prompt Cache、已知美元费用与耗时遥测。
+type UsageSummary struct {
+	Turns                int           `json:"turns"`
+	UsageReportedTurns   int           `json:"usage_reported_turns"`
+	BillableInputTokens  int64         `json:"billable_input_tokens"`
+	BillableOutputTokens int64         `json:"billable_output_tokens"`
+	CacheReadTokens      int64         `json:"cache_read_tokens"`
+	CacheWriteTokens     int64         `json:"cache_write_tokens"`
+	KnownCostUSD         float64       `json:"known_cost_usd"`
+	CostKnownTurns       int           `json:"cost_known_turns"`
+	CostUnknownTurns     int           `json:"cost_unknown_turns"`
+	TotalDurationMs      int64         `json:"total_duration_ms"`
+	AvgDurationMs        int64         `json:"avg_duration_ms"`
+	UsageCoverage        UsageCoverage `json:"usage_coverage"`
+}
+
+// UsageRecord 表示按 (swarm_id, agent_name, turn_id) 幂等落盘的单回合计费与耗时台账记录。
+type UsageRecord struct {
+	SwarmID              string    `json:"swarm_id"`
+	AgentName            string    `json:"agent_name"`
+	AgentID              string    `json:"agent_id,omitempty"`
+	TurnID               string    `json:"turn_id"`
+	Harness              string    `json:"harness,omitempty"`
+	Model                string    `json:"model,omitempty"`
+	UsageReported        bool      `json:"usage_reported"`
+	BillableInputTokens  int64     `json:"billable_input_tokens"`
+	BillableOutputTokens int64     `json:"billable_output_tokens"`
+	CacheReadTokens      int64     `json:"cache_read_tokens"`
+	CacheWriteTokens     int64     `json:"cache_write_tokens"`
+	CostUSD              *float64  `json:"cost_usd,omitempty"`
+	CostSource           string    `json:"cost_source,omitempty"`
+	DurationMs           int64     `json:"duration_ms"`
+	Failed               bool      `json:"failed,omitempty"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
+}
+
 // SwarmStatus 描述蜂群整体状态。
 type SwarmStatus string
 
@@ -173,10 +248,12 @@ type AgentInfo struct {
 	WorkDir        string            `json:"work_dir"`
 	WorktreeBranch string            `json:"worktree_branch,omitempty"`
 	SessionID      string            `json:"session_id,omitempty"`
+	HolderUDS      string            `json:"holder_uds,omitempty"`
 	ForkFrom       string            `json:"fork_from,omitempty"`
 	ForkMode       ForkMode          `json:"fork_mode,omitempty"`
 	Brief          string            `json:"brief,omitempty"`
 	Footprint      *ContextFootprint `json:"footprint,omitempty"`
+	Usage          *UsageSummary     `json:"usage,omitempty"`
 	LastSeq        int64             `json:"last_seq,omitempty"`
 	CreatedAt      time.Time         `json:"created_at"`
 	UpdatedAt      time.Time         `json:"updated_at"`

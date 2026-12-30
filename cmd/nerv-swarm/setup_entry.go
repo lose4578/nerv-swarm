@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/lose4578/nerv-swarm/vnext/mcp"
 	"github.com/lose4578/nerv-swarm/vnext/skills"
 )
 
@@ -24,6 +25,11 @@ func renderNervEntryFile(isSlashCommand bool) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("内置 nerv-core 心法缺失")
 	}
+	coordTools, err := mcp.ToolsForRole(mcp.RoleCoordinator)
+	if err != nil {
+		return nil, fmt.Errorf("读取主控协作工具集失败: %w", err)
+	}
+	toolCount := len(coordTools)
 	body := stripMarkdownFrontmatter(coreMD)
 
 	var sb strings.Builder
@@ -33,7 +39,7 @@ func renderNervEntryFile(isSlashCommand bool) ([]byte, error) {
 		sb.WriteString("argument-hint: <目标任务>\n")
 		sb.WriteString("---\n")
 		sb.WriteString(nervEntryManagedMarker + "\n\n")
-		sb.WriteString("立即调用 MCP 工具 `nerv(action=\"start\", title=\"...\", work_dir=\".\")` 启动蜂群并解锁 8 枚协作工具，随后按下方主控心法推进用户目标。\n\n")
+		fmt.Fprintf(&sb, "立即调用 MCP 工具 `nerv(action=\"start\", title=\"...\", work_dir=\".\")` 启动蜂群并解锁 %d 枚协作工具，随后按下方主控心法推进用户目标。\n\n", toolCount)
 		sb.WriteString("用户目标：$ARGUMENTS\n\n")
 	} else {
 		sb.WriteString("---\n")
@@ -43,7 +49,7 @@ func renderNervEntryFile(isSlashCommand bool) ([]byte, error) {
 		sb.WriteString("disable-model-invocation: true\n")
 		sb.WriteString("---\n")
 		sb.WriteString(nervEntryManagedMarker + "\n\n")
-		sb.WriteString("收到用户通过本指令发来的目标后，先调用 MCP 工具 `nerv(action=\"start\", title=\"...\", work_dir=\".\")` 启动蜂群并解锁 8 枚协作工具，再按下方主控心法组织后台蜂群推进任务。\n\n")
+		fmt.Fprintf(&sb, "收到用户通过本指令发来的目标后，先调用 MCP 工具 `nerv(action=\"start\", title=\"...\", work_dir=\".\")` 启动蜂群并解锁 %d 枚协作工具，再按下方主控心法组织后台蜂群推进任务。\n\n", toolCount)
 	}
 	sb.WriteString(body)
 	if !strings.HasSuffix(body, "\n") {

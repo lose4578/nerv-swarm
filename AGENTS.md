@@ -34,29 +34,27 @@ make test                                             # Go 全仓竞态测试（
 
 ## 三、Skill / Prompt 与 Agent 易用性设计铁尺
 
-任何涉及 MCP 工具描述、角色卡、Skill 文档、Turn-0 注入或 Agent 默认行为的改动，**必须同时满足以下五条铁尺**，防止 Prompt 膨胀与体验倒退：
+任何涉及 MCP 工具面、角色卡、Skill 文档、Turn-0 注入或 Agent 默认行为的改动，**必须满足以下五条铁尺**——既防 Prompt 膨胀，也防过度防御与省小 Token 束缚自由：
 
-### 铁尺一：机制替代优先
-凡能通过**默认值继承、服务端自动推导、运行时硬护栏**消除的配置或操作摩擦，**绝不用 Prompt 教模型**。
-- 先改代码默认行为，禁止加说教：如 `agent(spawn)` 默认继承 `node` / `harness` / `model` / `effort` 与安全权限档位；`post` 自动从正文提取 `@name` 并对超阈值正文自动溢出 `artifact://`；Turn-0 帧自动附带单行 `[self ...]` 与 worktree 客观元数据；越权/格式校验由服务端硬拦截。
+### 铁尺一：机制赋能优先，拒绝暗语与微操
+能以**清晰显式原语、默认继承、服务端推导与客观回包**消除摩擦的，**绝不用 Prompt 说教**；**严禁为省几十个 Schema Token 塞入隐式暗语**（逗号串、首行前缀或复用无关字段），也不替前沿模型微操人数与协作方式。
+- 优先落地一等原语与默认行为：`agent(spawn)` 继承 `node/harness/model/effort` 与安全档位；`post` 自动提 `@name` 且超阈值溢 `artifact://`；Turn-0 附 `[self ...]` 与 worktree 元数据。
 
 ### 铁尺二：反直觉事故准入
-每条写入 Prompt 或工具描述的规则，都必须对应**真实线上踩坑**或**模型凭常识无法推知的系统机制**；通用工程、Git、编码与调试常识一律不写。
-- 合法准入例：`@name` 是计费唤醒门铃而非 CC、`wait` 默认 5m（`timeout_sec` 1–1800）零消耗休眠并带 `notifications/progress` 协议保活（返 `quiet` 属正常心跳、主控遇结单必唤醒）、`kill` 不可逆且删除干净托管 worktree、跨驱动中断统一用 `agent(cancel)` 替代 `steer`、异步 `debate` `<1s` 返回完结自动回推主板、严禁绕道 shell 跑外部 CLI。
+写入 Prompt 或工具描述的规则必须对应**线上踩坑**或**反直觉系统契约**；通用工程/Git/分工常识及 L1 Schema 机械复述一律不写。
+- 合法例：`@name` 计费唤醒非 CC、`wait` 默认 5m（`timeout_sec` 1–1800）保活与 `quiet` 心跳、`kill` 不可逆删干净 worktree、`agent(cancel)` 替 `steer`、异步 `debate` `<1s` 自动回推、长程会话关注 `ContextFootprint` 膨胀、禁绕道 shell 跑野生 CLI。
 
-### 铁尺三：L1–L4 严格 Token 预算与渐进式披露
-按角色与触发阶段实施硬预算分层，并在 `vnext/mcp/schema_test.go` 与 `vnext/skills/skills_test.go` 中用 CI 单测死守：
-- **L1（MCP 工具 Schema）**：未启群最小入口（仅 `nerv`）**≤ 250 tok**；启群按角色静态冻结最小工具面（Worker 7 工具 ≤ 1450 tok、Coordinator 8 工具 ≤ 1650 tok、Arbiter 2 工具 ≤ 350 tok），并由 Golden SHA-256 守卫确定性字节序。
-- **L2（主控心法：`vnext/skills/nerv-core.md`）**：严格控在 **110–160 行 / ≤ 2200 tok**，只覆盖高频主干与 5 条核心踩坑；高阶能力文末仅留 2 行 `recall(uri="guide://...")` 路由，**正文零展开**。
-- **L3（Worker / Arbiter 角色卡）**：`worker.md`（18–25 行）与 `arbiter.md`（20–28 行）均 **≤ 500 tok**，完全免疫 L2 与全部 L4。
-- **L4（按需指南池：`debate.md`、`pool.md`）**：每份 **≤ 45 行 / ≤ 950 tok**，头部均配 `disable-slash-command: true` 与双重 `ONLY load when` 防误载声明。
+### 铁尺三：赋能型 L1–L4 预算与确定性守卫
+按“**宽容 L1 显式原语、精简 L2、按需披露 L4**”设上限（**绝不设行数下限**），由 `vnext/mcp/schema_test.go` 与 `vnext/skills/skills_test.go` 守卫：
+- **L1（MCP Schema）**：`pre_swarm` **≤ 250 tok**；启群角色冻结清晰原语——Worker **≤ 1850**、Coordinator **≤ 2050**、Arbiter **≤ 450 tok**；CI 守卫**确定性字节序、契约字段完整与工具总数一致**（护 Prompt Cache，禁僵硬哈希锁）。
+- **L2（`vnext/skills/nerv-core.md`）**：**≤ 95 行 / ≤ 1600 tok**，写透高频闭环与反直觉机制（零工具复述表与微操）；文末留 `recall(uri="guide://...")` 路由。
+- **L3（角色卡）**：`worker.md`（≤ 25 行）与 `arbiter.md`（≤ 28 行）均 **≤ 500 tok**，免疫 L2 与全部 L4。
+- **L4（按需指南：`debate.md`、`pool.md`）**：每份 **≤ 45 行 / ≤ 950 tok**，配 `disable-slash-command: true` 与双重 `ONLY load when`。
 
 ### 铁尺四：单一真源零漂移
-全部 L2 主控心法、L3 角色卡与 L4 按需指南，**统一由 `vnext/skills`（`//go:embed`）承载**：
-- 严禁在其他包或客户端硬拷贝规范文本；
-- 任何规范文本变更必须递增 `skills.BaselineRev`，并确保 `go test ./vnext/skills/... ./vnext/mcp/...` 预算与 Golden 守卫全绿。
+L2/L3/L4 规范**统一由 `vnext/skills`（`//go:embed`）承载**，禁跨包硬拷贝正文或硬编码工具总数文案；正文变更须递增 `skills.BaselineRev` 且 `go test ./vnext/skills/... ./vnext/mcp/...` 全绿。
 
-### 铁尺五：轻协议胜过重常驻角色
-优先通过**紧凑状态回包、确定性事件流与工具护栏**解决可观测性与协同问题，不无谓常驻额外 LLM 角色（由旁路腐化监测按需拉起一次性只读 Fresh Arbiter，由 `nerv-board` 消费 HTTP/SSE 观察流）。
-- 状态查询输出面向人和模型直接可读（如 `ContextFootprint`、`work_dir` / `worktree_branch` / `base_commit`），避免逼迫模型手工拼状态；
-- **截断游标铁律**：任何可能发生条数或字节截断的列表/读板工具输出，必须返回权威 `head` 游标，调用方按游标翻页而非按固定页长猜测。
+### 铁尺五：轻协议、可观测经济性与非侵入式护栏
+优先用**紧凑回包、确定性事件流与按需一次性短会话**，不常驻额外监管或记忆 LLM Daemon（旁路按需拉只读 Fresh Arbiter；记忆整理优先确定性 + 有预算封顶的离线一次性蒸馏；`nerv-board` 消费 HTTP/SSE）。
+- **观测优先于硬拦截**：透明呈现中心 Token/Cost、时长与 `ContextFootprint`（软提示促收敛）；硬熔断仅由用户显式设预算天花板触发，**绝不默认硬阻断 Worker 高频 P2P 协作**。
+- **游标与读侧一致性**：可截断读板必须返权威 `head`/`truncated` 游标；局部/过滤读取仅确认已返消息、禁吞跨频道未读；高频 trace 与主消息总线物理隔离，防冲刷或丢唤醒。

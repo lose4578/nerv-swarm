@@ -97,6 +97,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 	advertiseHTTP := fs.String("advertise-http", "", "多机模式下本节点对外可达对象拉取 HTTP 地址（留空自动推导）")
 	harnessEnvPath := fs.String("harness-env", "", "可选：按 Harness 隔离环境变量的 JSON 配置文件路径（默认自动探测 harnesses.json）")
 	webDir := fs.String("web-dir", "", "可选：本地静态前端构建目录（留空则保持纯 Headless 模式）")
+	detachOnExit := fs.Bool("detach-on-exit", false, "热重启模式：退出时仅断开 holder 控制连接并保留受管进程树存活（默认关闭）")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -119,20 +120,21 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 
 	syncStderr := newSyncWriter(stderr)
 	rt, err := app.New(ctx, app.Config{
-		DataDir:           resolvedDataDir,
-		WorkDir:           *workDir,
-		ListenAddr:        *listen,
-		NodeID:            *nodeID,
-		PoolMode:          *mode,
-		LeafListenAddr:    *leafListen,
-		HubURL:            *hubURL,
-		PoolToken:         *poolToken,
-		AuthToken:         *authToken,
-		CORSAllowOrigin:   *corsOrigin,
-		WebDir:            *webDir,
-		AdvertiseHTTPAddr: *advertiseHTTP,
-		HarnessEnv:        harnessEnv,
-		LogWriter:         syncStderr,
+		DataDir:              resolvedDataDir,
+		WorkDir:              *workDir,
+		ListenAddr:           *listen,
+		NodeID:               *nodeID,
+		PoolMode:             *mode,
+		LeafListenAddr:       *leafListen,
+		HubURL:               *hubURL,
+		PoolToken:            *poolToken,
+		AuthToken:            *authToken,
+		CORSAllowOrigin:      *corsOrigin,
+		WebDir:               *webDir,
+		AdvertiseHTTPAddr:    *advertiseHTTP,
+		HarnessEnv:           harnessEnv,
+		DetachHoldersOnClose: *detachOnExit,
+		LogWriter:            syncStderr,
 	})
 	if err != nil {
 		return err
@@ -620,7 +622,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, `nerv-swarm (%s) — NERV Swarm 纯 Headless 多智能体协作运行时
 
 用法:
-  nerv-swarm serve  [--listen 127.0.0.1:7620] [--mode local|hub|leaf] [--leaf-listen ...] [--hub ...] [--pool-token ...] [--auth-token ...] [--cors-origin ...] [--harness-env ...] [--web-dir ...] [--data-dir ~/.nerv-swarm] [--work-dir .]
+  nerv-swarm serve  [--listen 127.0.0.1:7620] [--mode local|hub|leaf] [--leaf-listen ...] [--hub ...] [--pool-token ...] [--auth-token ...] [--cors-origin ...] [--harness-env ...] [--web-dir ...] [--detach-on-exit] [--data-dir ~/.nerv-swarm] [--work-dir .]
   nerv-swarm join   --hub <nats-leaf-url> [--listen 127.0.0.1:0] [--node-id ...] [--pool-token ...] [--harness-env ...] [--data-dir ~/.nerv-swarm]
   nerv-swarm mcp    [--addr http://127.0.0.1:7620] [--token ...] [--static-tools] [--harness-env ...] [--data-dir ~/.nerv-swarm] [--work-dir .]
   nerv-swarm status [--addr http://127.0.0.1:7620] [--token ...]

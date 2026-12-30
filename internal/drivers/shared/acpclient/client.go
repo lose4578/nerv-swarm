@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -694,9 +695,10 @@ func (e *Engine) SubmitTurn(ctx context.Context, h spi.Handle, key *nervv1.OpKey
 			}
 		}
 
-		// 若本回合未收到权威 usage_update 且 result.usage 含有效用量，则按实回退发射一次 DriverFactUsage。
-		if !sawUsageUpdate && fallbackUsage != nil {
-			sess.emitFallbackResultUsage(turnID, fallbackUsage)
+		// 将 result.usage 按双口径分发：未收到 usage_update 时补发上下文占用快照，
+		// 同时无论是否收到 usage_update，均透传可获取的整回合计费字段（不污染 FillRatio）。
+		if fallbackUsage != nil {
+			sess.emitResultUsage(turnID, sawUsageUpdate, fallbackUsage)
 		}
 
 		sess.clearPendingPerms()
@@ -1847,14 +1849,22 @@ func (s *acpSession) emitFact(fact spi.DriverFact) {
 
 const maxACPTurnHeadBytes = 512
 
+type acpUsageCost struct {
+	Amount   *float64 `json:"amount,omitempty"`
+	Currency string   `json:"currency"`
+}
+
 type acpPromptResultUsage struct {
-	Used              int64 `json:"used"`
-	Size              int64 `json:"size"`
-	InputTokens       int64 `json:"inputTokens"`
-	OutputTokens      int64 `json:"outputTokens"`
-	CachedReadTokens  int64 `json:"cachedReadTokens"`
-	CachedWriteTokens int64 `json:"cachedWriteTokens"`
-	ContextWindow     int64 `json:"contextWindow"`
+	Used              int64         `json:"used"`
+	Size              int64         `json:"size"`
+	InputTokens       int64         `json:"inputTokens"`
+	OutputTokens      int64         `json:"outputTokens"`
+	CachedReadTokens  int64         `json:"cachedReadTokens"`
+	CachedWriteTokens int64         `json:"cachedWriteTokens"`
+	ContextWindow     int64         `json:"contextWindow"`
+	TotalCostUSD      *float64      `json:"totalCostUsd,omitempty"`
+	CostUSD           *float64      `json:"costUsd,omitempty"`
+	Cost              *acpUsageCost `json:"cost,omitempty"`
 }
 
 func (s *acpSession) recordTurnHeadText(chunk string) {
@@ -1896,6 +1906,7 @@ func (s *acpSession) handleUsageUpdate(offset uint64, used, size, inputTokens, o
 		RunEpoch:      s.handle.RunEpoch,
 		ConnEpoch:     s.handle.ConnEpoch,
 		TurnID:        turnID,
+		UsageScope:    spi.UsageScopeContextSnapshot,
 		InputTokens:   inTokens,
 		OutputTokens:  outputTokens,
 		ContextWindow: size,
@@ -1903,35 +1914,82 @@ func (s *acpSession) handleUsageUpdate(offset uint64, used, size, inputTokens, o
 	})
 }
 
-func (s *acpSession) emitFallbackResultUsage(turnID spi.TurnID, u *acpPromptResultUsage) {
+func (s *acpSession) emitResultUsage(turnID spi.TurnID, sawUsageUpdate bool, u *acpPromptResultUsage) {
 	if u == nil {
 		return
 	}
 	if u.Used < 0 || u.Size < 0 || u.InputTokens < 0 || u.OutputTokens < 0 || u.CachedReadTokens < 0 || u.CachedWriteTokens < 0 || u.ContextWindow < 0 {
 		return
 	}
-	inTokens := u.Used
-	if inTokens == 0 {
-		inTokens = u.InputTokens + u.CachedReadTokens + u.CachedWriteTokens
+	// 1. 若本回合未收到 usage_update，使用 result.usage 回退上报上下文占用快照。
+	if !sawUsageUpdate {
+		inTokens := u.Used
+		if inTokens == 0 {
+			inTokens = u.InputTokens + u.CachedReadTokens + u.CachedWriteTokens
+		}
+		ctxWindow := u.Size
+		if ctxWindow == 0 {
+			ctxWindow = u.ContextWindow
+		}
+		if inTokens > 0 || u.OutputTokens > 0 {
+			s.emitFact(spi.DriverFact{
+				Kind:          spi.DriverFactUsage,
+				InstanceID:    s.handle.InstanceID,
+				RunEpoch:      s.handle.RunEpoch,
+				ConnEpoch:     s.handle.ConnEpoch,
+				TurnID:        turnID,
+				UsageScope:    spi.UsageScopeContextSnapshot,
+				InputTokens:   inTokens,
+				OutputTokens:  u.OutputTokens,
+				ContextWindow: ctxWindow,
+				ObservedAt:    time.Now(),
+			})
+		}
 	}
-	ctxWindow := u.Size
-	if ctxWindow == 0 {
-		ctxWindow = u.ContextWindow
+
+	// 2. 若 result.usage 携带可计费字段或美元费用，独立发射 turn_total 计费事实（绝不伪造未上报字段）。
+	costUSD := extractACPResultCostUSD(u)
+	hasBillingTokens := u.InputTokens > 0 || u.OutputTokens > 0 || u.CachedReadTokens > 0 || u.CachedWriteTokens > 0
+	if hasBillingTokens || (costUSD != nil && *costUSD > 0) {
+		s.emitFact(spi.DriverFact{
+			Kind:                 spi.DriverFactUsage,
+			InstanceID:           s.handle.InstanceID,
+			RunEpoch:             s.handle.RunEpoch,
+			ConnEpoch:            s.handle.ConnEpoch,
+			TurnID:               turnID,
+			UsageScope:           spi.UsageScopeTurnTotal,
+			BillableInputTokens:  u.InputTokens,
+			BillableOutputTokens: u.OutputTokens,
+			CacheReadTokens:      u.CachedReadTokens,
+			CacheWriteTokens:     u.CachedWriteTokens,
+			CostUSD:              costUSD,
+			ObservedAt:           time.Now(),
+		})
 	}
-	if inTokens == 0 && u.OutputTokens == 0 {
-		return
+}
+
+func extractACPResultCostUSD(u *acpPromptResultUsage) *float64 {
+	if u == nil {
+		return nil
 	}
-	s.emitFact(spi.DriverFact{
-		Kind:          spi.DriverFactUsage,
-		InstanceID:    s.handle.InstanceID,
-		RunEpoch:      s.handle.RunEpoch,
-		ConnEpoch:     s.handle.ConnEpoch,
-		TurnID:        turnID,
-		InputTokens:   inTokens,
-		OutputTokens:  u.OutputTokens,
-		ContextWindow: ctxWindow,
-		ObservedAt:    time.Now(),
-	})
+	for _, ptr := range []*float64{u.TotalCostUSD, u.CostUSD} {
+		if ptr != nil {
+			v := *ptr
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+				return &v
+			}
+		}
+	}
+	if u.Cost != nil && u.Cost.Amount != nil {
+		cur := strings.TrimSpace(u.Cost.Currency)
+		if cur == "" || strings.EqualFold(cur, "USD") {
+			v := *u.Cost.Amount
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+				return &v
+			}
+		}
+	}
+	return nil
 }
 
 // detectACPFatalOutputPrefix 识别 agy 等 ACP 服务端以正文警告形式吐出的致命执行器构造错误，
