@@ -1,0 +1,12 @@
+{
+  "name": "nerv-clients-workspace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "pnpm -r --if-present run typecheck",
+    "test": "pnpm -r --if-present run test",
+    "build": "pnpm -r --if-present run build",
+    "build:web": "pnpm --filter @nerv/web-console run build",
+    "build:tauri": "pnpm --filter @nerv/app-tauri run build"
+  }
+}

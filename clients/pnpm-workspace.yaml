@@ -1,0 +1,7 @@
+packages:
+  - "packages/*"
+  - "web-console"
+  - "app-tauri"
+
+allowBuilds:
+  esbuild: false
