@@ -1211,6 +1211,7 @@ func (e *Engine) executeReplaceWithGroundTruth(
 
 	now := e.now().UTC()
 	oldAgent.State = core.AgentStateKilled
+	oldAgent.HolderUDS = ""
 	oldAgent.UpdatedAt = now
 	if err := e.store.SaveAgent(ctx, oldAgent); err != nil {
 		return core.AgentInfo{}, false, fmt.Errorf("标记旧成员 %s 为 killed 失败: %w", oldAgent.Name, err)
@@ -1398,6 +1399,7 @@ func (e *Engine) executeReplaceWithGroundTruth(
 		WorkDir:        newWorkDir,
 		WorktreeBranch: newBranch,
 		SessionID:      newHandle.SessionID,
+		HolderUDS:      newHandle.HolderUDS,
 		ForkFrom:       oldAgent.Name,
 		ForkMode:       core.ForkModeGroundTruthHandoff,
 		Brief:          activeBrief,

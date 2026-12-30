@@ -315,6 +315,11 @@ func (e *Engine) lookupSessionToken(token string) (SessionBinding, bool) {
 	return b, ok
 }
 
+// RevokeAgentTokens 吊销指定成员的全部非 Arbiter 会话归因令牌（复活重签令牌前调用）。
+func (e *Engine) RevokeAgentTokens(swarmID, agentName string) {
+	e.revokeAgentTokens(swarmID, agentName)
+}
+
 func (e *Engine) revokeAgentTokens(swarmID, agentName string) {
 	sid := strings.TrimSpace(swarmID)
 	name := strings.TrimSpace(agentName)
@@ -842,6 +847,30 @@ func (e *Engine) requireSwarm(ctx context.Context, swarmID string) (core.SwarmIn
 
 func sessionKey(swarmID, agentName string) string {
 	return strings.TrimSpace(swarmID) + "\x00" + strings.ToLower(strings.TrimSpace(agentName))
+}
+
+// BindSession 登记或刷新成员对应的运行时会话句柄（供重启恢复与复活四表同步调用）。
+func (e *Engine) BindSession(swarmID, agentName string, handle core.SessionHandle) {
+	e.setSession(swarmID, agentName, handle)
+}
+
+// UnbindSession 注销成员对应的运行时会话句柄。
+func (e *Engine) UnbindSession(swarmID, agentName string) {
+	e.popSession(swarmID, agentName)
+}
+
+// UnbindSessionIfMatch 仅当当前绑定会话的 AgentID 一致时注销，防止迟到退出事件误删已复活的新会话。
+func (e *Engine) UnbindSessionIfMatch(swarmID, agentName, agentID string) {
+	id := strings.TrimSpace(agentID)
+	if id == "" {
+		return
+	}
+	k := sessionKey(swarmID, agentName)
+	e.mu.Lock()
+	if cur, ok := e.sessions[k]; ok && cur.AgentID == id {
+		delete(e.sessions, k)
+	}
+	e.mu.Unlock()
 }
 
 func (e *Engine) setSession(swarmID, agentName string, handle core.SessionHandle) {

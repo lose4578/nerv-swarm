@@ -68,9 +68,10 @@ type Config struct {
 	ArbiterEvalInterval time.Duration
 
 	// Cut 4：纯 Headless 玻璃观察窗 API 与可插拔 Auth 配置。
-	AuthToken       string
-	CORSAllowOrigin string
-	LogWriter       io.Writer // 可选简洁运维生命周期日志输出（默认 io.Discard，确保测试与 mcp stdio 静默）
+	AuthToken            string
+	CORSAllowOrigin      string
+	LogWriter            io.Writer // 可选简洁运维生命周期日志输出（默认 io.Discard，确保测试与 mcp stdio 静默）
+	DetachHoldersOnClose bool      // 退出时仅断开 holder 控制连接并保留受管进程树存活（默认 false，保持 killAll）
 
 	// Cut 4：单机默认零开销或嵌入式 NATS/LeafNode 透明多机池配置。
 	PoolMode             string // "" / "local"（默认零 NATS 开销）| "hub" | "leaf"
@@ -129,17 +130,19 @@ func DefaultDataDir() (string, error) {
 // Runtime 是 NERV vNext 纯 Headless 运行时的极薄组合根，统一装配存储、事件总线、
 // 工作树隔离、异构驱动桥、透明单机/多机资源池、Fresh Arbiter、MCP 内核与观测 API。
 type Runtime struct {
-	dataDir        string
-	workDir        string
-	nodeID         string
-	ownerID        string
-	listenAddr     string
-	baseURL        string
-	authToken      string
-	defaultModel   string
-	defaultEffort  string
-	spillThreshold int
-	startedAt      time.Time
+	dataDir              string
+	workDir              string
+	nodeID               string
+	ownerID              string
+	listenAddr           string
+	baseURL              string
+	mcpBaseURL           string
+	authToken            string
+	defaultModel         string
+	defaultEffort        string
+	spillThreshold       int
+	detachHoldersOnClose bool
+	startedAt            time.Time
 
 	rawStore     *storage.SQLiteStore
 	store        core.Store
@@ -170,6 +173,11 @@ type Runtime struct {
 	logMu      sync.Mutex
 	logWriter  io.Writer
 	seenSwarms map[string]struct{}
+
+	reviveMu       sync.Mutex
+	reviveInFlight map[string]*reviveFlight
+	sliceMetaMu    sync.Mutex
+	savedSliceMeta map[string]savedSliceMeta
 
 	watchCtx    context.Context
 	watchCancel context.CancelFunc
@@ -305,32 +313,36 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	tracker := newFootprintTracker(rawStore, wtAdapter)
 	bus.tracker = tracker
 	rt := &Runtime{
-		dataDir:        dataDir,
-		workDir:        workDir,
-		nodeID:         nodeID,
-		ownerID:        ownerID,
-		listenAddr:     actualAddr,
-		baseURL:        baseURL,
-		authToken:      strings.TrimSpace(cfg.AuthToken),
-		defaultModel:   strings.TrimSpace(cfg.DefaultModel),
-		defaultEffort:  strings.TrimSpace(cfg.DefaultEffort),
-		spillThreshold: cfg.SpillThreshold,
-		startedAt:      time.Now().UTC(),
-		rawStore:       rawStore,
-		rawBus:         rawBus,
-		bus:            bus,
-		wtAdapter:      wtAdapter,
-		worktree:       wtAdapter,
-		rawRunner:      rawRunner,
-		ownedBridge:    ownedBridge,
-		poolProvider:   cfg.PoolProvider,
-		auth:           auth,
-		authz:          authz,
-		tracker:        tracker,
-		logWriter:      logWriter,
-		seenSwarms:     make(map[string]struct{}),
-		watchCtx:       watchCtx,
-		watchCancel:    watchCancel,
+		dataDir:              dataDir,
+		workDir:              workDir,
+		nodeID:               nodeID,
+		ownerID:              ownerID,
+		listenAddr:           actualAddr,
+		baseURL:              baseURL,
+		mcpBaseURL:           mcpBaseURL,
+		authToken:            strings.TrimSpace(cfg.AuthToken),
+		defaultModel:         strings.TrimSpace(cfg.DefaultModel),
+		defaultEffort:        strings.TrimSpace(cfg.DefaultEffort),
+		spillThreshold:       cfg.SpillThreshold,
+		detachHoldersOnClose: cfg.DetachHoldersOnClose,
+		startedAt:            time.Now().UTC(),
+		rawStore:             rawStore,
+		rawBus:               rawBus,
+		bus:                  bus,
+		wtAdapter:            wtAdapter,
+		worktree:             wtAdapter,
+		rawRunner:            rawRunner,
+		ownedBridge:          ownedBridge,
+		poolProvider:         cfg.PoolProvider,
+		auth:                 auth,
+		authz:                authz,
+		tracker:              tracker,
+		logWriter:            logWriter,
+		seenSwarms:           make(map[string]struct{}),
+		reviveInFlight:       make(map[string]*reviveFlight),
+		savedSliceMeta:       make(map[string]savedSliceMeta),
+		watchCtx:             watchCtx,
+		watchCancel:          watchCancel,
 	}
 
 	pool, localPool, meshPool, err := buildTransportPool(
@@ -366,6 +378,9 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 					rt.logf("新建蜂群 swarm=%s work_dir=%s", sw.ID, sw.WorkDir)
 				}
 			}
+			if sw.Status == core.SwarmStatusStopped && rt.delivery != nil {
+				rt.delivery.unregisterSwarm(sw.ID)
+			}
 			if rt.arbiter != nil && strings.TrimSpace(sw.Title) != "" {
 				rt.arbiter.SetSwarmGoal(sw.ID, sw.Title)
 			}
@@ -374,8 +389,17 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 			if rt.delivery != nil {
 				rt.delivery.syncAgentMeta(ag)
 			}
-			if rt.arbiter != nil && (ag.State == core.AgentStateKilled || ag.State == core.AgentStateStopped) {
-				rt.arbiter.UntrackAgent(ag.SwarmID, ag.Name)
+			switch ag.State {
+			case core.AgentStateKilled:
+				rt.clearSavedSliceMeta(ag.SwarmID, ag.Name)
+				if rt.arbiter != nil {
+					rt.arbiter.UntrackAgent(ag.SwarmID, ag.Name)
+				}
+			case core.AgentStateStopped:
+				rt.rememberSliceMetaFromArbiter(ag.SwarmID, ag.Name)
+				if rt.arbiter != nil {
+					rt.arbiter.UntrackAgent(ag.SwarmID, ag.Name)
+				}
 			}
 		},
 		onMessageDone: func(msg core.Message) {
@@ -399,6 +423,9 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	rt.delivery = newDeliveryPump(watchCtx, rawBus, rt.runner, func(swarmID, agentName string) bool {
 		return rt.engine != nil && rt.engine.IsWaiting(swarmID, agentName)
 	})
+	rt.delivery.onReviveNeeded = rt.reviveAgent
+	rt.delivery.onTargetStopped = rt.markTargetStoppedAfterDeliveryFailure
+	rt.delivery.logf = rt.logf
 	bus.pump = rt.delivery
 
 	arbCfg := cfg.ArbiterConfig
@@ -593,6 +620,13 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		}
 	}
 
+	if err := rt.recoverActiveSwarms(ctx); err != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = rt.Close(closeCtx)
+		cancel()
+		return nil, fmt.Errorf("启动恢复活跃蜂群成员失败: %w", err)
+	}
+
 	rt.delivery.Start()
 	rt.startArbiterLoop(evalInterval, arbCfg.Now)
 	return rt, nil
@@ -676,7 +710,18 @@ func (r *Runtime) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) e
 }
 
 // Close 幂等且优雅地关闭活跃 SSE 流、HTTP 服务、Arbiter 周期循环、后台辩论、活跃会话、MeshPool 与 SQLite。
+// 默认保持 killAll 彻底终止受管子进程；仅当 Config.DetachHoldersOnClose 为 true 时执行热重启分离。
 func (r *Runtime) Close(ctx context.Context) error {
+	return r.closeInternal(ctx, r.detachHoldersOnClose)
+}
+
+// CloseDetach 显式以热重启分离模式优雅关闭 Runtime：断开 holder 控制连接并保留受管进程树与套接字存活，
+// 供新进程启动时经 Reattach 无损接管（单次关闭与 Close 共用幂等锁）。
+func (r *Runtime) CloseDetach(ctx context.Context) error {
+	return r.closeInternal(ctx, true)
+}
+
+func (r *Runtime) closeInternal(ctx context.Context, detachHolders bool) error {
 	r.closeOnce.Do(func() {
 		if ctx == nil {
 			var cancel context.CancelFunc
@@ -712,10 +757,16 @@ func (r *Runtime) Close(ctx context.Context) error {
 			r.delivery.Wait()
 		}
 
-		// 在关闭 MeshPool 之前终止残留会话，确保远端 kill RPC 可正常送达。
+		// 在关闭 MeshPool 之前分离或终止残留会话，确保远端 RPC 可正常送达。
 		if r.runner != nil {
-			if err := r.runner.killAll(ctx); err != nil {
-				errs = append(errs, err)
+			if detachHolders {
+				if err := r.runner.detachAll(ctx); err != nil {
+					errs = append(errs, err)
+				}
+			} else {
+				if err := r.runner.killAll(ctx); err != nil {
+					errs = append(errs, err)
+				}
 			}
 		}
 		if r.pool != nil {
@@ -724,8 +775,14 @@ func (r *Runtime) Close(ctx context.Context) error {
 			}
 		}
 		if r.ownedBridge != nil {
-			if err := r.ownedBridge.Close(ctx); err != nil {
-				errs = append(errs, err)
+			if detachHolders {
+				if err := r.ownedBridge.CloseDetach(ctx); err != nil {
+					errs = append(errs, err)
+				}
+			} else {
+				if err := r.ownedBridge.Close(ctx); err != nil {
+					errs = append(errs, err)
+				}
 			}
 		}
 		if r.rawStore != nil {
@@ -1506,6 +1563,61 @@ func (o *observingRunner) activeCount() int {
 	return len(o.sessions)
 }
 
+func (o *observingRunner) dropDeadSession(agentID string) {
+	id := strings.TrimSpace(agentID)
+	if id == "" {
+		return
+	}
+	o.mu.Lock()
+	ts, ok := o.sessions[id]
+	if ok {
+		delete(o.sessions, id)
+	}
+	o.mu.Unlock()
+	if ok && ts.watchCancel != nil {
+		ts.watchCancel()
+	}
+}
+
+func (o *observingRunner) detachAll(ctx context.Context) error {
+	o.mu.Lock()
+	list := make([]trackedSession, 0, len(o.sessions))
+	for id, ts := range o.sessions {
+		list = append(list, ts)
+		delete(o.sessions, id)
+	}
+	o.mu.Unlock()
+
+	var errs []error
+	for _, ts := range list {
+		if ts.role != core.AgentRoleArbiter && o.rt.arbiter != nil {
+			o.rt.arbiter.UntrackAgent(ts.swarmID, ts.agentName)
+		}
+		if ts.watchCancel != nil {
+			ts.watchCancel()
+		}
+		if ts.role != core.AgentRoleArbiter {
+			if det, ok := o.rt.sessionDetacherForNode(ts.handle.NodeID); ok {
+				if err := det.Detach(ctx, ts.handle); err != nil && !errors.Is(err, core.ErrNotFound) {
+					errs = append(errs, err)
+				} else if err == nil {
+					o.rt.logf("分离保活成员 swarm=%s agent=%s role=%s id=%s", ts.swarmID, ts.agentName, ts.role, ts.handle.AgentID)
+				}
+				continue
+			}
+		}
+		if o.rt.meshPool != nil {
+			if ownerNode, ok := o.rt.meshPool.PooledRunner().NodeOf(ts.handle.AgentID); ok && ownerNode != o.rt.nodeID && !o.rt.isPoolNodeOnline(ownerNode) {
+				continue
+			}
+		}
+		if err := o.Runner.Kill(ctx, ts.handle); err != nil && !errors.Is(err, core.ErrNotFound) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (o *observingRunner) killAll(ctx context.Context) error {
 	o.mu.Lock()
 	list := make([]trackedSession, 0, len(o.sessions))
@@ -1610,6 +1722,28 @@ func (o *observingRunner) syncLiveSessionID(ctx context.Context, swarmID, agentN
 	o.rt.tracker.syncSessionID(ctx, swarmID, agentName, agentID, sid)
 }
 
+type watchSessionOptions struct {
+	swarmID        string
+	agentID        string
+	agentName      string
+	role           core.AgentRole
+	harness        string
+	model          string
+	workDir        string
+	worktreeBranch string
+	baseCommit     string
+	sliceID        string
+	brief          string
+	initialPrompt  string
+	handle         core.SessionHandle
+	initialState   core.AgentState
+	lastSeq        int64
+	seedFootprint  *core.ContextFootprint
+	seedUsage      *core.UsageSummary
+	isRevive       bool
+	skipArbiter    bool
+}
+
 func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.SessionHandle) {
 	agentID := strings.TrimSpace(req.AgentID)
 	if agentID == "" {
@@ -1625,25 +1759,84 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 			model = strings.TrimSpace(q.SessionModel(agentID))
 		}
 	}
-	o.rt.tracker.reset(req.SwarmID, req.AgentName, agentID, harness, model)
+	o.startWatchingWithOptions(watchSessionOptions{
+		swarmID:       req.SwarmID,
+		agentID:       agentID,
+		agentName:     req.AgentName,
+		role:          req.Role,
+		harness:       harness,
+		model:         model,
+		workDir:       req.WorkDir,
+		sliceID:       strings.ToLower(strings.TrimSpace(req.AgentName)),
+		brief:         extractBriefFromInitialPrompt(req.InitialPrompt),
+		initialPrompt: req.InitialPrompt,
+		handle:        handle,
+		skipArbiter:   isArbiterReplacementPrompt(req.InitialPrompt),
+	})
+}
 
-	// 同步登记受管 Worker 到 Fresh Arbiter（换血派生由 arbiter.Engine 自行保留 SliceID 登记，避免覆写切片标识）。
+func (o *observingRunner) startWatchingWithOptions(opts watchSessionOptions) {
+	agentID := strings.TrimSpace(opts.agentID)
+	if agentID == "" {
+		agentID = opts.handle.AgentID
+	}
+	harness := strings.TrimSpace(opts.harness)
+	if harness == "" {
+		harness = strings.TrimSpace(opts.handle.Harness)
+	}
+	model := strings.TrimSpace(opts.model)
+	if model == "" {
+		if q, ok := o.Runner.(sessionModelQuerier); ok {
+			model = strings.TrimSpace(q.SessionModel(agentID))
+		}
+	}
+	handle := opts.handle
+	if strings.TrimSpace(handle.AgentID) == "" {
+		handle.AgentID = agentID
+	}
+
+	// 若同一 (swarmID, agentName) 或 agentID 仍有旧 watcher 残留，先取消避免旧流交叉污染。
+	o.mu.Lock()
+	var oldCancels []context.CancelFunc
+	for id, ts := range o.sessions {
+		if id == handle.AgentID || (ts.swarmID == opts.swarmID && strings.EqualFold(ts.agentName, opts.agentName)) {
+			if ts.watchCancel != nil {
+				oldCancels = append(oldCancels, ts.watchCancel)
+			}
+			delete(o.sessions, id)
+		}
+	}
+	o.mu.Unlock()
+	for _, cancel := range oldCancels {
+		cancel()
+	}
+
+	if opts.isRevive {
+		o.rt.tracker.reactivate(opts.swarmID, opts.agentName, agentID, harness, model, opts.initialState, opts.seedFootprint, opts.seedUsage)
+	} else {
+		o.rt.tracker.reset(opts.swarmID, opts.agentName, agentID, harness, model)
+	}
+
+	// 同步登记受管 Worker 到 Fresh Arbiter（换血派生由 arbiter.Engine 自行保留 SliceID 登记，复活时保留原 SliceID 不重置换血计数）。
 	if o.rt.arbiter != nil &&
-		req.Role != core.AgentRoleArbiter &&
-		req.Role != core.AgentRoleCoordinator &&
-		!isArbiterReplacementPrompt(req.InitialPrompt) {
-		wtInfo, _ := o.rt.wtAdapter.Lookup(req.WorkDir)
+		!opts.skipArbiter &&
+		opts.role != core.AgentRoleArbiter &&
+		opts.role != core.AgentRoleCoordinator {
+		wtInfo, _ := o.rt.wtAdapter.Lookup(opts.workDir)
+		branch := firstNonEmptyStr(opts.worktreeBranch, wtInfo.Branch)
+		baseCommit := firstNonEmptyStr(opts.baseCommit, wtInfo.BaseCommit)
+		sliceID := firstNonEmptyStr(opts.sliceID, strings.ToLower(strings.TrimSpace(opts.agentName)))
 		o.rt.arbiter.TrackAgent(arbiter.AgentMeta{
-			SwarmID:        req.SwarmID,
-			SliceID:        strings.ToLower(strings.TrimSpace(req.AgentName)),
+			SwarmID:        opts.swarmID,
+			SliceID:        sliceID,
 			AgentID:        agentID,
-			AgentName:      req.AgentName,
-			Role:           req.Role,
-			Harness:        req.Harness,
-			WorkDir:        req.WorkDir,
-			WorktreeBranch: wtInfo.Branch,
-			BaseCommit:     wtInfo.BaseCommit,
-			OriginalBrief:  extractBriefFromInitialPrompt(req.InitialPrompt),
+			AgentName:      opts.agentName,
+			Role:           opts.role,
+			Harness:        harness,
+			WorkDir:        opts.workDir,
+			WorktreeBranch: branch,
+			BaseCommit:     baseCommit,
+			OriginalBrief:  opts.brief,
 			StartedAt:      time.Now().UTC(),
 		}, &handle)
 	}
@@ -1655,26 +1848,41 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 		o.mu.Lock()
 		o.sessions[handle.AgentID] = trackedSession{
 			handle:    handle,
-			swarmID:   req.SwarmID,
-			agentName: req.AgentName,
-			role:      req.Role,
+			swarmID:   opts.swarmID,
+			agentName: opts.agentName,
+			role:      opts.role,
 		}
 		o.mu.Unlock()
+		if opts.isRevive && o.rt.delivery != nil {
+			o.rt.delivery.activateTarget(opts.swarmID, opts.agentName, agentID, opts.role, handle, opts.initialState == core.AgentStateWorking, opts.lastSeq)
+		}
 		return
 	}
 
 	o.mu.Lock()
 	o.sessions[handle.AgentID] = trackedSession{
 		handle:      handle,
-		swarmID:     req.SwarmID,
-		agentName:   req.AgentName,
-		role:        req.Role,
+		swarmID:     opts.swarmID,
+		agentName:   opts.agentName,
+		role:        opts.role,
 		watchCancel: sessCancel,
 	}
 	o.mu.Unlock()
 
 	if o.rt.delivery != nil {
-		o.rt.delivery.register(req, handle)
+		if opts.isRevive {
+			o.rt.delivery.activateTarget(opts.swarmID, opts.agentName, agentID, opts.role, handle, opts.initialState == core.AgentStateWorking, opts.lastSeq)
+		} else {
+			o.rt.delivery.register(core.SpawnRequest{
+				SwarmID:       opts.swarmID,
+				AgentID:       agentID,
+				AgentName:     opts.agentName,
+				Role:          opts.role,
+				Harness:       harness,
+				WorkDir:       opts.workDir,
+				InitialPrompt: opts.initialPrompt,
+			}, handle)
+		}
 	}
 
 	o.rt.watchWG.Add(1)
@@ -1693,9 +1901,9 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 				}
 				switch ev.Kind {
 				case core.RunnerEventTurnStarted, core.RunnerEventTurnDone, core.RunnerEventUsage:
-					o.syncLiveSessionID(sessCtx, req.SwarmID, req.AgentName, agentID, &handle)
+					o.syncLiveSessionID(sessCtx, opts.swarmID, opts.agentName, agentID, &handle)
 				}
-				diff, stateChanged := o.rt.tracker.applyEvent(sessCtx, req.SwarmID, req.AgentName, agentID, req.WorkDir, ev)
+				diff, stateChanged := o.rt.tracker.applyEvent(sessCtx, opts.swarmID, opts.agentName, agentID, opts.workDir, ev)
 				if stateChanged != nil {
 					publishedAt := ev.ObservedAt
 					if publishedAt.IsZero() {
@@ -1705,8 +1913,8 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 					}
 					o.rt.bus.Publish(core.BusEvent{
 						Kind:        core.BusEventAgentState,
-						SwarmID:     req.SwarmID,
-						Sender:      req.AgentName,
+						SwarmID:     opts.swarmID,
+						Sender:      opts.agentName,
 						Agent:       stateChanged,
 						PublishedAt: publishedAt,
 					})
@@ -1715,35 +1923,37 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 				switch ev.Kind {
 				case core.RunnerEventTurnStarted:
 					if o.rt.delivery != nil {
-						o.rt.delivery.onTurnStarted(req.SwarmID, req.AgentName, agentID)
+						o.rt.delivery.onTurnStarted(opts.swarmID, opts.agentName, agentID)
 					}
 				case core.RunnerEventTurnDone, core.RunnerEventTurnFailed:
 					if o.rt.delivery != nil {
-						o.rt.delivery.onTurnIdle(req.SwarmID, req.AgentName, agentID)
+						o.rt.delivery.onTurnIdle(opts.swarmID, opts.agentName, agentID)
 					}
 				case core.RunnerEventExited:
+					// 成员退出进入 stopped 时留驻 dormant 可复活槽位（仅 killed 永久注销），并提前留存 SliceID。
+					o.rt.rememberSliceMetaFromArbiter(opts.swarmID, opts.agentName)
 					if o.rt.delivery != nil {
-						o.rt.delivery.unregister(req.SwarmID, req.AgentName, agentID)
+						o.rt.delivery.markDormant(opts.swarmID, opts.agentName, agentID)
 					}
 					if errMsg := strings.TrimSpace(ev.Error); errMsg != "" {
-						o.rt.logf("成员退出 swarm=%s agent=%s exit_code=%d err=%s", req.SwarmID, req.AgentName, ev.ExitCode, errMsg)
+						o.rt.logf("成员退出 swarm=%s agent=%s exit_code=%d err=%s", opts.swarmID, opts.agentName, ev.ExitCode, errMsg)
 					} else {
-						o.rt.logf("成员退出 swarm=%s agent=%s exit_code=%d", req.SwarmID, req.AgentName, ev.ExitCode)
+						o.rt.logf("成员退出 swarm=%s agent=%s exit_code=%d", opts.swarmID, opts.agentName, ev.ExitCode)
 					}
 				}
 
-				if o.rt.arbiter != nil && req.Role != core.AgentRoleArbiter && req.Role != core.AgentRoleCoordinator {
-					if alert, triggered := o.rt.arbiter.Monitor().Observe(req.SwarmID, req.AgentName, ev); triggered {
+				if o.rt.arbiter != nil && opts.role != core.AgentRoleArbiter && opts.role != core.AgentRoleCoordinator {
+					if alert, triggered := o.rt.arbiter.Monitor().Observe(opts.swarmID, opts.agentName, ev); triggered {
 						o.rt.dispatchArbiterAlert(*alert)
 					}
 					if ev.Kind == core.RunnerEventTurnDone && diff != nil {
 						sig := diffSignature(*diff)
 						if sig != lastDiffSig {
 							lastDiffSig = sig
-							if diffAlert, diffTriggered := o.rt.arbiter.Monitor().RecordDiffStat(req.SwarmID, req.AgentName, *diff); diffTriggered {
+							if diffAlert, diffTriggered := o.rt.arbiter.Monitor().RecordDiffStat(opts.swarmID, opts.agentName, *diff); diffTriggered {
 								o.rt.dispatchArbiterAlert(*diffAlert)
 							} else if diff.Insertions > 0 || diff.Deletions > 0 || (diff.Dirty && len(diff.ChangedFiles) > 0) {
-								o.rt.arbiter.RecordProgress(req.SwarmID, req.AgentName, arbiter.ProgressReport{
+								o.rt.arbiter.RecordProgress(opts.swarmID, opts.agentName, arbiter.ProgressReport{
 									Kind:         "worktree_diff",
 									TouchedPaths: diff.ChangedFiles,
 									ObservedAt:   ev.ObservedAt,
@@ -1759,6 +1969,9 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 						delete(o.sessions, handle.AgentID)
 					}
 					o.mu.Unlock()
+					if o.rt.engine != nil {
+						o.rt.engine.UnbindSessionIfMatch(opts.swarmID, opts.agentName, handle.AgentID)
+					}
 					return
 				}
 			}

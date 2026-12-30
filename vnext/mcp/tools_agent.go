@@ -94,14 +94,17 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 	if err != nil {
 		return nil, err
 	}
-	activeNames := make(map[string]bool, len(existingAgents))
+	existingStates := make(map[string]core.AgentState, len(existingAgents))
 	for _, a := range existingAgents {
 		if a.State != core.AgentStateKilled {
-			activeNames[strings.ToLower(a.Name)] = true
+			existingStates[strings.ToLower(a.Name)] = a.State
 		}
 	}
 	for _, t := range targets {
-		if activeNames[t.name] {
+		if st, exists := existingStates[t.name]; exists {
+			if st == core.AgentStateStopped {
+				return nil, fmt.Errorf("%w: 成员 %q 处于 stopped，可直接 @%s 复活或先 agent(kill) 后重建", core.ErrAlreadyExists, t.name, t.name)
+			}
 			return nil, fmt.Errorf("%w: 成员 %q 已存在且未终止", core.ErrAlreadyExists, t.name)
 		}
 	}
@@ -284,6 +287,7 @@ func (e *Engine) handleAgentSpawn(ctx context.Context, call CallContext, args ag
 			WorkDir:        actualWorkDir,
 			WorktreeBranch: worktreeBranch,
 			SessionID:      handle.SessionID,
+			HolderUDS:      handle.HolderUDS,
 			ForkMode:       forkMode,
 			Brief:          t.brief,
 			Footprint:      &core.ContextFootprint{Badge: core.HealthBadgeFresh},
@@ -588,7 +592,7 @@ func (e *Engine) handleAgentKill(ctx context.Context, call CallContext, args age
 				SessionID: target.SessionID,
 			}
 		}
-		if err := e.runner.Kill(ctx, handle); err != nil {
+		if err := e.runner.Kill(ctx, handle); err != nil && !errors.Is(err, core.ErrNotFound) {
 			return nil, fmt.Errorf("终止成员 %q 进程失败: %w", target.Name, err)
 		}
 	} else {
@@ -613,6 +617,7 @@ func (e *Engine) handleAgentKill(ctx context.Context, call CallContext, args age
 
 	now := e.now().UTC()
 	target.State = core.AgentStateKilled
+	target.HolderUDS = ""
 	target.UpdatedAt = now
 	if err := e.store.SaveAgent(ctx, target); err != nil {
 		return nil, err

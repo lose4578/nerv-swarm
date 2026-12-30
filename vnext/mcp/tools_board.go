@@ -793,7 +793,12 @@ func (e *Engine) handleWait(ctx context.Context, call CallContext, rawArgs json.
 	}
 
 	rawChannel := strings.TrimSpace(args.Channel)
-	waitChannel, err := resolveReadDMChannel(rawChannel, call, canReadAllChannels(call))
+	includeAll := canReadAllChannels(call)
+	viewerName := ""
+	if !includeAll {
+		viewerName = strings.TrimSpace(call.AgentName)
+	}
+	waitChannel, err := resolveReadDMChannel(rawChannel, call, includeAll)
 	if err != nil {
 		return nil, err
 	}
@@ -809,40 +814,49 @@ func (e *Engine) handleWait(ctx context.Context, call CallContext, rawArgs json.
 	e.incWaitCount(swarm.ID, call.AgentName)
 	defer e.decWaitCount(swarm.ID, call.AgentName)
 
-	events, err := e.bus.Wait(waitCtx, core.WaitFilter{
+	filter := core.WaitFilter{
 		SwarmID:      swarm.ID,
 		MemberName:   call.AgentName,
 		Channel:      waitChannel,
 		Since:        args.Since,
 		MentionsOnly: mentionsOnly,
-	})
+	}
+
+	// 冷启动或越窗回查：内存总线为空或 since+1 早于内存窗口最旧消息时，
+	// 严格按游标分页循环回查持久化存储（继承 DM 读侧 ACL），无命中时携 scanHead 无缝衔接 bus.Wait。
+	if rep, ok := e.bus.(bufferedSeqReporter); ok {
+		minSeq := rep.MinBufferedSeq(swarm.ID)
+		if minSeq == 0 || args.Since+1 < minSeq {
+			matched, respHead, scanHead, backfillErr := e.backfillWaitFromStore(waitCtx, swarm.ID, waitChannel, viewerName, includeAll, filter)
+			if backfillErr != nil {
+				if errors.Is(backfillErr, context.DeadlineExceeded) && ctx.Err() == nil {
+					return e.buildWaitQuietResponse(ctx, swarm.ID, call.AgentName)
+				}
+				return nil, backfillErr
+			}
+			if len(matched) > 0 {
+				return e.buildWaitEventsResponse(ctx, swarm.ID, call.AgentName, rawChannel, args.Since, matched, respHead), nil
+			}
+			if scanHead > filter.Since {
+				filter.Since = scanHead
+			}
+		}
+	}
+
+	events, err := e.bus.Wait(waitCtx, filter)
 	if err != nil {
 		// 心跳超时返回 status:"quiet" + 权威 head + 紧凑非退出同伴客观摘要，绝不报错。
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-			head, headErr := e.store.HeadSeq(ctx, swarm.ID)
-			if headErr != nil {
-				return nil, headErr
-			}
-			active := e.buildWaitActivePeers(ctx, swarm.ID, call.AgentName)
-			return map[string]any{
-				"status":   "quiet",
-				"head":     head,
-				"messages": []core.Message{},
-				"active":   active,
-			}, nil
+			return e.buildWaitQuietResponse(ctx, swarm.ID, call.AgentName)
 		}
 		return nil, err
 	}
 
 	msgs := make([]core.Message, 0, len(events))
-	returnedSeqs := make([]int64, 0, len(events))
 	var maxSeq int64
 	for _, ev := range events {
 		if ev.Seq > maxSeq {
 			maxSeq = ev.Seq
-		}
-		if ev.Seq > 0 {
-			returnedSeqs = append(returnedSeqs, ev.Seq)
 		}
 		if ev.Message != nil {
 			msgs = append(msgs, *ev.Message)
@@ -855,19 +869,106 @@ func (e *Engine) handleWait(ctx context.Context, call CallContext, rawArgs json.
 	if maxSeq > head {
 		head = maxSeq
 	}
+	return e.buildWaitEventsResponse(ctx, swarm.ID, call.AgentName, rawChannel, args.Since, msgs, head), nil
+}
+
+const waitBackfillPageLimit = 200
+
+type bufferedSeqReporter interface {
+	MinBufferedSeq(swarmID string) int64
+}
+
+func (e *Engine) backfillWaitFromStore(
+	ctx context.Context,
+	swarmID, waitChannel, viewerName string,
+	includeAll bool,
+	filter core.WaitFilter,
+) (matched []core.Message, respHead int64, scanHead int64, err error) {
+	cursor := filter.Since
+	scanHead = filter.Since
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, scanHead, err
+		}
+		res, readErr := e.store.ReadMessages(ctx, core.ReadMessagesQuery{
+			SwarmID:            swarmID,
+			Channel:            waitChannel,
+			ViewerName:         viewerName,
+			IncludeAllChannels: includeAll,
+			Since:              cursor,
+			Limit:              waitBackfillPageLimit,
+		})
+		if readErr != nil {
+			return nil, 0, scanHead, readErr
+		}
+		for _, m := range res.Messages {
+			if m.Seq > cursor {
+				cursor = m.Seq
+			}
+			if core.MatchesWaitFilter(core.NewMessageEvent(m), filter) {
+				matched = append(matched, m)
+			}
+		}
+		if len(matched) > 0 {
+			if res.Truncated && cursor > 0 {
+				return matched, cursor, scanHead, nil
+			}
+			h := res.Head
+			if cursor > h {
+				h = cursor
+			}
+			return matched, h, scanHead, nil
+		}
+		if !res.Truncated || len(res.Messages) == 0 || cursor >= res.Head {
+			if res.Head > scanHead {
+				scanHead = res.Head
+			}
+			return nil, res.Head, scanHead, nil
+		}
+	}
+}
+
+func (e *Engine) buildWaitQuietResponse(ctx context.Context, swarmID, agentName string) (map[string]any, error) {
+	head, headErr := e.store.HeadSeq(ctx, swarmID)
+	if headErr != nil {
+		return nil, headErr
+	}
+	active := e.buildWaitActivePeers(ctx, swarmID, agentName)
+	return map[string]any{
+		"status":   "quiet",
+		"head":     head,
+		"messages": []core.Message{},
+		"active":   active,
+	}, nil
+}
+
+func (e *Engine) buildWaitEventsResponse(ctx context.Context, swarmID, agentName, rawChannel string, reqSince int64, msgs []core.Message, head int64) map[string]any {
+	returnedSeqs := make([]int64, 0, len(msgs))
+	var maxSeq int64
+	for _, m := range msgs {
+		if m.Seq > maxSeq {
+			maxSeq = m.Seq
+		}
+		if m.Seq > 0 {
+			returnedSeqs = append(returnedSeqs, m.Seq)
+		}
+	}
+	if maxSeq > head {
+		head = maxSeq
+	}
 	if maxSeq > 0 {
-		prevSeen := e.getMemberSeenSeq(ctx, swarm.ID, call.AgentName)
-		if rawChannel == "" && args.Since <= prevSeen {
-			e.advanceMemberCursor(swarm.ID, call.AgentName, maxSeq)
+		prevSeen := e.getMemberSeenSeq(ctx, swarmID, agentName)
+		if rawChannel == "" && reqSince <= prevSeen {
+			e.advanceMemberCursor(swarmID, agentName, maxSeq)
 		} else {
-			e.markMemberSeqsSeen(swarm.ID, call.AgentName, returnedSeqs)
+			e.markMemberSeqsSeen(swarmID, agentName, returnedSeqs)
 		}
 	}
 	return map[string]any{
 		"status":   "events",
 		"head":     head,
 		"messages": msgs,
-	}, nil
+	}
 }
 
 type waitActivePeer struct {

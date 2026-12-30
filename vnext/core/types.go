@@ -248,6 +248,7 @@ type AgentInfo struct {
 	WorkDir        string            `json:"work_dir"`
 	WorktreeBranch string            `json:"worktree_branch,omitempty"`
 	SessionID      string            `json:"session_id,omitempty"`
+	HolderUDS      string            `json:"holder_uds,omitempty"`
 	ForkFrom       string            `json:"fork_from,omitempty"`
 	ForkMode       ForkMode          `json:"fork_mode,omitempty"`
 	Brief          string            `json:"brief,omitempty"`

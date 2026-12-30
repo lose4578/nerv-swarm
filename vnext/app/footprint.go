@@ -94,6 +94,39 @@ func (t *footprintTracker) reset(swarmID, agentName, agentID, harness, model str
 	t.mu.Unlock()
 }
 
+// reactivate 在启动恢复重附着或 stopped 复活时切回活跃态，防止旧 stopped 内存条目覆盖新状态，
+// 并按需保留已有 ContextFootprint 与 Usage 快照。
+func (t *footprintTracker) reactivate(
+	swarmID, agentName, agentID, harness, model string,
+	state core.AgentState,
+	seedFootprint *core.ContextFootprint,
+	seedUsage *core.UsageSummary,
+) {
+	if strings.TrimSpace(swarmID) == "" || strings.TrimSpace(agentName) == "" {
+		return
+	}
+	fp := core.ContextFootprint{Badge: core.HealthBadgeFresh}
+	if seedFootprint != nil {
+		fp = mergeFootprint(seedFootprint, nil)
+	}
+	ent := &footprintEntry{
+		agentID:  agentID,
+		harness:  strings.TrimSpace(harness),
+		model:    strings.TrimSpace(model),
+		fp:       fp,
+		turns:    make(map[string]*turnUsageState),
+		hasState: state.Valid(),
+		state:    state,
+	}
+	if seedUsage != nil && seedUsage.Turns > 0 {
+		ent.usage = *seedUsage
+		ent.hasUsage = true
+	}
+	t.mu.Lock()
+	t.entries[fpKey(swarmID, agentName)] = ent
+	t.mu.Unlock()
+}
+
 func (t *footprintTracker) applyEvent(ctx context.Context, swarmID, agentName, agentID, workDir string, ev core.RunnerEvent) (*core.WorktreeDiff, *core.AgentInfo) {
 	if strings.TrimSpace(swarmID) == "" || strings.TrimSpace(agentName) == "" {
 		return nil, nil

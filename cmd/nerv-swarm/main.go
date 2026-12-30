@@ -96,6 +96,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 	corsOrigin := fs.String("cors-origin", "", "可选 HTTP API CORS Allow-Origin（如 http://localhost:5173）")
 	advertiseHTTP := fs.String("advertise-http", "", "多机模式下本节点对外可达对象拉取 HTTP 地址（留空自动推导）")
 	harnessEnvPath := fs.String("harness-env", "", "可选：按 Harness 隔离环境变量的 JSON 配置文件路径（默认自动探测 harnesses.json）")
+	detachOnExit := fs.Bool("detach-on-exit", false, "热重启模式：退出时仅断开 holder 控制连接并保留受管进程树存活（默认关闭）")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -118,19 +119,20 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 
 	syncStderr := newSyncWriter(stderr)
 	rt, err := app.New(ctx, app.Config{
-		DataDir:           resolvedDataDir,
-		WorkDir:           *workDir,
-		ListenAddr:        *listen,
-		NodeID:            *nodeID,
-		PoolMode:          *mode,
-		LeafListenAddr:    *leafListen,
-		HubURL:            *hubURL,
-		PoolToken:         *poolToken,
-		AuthToken:         *authToken,
-		CORSAllowOrigin:   *corsOrigin,
-		AdvertiseHTTPAddr: *advertiseHTTP,
-		HarnessEnv:        harnessEnv,
-		LogWriter:         syncStderr,
+		DataDir:              resolvedDataDir,
+		WorkDir:              *workDir,
+		ListenAddr:           *listen,
+		NodeID:               *nodeID,
+		PoolMode:             *mode,
+		LeafListenAddr:       *leafListen,
+		HubURL:               *hubURL,
+		PoolToken:            *poolToken,
+		AuthToken:            *authToken,
+		CORSAllowOrigin:      *corsOrigin,
+		AdvertiseHTTPAddr:    *advertiseHTTP,
+		HarnessEnv:           harnessEnv,
+		DetachHoldersOnClose: *detachOnExit,
+		LogWriter:            syncStderr,
 	})
 	if err != nil {
 		return err

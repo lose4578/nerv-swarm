@@ -93,7 +93,7 @@ func (b *MemoryBus) Publish(event BusEvent) {
 		b.history[swarmID] = hist
 
 		for _, w := range b.waiters {
-			if matchesWaitFilter(ev, w.filter) {
+			if MatchesWaitFilter(ev, w.filter) {
 				select {
 				case w.ch <- struct{}{}:
 				default:
@@ -197,17 +197,39 @@ func (b *MemoryBus) Subscribe(swarmID string) (<-chan BusEvent, func()) {
 	return sub.ch, cancel
 }
 
+// MinBufferedSeq 返回内存总线当前为指定蜂群保留的最小消息事件 Seq；
+// 若该蜂群缓冲为空（冷启动）或不含任何消息事件，返回 0，供 wait 触发存储回查。
+func (b *MemoryBus) MinBufferedSeq(swarmID string) int64 {
+	id := strings.TrimSpace(swarmID)
+	if id == "" {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var minSeq int64
+	for _, ev := range b.history[id] {
+		if ev.Kind != BusEventMessage || ev.Seq <= 0 {
+			continue
+		}
+		if minSeq == 0 || ev.Seq < minSeq {
+			minSeq = ev.Seq
+		}
+	}
+	return minSeq
+}
+
 func (b *MemoryBus) collectMatchedLocked(filter WaitFilter) []BusEvent {
 	var matched []BusEvent
 	for _, ev := range b.history[filter.SwarmID] {
-		if matchesWaitFilter(ev, filter) {
+		if MatchesWaitFilter(ev, filter) {
 			matched = append(matched, cloneBusEvent(ev))
 		}
 	}
 	return matched
 }
 
-func matchesWaitFilter(ev BusEvent, f WaitFilter) bool {
+// MatchesWaitFilter 判定单条事件是否命中等待过滤条件（含 DM 参与者读侧隔离、组前缀匹配与主控结单唤醒）。
+func MatchesWaitFilter(ev BusEvent, f WaitFilter) bool {
 	if ev.Kind != BusEventMessage {
 		return false
 	}

@@ -98,6 +98,36 @@ type Runner interface {
 	Harnesses(ctx context.Context) ([]HarnessCapability, error)
 }
 
+// ReattachRequest 定义重附着存活 nerv-holder 套接字恢复受管会话的最小参数（零 SPI/protobuf 泄漏）。
+type ReattachRequest struct {
+	SwarmID   string    `json:"swarm_id"`
+	AgentID   string    `json:"agent_id"`
+	AgentName string    `json:"agent_name"`
+	Role      AgentRole `json:"role,omitempty"`
+	NodeID    string    `json:"node_id,omitempty"`
+	Harness   string    `json:"harness"`
+	SessionID string    `json:"session_id,omitempty"`
+	HolderUDS string    `json:"holder_uds"`
+	ReadOnly  bool      `json:"read_only,omitempty"`
+}
+
+// ResumeRequest 定义基于驱动原生 SessionID 恢复既有会话（保留 Prompt Cache）的参数。
+type ResumeRequest struct {
+	Spawn           SpawnRequest `json:"spawn"`
+	NativeSessionID string       `json:"native_session_id"`
+}
+
+// SessionResumer 为核心 Runner 的低侵入可选扩展接口，供支持 holder 跨重启重附着或原生会话恢复的执行器实现。
+type SessionResumer interface {
+	Reattach(ctx context.Context, req ReattachRequest) (SessionHandle, error)
+	Resume(ctx context.Context, req ResumeRequest) (SessionHandle, error)
+}
+
+// SessionDetacher 为核心 Runner 的低侵入可选扩展接口，支持热重启退出时仅断开 holder 控制连接并保留受管进程树存活。
+type SessionDetacher interface {
+	Detach(ctx context.Context, handle SessionHandle) error
+}
+
 // ReadMessagesQuery 定义顺序消息流的增量游标、定点回溯或尾部读取条件。
 type ReadMessagesQuery struct {
 	SwarmID            string  `json:"swarm_id"`
