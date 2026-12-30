@@ -324,7 +324,7 @@ func (e *Engine) buildMentionDirectory(ctx context.Context, swarmID string) (men
 		}
 	}
 
-	// 纳入群内近期发过言的人类 SenderName，同时排除所有已注册 Agent（含已 killed 成员）与 arbiter。
+	// 纳入群内近期发过言的人类 SenderName，同时排除所有已注册 Agent（含已 killed 成员）、arbiter 与 system 系统通知。
 	res, err := e.store.ReadMessages(ctx, core.ReadMessagesQuery{
 		SwarmID:            swarmID,
 		Tail:               mentionRecentHumanLookback,
@@ -339,6 +339,9 @@ func (e *Engine) buildMentionDirectory(ctx context.Context, swarmID string) (men
 			continue
 		}
 		if _, isAgent := allAgents[sender]; isAgent {
+			continue
+		}
+		if sender == "system" || strings.EqualFold(strings.TrimSpace(m.ActorID), "system") {
 			continue
 		}
 		if strings.HasPrefix(sender, "arbiter") {

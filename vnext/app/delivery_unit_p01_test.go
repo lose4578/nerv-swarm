@@ -133,4 +133,18 @@ func TestDeliveryPumpMarkSeqsSeenPreservesWatermarkAndHandlesAsyncOrder(t *testi
 	if !slices.Equal(gotQueue, []int64{2, 5, 7}) {
 		t.Fatalf("异步 markSeqsSeen 应跳过 #6 且保留 [2 5 7]，实际队列: %v", gotQueue)
 	}
+
+	// 3. syncAgentMeta 推进 LastSeq 时同样经 pruneSeenLocked 统一清理 <= seenSeq 的 seenSeqs 与队列项。
+	p.markSeqsSeen("sw-1", "worker-1", []int64{8, 12})
+	p.syncAgentMeta(core.AgentInfo{
+		ID: "ag-1", SwarmID: "sw-1", Name: "worker-1", State: core.AgentStateWorking, LastSeq: 10,
+	})
+	p.mu.Lock()
+	_, has8 := tgt.seenSeqs[8]
+	_, has12 := tgt.seenSeqs[12]
+	remQueue := len(tgt.queue)
+	p.mu.Unlock()
+	if has8 || !has12 || remQueue != 0 {
+		t.Fatalf("syncAgentMeta 推进 LastSeq=10 后应清理 <=10 的 seenSeqs/queue 并保留 12: has8=%v has12=%v remQueue=%d", has8, has12, remQueue)
+	}
 }

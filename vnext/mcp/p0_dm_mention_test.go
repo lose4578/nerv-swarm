@@ -169,9 +169,12 @@ func TestP04MentionValidationAndHints(t *testing.T) {
 	_ = env.store.SaveAgent(ctx, core.AgentInfo{
 		ID: "ag-ver", SwarmID: env.swarmID, Name: "verifier", Role: core.AgentRoleVerifier, State: core.AgentStateWaiting,
 	})
-	// 写入一条已终止成员的历史发言（绝不能把已 killed 成员误当人类发言者复活），以及一条真实人类发言。
+	// 写入已终止成员历史发言、debate 系统播报（均不得误认作人类）以及一条真实人类发言。
 	_, _ = env.store.AppendMessage(ctx, core.Message{
 		SwarmID: env.swarmID, SenderName: "worker-dead", Text: "我曾经发过言但已被 kill",
+	})
+	_, _ = env.store.AppendMessage(ctx, core.Message{
+		SwarmID: env.swarmID, SenderName: "system", ActorID: "system", Text: "异步辩论已完成汇总",
 	})
 	_, _ = env.store.AppendMessage(ctx, core.Message{
 		SwarmID: env.swarmID, SenderName: "ccwang", Text: "人类指令：请优先修复 P0",
@@ -210,6 +213,8 @@ func TestP04MentionValidationAndHints(t *testing.T) {
 		{"dm:verifer", "verifier"},
 		{"@worker-dead", "worker-1"},
 		{"dm:worker-dead", "worker-1"},
+		{"@system", "coordinator"},
+		{"dm:system", "coordinator"},
 		{"dm:all", "coordinator"},
 		{"dm:worker", "worker-1"},
 	}
@@ -221,6 +226,9 @@ func TestP04MentionValidationAndHints(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), tc.wantHint) {
 			t.Fatalf("非法显式目标 %q 错误信息缺少预期候选 %q: %v", tc.to, tc.wantHint, err)
+		}
+		if strings.Contains(err.Error(), "合法候选：") && strings.Contains(strings.Split(err.Error(), "合法候选：")[1], "system") {
+			t.Fatalf("system 不得混入合法候选成员列表: %v", err)
 		}
 	}
 

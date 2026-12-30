@@ -241,13 +241,6 @@ func (p *deliveryPump) advanceSeen(swarmID, agentName string, seq int64) {
 	if seq > t.seenSeq {
 		t.seenSeq = seq
 	}
-	if len(t.seenSeqs) > 0 {
-		for s := range t.seenSeqs {
-			if s <= t.seenSeq {
-				delete(t.seenSeqs, s)
-			}
-		}
-	}
 	p.pruneSeenLocked(t)
 }
 
@@ -305,7 +298,15 @@ func (p *deliveryPump) markSeqsSeen(swarmID, agentName string, seqs []int64) {
 }
 
 func (p *deliveryPump) pruneSeenLocked(t *deliveryTarget) {
-	if len(t.queue) == 0 || t.seenSeq <= 0 {
+	if t.seenSeq <= 0 {
+		return
+	}
+	for s := range t.seenSeqs {
+		if s <= t.seenSeq {
+			delete(t.seenSeqs, s)
+		}
+	}
+	if len(t.queue) == 0 {
 		return
 	}
 	kept := t.queue[:0]
