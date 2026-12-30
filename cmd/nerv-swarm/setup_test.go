@@ -130,9 +130,27 @@ func TestSetupDetectAndInteractiveToggle(t *testing.T) {
 		}
 	}
 
+	// 3.5 验证 /nerv 快捷入口文件同步写入（且取消的 OpenCode 未写入）
+	for _, p := range []string{
+		filepath.Join(home, ".claude", "commands", "nerv.md"),
+		filepath.Join(home, ".codex", "skills", "nerv", "SKILL.md"),
+		filepath.Join(home, ".gemini", "config", "skills", "nerv", "SKILL.md"),
+	} {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("缺少 /nerv 快捷入口文件 %s: %v", p, err)
+		}
+		if !strings.Contains(string(raw), nervEntryManagedMarker) || !strings.Contains(string(raw), `nerv(action="start"`) {
+			t.Fatalf("入口文件 %s 缺少托管标记或启动指令", p)
+		}
+	}
+
 	// 4. 验证用户取消的 OpenCode 未写入
 	if _, err := os.Stat(filepath.Join(home, ".config", "opencode", "opencode.json")); !os.IsNotExist(err) {
 		t.Fatalf("已取消的 OpenCode 不应创建配置文件")
+	}
+	if _, err := os.Stat(filepath.Join(home, ".config", "opencode", "commands", "nerv.md")); !os.IsNotExist(err) {
+		t.Fatalf("已取消的 OpenCode 不应创建 /nerv 命令文件")
 	}
 
 	// 5. 再次 --yes 幂等执行，已配置项应返回 unchanged
@@ -150,7 +168,7 @@ func TestSetupDetectAndInteractiveToggle(t *testing.T) {
 		}
 	}
 
-	// 6. 卸载仅移除 nerv-swarm，完整保留个人 MCP 与注释
+	// 6. 卸载仅移除 nerv-swarm 与托管 /nerv 入口，完整保留个人 MCP 与注释
 	var stdout3, stderr3 bytes.Buffer
 	if err := runSetupWithEnv(context.Background(), []string{"--uninstall", "--yes", "--binary", binPath}, env, strings.NewReader(""), &stdout3, &stderr3); err != nil {
 		t.Fatalf("卸载失败: %v", err)
@@ -165,6 +183,15 @@ func TestSetupDetectAndInteractiveToggle(t *testing.T) {
 	claudeAfter, _ := os.ReadFile(filepath.Join(home, ".claude.json"))
 	if strings.Contains(string(claudeAfter), "nerv-swarm") || !strings.Contains(string(claudeAfter), "drawio") {
 		t.Fatalf("卸载后 .claude.json 异常:\n%s", string(claudeAfter))
+	}
+	for _, p := range []string{
+		filepath.Join(home, ".claude", "commands", "nerv.md"),
+		filepath.Join(home, ".codex", "skills", "nerv", "SKILL.md"),
+		filepath.Join(home, ".gemini", "config", "skills", "nerv", "SKILL.md"),
+	} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("卸载后仍残留托管入口文件: %s", p)
+		}
 	}
 }
 

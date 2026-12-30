@@ -57,23 +57,32 @@
 
 ## 快速开始
 
-### 1. 一键安装（含 Agent MCP 自动检测与多选）
+### 1. 一键安装（含 MCP 与 `/nerv` 快捷命令自动配置）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh
 ```
 
-自动下载并校验 Linux / macOS 预编译的 `nerv-swarm` 与 `nerv-board`，安装完成后**自动检测本机已安装的 Agent 后端**（`Claude Code`、`Codex`、`Antigravity`、`OpenCode`、`Pi`），弹出原生方向键多选界面（`↑/↓` 移动 · `Space` 勾选/取消 · `Enter` 确认，**默认全选已检测项**），无损写入对应 MCP 配置、绝不破坏你原有的个人 MCP。
+自动下载并校验 Linux / macOS 预编译的 `nerv-swarm` 与 `nerv-board`，安装完成后**自动检测本机已安装的 Agent 后端**（`Claude Code`、`Codex`、`Antigravity`、`OpenCode`、`Pi`），弹出原生方向键多选界面（`↑/↓` 移动 · `Space` 勾选/取消 · `Enter` 确认，**默认全选已检测项**），同时无损写入 MCP 与 `/nerv` 快捷启动指令、绝不破坏原有个人配置。
 
-- 随时重新配置或卸载 MCP：`nerv-swarm setup`（支持 `--yes`、`--agents claude,codex`、`--dry-run`、`--uninstall`）
+- 随时重新配置或卸载：`nerv-swarm setup`（支持 `--yes`、`--agents claude,codex`、`--dry-run`、`--uninstall`）
 - 无交互全自动 / 仅装基础组件：追加 `| sh -s -- --yes` 或 `| sh -s -- --no-mcp`
 
-### 2. 启动内核与可选观察窗
+### 2. 在各 Agent 中一键启动蜂群
 
 ```bash
-nerv-swarm serve                # 启动无头蜂群内核（127.0.0.1:7620）
+nerv-swarm serve                # 可选：常驻共享无头内核（127.0.0.1:7620）
 nerv-board                      # 可选：打开 3D 分层终端观察窗（--demo 可离线预览）
 ```
+
+随后直接在你的 Agent 对话框中输入（统一命名 `/nerv`，避免与 Antigravity 内置 `/swarm` 冲突）：
+
+| Agent | 启动命令 |
+| :--- | :--- |
+| **Claude Code · Antigravity · OpenCode** | `/nerv <你的任务>` |
+| **Codex** | `$nerv <你的任务>` |
+| **Pi** | `/skill:nerv <你的任务>` |
+| **任意 MCP 宿主** | MCP Prompt `/mcp__nerv-swarm__nerv` 或直接自然语言（"用 nerv-swarm ..."） |
 
 > **常用键位：** `1`~`4` 成员 / 聊天 / 裁决与交付 / 盲评辩论 · `v` 归档原文 · `d` Diff · `F` 活记忆 · `M` 全局拓扑 · `I` 升级队列 · `m` 主对话 · `Space` 菜单
 

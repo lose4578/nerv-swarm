@@ -63,17 +63,26 @@
 curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh
 ```
 
-Automatically downloads SHA-256 verified `nerv-swarm` and `nerv-board` binaries (Linux & macOS), then **auto-detects installed agent backends** (`Claude Code`, `Codex`, `Antigravity`, `OpenCode`, `Pi`) with an interactive arrow-key selector (`↑/↓` move · `Space` toggle · `Enter` confirm; **all detected pre-selected by default**).
+Automatically downloads SHA-256 verified `nerv-swarm` and `nerv-board` binaries (Linux & macOS), then **auto-detects installed agent backends** (`Claude Code`, `Codex`, `Antigravity`, `OpenCode`, `Pi`) with an interactive arrow-key selector (`↑/↓` move · `Space` toggle · `Enter` confirm; **all detected pre-selected by default**), configuring both MCP and the `/nerv` launch command.
 
-- Re-run MCP setup anytime: `nerv-swarm setup` (supports `--yes`, `--agents claude,codex`, `--dry-run`, `--uninstall`)
+- Re-run or uninstall anytime: `nerv-swarm setup` (supports `--yes`, `--agents claude,codex`, `--dry-run`, `--uninstall`)
 - Non-interactive / binaries only: append `| sh -s -- --yes` or `| sh -s -- --no-mcp`
 
-### 2. Start & Observe
+### 2. Start a Swarm Inside Your Agent
 
 ```bash
-nerv-swarm serve                # Start headless kernel (127.0.0.1:7620)
+nerv-swarm serve                # Optional: run shared headless daemon (127.0.0.1:7620)
 nerv-board                      # Optional: open 3D terminal glass window (--demo to preview offline)
 ```
+
+Then type directly in your agent chat (uses `/nerv` so it never collides with built-in `/swarm` commands):
+
+| Agent | Launch Command |
+| :--- | :--- |
+| **Claude Code · Antigravity · OpenCode** | `/nerv <your task>` |
+| **Codex** | `$nerv <your task>` |
+| **Pi** | `/skill:nerv <your task>` |
+| **Any MCP host** | MCP prompt `/mcp__nerv-swarm__nerv` or natural language (`"use nerv-swarm to ..."`) |
 
 > **TUI Keybindings:** `1`–`4` Agents / Chat / Arbiter & Delivery / Blind Debates · `v` Artifacts · `d` Diff · `F` Memory · `M` Topology · `I` Escalations · `m` Chat · `Space` Palette
 

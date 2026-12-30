@@ -292,10 +292,20 @@ func verifyEndpointRoleHeader(endpointRole EndpointRole, headerRole string) (cor
 func (h *HTTPHandler) dispatchStaticRPC(ctx context.Context, call CallContext, req rpcRequest) rpcResponse {
 	switch req.Method {
 	case "initialize":
-		return rpcSuccessResponse(req.ID, buildInitializeResult(req.Params, false))
+		return rpcSuccessResponse(req.ID, buildInitializeResult(req.Params, false, roleSupportsCoordinatorPrompt(call.Role)))
 
 	case "ping":
 		return rpcSuccessResponse(req.ID, map[string]any{})
+
+	case "prompts/list":
+		return rpcSuccessResponse(req.ID, buildPromptsListResult(call.Role))
+
+	case "prompts/get":
+		res, rpcErr := buildPromptsGetResult(call.Role, req.Params)
+		if rpcErr != nil {
+			return rpcErrorResponse(req.ID, rpcErr.Code, rpcErr.Message)
+		}
+		return rpcSuccessResponse(req.ID, res)
 
 	case "tools/list":
 		if err := h.engine.authz.Authorize(ctx, call.Actor, "mcp.tools_list", string(call.Role)); err != nil {
@@ -329,23 +339,27 @@ func (h *HTTPHandler) dispatchStaticRPC(ctx context.Context, call CallContext, r
 	}
 }
 
-func buildInitializeResult(rawParams json.RawMessage, listChanged bool) map[string]any {
+func buildInitializeResult(rawParams json.RawMessage, listChanged, exposePrompts bool) map[string]any {
 	var p mcpInitializeParams
 	_ = json.Unmarshal(rawParams, &p)
 	ver := strings.TrimSpace(p.ProtocolVersion)
 	if ver == "" {
 		ver = ProtocolVersion
 	}
+	caps := map[string]any{
+		"tools": map[string]any{
+			"listChanged": listChanged,
+		},
+	}
+	if exposePrompts {
+		caps["prompts"] = map[string]any{}
+	}
 	return map[string]any{
 		"protocolVersion": ver,
-		"capabilities": map[string]any{
-			"tools": map[string]any{
-				"listChanged": listChanged,
-			},
-		},
+		"capabilities":    caps,
 		"serverInfo": map[string]any{
 			"name":    "nerv-swarm",
-			"version": "0.1.0",
+			"version": "0.1.3",
 		},
 	}
 }

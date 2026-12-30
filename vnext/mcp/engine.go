@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/lose4578/nerv-swarm/vnext/core"
+	"github.com/lose4578/nerv-swarm/vnext/skills"
 )
 
 const (
@@ -531,13 +532,17 @@ func (e *Engine) handleNervStart(ctx context.Context, call CallContext, args ner
 		return nil, fmt.Errorf("注册主控成员失败: %w", err)
 	}
 
-	return map[string]any{
+	resp := map[string]any{
 		"swarm_id":       swarm.ID,
 		"title":          swarm.Title,
 		"work_dir":       swarm.WorkDir,
 		"status":         swarm.Status,
 		"unlocked_tools": []string{"agent", "post", "read", "wait", "recall", "debate"},
-	}, nil
+	}
+	if coreGuide, ok := skills.Get("nerv-core"); ok {
+		resp["guide"] = coreGuide
+	}
+	return resp, nil
 }
 
 func (e *Engine) handleNervAttach(ctx context.Context, call CallContext, args nervArgs) (any, error) {

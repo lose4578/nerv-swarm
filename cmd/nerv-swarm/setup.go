@@ -24,13 +24,15 @@ const (
 	openCodeSchemaURL = "https://opencode.ai/config.json"
 )
 
-// setupAgentSpec 描述单个可配置 MCP 的 Agent 后端定义。
+// setupAgentSpec 描述单个可配置 MCP 与 /nerv 快捷入口的 Agent 后端定义。
 type setupAgentSpec struct {
 	ID         string
 	Name       string
+	InvokeHint string
 	Binaries   []string
 	ConfigPath func(homeDir string, env func(string) string) string
 	ExtraPaths func(homeDir string, env func(string) string) []string
+	EntryFiles func(homeDir string, env func(string) string) []setupEntryFileSpec
 	DetectDirs func(homeDir string, env func(string) string) []string
 }
 
@@ -80,25 +82,41 @@ func defaultSetupEnv() (setupEnv, error) {
 func allSetupAgentSpecs() []setupAgentSpec {
 	return []setupAgentSpec{
 		{
-			ID:       "claude",
-			Name:     "Claude Code",
-			Binaries: []string{"claude"},
+			ID:         "claude",
+			Name:       "Claude Code",
+			InvokeHint: "/nerv <目标>",
+			Binaries:   []string{"claude"},
 			ConfigPath: func(home string, _ func(string) string) string {
 				return filepath.Join(home, ".claude.json")
+			},
+			EntryFiles: func(home string, _ func(string) string) []setupEntryFileSpec {
+				return []setupEntryFileSpec{
+					{Path: filepath.Join(home, ".claude", "commands", "nerv.md"), IsSlashCommand: true},
+				}
 			},
 			DetectDirs: func(home string, _ func(string) string) []string {
 				return []string{filepath.Join(home, ".claude.json"), filepath.Join(home, ".claude")}
 			},
 		},
 		{
-			ID:       "codex",
-			Name:     "Codex",
-			Binaries: []string{"codex"},
+			ID:         "codex",
+			Name:       "Codex",
+			InvokeHint: "$nerv <目标>",
+			Binaries:   []string{"codex"},
 			ConfigPath: func(home string, getenv func(string) string) string {
 				if dir := strings.TrimSpace(getenv("CODEX_HOME")); dir != "" {
 					return filepath.Join(dir, "config.toml")
 				}
 				return filepath.Join(home, ".codex", "config.toml")
+			},
+			EntryFiles: func(home string, getenv func(string) string) []setupEntryFileSpec {
+				base := filepath.Join(home, ".codex")
+				if dir := strings.TrimSpace(getenv("CODEX_HOME")); dir != "" {
+					base = dir
+				}
+				return []setupEntryFileSpec{
+					{Path: filepath.Join(base, "skills", "nerv", "SKILL.md"), RemoveEmptyParent: true},
+				}
 			},
 			DetectDirs: func(home string, getenv func(string) string) []string {
 				if dir := strings.TrimSpace(getenv("CODEX_HOME")); dir != "" {
@@ -108,15 +126,21 @@ func allSetupAgentSpecs() []setupAgentSpec {
 			},
 		},
 		{
-			ID:       "antigravity",
-			Name:     "Antigravity",
-			Binaries: []string{"agy", "antigravity"},
+			ID:         "antigravity",
+			Name:       "Antigravity",
+			InvokeHint: "/nerv <目标>",
+			Binaries:   []string{"agy", "antigravity"},
 			ConfigPath: func(home string, _ func(string) string) string {
 				return filepath.Join(home, ".gemini", "config", "mcp_config.json")
 			},
 			ExtraPaths: func(home string, _ func(string) string) []string {
 				// 若旧版桌面端镜像配置已存在，同步维护以防双配置不一致
 				return []string{filepath.Join(home, ".gemini", "antigravity", "mcp_config.json")}
+			},
+			EntryFiles: func(home string, _ func(string) string) []setupEntryFileSpec {
+				return []setupEntryFileSpec{
+					{Path: filepath.Join(home, ".gemini", "config", "skills", "nerv", "SKILL.md"), RemoveEmptyParent: true},
+				}
 			},
 			DetectDirs: func(home string, _ func(string) string) []string {
 				return []string{
@@ -126,14 +150,26 @@ func allSetupAgentSpecs() []setupAgentSpec {
 			},
 		},
 		{
-			ID:       "opencode",
-			Name:     "OpenCode",
-			Binaries: []string{"opencode"},
+			ID:         "opencode",
+			Name:       "OpenCode",
+			InvokeHint: "/nerv <目标>",
+			Binaries:   []string{"opencode"},
 			ConfigPath: func(home string, getenv func(string) string) string {
+				base := filepath.Join(home, ".config", "opencode")
 				if xdg := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); xdg != "" {
-					return filepath.Join(xdg, "opencode", "opencode.json")
+					base = filepath.Join(xdg, "opencode")
 				}
-				return filepath.Join(home, ".config", "opencode", "opencode.json")
+				return filepath.Join(base, "opencode.json")
+			},
+			EntryFiles: func(home string, getenv func(string) string) []setupEntryFileSpec {
+				base := filepath.Join(home, ".config", "opencode")
+				if xdg := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); xdg != "" {
+					base = filepath.Join(xdg, "opencode")
+				}
+				return []setupEntryFileSpec{
+					{Path: filepath.Join(base, "commands", "nerv.md"), IsSlashCommand: true},
+					{Path: filepath.Join(base, "skills", "nerv", "SKILL.md"), RemoveEmptyParent: true},
+				}
 			},
 			DetectDirs: func(home string, getenv func(string) string) []string {
 				if xdg := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); xdg != "" {
@@ -143,14 +179,25 @@ func allSetupAgentSpecs() []setupAgentSpec {
 			},
 		},
 		{
-			ID:       "pi",
-			Name:     "Pi",
-			Binaries: []string{"pi"},
+			ID:         "pi",
+			Name:       "Pi",
+			InvokeHint: "/skill:nerv <目标>",
+			Binaries:   []string{"pi"},
 			ConfigPath: func(home string, getenv func(string) string) string {
+				base := filepath.Join(home, ".pi", "agent")
 				if dir := strings.TrimSpace(getenv("PI_CODING_AGENT_DIR")); dir != "" {
-					return filepath.Join(dir, "mcp.json")
+					base = dir
 				}
-				return filepath.Join(home, ".pi", "agent", "mcp.json")
+				return filepath.Join(base, "mcp.json")
+			},
+			EntryFiles: func(home string, getenv func(string) string) []setupEntryFileSpec {
+				base := filepath.Join(home, ".pi", "agent")
+				if dir := strings.TrimSpace(getenv("PI_CODING_AGENT_DIR")); dir != "" {
+					base = dir
+				}
+				return []setupEntryFileSpec{
+					{Path: filepath.Join(base, "skills", "nerv", "SKILL.md"), RemoveEmptyParent: true},
+				}
 			},
 			DetectDirs: func(home string, getenv func(string) string) []string {
 				if dir := strings.TrimSpace(getenv("PI_CODING_AGENT_DIR")); dir != "" {
@@ -623,6 +670,7 @@ func (s setupANSIStyle) cyan(text string) string  { return s.wrap("36", text) }
 
 func applyAgentMCPSetup(spec setupAgentSpec, env setupEnv, binPath string, uninstall, dryRun bool) ([]setupChange, error) {
 	cfgPath := spec.ConfigPath(env.homeDir, env.getenv)
+	var changes []setupChange
 
 	switch spec.ID {
 	case "claude":
@@ -635,14 +683,14 @@ func applyAgentMCPSetup(spec setupAgentSpec, env setupEnv, binPath string, unins
 		if err != nil {
 			return nil, err
 		}
-		return []setupChange{ch}, nil
+		changes = append(changes, ch)
 
 	case "codex":
 		ch, err := applyCodexTOMLFile(spec.ID, cfgPath, binPath, uninstall, dryRun)
 		if err != nil {
 			return nil, err
 		}
-		return []setupChange{ch}, nil
+		changes = append(changes, ch)
 
 	case "antigravity":
 		entry := map[string]any{
@@ -653,7 +701,7 @@ func applyAgentMCPSetup(spec setupAgentSpec, env setupEnv, binPath string, unins
 		if err != nil {
 			return nil, err
 		}
-		changes := []setupChange{ch}
+		changes = append(changes, ch)
 		if spec.ExtraPaths != nil {
 			for _, extra := range spec.ExtraPaths(env.homeDir, env.getenv) {
 				if _, statErr := os.Stat(extra); statErr == nil {
@@ -665,7 +713,6 @@ func applyAgentMCPSetup(spec setupAgentSpec, env setupEnv, binPath string, unins
 				}
 			}
 		}
-		return changes, nil
 
 	case "opencode":
 		entry := map[string]any{
@@ -678,7 +725,7 @@ func applyAgentMCPSetup(spec setupAgentSpec, env setupEnv, binPath string, unins
 		if err != nil {
 			return nil, err
 		}
-		return []setupChange{ch}, nil
+		changes = append(changes, ch)
 
 	case "pi":
 		entry := map[string]any{
@@ -689,11 +736,23 @@ func applyAgentMCPSetup(spec setupAgentSpec, env setupEnv, binPath string, unins
 		if err != nil {
 			return nil, err
 		}
-		return []setupChange{ch}, nil
+		changes = append(changes, ch)
 
 	default:
 		return nil, fmt.Errorf("未支持的 Agent: %s", spec.ID)
 	}
+
+	// 同步安装 / 卸载各 Agent 的 /nerv 快捷入口命令（单一真源源自 vnext/skills/nerv-core.md）
+	if spec.EntryFiles != nil {
+		for _, ef := range spec.EntryFiles(env.homeDir, env.getenv) {
+			ech, err := applyManagedEntryFile(spec.ID, ef, uninstall, dryRun)
+			if err != nil {
+				return nil, err
+			}
+			changes = append(changes, ech)
+		}
+	}
+	return changes, nil
 }
 
 func renderSetupSummary(w io.Writer, report setupReport, homeDir string) {
@@ -727,6 +786,18 @@ func renderSetupSummary(w io.Writer, report setupReport, homeDir string) {
 		fmt.Fprintf(w, "  %s %s%-12s %-6s %s\n", icon, prefix, ch.Agent, label, shortenHomePath(ch.Path, homeDir))
 	}
 	if !report.Uninstall {
+		specByID := make(map[string]setupAgentSpec)
+		for _, sp := range allSetupAgentSpecs() {
+			specByID[sp.ID] = sp
+		}
+		if len(report.Selected) > 0 {
+			fmt.Fprintln(w, "\n在 Agent 对话中直接启动蜂群（重启或新开会话后生效）：")
+			for _, id := range report.Selected {
+				if sp, ok := specByID[id]; ok && sp.InvokeHint != "" {
+					fmt.Fprintf(w, "  %-13s %s\n", sp.Name, sp.InvokeHint)
+				}
+			}
+		}
 		fmt.Fprintf(w, "\n其他 MCP 宿主可直接配置 stdio 命令：%s %s\n", report.Binary, setupMCPSubcmd)
 	}
 }

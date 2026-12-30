@@ -345,12 +345,29 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions
 
 		switch req.Method {
 		case "initialize":
-			if err := writeLine(rpcSuccessResponse(req.ID, buildInitializeResult(req.Params, true))); err != nil {
+			if err := writeLine(rpcSuccessResponse(req.ID, buildInitializeResult(req.Params, true, true))); err != nil {
 				return err
 			}
 
 		case "ping":
 			if err := writeLine(rpcSuccessResponse(req.ID, map[string]any{})); err != nil {
+				return err
+			}
+
+		case "prompts/list":
+			if err := writeLine(rpcSuccessResponse(req.ID, buildPromptsListResult(activeRole))); err != nil {
+				return err
+			}
+
+		case "prompts/get":
+			res, rpcErr := buildPromptsGetResult(activeRole, req.Params)
+			if rpcErr != nil {
+				if werr := writeLine(rpcErrorResponse(req.ID, rpcErr.Code, rpcErr.Message)); werr != nil {
+					return werr
+				}
+				continue
+			}
+			if err := writeLine(rpcSuccessResponse(req.ID, res)); err != nil {
 				return err
 			}
 
