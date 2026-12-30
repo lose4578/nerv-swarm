@@ -127,6 +127,10 @@ func (m *BoardTUIModel) describeOpts(subject any, w int, expanded bool) docView 
 		v = m.vnextDescribeDelivery(d, s)
 	case BoardArbiterRecord:
 		v = m.vnextDescribeArbiterRecord(d, s)
+	case BoardRoom:
+		v = m.vnextDescribeRoom(d, s)
+	case BoardForumThread:
+		v = m.vnextDescribeForumThread(d, s)
 	case BoardDebate:
 		v = m.vnextDescribeDebate(d, s)
 	case BoardMemoryEntry:

@@ -101,10 +101,10 @@ func (m *BoardTUIModel) renderTopBar(w int) string {
 		{false, false, clock[:len("15:04")]},
 		{false, false, ""},
 	} {
-		pills := []topPill{{key: "M", text: "[M 总览]"}, {key: "F", text: "[F 活记忆]"}}
+		pills := []topPill{{key: "M", text: "[M 总览]"}, {key: "F", text: "[F 论坛]"}}
 		if v.long {
 			pills[0].text = "[M 全局总览]"
-			pills[1].text = "[F 项目活记忆]"
+			pills[1].text = "[F 论坛与记忆]"
 			if s.NodesTotal > 0 {
 				pills[0].text = fmt.Sprintf("[M 全局总览 · 节点 %d/%d]", s.NodesOnline, s.NodesTotal)
 			}
@@ -338,8 +338,8 @@ func (m *BoardTUIModel) mainTitle(r uiRect, opts *panelBoxOpts) {
 }
 
 var (
-	tabNames  = [tabCount]string{"成员", "聊天", "裁决与交付", "盲评辩论"}
-	tabShorts = [tabCount]string{"成员", "聊天", "裁决", "辩论"}
+	tabNames  = [tabCount]string{"成员", "聊天", "裁决与交付", "会议室"}
+	tabShorts = [tabCount]string{"成员", "聊天", "裁决", "会议室"}
 )
 
 // renderTabBar 渲染四视图分段导航；空间不足时依次缩短长页签名、收起计数。有待介入升级时带红色角标。
@@ -353,7 +353,7 @@ func (m *BoardTUIModel) renderTabBar(innerW, x, y int) string {
 	number(tabAgents, len(m.swarmAgents()))
 	number(tabBoard, len(m.swarmMessages()))
 	if m.swarmDataReady() {
-		number(tabDebates, len(m.Snapshot.Debates))
+		number(tabRooms, len(m.vnextRoomItems("")))
 	}
 	hotInbox := len(m.vnextUnresolvedEscalations())
 	if hotInbox > 0 {
@@ -456,7 +456,7 @@ func (m *BoardTUIModel) emptyList(id listID, w, h int) []string {
 		return m.emptyState(w, h, "正在连接 nerv-swarm 服务端…")
 	case m.lists[id].filter != "" && id < listMap:
 		return m.emptyState(w, h, "没有匹配的条目", "按 Esc 清除筛选")
-	case m.lists[id].filter != "" && id != listMemory:
+	case m.lists[id].filter != "" && id != listMemory && id != listForum:
 		return m.emptyState(w, h, "没有匹配的条目", "按 / 修改筛选词")
 	case id < tabCount && id != tabAgents && !m.swarmDataReady():
 		return m.emptyState(w, h, "正在加载这个蜂群的内容…")
@@ -471,21 +471,34 @@ func (m *BoardTUIModel) emptyList(id listID, w, h int) []string {
 		return m.guideCard(w, h, "这个蜂群还没有聊天消息", "按 m 打开主对话给 @coordinator 下达目标", "超 4KB 长文会自动溢出，按 v 展开原文")
 	case tabVerdicts:
 		return m.guideCard(w, h, "当前没有待介入升级、交付分支或裁决记录", "蜂群处于自治运行中，产生交付或裁决时会自动展示", "需要你拍板的升级项会以红框置顶")
-	case tabDebates:
-		return m.guideCard(w, h, "这个蜂群还没有异构盲评或辩论记录", "盲评由主控按需异步发起，完成后自动在此呈现", "按 Enter 可查看异构模型独立立场对比大卡")
+	case tabRooms:
+		return m.guideCard(w, h, "这个蜂群还没有会议室", "按 n 新建会议室（支持自由异步讨论或异构盲评对抗）", "选中会议室按 Enter 查看详情，按 r 发表人类异步观点")
 	case listMap, listNodes:
 		return m.guideCard(w, h, "还没有发现算力节点或蜂群", "先运行 nerv-swarm serve 启动本机服务", "按 N 可直接发起新蜂群")
+	case listForum:
+		return m.emptyForum(w, h)
 	case listMemory:
 		return m.emptyMemory(w, h)
 	default:
 		row, ok := m.currentRow()
 		if !ok {
-			return m.guideCard(w, h, "还没有任何蜂群", "按 N 指定工作目录发起第一个蜂群", "同目录蜂群会自动聚合为同一项目并共享活记忆")
+			return m.guideCard(w, h, "还没有任何蜂群", "按 N 指定工作目录发起第一个蜂群", "同目录蜂群会自动聚合为同一项目并共享论坛与活记忆")
 		}
 		if row.project.ArchivedSwarms > 0 {
-			return m.guideCard(w, h, "这个项目没有正在进行的蜂群", "按 N 发起新蜂群，按 F 查阅项目活记忆", "已停止的历史蜂群收在左栏「已结束」分组里")
+			return m.guideCard(w, h, "这个项目没有正在进行的蜂群", "按 N 发起新蜂群，按 F 打开论坛与记忆", "已停止的历史蜂群收在左栏「已结束」分组里")
 		}
-		return m.guideCard(w, h, "这个项目还没有活跃蜂群", "按 N 发起新蜂群", "按 F 查看该项目沉淀的活记忆")
+		return m.guideCard(w, h, "这个项目还没有活跃蜂群", "按 N 发起新蜂群", "按 F 打开项目论坛与活记忆")
+	}
+}
+
+func (m *BoardTUIModel) emptyForum(w, h int) []string {
+	switch {
+	case m.forum.loading:
+		return m.emptyState(w, h, "正在执行项目论坛 CJK FTS5 检索…")
+	case m.forum.query != "":
+		return m.emptyState(w, h, "项目论坛里没有找到相关帖子", "按 / 换个关键词，留空恢复全部帖子，或按 n 发新帖")
+	default:
+		return m.guideCard(w, h, "当前项目还没有论坛帖子", "按 n 发布首条提案、ADR、踩坑记录或开放讨论", "按 Tab 可切换到项目活记忆")
 	}
 }
 

@@ -33,7 +33,7 @@ const (
 	tabAgents = iota
 	tabBoard
 	tabVerdicts
-	tabDebates
+	tabRooms
 	tabCount
 )
 
@@ -46,7 +46,8 @@ const (
 	listMap                                  // 全局总览图：全局拓扑树
 	listNodes                                // 全局总览图：节点能力矩阵
 	listStar                                 // 本群协作星图
-	listMemory                               // 项目活记忆
+	listForum                                // 论坛与记忆：项目论坛帖子
+	listMemory                               // 论坛与记忆：项目活记忆
 	listEscalations                          // 待人工介入队列
 	listCount
 )
@@ -150,7 +151,7 @@ type BoardTUIModel struct {
 	theme  tuiTheme
 	isDark bool
 
-	ActiveTab       int    // 见 tabAgents … tabDebates
+	ActiveTab       int    // 见 tabAgents … tabRooms
 	SelectedSwarm   string // 空表示左栏停在项目行或「已结束」分组上
 	Snapshot        BoardSnapshot
 	LastErr         string
@@ -175,7 +176,11 @@ type BoardTUIModel struct {
 
 	boardChannel string // 空表示全部频道
 	mapNodes     bool   // 全局总览图：false=全局拓扑树，true=节点能力矩阵
+	memorySubTab int    // F 论坛与记忆子页：subTabForum / subTabMemory
 	memory       memorySearch
+	forum        forumState
+	roomDetails  map[string]*roomDetailCache
+	roomGen      uint64
 	artifactGen  uint64
 	diffGen      uint64
 
@@ -239,6 +244,7 @@ func NewBoardTUIModelWithConfig(ctx context.Context, cfg BoardTUIConfig) *BoardT
 		filterInput:   fi,
 		treeOpen:      make(map[string]bool),
 		pendingSelect: make(map[listID]string),
+		roomDetails:   make(map[string]*roomDetailCache),
 	}
 }
 
@@ -267,8 +273,10 @@ func (m *BoardTUIModel) openInitialOverlay(kind string) tea.Cmd {
 	case "nodes":
 		m.openMap()
 		m.mapNodes = true
+	case "forum":
+		return m.openForumOverlay(subTabForum)
 	case "memory":
-		m.openMemory()
+		return m.openForumOverlay(subTabMemory)
 	case "inbox":
 		m.openInbox("")
 	case "star":
@@ -325,6 +333,19 @@ func (m *BoardTUIModel) ApplySnapshot(snap BoardSnapshot, err error) {
 	for _, ly := range m.layers {
 		if fresh := m.findSubject(subjectKey(ly.subject)); fresh != nil {
 			ly.subject = fresh
+			if ly.kind == layerRoom && ly.room != nil {
+				if rm, ok := fresh.(BoardRoom); ok {
+					ly.room.detail.Room = rm
+				}
+			}
+		}
+	}
+	if m.forum.openThreadID != "" && m.forum.detail != nil {
+		for _, th := range m.Snapshot.ForumThreads {
+			if th.ID == m.forum.openThreadID {
+				m.forum.detail.Thread = th
+				break
+			}
 		}
 	}
 	m.clampCursors()
@@ -345,7 +366,7 @@ func (m *BoardTUIModel) findSubject(key string) any {
 	s := m.Snapshot
 	for _, group := range [][]any{
 		anySlice(s.Projects), anySlice(s.Swarms), anySlice(s.Agents), anySlice(s.Nodes), anySlice(s.Messages),
-		anySlice(s.Debates), anySlice(s.ArbiterRecords), anySlice(s.Escalations), anySlice(s.MemoryEntries),
+		anySlice(s.Rooms), anySlice(s.ForumThreads), anySlice(s.Debates), anySlice(s.ArbiterRecords), anySlice(s.Escalations), anySlice(s.MemoryEntries),
 		anySlice(m.vnextDeliveries()),
 	} {
 		if i := indexOfSubject(group, key); i >= 0 {
@@ -462,10 +483,34 @@ func (m *BoardTUIModel) handleMsg(msg tea.Msg) tea.Cmd {
 		m.streamLive = msg.live
 
 	case streamEventMsg:
-		return m.triggerRefresh(false)
+		cmds := []tea.Cmd{m.triggerRefresh(false)}
+		for _, ly := range m.layers {
+			if ly.kind == layerRoom && ly.room != nil {
+				cmds = append(cmds, m.reloadRoomByID(ly.room.roomID))
+			}
+		}
+		if m.ActiveTab == tabRooms && (msg.event == "" || msg.event == "room" || msg.event == "debate") {
+			cmds = append(cmds, m.ensureSelectedRoomDetail(true))
+		}
+		if m.forum.openThreadID != "" && (msg.event == "" || msg.event == "forum") {
+			cmds = append(cmds, m.reloadOpenForumThread(m.forum.openThreadID))
+		}
+		if m.forum.query != "" && (msg.event == "" || msg.event == "forum") {
+			cmds = append(cmds, m.refreshForumList())
+		}
+		return tea.Batch(cmds...)
 
 	case snapshotResultMsg:
 		return m.applySnapshotResult(msg)
+
+	case roomLoadedMsg:
+		m.applyRoomLoaded(msg)
+
+	case forumSearchMsg:
+		m.applyForumSearchResult(msg)
+
+	case forumThreadLoadedMsg:
+		m.applyForumThreadLoaded(msg)
 
 	case memorySearchMsg:
 		if msg.gen == m.memory.gen {
@@ -547,12 +592,18 @@ func (m *BoardTUIModel) applySnapshotResult(msg snapshotResultMsg) tea.Cmd {
 	if m.cfg.OnSnapshot != nil {
 		m.cfg.OnSnapshot(msg.snap)
 	}
-	if m.pendingOpen == "" {
-		return nil
+	var cmds []tea.Cmd
+	if m.pendingOpen != "" {
+		key := m.pendingOpen
+		m.pendingOpen = ""
+		if cmd := m.openKey(key); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	}
-	key := m.pendingOpen
-	m.pendingOpen = ""
-	return m.openKey(key)
+	if cmd := m.ensureSelectedRoomDetail(false); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *BoardTUIModel) applyActionDone(msg actionDoneMsg) tea.Cmd {
@@ -570,6 +621,15 @@ func (m *BoardTUIModel) applyActionDone(msg actionDoneMsg) tea.Cmd {
 	cmds := []tea.Cmd{m.showToast(lvl, msg.message)}
 	if msg.refresh {
 		cmds = append(cmds, m.triggerRefresh(true))
+	}
+	if msg.reloadRoomID != "" {
+		cmds = append(cmds, m.reloadRoomByID(msg.reloadRoomID))
+	}
+	if msg.reloadThreadID != "" {
+		cmds = append(cmds, m.reloadOpenForumThread(msg.reloadThreadID))
+	}
+	if msg.refreshForum {
+		cmds = append(cmds, m.refreshForumList())
 	}
 	return tea.Batch(cmds...)
 }
@@ -597,6 +657,15 @@ func (m *BoardTUIModel) handleFilterKey(ks string, msg tea.KeyPressMsg) tea.Cmd 
 		if m.filterList == listMemory {
 			return m.submitMemorySearch()
 		}
+		if m.filterList == listForum {
+			if m.lists[listForum].filter == "" {
+				m.clearFilter(listForum)
+				return nil
+			}
+			if m.forum.query != m.lists[listForum].filter {
+				return m.submitForumSearch(m.lists[listForum].filter)
+			}
+		}
 		return nil
 	}
 	return m.updateFilterInput(msg)
@@ -605,10 +674,14 @@ func (m *BoardTUIModel) handleFilterKey(ks string, msg tea.KeyPressMsg) tea.Cmd 
 func (m *BoardTUIModel) updateFilterInput(msg tea.Msg) tea.Cmd {
 	var cmd tea.Cmd
 	m.filterInput, cmd = m.filterInput.Update(msg)
-	m.lists[m.filterList].filter = strings.TrimSpace(m.filterInput.Value())
+	q := strings.TrimSpace(m.filterInput.Value())
+	m.lists[m.filterList].filter = q
 	m.lists[m.filterList].cursor = 0
 	if m.filterList == tabBoard {
 		m.boardFollow = false
+	}
+	if m.filterList == listForum {
+		return tea.Batch(cmd, m.submitForumSearch(q))
 	}
 	return cmd
 }
@@ -618,6 +691,13 @@ func (m *BoardTUIModel) clearFilter(id listID) {
 	m.lists[id].filter = ""
 	if id == listMemory {
 		m.memory = memorySearch{gen: m.memory.gen + 1}
+	}
+	if id == listForum {
+		m.forum.query = ""
+		m.forum.loading = false
+		m.forum.hits = nil
+		m.forum.err = nil
+		m.forum.gen++
 	}
 	m.clampCursors()
 }
@@ -657,7 +737,7 @@ func (m *BoardTUIModel) globalKey(ks string) (cmd tea.Cmd, handled bool) {
 	case "M":
 		m.openMap()
 	case "F":
-		m.openMemory()
+		return m.openMemory(), true
 	case "I":
 		m.openInbox("")
 	case "N":
@@ -675,6 +755,23 @@ func (m *BoardTUIModel) globalKey(ks string) (cmd tea.Cmd, handled bool) {
 }
 
 func (m *BoardTUIModel) handleKey(ks string) tea.Cmd {
+	// 在「4 会议室」页签内，n / r / c 优先作为人类异步参与快捷键（不让全局 r 刷新抢占发言键）。
+	if m.SelectedSwarm != "" && m.ActiveTab == tabRooms && m.focus != paneSidebar {
+		switch ks {
+		case "n":
+			return m.openVNextNewRoomForm()
+		case "r":
+			if rm, ok := m.currentSubject().(BoardRoom); ok {
+				return m.openVNextRoomReplyForm(rm)
+			}
+			return m.showToast(toastInfo, "请先选中一个进行中的会议室，或按 n 新建会议室")
+		case "c":
+			if rm, ok := m.currentSubject().(BoardRoom); ok {
+				return m.triggerCloseRoom(rm)
+			}
+			return m.showToast(toastInfo, "请先选中一个会议室")
+		}
+	}
 	if cmd, ok := m.globalKey(ks); ok {
 		return cmd
 	}
@@ -688,6 +785,7 @@ func (m *BoardTUIModel) handleKey(ks string) tea.Cmd {
 			return m.showToast(toastInfo, "请先在左栏选中一个蜂群，或按 Enter 展开蜂群")
 		}
 		m.setTab(int(ks[0] - '1'))
+		return m.ensureSelectedRoomDetail(false)
 	case "tab":
 		m.cycleFocus(1)
 	case "shift+tab":
@@ -791,6 +889,7 @@ func (m *BoardTUIModel) moveInside(delta int) tea.Cmd {
 		return m.unfoldTree()
 	case m.focus == paneMain && m.SelectedSwarm != "":
 		m.setTab((m.ActiveTab + delta + tabCount) % tabCount)
+		return m.ensureSelectedRoomDetail(false)
 	}
 	return nil
 }
@@ -801,6 +900,7 @@ func (m *BoardTUIModel) moveCursor(delta int) tea.Cmd {
 		return m.moveTree(delta)
 	case paneMain:
 		m.setCursor(m.mainList(), m.lists[m.mainList()].cursor+delta)
+		return m.ensureSelectedRoomDetail(false)
 	case paneDetail:
 		m.detailScroll = max(0, m.detailScroll+delta)
 	}
@@ -835,6 +935,8 @@ func (m *BoardTUIModel) handleEnterKey() tea.Cmd {
 		return m.openVNextEscalationReplyForm(s)
 	case BoardDeliveryItem:
 		return m.openVNextDiff(s.Agent)
+	case BoardRoom:
+		return m.openVNextRoomCard(s)
 	case BoardDebate:
 		m.openVNextDebateCard(s)
 	default:
@@ -963,6 +1065,10 @@ func subjectKey(item any) string {
 		return "deliv:" + s.Agent.AgentID
 	case BoardArbiterRecord:
 		return "arb:" + s.ID
+	case BoardRoom:
+		return "room:" + s.ID
+	case BoardForumThread:
+		return "thread:" + s.ID
 	case BoardDebate:
 		return "debate:" + s.ID
 	case BoardMemoryEntry:
@@ -1030,8 +1136,8 @@ func (m *BoardTUIModel) items(id listID) []any {
 		})
 	case tabVerdicts:
 		return m.vnextInboxItems(q)
-	case tabDebates:
-		return m.vnextDebateItems(q)
+	case tabRooms:
+		return m.vnextRoomItems(q)
 	case listProject:
 		return pick(m.homeSwarms(), func(sw BoardSwarmItem) bool { return matches(q, sw.SwarmID, sw.Title) })
 	case listMap:
@@ -1040,6 +1146,8 @@ func (m *BoardTUIModel) items(id listID) []any {
 		return pick(m.Snapshot.Nodes, func(nd BoardNodeItem) bool { return nodeMatches(nd, q) })
 	case listStar:
 		return anySlice(m.starItems())
+	case listForum:
+		return m.vnextForumItems(q)
 	case listMemory:
 		return m.vnextMemoryItems(q)
 	case listEscalations:

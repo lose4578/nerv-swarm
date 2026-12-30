@@ -116,7 +116,7 @@ func TestTUIEveryViewZeroOverflow(t *testing.T) {
 		{"成员", "1", []string{"1 成员", "coordinator", "STALE", "Context 健康", "[g] 本群协作星图"}},
 		{"聊天", "2", []string{"2 聊天", "#全部", "#主频道", "私信 @verifier", "[📎 溢出 · v 展开]"}},
 		{"裁决与交付", "3", []string{"3 裁决", "待人工介入", "Worktree 交付分支", "Fresh Arbiter 裁决时间线"}},
-		{"盲评辩论", "4", []string{"辩论", "盲评 R1", "已完成"}},
+		{"会议室", "4", []string{"4 会议室", "[进行中]", "[讨论]", "[已关闭]", "[盲评]"}},
 	}
 
 	for _, light := range []bool{false, true} {
@@ -158,15 +158,22 @@ func TestTUIEveryCardZeroOverflow(t *testing.T) {
 	}{
 		{"全局拓扑树", []string{"M"}, "node-local"},
 		{"节点能力矩阵", []string{"M", "right"}, "实测 Harness"},
-		{"项目活记忆", []string{"F"}, "mem://mem-demo-1"},
+		{"论坛与记忆（论坛帖子）", []string{"F"}, "ADR-01"},
+		{"论坛与记忆（帖子详情）", []string{"F", "enter"}, "全部异步回帖"},
+		{"论坛与记忆（项目活记忆）", []string{"F", "tab"}, "mem://mem-demo-1"},
+		{"论坛发新帖表单", []string{"F", "n"}, "发布新帖"},
+		{"论坛异步回帖表单", []string{"F", "r"}, "发表回帖"},
 		{"待人工介入", []string{"I"}, "待人工介入"},
 		{"中文操作菜单", []string{"space"}, "发起新蜂群"},
-		{"快捷键帮助", []string{"?"}, "蜂群观察与主对话"},
+		{"快捷键帮助", []string{"?"}, "蜂群观察与人机协同"},
 		{"本群协作星图", []string{"g"}, "worker-r1 ↶"},
 		{"成员详情放大", []string{"enter"}, "Context 画像"},
 		{"聊天原文放大", []string{"2", "v"}, "依赖隔离与渲染压测报告"},
 		{"Worktree Diff 浮层", []string{"3", "j", "enter"}, "交付 Diff：worker-r1"},
-		{"异构盲评对比大卡", []string{"4", "enter"}, "claude-reviewer"},
+		{"开放会议室详情悬浮卡", []string{"4", "enter"}, "时间序人机异步讨论流"},
+		{"盲评会议室详情悬浮卡", []string{"4", "j", "enter"}, "claude-reviewer"},
+		{"新建会议室表单", []string{"4", "n"}, "open 自由讨论"},
+		{"会议室异步发言表单", []string{"4", "r"}, "人类异步发言零阻塞"},
 		{"2 字段发起新蜂群", []string{"N"}, "工作目录"},
 		{"干净主对话表单", []string{"m"}, "唯一人类主对话入口"},
 		{"停群二次确认表单", []string{"X"}, "将停止本蜂群全部运行中成员"},
@@ -211,17 +218,17 @@ func TestTUILayerStackDepthDimmingShadowAndMouseIsolation(t *testing.T) {
 	m, _ := newDemoTestModel(t, clitui.BoardTUIConfig{Width: w, Height: h})
 	base := m.Render(w, h)
 
-	// Z=+1 活记忆大卡
+	// Z=+1 论坛与记忆大卡
 	runVNextKey(m, "F")
 	one := m.Render(w, h)
-	if !strings.Contains(stripANSIForTest(one), "工作台 › 项目活记忆") {
+	if !strings.Contains(stripANSIForTest(one), "工作台 › 论坛与记忆") {
 		t.Fatalf("Z=+1 缺少面包屑\n%s", stripANSIForTest(one))
 	}
 
-	// Z=+2 在活记忆大卡上按 N 叠出新建蜂群表单
+	// Z=+2 在论坛与记忆大卡上按 N 叠出新建蜂群表单
 	runVNextKey(m, "N")
 	two := m.Render(w, h)
-	if !strings.Contains(stripANSIForTest(two), "项目活记忆 › 发起新蜂群") {
+	if !strings.Contains(stripANSIForTest(two), "论坛与记忆 › 发起新蜂群") {
 		t.Fatalf("Z=+2 缺少叠加表单面包屑\n%s", stripANSIForTest(two))
 	}
 
@@ -282,7 +289,8 @@ func TestTUIInitialOverlayAndProjectLanding(t *testing.T) {
 	}{
 		{"map", "工作台 › 全局总览图"},
 		{"nodes", "实测 Harness 能力"},
-		{"memory", "工作台 › 项目活记忆"},
+		{"forum", "ADR-01"},
+		{"memory", "mem://mem-demo-1"},
 		{"inbox", "工作台 › 待人工介入"},
 		{"star", "本群协作星图"},
 		{"palette", "工作台 › 操作菜单"},
@@ -333,13 +341,63 @@ func TestTUIDemoInteractiveFullLoop(t *testing.T) {
 		t.Fatal("演示模式下回复主对话后升级红点应自动消解")
 	}
 
-	// 3. F 活记忆全文搜索
+	// 3. F 论坛与记忆：先测试论坛发新帖/异步回帖/置顶轮换，再 Tab 切到活记忆全文搜索
 	runVNextKey(m, "F")
+	if !strings.Contains(stripANSIForTest(m.Render(140, 38)), "ADR-01") {
+		t.Fatal("演示模式 F 浮层应默认展示项目论坛帖子")
+	}
+	// 发新帖
+	runVNextKey(m, "n")
+	runVNextText(m, "演示人类新帖：验收异步论坛")
+	runVNextKey(m, "tab")
+	runVNextKey(m, "right") // 切到 proposal 提案
+	runVNextKey(m, "tab")
+	runVNextText(m, "@coordinator 请异步复核本提案")
+	runVNextKey(m, "ctrl+s")
+	if !strings.Contains(stripANSIForTest(m.Render(140, 38)), "演示人类新帖：验收异步论坛") {
+		t.Fatal("演示模式发新帖后列表应立即出现新帖")
+	}
+	// 进帖查看并发表异步回帖 + 轮换置顶状态 + Esc 返回列表
+	runVNextKey(m, "enter")
+	runVNextKey(m, "r")
+	runVNextText(m, "@worker-r1 演示异步回帖确认")
+	runVNextKey(m, "ctrl+s")
+	if !strings.Contains(stripANSIForTest(m.Render(140, 38)), "演示异步回帖确认") {
+		t.Fatal("演示模式回帖后帖子详情应立即刷新出新回帖")
+	}
+	runVNextKey(m, "p")
+	if !strings.Contains(stripANSIForTest(m.Render(140, 38)), "[置顶]") {
+		t.Fatal("演示模式按 p 应将 open 帖子切换为 [置顶]")
+	}
+	runVNextKey(m, "esc")
+	// Tab 切到项目活记忆并执行搜索
+	runVNextKey(m, "tab")
 	runVNextKey(m, "/")
 	runVNextText(m, "serve.addr")
 	runVNextKey(m, "enter")
 	if !strings.Contains(stripANSIForTest(m.Render(140, 38)), "命中 1 条活记忆") {
 		t.Fatal("演示模式活记忆搜索应命中 1 条")
+	}
+	runVNextKey(m, "esc")
+
+	// 3b. 4 会议室：新建开放会议室 + 人类异步发言 + 关闭会议室
+	runVNextKey(m, "4")
+	runVNextKey(m, "n")
+	runVNextText(m, "演示开放会议室议题")
+	runVNextKey(m, "enter")
+	if !strings.Contains(stripANSIForTest(m.Render(140, 38)), "演示开放会议室议题") {
+		t.Fatal("演示模式新建会议室后列表应展示新会议室")
+	}
+	runVNextKey(m, "enter")
+	runVNextKey(m, "r")
+	runVNextText(m, "@coordinator 演示会议室人类异步发言")
+	runVNextKey(m, "ctrl+s")
+	if !strings.Contains(stripANSIForTest(m.Render(140, 38)), "演示会议室人类异步发言") {
+		t.Fatal("演示模式会议室发言后详情卡应立即呈现新消息")
+	}
+	runVNextKey(m, "c")
+	if !strings.Contains(stripANSIForTest(m.Render(140, 38)), "[已关闭]") {
+		t.Fatal("演示模式按 c 关闭会议室后应显示 [已关闭]")
 	}
 	runVNextKey(m, "esc")
 

@@ -15,10 +15,11 @@ type layerKind int
 
 const (
 	layerMap      layerKind = iota // 全局总览图（算力拓扑树 / 节点能力矩阵）
-	layerMemory                    // 项目活记忆（CJK FTS5 全文检索）
+	layerMemory                    // 论坛与记忆（论坛帖子 / 项目活记忆双子页）
 	layerInbox                     // 待人工介入队列（Arbiter 升级项）
 	layerPalette                   // 中文操作菜单
-	layerDebate                    // 异构盲评对比大卡
+	layerRoom                      // 会议室详情悬浮卡（盲评立场 + 人机异步讨论流）
+	layerDebate                    // 异构盲评对比大卡（无关联 room 的旧 debate 兼容）
 	layerArtifact                  // Artifact / Spill 归档原文阅读浮层
 	layerDiff                      // Worktree Unified Diff 着色阅读浮层
 	layerStar                      // 本群协作星图
@@ -36,6 +37,7 @@ var cardScale = map[layerKind][2]int{
 	layerMemory:   {88, 84},
 	layerInbox:    {70, 78},
 	layerPalette:  {68, 72},
+	layerRoom:     {88, 84},
 	layerDebate:   {88, 84},
 	layerArtifact: {86, 84},
 	layerDiff:     {90, 86},
@@ -51,7 +53,8 @@ type overlayLayer struct {
 	scroll int // 只读正文、右栏详情或表单的滚动行
 	pane   int // 双栏大卡的焦点：0 左栏，1 右栏
 
-	subject  any // 详情、盲评大卡正在查看的对象，随快照刷新
+	subject  any // 详情、盲评或会议室大卡正在查看的对象，随快照刷新
+	room     *roomViewState
 	artifact *artifactViewState
 	diff     *diffViewState
 	form     formState
@@ -256,12 +259,19 @@ func (m *BoardTUIModel) renderLayer(ly *overlayLayer) string {
 	w, h := m.cardSize(ly.kind)
 	m.placeCard(ly, w, h)
 	switch ly.kind {
-	case layerMap, layerMemory, layerStar:
+	case layerMap, layerStar:
+		return m.renderListCard(ly)
+	case layerMemory:
+		if m.inForumThreadDetail() {
+			return m.renderVNextForumDetailCard(ly)
+		}
 		return m.renderListCard(ly)
 	case layerPalette:
 		return m.renderPaletteCard(ly)
 	case layerInbox:
 		return m.renderVNextInboxCard(ly)
+	case layerRoom:
+		return m.renderVNextRoomCard(ly)
 	case layerDebate:
 		return m.renderVNextDebateCard(ly)
 	case layerArtifact:
@@ -278,6 +288,10 @@ func (m *BoardTUIModel) renderLayer(ly *overlayLayer) string {
 // layerKey 处理最顶层悬浮卡的按键，绝不向下层穿透；msg 供输入类组件消费原始事件。
 func (m *BoardTUIModel) layerKey(ly *overlayLayer, ks string, msg tea.Msg) tea.Cmd {
 	if ks == "esc" {
+		if ly.kind == layerMemory && m.inForumThreadDetail() {
+			m.closeForumThreadDetail(ly)
+			return nil
+		}
 		m.popLayer()
 		return nil
 	}
@@ -288,7 +302,11 @@ func (m *BoardTUIModel) layerKey(ly *overlayLayer, ks string, msg tea.Msg) tea.C
 		return m.paletteKey(ly, ks, msg)
 	case layerInbox:
 		return m.vnextInboxKey(ly, ks)
-	case layerMap, layerMemory, layerStar:
+	case layerRoom:
+		return m.vnextRoomCardKey(ly, ks)
+	case layerMemory:
+		return m.vnextForumMemoryCardKey(ly, ks)
+	case layerMap, layerStar:
 		return m.listCardKey(ly, ks)
 	default:
 		return m.readerKey(ly, ks)
@@ -297,7 +315,15 @@ func (m *BoardTUIModel) layerKey(ly *overlayLayer, ks string, msg tea.Msg) tea.C
 
 // clickLayer 将点击隔离在最顶层悬浮卡：卡外的暗化背景即「返回上一层」，卡内按元素交互。
 func (m *BoardTUIModel) clickLayer(ly *overlayLayer, x, y int) tea.Cmd {
-	if !ly.rect.contains(x, y) || ly.closeHit.contains(x, y) {
+	if !ly.rect.contains(x, y) {
+		m.popLayer()
+		return nil
+	}
+	if ly.closeHit.contains(x, y) {
+		if ly.kind == layerMemory && m.inForumThreadDetail() {
+			m.closeForumThreadDetail(ly)
+			return nil
+		}
 		m.popLayer()
 		return nil
 	}

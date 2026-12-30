@@ -29,23 +29,34 @@ type vnextAPIStub struct {
 	workDirMain string
 	workDirSide string
 
-	swarms      map[string]map[string]any
-	agents      map[string][]map[string]any
-	messages    map[string][]map[string]any
-	debates     map[string][]map[string]any
-	arbiters    map[string][]map[string]any
-	escalations map[string][]map[string]any
-	artifacts   map[string]stubArtifact
-	diffs       map[string]map[string]any
-	memories    []map[string]any
+	swarms       map[string]map[string]any
+	agents       map[string][]map[string]any
+	messages     map[string][]map[string]any
+	debates      map[string][]map[string]any
+	rooms        map[string][]map[string]any
+	roomMessages map[string][]map[string]any
+	arbiters     map[string][]map[string]any
+	escalations  map[string][]map[string]any
+	artifacts    map[string]stubArtifact
+	diffs        map[string]map[string]any
+	memories     []map[string]any
+	forumThreads []map[string]any
+	forumReplies map[string][]map[string]any
 
-	chatCalls      []stubChatCall
-	startCalls     []map[string]string
-	stopCalls      []string
-	memoryQueries  []string
-	sseGlobalConns int
-	sseSwarmConns  []string
-	lastEventIDs   []string
+	chatCalls            []stubChatCall
+	startCalls           []map[string]string
+	stopCalls            []string
+	memoryQueries        []string
+	roomCreateCalls      []map[string]any
+	roomMessageCalls     []map[string]any
+	roomCloseCalls       []string
+	forumQueries         []string
+	forumCreateCalls     []map[string]any
+	forumReplyCalls      []map[string]any
+	forumStatusPatchCall []map[string]string
+	sseGlobalConns       int
+	sseSwarmConns        []string
+	lastEventIDs         []string
 
 	globalSSECh chan string
 	swarmSSECh  chan string
@@ -329,6 +340,118 @@ func newVNextAPIStub(token, workDirMain, workDirSide string) *vnextAPIStub {
 					"updated_at":   now.Add(-5 * time.Minute).Format(time.RFC3339),
 					"completed_at": now.Add(-5 * time.Minute).Format(time.RFC3339),
 				},
+				{
+					"id":        "deb-legacy-only",
+					"swarm_id":  "sw-vnext-1",
+					"owner_id":  "owner:alice",
+					"topic":     "兼容旧版无关联会议室的独立盲评记录",
+					"channel":   "main",
+					"blind":     true,
+					"rounds":    1,
+					"status":    "done",
+					"summary":   "旧版无 room 关联的 debate 仍可在 4 会议室兜底查看。",
+					"result_uri": "artifact://" + stubDebateSHA,
+					"participants": []map[string]any{
+						{
+							"name":     "legacy-reviewer",
+							"harness":  "claude",
+							"model":    "sonnet-4",
+							"round":    1,
+							"position": "兜底展示兼容旧版数据。",
+						},
+					},
+					"created_at":   now.Add(-30 * time.Minute).Format(time.RFC3339),
+					"updated_at":   now.Add(-28 * time.Minute).Format(time.RFC3339),
+					"completed_at": now.Add(-28 * time.Minute).Format(time.RFC3339),
+				},
+			},
+		},
+		rooms: map[string][]map[string]any{
+			"sw-vnext-1": {
+				{
+					"id":            "room-open-1",
+					"swarm_id":      "sw-vnext-1",
+					"owner_id":      "owner:alice",
+					"topic":         "人机异步讨论：会议室与论坛协议对齐",
+					"mode":          "open",
+					"status":        "open",
+					"created_by":    "human",
+					"author_type":   "human",
+					"message_count": 2,
+					"created_at":    now.Add(-11 * time.Minute).Format(time.RFC3339),
+					"updated_at":    now.Add(-3 * time.Minute).Format(time.RFC3339),
+				},
+				{
+					"id":            "room-blind-1",
+					"swarm_id":      "sw-vnext-1",
+					"owner_id":      "owner:alice",
+					"topic":         "TUI 接入 vnext 是否保持纯标准库 HTTP 零跨仓导入",
+					"mode":          "blind",
+					"status":        "closed",
+					"created_by":    "coordinator",
+					"author_type":   "agent",
+					"debate_id":     "deb-1",
+					"summary":       "两家异构模型达成一致：走纯标准库 HTTP + 回环免代理 + 双路 SSE。",
+					"result_uri":    "artifact://" + stubDebateSHA,
+					"message_count": 2,
+					"created_at":    now.Add(-9 * time.Minute).Format(time.RFC3339),
+					"updated_at":    now.Add(-5 * time.Minute).Format(time.RFC3339),
+					"closed_at":     now.Add(-5 * time.Minute).Format(time.RFC3339),
+				},
+			},
+		},
+		roomMessages: map[string][]map[string]any{
+			"room-open-1": {
+				{
+					"id":          "rmsg-1",
+					"room_id":     "room-open-1",
+					"swarm_id":    "sw-vnext-1",
+					"seq":         1,
+					"author":      "human",
+					"author_type": "human",
+					"body":        "@coordinator 请确认会议室异步发言不阻塞正在执行的 worker",
+					"mentions":    []string{"coordinator"},
+					"created_at":  now.Add(-10 * time.Minute).Format(time.RFC3339),
+				},
+				{
+					"id":           "rmsg-2",
+					"room_id":      "room-open-1",
+					"swarm_id":     "sw-vnext-1",
+					"seq":          2,
+					"author":       "coordinator",
+					"author_type":  "agent",
+					"harness":      "claude",
+					"model":        "opus-4-1",
+					"body":         "已确认！完整溢出压测归档见 artifact，按 v 展开全文。",
+					"artifact_uri": "artifact://" + stubSpillSHA,
+					"reply_to_seq": 1,
+					"created_at":   now.Add(-3 * time.Minute).Format(time.RFC3339),
+				},
+			},
+			"room-blind-1": {
+				{
+					"id":          "rmsg-b1",
+					"room_id":     "room-blind-1",
+					"swarm_id":    "sw-vnext-1",
+					"seq":         1,
+					"author":      "claude-reviewer",
+					"author_type": "agent",
+					"harness":     "claude",
+					"model":       "opus-4-1",
+					"round":       1,
+					"body":        "强烈赞成纯 Go stdlib HTTP/SSE 适配器，100% 遵守单向防火墙红线。",
+					"created_at":  now.Add(-6 * time.Minute).Format(time.RFC3339),
+				},
+				{
+					"id":          "rmsg-b2",
+					"room_id":     "room-blind-1",
+					"swarm_id":    "sw-vnext-1",
+					"seq":         2,
+					"author":      "human",
+					"author_type": "human",
+					"body":        "采纳两家盲评意见，定稿执行。",
+					"created_at":  now.Add(-5 * time.Minute).Format(time.RFC3339),
+				},
 			},
 		},
 		arbiters: map[string][]map[string]any{
@@ -428,6 +551,104 @@ func newVNextAPIStub(token, workDirMain, workDirSide string) *vnextAPIStub {
 				"note":        "回环 127.0.0.1 必须绕过本机 socks5 代理",
 				"source_refs": []string{"artifact://" + stubSpillSHA},
 				"created_at":  now.Add(-90 * time.Minute).Format(time.RFC3339),
+			},
+		},
+		forumThreads: []map[string]any{
+			{
+				"id":           "th-1",
+				"project_id":   "project.nervmain",
+				"swarm_id":     "sw-vnext-1",
+				"owner_id":     "owner:alice",
+				"category":     "adr",
+				"title":        "ADR-01: 纯标准库 HTTP+SSE 无头客户端隔离",
+				"body":         "clients/cli-tui 严禁导入 vnext/internal/pkg/connectrpc，统一通过 REST + 双路 SSE 驱动观察窗。",
+				"artifact_uri": "artifact://" + stubSpillSHA,
+				"author":       "coordinator",
+				"author_type":  "agent",
+				"status":       "pinned",
+				"tags":         []string{"architecture", "sse"},
+				"refs":         []string{"artifact://" + stubSpillSHA},
+				"reply_count":  2,
+				"created_at":   now.Add(-20 * time.Minute).Format(time.RFC3339),
+				"updated_at":   now.Add(-4 * time.Minute).Format(time.RFC3339),
+			},
+			{
+				"id":          "th-2",
+				"project_id":  "project.nervmain",
+				"swarm_id":    "sw-vnext-1",
+				"owner_id":    "owner:alice",
+				"category":    "proposal",
+				"title":       "提案：论坛 CJK FTS5 搜索与人类异步回帖",
+				"body":        "支持中文全文检索、状态轮换（open/pinned/resolved）与 @name 轻提醒。",
+				"author":      "human",
+				"author_type": "human",
+				"status":      "open",
+				"tags":        []string{"forum", "fts5"},
+				"reply_count": 1,
+				"created_at":  now.Add(-15 * time.Minute).Format(time.RFC3339),
+				"updated_at":  now.Add(-6 * time.Minute).Format(time.RFC3339),
+			},
+			{
+				"id":          "th-3",
+				"project_id":  "project.nervmain",
+				"swarm_id":    "sw-vnext-old",
+				"owner_id":    "owner:alice",
+				"category":    "pitfall",
+				"title":       "踩坑：socks5 代理劫持本机回环连接",
+				"body":        "宿主机配置 ALL_PROXY 时需显式对 127.0.0.1/localhost 绕过代理。",
+				"author":      "worker-r1",
+				"author_type": "agent",
+				"status":      "resolved",
+				"tags":        []string{"proxy", "loopback"},
+				"reply_count": 1,
+				"created_at":  now.Add(-60 * time.Minute).Format(time.RFC3339),
+				"updated_at":  now.Add(-50 * time.Minute).Format(time.RFC3339),
+			},
+		},
+		forumReplies: map[string][]map[string]any{
+			"th-1": {
+				{
+					"id":          "frp-1",
+					"thread_id":   "th-1",
+					"seq":         1,
+					"author":      "human",
+					"author_type": "human",
+					"body":        "完全同意，@worker-r1 请在 archtest 中严格守卫。",
+					"mentions":    []string{"worker-r1"},
+					"created_at":  now.Add(-12 * time.Minute).Format(time.RFC3339),
+				},
+				{
+					"id":           "frp-2",
+					"thread_id":    "th-1",
+					"seq":          2,
+					"author":       "worker-r1",
+					"author_type":  "agent",
+					"body":         "已补齐单向隔离校验与压测归档，按 v 展开全文。",
+					"artifact_uri": "artifact://" + stubSpillSHA,
+					"created_at":   now.Add(-4 * time.Minute).Format(time.RFC3339),
+				},
+			},
+			"th-2": {
+				{
+					"id":          "frp-3",
+					"thread_id":   "th-2",
+					"seq":         1,
+					"author":      "coordinator",
+					"author_type": "agent",
+					"body":        "已纳入 Wave 2 契约联调。",
+					"created_at":  now.Add(-6 * time.Minute).Format(time.RFC3339),
+				},
+			},
+			"th-3": {
+				{
+					"id":          "frp-4",
+					"thread_id":   "th-3",
+					"seq":         1,
+					"author":      "verifier",
+					"author_type": "agent",
+					"body":        "回归测试全部通过，已解决。",
+					"created_at":  now.Add(-50 * time.Minute).Format(time.RFC3339),
+				},
 			},
 		},
 	}
@@ -608,6 +829,7 @@ func (s *vnextAPIStub) handler() http.Handler {
 			"swarm":           sw,
 			"agents":          s.agents[sid],
 			"debates":         s.debates[sid],
+			"rooms":           s.rooms[sid],
 			"arbiter_records": s.arbiters[sid],
 			"escalations":     s.escalations[sid],
 			"head":            sw["head"],
@@ -748,6 +970,428 @@ func (s *vnextAPIStub) handler() http.Handler {
 			"project_id": pid,
 			"entries":    out,
 		})
+	})
+
+	// ---------- 会议室（Room）5 个 REST 契约端点 ----------
+
+	mux.HandleFunc("GET /v1/rooms", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkAuth(w, r) {
+			return
+		}
+		sid := strings.TrimSpace(r.URL.Query().Get("swarm_id"))
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		var out []map[string]any
+		if sid != "" {
+			out = append(out, s.rooms[sid]...)
+		} else {
+			for _, list := range s.rooms {
+				out = append(out, list...)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"rooms": out})
+	})
+
+	mux.HandleFunc("POST /v1/rooms", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkAuth(w, r) {
+			return
+		}
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.roomCreateCalls = append(s.roomCreateCalls, req)
+		sid := fmt.Sprint(req["swarm_id"])
+		mode := fmt.Sprint(req["mode"])
+		if mode == "" || mode == "<nil>" {
+			mode = "open"
+		}
+		author := fmt.Sprint(req["author"])
+		if author == "" || author == "<nil>" {
+			author = "human"
+		}
+		authorType := "agent"
+		if author == "human" {
+			authorType = "human"
+		}
+		id := fmt.Sprintf("room-new-%d", len(s.roomCreateCalls))
+		nowStr := s.now.Add(time.Duration(len(s.roomCreateCalls)) * time.Second).Format(time.RFC3339)
+		rm := map[string]any{
+			"id":            id,
+			"swarm_id":      sid,
+			"owner_id":      "owner:alice",
+			"topic":         fmt.Sprint(req["topic"]),
+			"mode":          mode,
+			"status":        "open",
+			"created_by":    author,
+			"author_type":   authorType,
+			"message_count": 0,
+			"created_at":    nowStr,
+			"updated_at":    nowStr,
+		}
+		s.rooms[sid] = append([]map[string]any{rm}, s.rooms[sid]...)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"room": rm})
+	})
+
+	mux.HandleFunc("GET /v1/rooms/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkAuth(w, r) {
+			return
+		}
+		rid := r.PathValue("id")
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		var found map[string]any
+		var foundSwarm string
+		for sid, list := range s.rooms {
+			for _, rm := range list {
+				if rm["id"] == rid {
+					found = rm
+					foundSwarm = sid
+					break
+				}
+			}
+		}
+		if found == nil {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"code": "not_found", "error": "room not found"})
+			return
+		}
+		msgs := s.roomMessages[rid]
+		var head uint64
+		if len(msgs) > 0 {
+			switch v := msgs[len(msgs)-1]["seq"].(type) {
+			case int:
+				head = uint64(v)
+			case uint64:
+				head = v
+			case float64:
+				head = uint64(v)
+			}
+		}
+		resp := map[string]any{
+			"room":     found,
+			"messages": msgs,
+			"head":     head,
+		}
+		if debID, _ := found["debate_id"].(string); debID != "" {
+			for _, db := range s.debates[foundSwarm] {
+				if db["id"] == debID {
+					resp["debate"] = db
+					break
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+
+	mux.HandleFunc("POST /v1/rooms/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkAuth(w, r) {
+			return
+		}
+		rid := r.PathValue("id")
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		req["room_id"] = rid
+		s.roomMessageCalls = append(s.roomMessageCalls, req)
+		var found map[string]any
+		var foundSwarm string
+		for sid, list := range s.rooms {
+			for _, rm := range list {
+				if rm["id"] == rid {
+					found = rm
+					foundSwarm = sid
+					break
+				}
+			}
+		}
+		if found == nil {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"code": "not_found", "error": "room not found"})
+			return
+		}
+		seq := uint64(len(s.roomMessages[rid]) + 1)
+		author := fmt.Sprint(req["author"])
+		if author == "" || author == "<nil>" {
+			author = "human"
+		}
+		authorType := "agent"
+		if author == "human" {
+			authorType = "human"
+		}
+		nowStr := s.now.Add(time.Duration(seq) * time.Minute).Format(time.RFC3339)
+		msg := map[string]any{
+			"id":          fmt.Sprintf("rmsg-%s-%d", rid, seq),
+			"room_id":     rid,
+			"swarm_id":    foundSwarm,
+			"seq":         seq,
+			"author":      author,
+			"author_type": authorType,
+			"body":        fmt.Sprint(req["text"]),
+			"refs":        req["refs"],
+			"created_at":  nowStr,
+		}
+		if rts, ok := req["reply_to_seq"]; ok {
+			msg["reply_to_seq"] = rts
+		}
+		s.roomMessages[rid] = append(s.roomMessages[rid], msg)
+		found["message_count"] = len(s.roomMessages[rid])
+		found["updated_at"] = nowStr
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"message": msg, "head": seq})
+	})
+
+	mux.HandleFunc("POST /v1/rooms/{id}/close", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkAuth(w, r) {
+			return
+		}
+		rid := r.PathValue("id")
+		var req map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.roomCloseCalls = append(s.roomCloseCalls, rid)
+		for _, list := range s.rooms {
+			for _, rm := range list {
+				if rm["id"] == rid {
+					nowStr := s.now.Add(2 * time.Minute).Format(time.RFC3339)
+					rm["status"] = "closed"
+					if req["summary"] != "" {
+						rm["summary"] = req["summary"]
+					}
+					rm["closed_at"] = nowStr
+					rm["updated_at"] = nowStr
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"room": rm})
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]string{"code": "not_found", "error": "room not found"})
+	})
+
+	// ---------- 论坛（Forum）5 个 REST 契约端点 ----------
+
+	mux.HandleFunc("GET /v1/forum/threads", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkAuth(w, r) {
+			return
+		}
+		pid := strings.TrimSpace(r.URL.Query().Get("project_id"))
+		q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+		cat := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("category")))
+		st := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.forumQueries = append(s.forumQueries, pid+"|"+q+"|"+cat+"|"+st)
+		var out []map[string]any
+		for _, th := range s.forumThreads {
+			if pid != "" && th["project_id"] != pid {
+				continue
+			}
+			if cat != "" && strings.ToLower(fmt.Sprint(th["category"])) != cat {
+				continue
+			}
+			if st != "" && strings.ToLower(fmt.Sprint(th["status"])) != st {
+				continue
+			}
+			if q != "" {
+				hay := strings.ToLower(fmt.Sprint(th["title"]) + " " + fmt.Sprint(th["body"]) + " " + fmt.Sprint(th["author"]))
+				if !strings.Contains(hay, q) {
+					continue
+				}
+			}
+			out = append(out, th)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"project_id": pid,
+			"threads":    out,
+		})
+	})
+
+	mux.HandleFunc("POST /v1/forum/threads", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkAuth(w, r) {
+			return
+		}
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.forumCreateCalls = append(s.forumCreateCalls, req)
+		id := fmt.Sprintf("th-new-%d", len(s.forumCreateCalls))
+		pid := fmt.Sprint(req["project_id"])
+		if pid == "" || pid == "<nil>" {
+			pid = "project.nervmain"
+		}
+		cat := fmt.Sprint(req["category"])
+		if cat == "" || cat == "<nil>" {
+			cat = "discussion"
+		}
+		author := fmt.Sprint(req["author"])
+		if author == "" || author == "<nil>" {
+			author = "human"
+		}
+		authorType := "agent"
+		if author == "human" {
+			authorType = "human"
+		}
+		nowStr := s.now.Add(time.Duration(len(s.forumCreateCalls)) * time.Second).Format(time.RFC3339)
+		th := map[string]any{
+			"id":          id,
+			"project_id":  pid,
+			"swarm_id":    req["swarm_id"],
+			"owner_id":    "owner:alice",
+			"category":    cat,
+			"title":       fmt.Sprint(req["title"]),
+			"body":        fmt.Sprint(req["body"]),
+			"author":      author,
+			"author_type": authorType,
+			"status":      "open",
+			"tags":        req["tags"],
+			"refs":        req["refs"],
+			"reply_count": 0,
+			"created_at":  nowStr,
+			"updated_at":  nowStr,
+		}
+		s.forumThreads = append([]map[string]any{th}, s.forumThreads...)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"thread": th})
+	})
+
+	mux.HandleFunc("GET /v1/forum/threads/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkAuth(w, r) {
+			return
+		}
+		tid := r.PathValue("id")
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		var found map[string]any
+		for _, th := range s.forumThreads {
+			if th["id"] == tid {
+				found = th
+				break
+			}
+		}
+		if found == nil {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"code": "not_found", "error": "thread not found"})
+			return
+		}
+		replies := s.forumReplies[tid]
+		var head uint64
+		if len(replies) > 0 {
+			switch v := replies[len(replies)-1]["seq"].(type) {
+			case int:
+				head = uint64(v)
+			case uint64:
+				head = v
+			case float64:
+				head = uint64(v)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"thread":  found,
+			"replies": replies,
+			"head":    head,
+		})
+	})
+
+	mux.HandleFunc("POST /v1/forum/threads/{id}/replies", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkAuth(w, r) {
+			return
+		}
+		tid := r.PathValue("id")
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		req["thread_id"] = tid
+		s.forumReplyCalls = append(s.forumReplyCalls, req)
+		var found map[string]any
+		for _, th := range s.forumThreads {
+			if th["id"] == tid {
+				found = th
+				break
+			}
+		}
+		if found == nil {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"code": "not_found", "error": "thread not found"})
+			return
+		}
+		seq := uint64(len(s.forumReplies[tid]) + 1)
+		author := fmt.Sprint(req["author"])
+		if author == "" || author == "<nil>" {
+			author = "human"
+		}
+		authorType := "agent"
+		if author == "human" {
+			authorType = "human"
+		}
+		nowStr := s.now.Add(time.Duration(seq) * time.Minute).Format(time.RFC3339)
+		rp := map[string]any{
+			"id":          fmt.Sprintf("frp-%s-%d", tid, seq),
+			"thread_id":   tid,
+			"seq":         seq,
+			"author":      author,
+			"author_type": authorType,
+			"body":        fmt.Sprint(req["text"]),
+			"refs":        req["refs"],
+			"created_at":  nowStr,
+		}
+		s.forumReplies[tid] = append(s.forumReplies[tid], rp)
+		found["reply_count"] = len(s.forumReplies[tid])
+		found["updated_at"] = nowStr
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"reply": rp, "head": seq})
+	})
+
+	mux.HandleFunc("PATCH /v1/forum/threads/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkAuth(w, r) {
+			return
+		}
+		tid := r.PathValue("id")
+		var req map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.forumStatusPatchCall = append(s.forumStatusPatchCall, map[string]string{"id": tid, "status": req["status"]})
+		for _, th := range s.forumThreads {
+			if th["id"] == tid {
+				th["status"] = req["status"]
+				th["updated_at"] = s.now.Add(3 * time.Minute).Format(time.RFC3339)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"thread": th})
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]string{"code": "not_found", "error": "thread not found"})
 	})
 
 	mux.HandleFunc("GET /v1/events", func(w http.ResponseWriter, r *http.Request) {
@@ -967,8 +1611,8 @@ func TestVNextBackendRESTAndLoopbackProxyBypass(t *testing.T) {
 	if worker == nil || worker.WorktreeDiff == nil || worker.WorktreeDiff.ChangedFiles != 3 || len(worker.WorktreeDiff.Files) != 3 || worker.WorktreeDiff.Insertions != 120 || !worker.WorktreeDiff.Dirty {
 		t.Fatalf("worker-r1 的 WorktreeDiff 映射错误: %+v", worker)
 	}
-	if len(snap.Debates) != 1 || len(snap.ArbiterRecords) != 1 || len(snap.Escalations) != 1 {
-		t.Fatalf("辩论/裁决/升级数量异常: debates=%d arbiters=%d escalations=%d", len(snap.Debates), len(snap.ArbiterRecords), len(snap.Escalations))
+	if len(snap.Debates) != 2 || len(snap.Rooms) != 2 || len(snap.ForumThreads) != 3 || len(snap.ArbiterRecords) != 1 || len(snap.Escalations) != 1 {
+		t.Fatalf("辩论/会议室/论坛/裁决/升级数量异常: debates=%d rooms=%d forum=%d arbiters=%d escalations=%d", len(snap.Debates), len(snap.Rooms), len(snap.ForumThreads), len(snap.ArbiterRecords), len(snap.Escalations))
 	}
 
 	// 2. GetWorktreeDiff / GetArtifact / SearchMemory
@@ -1049,7 +1693,7 @@ func TestBoardCLIAutoDiscoveryFlagsDemoAndOverlay(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &snap); err != nil {
 		t.Fatalf("解析 JSON 快照失败: %v\nraw=%s", err, out.String())
 	}
-	if snap.SelectedSwarmID != "sw-vnext-1" || len(snap.Debates) != 1 || len(snap.ArbiterRecords) != 1 {
+	if snap.SelectedSwarmID != "sw-vnext-1" || len(snap.Debates) != 2 || len(snap.Rooms) != 2 || len(snap.ForumThreads) != 3 || len(snap.ArbiterRecords) != 1 {
 		t.Fatalf("CLI JSON 快照内容缺失: %+v", snap)
 	}
 
@@ -1214,23 +1858,31 @@ func TestVNextSSELiveAndSwarmSwitch(t *testing.T) {
 	}
 	waitEvent("vnext_swarm")
 
-	// 3. 推送全局 SSE 状态事件
+	// 3. 推送全局 SSE 状态事件（包含 arbiter、room 与 forum 事件，均需触发刷新！）
 	stub.globalSSECh <- "event: arbiter\ndata: {\"kind\":\"arbiter\"}\n\n"
 	waitEvent("vnext_global")
 
-	// 4. 模拟单群断连重连，核验服务端收到 Last-Event-ID: 42
+	time.Sleep(220 * time.Millisecond)
+	stub.swarmSSECh <- "id: 43\nevent: room\ndata: {\"room_id\":\"room-open-1\"}\n\n"
+	waitEvent("event:\"room\"")
+
+	time.Sleep(220 * time.Millisecond)
+	stub.globalSSECh <- "event: forum\ndata: {\"thread_id\":\"th-1\"}\n\n"
+	waitEvent("event:\"forum\"")
+
+	// 4. 模拟单群断连重连，核验服务端收到 Last-Event-ID: 43
 	stub.swarmSSECh <- "__CLOSE__"
 	deadline := time.After(3 * time.Second)
 	for {
 		stub.mu.Lock()
-		gotLastID := slicesContains(stub.lastEventIDs, "42")
+		gotLastID := slicesContains(stub.lastEventIDs, "43")
 		stub.mu.Unlock()
 		if gotLastID {
 			break
 		}
 		select {
 		case <-deadline:
-			t.Fatalf("单群 SSE 重连后未携带 Last-Event-ID: 42，实收 %v", stub.lastEventIDs)
+			t.Fatalf("单群 SSE 重连后未携带 Last-Event-ID: 43，实收 %v", stub.lastEventIDs)
 		case <-time.After(30 * time.Millisecond):
 		}
 	}
@@ -1294,8 +1946,8 @@ func TestVNextTUIFourTabsAndContextFootprintHonesty(t *testing.T) {
 	// Tab 1（成员画像）：coordinator 的 FillRatio=nil 必须诚实表达「驱动未上报」与「未知」，绝不伪造 0%！
 	frameTab1 := stripANSIForTest(m.Render(140, 38))
 	for _, want := range []string{
-		"[F 项目活记忆]", "[I ▲1 待介入]", "+ [N] 发起新蜂群",
-		"1 成员", "2 聊天", "3 裁决与交付", "4 盲评辩论",
+		"[F 论坛与记忆]", "[I ▲1 待介入]", "+ [N] 发起新蜂群",
+		"1 成员", "2 聊天", "3 裁决与交付", "4 会议室",
 		"Context 健康", "FRESH", "t4", "驱动未上报", "未知",
 		"worker-r1", "STALE", "72%", "C2", "▲连错×3",
 	} {
@@ -1401,28 +2053,31 @@ func TestVNextTUIFourTabsAndContextFootprintHonesty(t *testing.T) {
 	runVNextKey(m, "esc")
 	runVNextKey(m, "esc")
 
-	// Tab 4（盲评辩论）：列表 + Enter 异构对比大卡 + v 展开 ResultURI 原文
+	// Tab 4（会议室）：开放讨论室 + 盲评会议室 + 兜底旧版无关联 debate + Enter 会议室详情悬浮卡 + v 展开归档原文
 	runVNextKey(m, "4")
 	frameTab4 := stripANSIForTest(m.Render(140, 38))
-	for _, want := range []string{"TUI 接入 vnext", "盲评 R1", "2/2", "已完成"} {
+	for _, want := range []string{"人机异步讨论", "[讨论]", "[进行中]", "[人类]", "[盲评]", "[已关闭]", "兼容旧版无关联会议室"} {
 		if !strings.Contains(frameTab4, want) {
-			t.Fatalf("Tab 4 盲评辩论列表缺少 %q\n%s", want, frameTab4)
+			t.Fatalf("Tab 4 会议室列表缺少 %q\n%s", want, frameTab4)
 		}
 	}
+	// 移动到盲评会议室（第二行），Enter 弹出 Z=+1 会议室详情悬浮卡（同时展示盲评立场 + 时间序讨论流）
+	runVNextKey(m, "j")
 	runVNextKey(m, "enter")
-	frameDebateCard := stripANSIForTest(m.Render(140, 38))
+	frameRoomCard := stripANSIForTest(m.Render(140, 38))
 	for _, want := range []string{
-		"异构盲评：", "claude-reviewer", "claude/opus-4-1", "14.2s",
+		"会议室：", "claude-reviewer", "claude/opus-4-1", "14.2s",
 		"codex-reviewer", "codex/gpt-5.4", "9.8s", "强烈赞成纯 Go stdlib",
+		"时间序人机异步讨论流", "采纳两家盲评意见",
 	} {
-		if !strings.Contains(frameDebateCard, want) {
-			t.Fatalf("Z=+1 异构盲评对比大卡缺少 %q\n%s", want, frameDebateCard)
+		if !strings.Contains(frameRoomCard, want) {
+			t.Fatalf("Z=+1 会议室详情悬浮卡缺少 %q\n%s", want, frameRoomCard)
 		}
 	}
 	runVNextKey(m, "v")
 	frameDebateArt := stripANSIForTest(m.Render(140, 38))
 	if !strings.Contains(frameDebateArt, "异构盲评完整归档") {
-		t.Fatalf("盲评大卡按 v 应展开 ResultURI 原文\n%s", frameDebateArt)
+		t.Fatalf("会议室详情卡按 v 应展开 ResultURI 原文\n%s", frameDebateArt)
 	}
 	runVNextKey(m, "esc")
 	runVNextKey(m, "esc")
@@ -1477,16 +2132,23 @@ func TestVNextTUIOverlaysMemoryMapInboxWizardPaletteAndStop(t *testing.T) {
 	})
 	m.ApplySnapshot(snap, nil)
 
-	// 1. F 项目活记忆 + 服务端 CJK FTS5 检索 + v 展开 SourceRefs + 禁用 n 发帖
+	// 1. F 论坛与记忆：默认论坛帖子子页 → Tab 切到项目活记忆 + 服务端 CJK FTS5 检索 + v 展开 SourceRefs
 	runVNextKey(m, "F")
+	frameForum := stripANSIForTest(m.Render(140, 38))
+	for _, want := range []string{"论坛与记忆", "论坛帖子", "项目活记忆", "[置顶]", "[ADR]", "ADR-01", "[n 发新帖]", "[r 异步回帖]", "[p 置顶/结帖]"} {
+		if !strings.Contains(frameForum, want) {
+			t.Fatalf("F 论坛与记忆默认子页缺少 %q\n%s", want, frameForum)
+		}
+	}
+	runVNextKey(m, "tab")
 	frameMem := stripANSIForTest(m.Render(140, 38))
 	for _, want := range []string{"项目活记忆", "mem://mem-1", "SQLite 活记忆", "[v 展开引用]"} {
 		if !strings.Contains(frameMem, want) {
-			t.Fatalf("F 活记忆浮层缺少 %q\n%s", want, frameMem)
+			t.Fatalf("F 活记忆子页缺少 %q\n%s", want, frameMem)
 		}
 	}
-	if strings.Contains(frameMem, "[n 发帖]") {
-		t.Fatalf("vNext 活记忆浮层不应出现手工发帖按钮\n%s", frameMem)
+	if strings.Contains(frameMem, "[n 发新帖]") {
+		t.Fatalf("活记忆子页不应出现论坛发新帖按钮\n%s", frameMem)
 	}
 	runVNextKey(m, "/")
 	runVNextText(m, "FTS5")
@@ -1564,10 +2226,10 @@ func TestVNextTUIOverlaysMemoryMapInboxWizardPaletteAndStop(t *testing.T) {
 		t.Fatalf("N 向导未正确调用 POST /v1/swarms: %+v", stub.startCalls)
 	}
 
-	// 6. Space 中文菜单：裁剪出 vNext 命令集并支持拼音首字母检索
+	// 6. Space 中文菜单：支持会议室与论坛与记忆命令及拼音首字母检索
 	runVNextKey(m, "space")
 	framePal := stripANSIForTest(m.Render(140, 38))
-	for _, want := range []string{"打开项目活记忆", "发主对话消息", "停止当前蜂群"} {
+	for _, want := range []string{"打开论坛与记忆", "新建会议室", "发主对话消息", "停止当前蜂群"} {
 		if !strings.Contains(framePal, want) {
 			t.Fatalf("vNext 操作菜单缺少 %q\n%s", want, framePal)
 		}
@@ -1636,7 +2298,7 @@ func TestVNextRunBoardTUILiveAndCleanShutdown(t *testing.T) {
 		outMu.Lock()
 		rendered := stripANSIForTest(outBuf.String())
 		outMu.Unlock()
-		if strings.Contains(rendered, "● LIVE") && strings.Contains(rendered, "[F 项目活记忆]") {
+		if strings.Contains(rendered, "● LIVE") && strings.Contains(rendered, "[F 论坛与记忆]") {
 			break
 		}
 		select {
@@ -1885,4 +2547,390 @@ func TestVNextSSESwitchTargetDoesNotClobberLive(t *testing.T) {
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
+}
+
+// TestVNextRoomAndForumRESTContracts 验证全部 10 个 Room & Forum REST 契约方法、参数编码与鉴权错误暴露。
+func TestVNextRoomAndForumRESTContracts(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("ALL_PROXY", "socks5://127.0.0.1:1")
+
+	workMain := filepath.Join(t.TempDir(), "repo-collab")
+	workSide := filepath.Join(t.TempDir(), "repo-side")
+	stub := newVNextAPIStub("tok-collab-10", workMain, workSide)
+	ts := httptest.NewServer(stub.handler())
+	defer ts.Close()
+
+	ctx := context.Background()
+
+	// 未携带令牌调用 Room/Forum 端点必须显式报错（401），绝不静默吞错。
+	unauth := clitui.NewVNextBackend(clitui.VNextBackendConfig{BaseURL: ts.URL})
+	if _, err := unauth.ListRooms(ctx, "sw-vnext-1"); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("未认证调用 ListRooms 应返回 401，实际: %v", err)
+	}
+	if _, err := unauth.ListForumThreads(ctx, clitui.ListForumThreadsQuery{ProjectID: "project.nervmain"}); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("未认证调用 ListForumThreads 应返回 401，实际: %v", err)
+	}
+
+	backend := clitui.NewVNextBackend(clitui.VNextBackendConfig{
+		BaseURL: ts.URL,
+		Token:   "tok-collab-10",
+		NowFn:   func() time.Time { return stub.now },
+	})
+
+	// 1. GET /v1/rooms?swarm_id=
+	rooms, err := backend.ListRooms(ctx, "sw-vnext-1")
+	if err != nil || len(rooms) != 2 || rooms[0].ID != "room-open-1" || rooms[1].ID != "room-blind-1" {
+		t.Fatalf("ListRooms 返回异常: rooms=%+v err=%v", rooms, err)
+	}
+
+	// 2. POST /v1/rooms（blind 模式带 participants & rounds）
+	createdRoom, err := backend.CreateRoom(ctx, clitui.CreateRoomRequest{
+		SwarmID:      "sw-vnext-1",
+		Topic:        "API 契约并发盲评",
+		Mode:         "blind",
+		Author:       "human",
+		Participants: []string{"claude", "codex"},
+		Rounds:       2,
+	})
+	if err != nil || createdRoom.ID == "" || createdRoom.Mode != "blind" || createdRoom.Status != "open" || createdRoom.AuthorType != "human" {
+		t.Fatalf("CreateRoom 返回异常: room=%+v err=%v", createdRoom, err)
+	}
+
+	// 3. POST /v1/rooms/{id}/messages（人类异步发言带 reply_to_seq & refs）
+	postedMsg, roomHead, err := backend.PostRoomMessage(ctx, createdRoom.ID, clitui.PostRoomMessageRequest{
+		Text:       "@coordinator 请核对盲评边界条件",
+		Author:     "human",
+		ReplyToSeq: 0,
+		Refs:       []string{"artifact://" + stubSpillSHA},
+	})
+	if err != nil || postedMsg.Seq != 1 || roomHead != 1 || postedMsg.AuthorType != "human" {
+		t.Fatalf("PostRoomMessage 返回异常: msg=%+v head=%d err=%v", postedMsg, roomHead, err)
+	}
+
+	// 4. GET /v1/rooms/{id}?since=&limit=（校验消息流与关联盲评）
+	blindDetail, err := backend.GetRoom(ctx, "room-blind-1", 0, 50)
+	if err != nil || blindDetail.Room.ID != "room-blind-1" || len(blindDetail.Messages) != 2 || blindDetail.Head != 2 || blindDetail.Debate == nil || len(blindDetail.Debate.Participants) != 2 {
+		t.Fatalf("GetRoom(room-blind-1) 返回异常: detail=%+v err=%v", blindDetail, err)
+	}
+	newDetail, err := backend.GetRoom(ctx, createdRoom.ID, 0, 50)
+	if err != nil || len(newDetail.Messages) != 1 || newDetail.Head != 1 {
+		t.Fatalf("GetRoom(createdRoom) 返回异常: detail=%+v err=%v", newDetail, err)
+	}
+
+	// 5. POST /v1/rooms/{id}/close
+	closedRoom, err := backend.CloseRoom(ctx, createdRoom.ID, "已达成一致结论")
+	if err != nil || closedRoom.Status != "closed" || closedRoom.Summary != "已达成一致结论" || closedRoom.ClosedAt == "" {
+		t.Fatalf("CloseRoom 返回异常: room=%+v err=%v", closedRoom, err)
+	}
+
+	// 6. GET /v1/forum/threads?project_id=&q=&category=&status=&limit=
+	allThreads, err := backend.ListForumThreads(ctx, clitui.ListForumThreadsQuery{ProjectID: "project.nervmain", Limit: 20})
+	if err != nil || len(allThreads) != 3 || allThreads[0].Status != "pinned" {
+		t.Fatalf("ListForumThreads 全量返回异常: threads=%+v err=%v", allThreads, err)
+	}
+	filteredThreads, err := backend.ListForumThreads(ctx, clitui.ListForumThreadsQuery{
+		ProjectID: "project.nervmain",
+		Query:     "socks5",
+		Category:  "pitfall",
+		Status:    "resolved",
+		Limit:     10,
+	})
+	if err != nil || len(filteredThreads) != 1 || filteredThreads[0].ID != "th-3" {
+		t.Fatalf("ListForumThreads 条件检索返回异常: threads=%+v err=%v", filteredThreads, err)
+	}
+
+	// 7. POST /v1/forum/threads
+	createdThread, err := backend.CreateForumThread(ctx, clitui.CreateForumThreadRequest{
+		ProjectID: "project.nervmain",
+		SwarmID:   "sw-vnext-1",
+		Category:  "question",
+		Title:     "提问：如何避免 SSE 防抖丢失尾事件",
+		Body:      "希望在 180ms 窗口内保留最新 event 名称触发精准刷新。",
+		Author:    "human",
+		Tags:      []string{"sse", "debounce"},
+		Refs:      []string{"artifact://" + stubMemRefSHA},
+	})
+	if err != nil || createdThread.ID == "" || createdThread.Category != "question" || createdThread.Status != "open" || createdThread.AuthorType != "human" {
+		t.Fatalf("CreateForumThread 返回异常: thread=%+v err=%v", createdThread, err)
+	}
+
+	// 8. POST /v1/forum/threads/{id}/replies
+	postedReply, threadHead, err := backend.PostForumReply(ctx, createdThread.ID, clitui.PostForumReplyRequest{
+		Text:   "@worker-r1 已通过 trailingSource/trailingEvent 修复尾缘防抖。",
+		Author: "human",
+		Refs:   []string{"artifact://" + stubSpillSHA},
+	})
+	if err != nil || postedReply.Seq != 1 || threadHead != 1 || postedReply.AuthorType != "human" {
+		t.Fatalf("PostForumReply 返回异常: reply=%+v head=%d err=%v", postedReply, threadHead, err)
+	}
+
+	// 9. GET /v1/forum/threads/{id}?since=&limit=
+	thDetail, err := backend.GetForumThread(ctx, createdThread.ID, 0, 50)
+	if err != nil || thDetail.Thread.ID != createdThread.ID || len(thDetail.Replies) != 1 || thDetail.Head != 1 {
+		t.Fatalf("GetForumThread 返回异常: detail=%+v err=%v", thDetail, err)
+	}
+
+	// 10. PATCH /v1/forum/threads/{id}（open → pinned → resolved → open）
+	for _, nextStatus := range []string{"pinned", "resolved", "open"} {
+		updated, err := backend.UpdateForumThreadStatus(ctx, createdThread.ID, nextStatus)
+		if err != nil || updated.Status != nextStatus {
+			t.Fatalf("UpdateForumThreadStatus(%s) 返回异常: thread=%+v err=%v", nextStatus, updated, err)
+		}
+	}
+}
+
+// TestVNextTUIRoomsHumanAsyncFlow 完整测试「4 会议室」列表、Inspector、Z=+1 详情悬浮卡、人类建房(n)、异步发言(r)、关闭(c) 与旧版 debate 兼容。
+func TestVNextTUIRoomsHumanAsyncFlow(t *testing.T) {
+	t.Parallel()
+	workMain := filepath.Join(t.TempDir(), "repo-rooms-ui")
+	stub := newVNextAPIStub("", workMain, filepath.Join(t.TempDir(), "repo-side"))
+	ts := httptest.NewServer(stub.handler())
+	defer ts.Close()
+
+	backend := clitui.NewVNextBackend(clitui.VNextBackendConfig{
+		BaseURL: ts.URL,
+		NowFn:   func() time.Time { return stub.now },
+	})
+	snap, err := backend.FetchSnapshot(context.Background(), "sw-vnext-1", workMain)
+	if err != nil {
+		t.Fatalf("FetchSnapshot 失败: %v", err)
+	}
+
+	m := clitui.NewBoardTUIModelWithConfig(context.Background(), clitui.BoardTUIConfig{
+		Backend:      backend,
+		InitialSwarm: "sw-vnext-1",
+		Cwd:          workMain,
+		FetchFn: func(ctx context.Context, sid string) (clitui.BoardSnapshot, error) {
+			return backend.FetchSnapshot(ctx, sid, workMain)
+		},
+		NowFn:  func() time.Time { return stub.now },
+		Width:  150,
+		Height: 42,
+	})
+	m.ApplySnapshot(snap, nil)
+
+	// 1. 切到 4 会议室，验证右栏 Inspector 自动拉取并展示时间序人机异步讨论流
+	runVNextKey(m, "4")
+	frameList := stripANSIForTest(m.Render(150, 42))
+	for _, want := range []string{
+		"4 会议室", "[进行中]", "[讨论]", "[人类]",
+		"[已关闭]", "[盲评]", "[Agent]",
+		"人机异步讨论流", "#1", "#2", "[r 异步发言]", "[c 关闭会议室]", "[n 新建会议室]",
+	} {
+		if !strings.Contains(frameList, want) {
+			t.Fatalf("4 会议室列表/Inspector 缺少 %q\n%s", want, frameList)
+		}
+	}
+
+	// 2. Enter 打开开放会议室 Z=+1 详情卡，按 v 展开溢出 artifact，再按 r 发表人类异步发言（支持 @worker-r1）
+	runVNextKey(m, "enter")
+	frameRoom := stripANSIForTest(m.Render(150, 42))
+	if !strings.Contains(frameRoom, "会议室：人机异步讨论") || !strings.Contains(frameRoom, "不阻塞正在执行的 worker") {
+		t.Fatalf("Z=+1 开放会议室详情卡渲染异常\n%s", frameRoom)
+	}
+	runVNextKey(m, "v")
+	if !strings.Contains(stripANSIForTest(m.Render(150, 42)), "P99=12ms") {
+		t.Fatal("会议室详情卡按 v 应展开消息关联的 artifact:// 原文")
+	}
+	runVNextKey(m, "esc")
+
+	// 在 Z=+1 详情卡内按 r 弹出 Z=+2 会议室异步发言表单并提交
+	runVNextKey(m, "r")
+	if !strings.Contains(stripANSIForTest(m.Render(150, 42)), "会议室异步发言") {
+		t.Fatal("会议室详情卡内按 r 应弹出 Z=+2 会议室异步发言输入框")
+	}
+	runVNextText(m, "@worker-r1 同意异步轻提醒方案，请继续推进")
+	runVNextKey(m, "ctrl+s")
+	frameAfterReply := stripANSIForTest(m.Render(150, 42))
+	if !strings.Contains(frameAfterReply, "#3") || !strings.Contains(frameAfterReply, "同意异步轻提醒方案") {
+		t.Fatalf("提交异步发言后 Z=+1 会议室详情卡应立即刷新出 #3 消息\n%s", frameAfterReply)
+	}
+
+	// 在 Z=+1 详情卡内按 c 关闭当前打开的会议室
+	runVNextKey(m, "c")
+	frameAfterClose := stripANSIForTest(m.Render(150, 42))
+	if !strings.Contains(frameAfterClose, "[已关闭]") {
+		t.Fatalf("会议室详情卡内按 c 后状态应立即变为 [已关闭]\n%s", frameAfterClose)
+	}
+	runVNextKey(m, "esc")
+
+	// 3. 在 4 会议室列表按 n 弹出 Z=+2 新建会议室表单：先建 open 自由讨论，再建 blind 盲评对抗（Tab + right 切换模式）
+	runVNextKey(m, "n")
+	runVNextText(m, "自由异步讨论：前端性能基准")
+	runVNextKey(m, "enter")
+	if !strings.Contains(stripANSIForTest(m.Render(150, 42)), "自由异步讨论：前端性能基准") {
+		t.Fatal("新建 open 会议室后列表应展示新会议室")
+	}
+
+	runVNextKey(m, "n")
+	runVNextText(m, "盲评对抗：是否引入缓存层")
+	runVNextKey(m, "tab")
+	runVNextKey(m, "right") // 切到 blind 盲评对抗
+	runVNextKey(m, "enter")
+
+	stub.mu.Lock()
+	createCalls := append([]map[string]any(nil), stub.roomCreateCalls...)
+	stub.mu.Unlock()
+	if len(createCalls) != 2 || createCalls[0]["mode"] != "open" || createCalls[1]["mode"] != "blind" || createCalls[1]["author"] != "human" {
+		t.Fatalf("新建会议室 REST 调用参数异常: %+v", createCalls)
+	}
+
+	// 4. 在 4 会议室列表直接按 r 发言、按 c 关闭新建的会议室
+	runVNextKey(m, "r")
+	runVNextText(m, "@coordinator 列表页直发异步观点")
+	runVNextKey(m, "ctrl+s")
+	runVNextKey(m, "c")
+
+	stub.mu.Lock()
+	msgCount := len(stub.roomMessageCalls)
+	closeCount := len(stub.roomCloseCalls)
+	stub.mu.Unlock()
+	if msgCount != 2 || closeCount != 2 {
+		t.Fatalf("期望 2 次会议室发言与 2 次关闭调用，实际 msg=%d close=%d", msgCount, closeCount)
+	}
+
+	// 5. 移动到末尾兜底展示的旧版无关联 room 的 debate，按 Enter 仍可打开异构盲评对比大卡
+	runVNextKey(m, "G")
+	runVNextKey(m, "enter")
+	if !strings.Contains(stripANSIForTest(m.Render(150, 42)), "legacy-reviewer") {
+		t.Fatal("无关联 room 的旧 debate 在 4 会议室按 Enter 应兜底打开异构盲评对比大卡")
+	}
+	runVNextKey(m, "esc")
+}
+
+// TestVNextTUIForumHumanAsyncFlow 完整测试「F 论坛与记忆」双子页切换、CJK 搜帖(/)、看帖(Enter/Esc)、展开原文(v)、发新帖(n)、异步回帖(r) 与状态轮换(p)。
+func TestVNextTUIForumHumanAsyncFlow(t *testing.T) {
+	t.Parallel()
+	workMain := filepath.Join(t.TempDir(), "repo-forum-ui")
+	stub := newVNextAPIStub("", workMain, filepath.Join(t.TempDir(), "repo-side"))
+	ts := httptest.NewServer(stub.handler())
+	defer ts.Close()
+
+	backend := clitui.NewVNextBackend(clitui.VNextBackendConfig{
+		BaseURL: ts.URL,
+		NowFn:   func() time.Time { return stub.now },
+	})
+	snap, err := backend.FetchSnapshot(context.Background(), "sw-vnext-1", workMain)
+	if err != nil {
+		t.Fatalf("FetchSnapshot 失败: %v", err)
+	}
+
+	m := clitui.NewBoardTUIModelWithConfig(context.Background(), clitui.BoardTUIConfig{
+		Backend:      backend,
+		InitialSwarm: "sw-vnext-1",
+		Cwd:          workMain,
+		FetchFn: func(ctx context.Context, sid string) (clitui.BoardSnapshot, error) {
+			return backend.FetchSnapshot(ctx, sid, workMain)
+		},
+		NowFn:  func() time.Time { return stub.now },
+		Width:  150,
+		Height: 42,
+	})
+	m.ApplySnapshot(snap, nil)
+
+	// 1. 按 F 打开「论坛与记忆」，默认展示「论坛帖子」列表
+	runVNextKey(m, "F")
+	frameForum := stripANSIForTest(m.Render(150, 42))
+	for _, want := range []string{
+		"工作台 › 论坛与记忆", "论坛帖子", "项目活记忆",
+		"[置顶]", "[ADR]", "ADR-01", "[提案]", "[已解决]", "[踩坑]", "[人类]", "[Agent]",
+	} {
+		if !strings.Contains(frameForum, want) {
+			t.Fatalf("F 论坛帖子列表缺少 %q\n%s", want, frameForum)
+		}
+	}
+
+	// 2. 按 / 触发 CJK FTS5 即时搜索，Esc 清除恢复全部
+	runVNextKey(m, "/")
+	runVNextText(m, "代理")
+	frameSearch := stripANSIForTest(m.Render(150, 42))
+	if !strings.Contains(frameSearch, "命中 1 条帖子") || !strings.Contains(frameSearch, "socks5") {
+		t.Fatalf("论坛 / 即时搜帖未命中预期结果\n%s", frameSearch)
+	}
+	runVNextKey(m, "esc")
+
+	// 3. Enter 进入首帖（ADR-01）正文 + 全部异步回帖流，按 v 展开 artifact，按 Esc 返回帖子列表（仍留在 F 浮层内）
+	runVNextKey(m, "enter")
+	frameDetail := stripANSIForTest(m.Render(150, 42))
+	for _, want := range []string{
+		"工作台 › 论坛与记忆 › ADR-01", "帖子正文", "全部异步回帖",
+		"#1", "[人类]", "archtest", "#2", "[Agent]", "worker-r1",
+	} {
+		if !strings.Contains(frameDetail, want) {
+			t.Fatalf("论坛帖子详情流缺少 %q\n%s", want, frameDetail)
+		}
+	}
+	runVNextKey(m, "v")
+	if !strings.Contains(stripANSIForTest(m.Render(150, 42)), "P99=12ms") {
+		t.Fatal("帖子详情内按 v 应展开溢出 artifact:// 原文")
+	}
+	runVNextKey(m, "esc") // 关闭 Artifact Z=+2，回到帖子详情
+	runVNextKey(m, "esc") // 退出帖子详情，回到论坛帖子列表
+	frameBackList := stripANSIForTest(m.Render(150, 42))
+	if !strings.Contains(frameBackList, "工作台 › 论坛与记忆") || !strings.Contains(frameBackList, "[n 发新帖]") {
+		t.Fatalf("帖子详情按 Esc 应返回帖子列表而非直接关闭 F 浮层\n%s", frameBackList)
+	}
+
+	// 4. 按 n 弹出 Z=+2 发新帖表单（标题 + Tab 切分类 + 正文 → POST /v1/forum/threads）
+	runVNextKey(m, "n")
+	if !strings.Contains(stripANSIForTest(m.Render(150, 42)), "发新帖 · 项目论坛") {
+		t.Fatal("按 n 应弹出 Z=+2 论坛发新帖表单")
+	}
+	runVNextText(m, "ADR-02: 会议室与论坛统一走异步轻提醒")
+	runVNextKey(m, "tab")
+	runVNextKey(m, "right") // proposal
+	runVNextKey(m, "right") // adr
+	runVNextKey(m, "tab")
+	runVNextText(m, "人类发帖与回帖均不中断运行中 Agent，@name 异步入队。")
+	runVNextKey(m, "ctrl+s")
+
+	stub.mu.Lock()
+	createCount := len(stub.forumCreateCalls)
+	createdCat := ""
+	if createCount > 0 {
+		createdCat = fmt.Sprint(stub.forumCreateCalls[0]["category"])
+	}
+	stub.mu.Unlock()
+	if createCount != 1 || createdCat != "adr" {
+		t.Fatalf("发新帖 REST 调用异常: count=%d category=%q calls=%+v", createCount, createdCat, stub.forumCreateCalls)
+	}
+
+	// 5. 进入新帖，按 r 发表人类异步回帖，并按 p 三次验证 open → pinned → resolved → open 完整轮换！
+	runVNextKey(m, "enter")
+	runVNextKey(m, "r")
+	runVNextText(m, "@coordinator 补充异步回帖验收记录")
+	runVNextKey(m, "ctrl+s")
+	if !strings.Contains(stripANSIForTest(m.Render(150, 42)), "补充异步回帖验收记录") {
+		t.Fatal("论坛异步回帖后帖子详情应立即刷新出新回帖")
+	}
+
+	for _, wantBadge := range []string{"[置顶]", "[已解决]", "[开放]"} {
+		runVNextKey(m, "p")
+		frameStatus := stripANSIForTest(m.Render(150, 42))
+		if !strings.Contains(frameStatus, wantBadge) {
+			t.Fatalf("按 p 轮换状态后期望展示 %q\n%s", wantBadge, frameStatus)
+		}
+	}
+
+	stub.mu.Lock()
+	patchCalls := append([]map[string]string(nil), stub.forumStatusPatchCall...)
+	replyCount := len(stub.forumReplyCalls)
+	stub.mu.Unlock()
+	if replyCount != 1 {
+		t.Fatalf("期望 1 次论坛回帖调用，实际 %d", replyCount)
+	}
+	if len(patchCalls) != 3 || patchCalls[0]["status"] != "pinned" || patchCalls[1]["status"] != "resolved" || patchCalls[2]["status"] != "open" {
+		t.Fatalf("按 p 轮换状态序列应为 pinned → resolved → open，实际: %+v", patchCalls)
+	}
+
+	// 6. Tab 切换到项目活记忆，再 Tab 切回论坛帖子
+	runVNextKey(m, "tab")
+	if !strings.Contains(stripANSIForTest(m.Render(150, 42)), "mem://mem-1") {
+		t.Fatal("F 浮层内按 Tab 应切换到项目活记忆子页")
+	}
+	runVNextKey(m, "tab")
+	if !strings.Contains(stripANSIForTest(m.Render(150, 42)), "ADR-02") {
+		t.Fatal("再次按 Tab 应切回论坛帖子子页")
+	}
+	runVNextKey(m, "esc")
 }

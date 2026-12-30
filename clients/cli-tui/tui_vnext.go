@@ -573,7 +573,7 @@ func (m *BoardTUIModel) vnextDebatesDoc(items []any, w int) (*listDoc, string) {
 			{created, t.subtle},
 		}
 	}
-	return m.tableDoc(tabDebates, []column{
+	return m.tableDoc(tabRooms, []column{
 		{"状态", 8, 8, 0},
 		{"议题", 16, 56, 1},
 		{"模式", 9, 12, 3},
@@ -681,7 +681,7 @@ func (m *BoardTUIModel) vnextDescribeProject(d *docBuilder, p BoardProjectItem) 
 	d.kv(
 		kvPair{"蜂群", fmt.Sprintf("活跃 %d · 已结束 %d", p.ActiveSwarms, p.ArchivedSwarms)},
 		kvPair{"在线成员", fmt.Sprint(p.LiveAgents)},
-		kvPair{"活记忆", fmt.Sprintf("%d 条（按 F 检索）", p.MemoryCount)},
+		kvPair{"论坛与记忆", fmt.Sprintf("帖子 %d · 活记忆 %d（按 F 打开）", p.ForumCount, p.MemoryCount)},
 	)
 	if p.PendingEscalations > 0 {
 		d.kvStyled("待介入", fmt.Sprintf("%d 项", p.PendingEscalations), d.t.strong(toneDanger))
@@ -716,7 +716,7 @@ func (m *BoardTUIModel) vnextDescribeProject(d *docBuilder, p BoardProjectItem) 
 		title:   "项目详情",
 		heading: p.Name,
 		status:  status,
-		actions: []keyAction{act("N", "发起新蜂群"), act("M", "全局总览"), act("F", "项目活记忆")},
+		actions: []keyAction{act("N", "发起新蜂群"), act("M", "全局总览"), act("F", "论坛与记忆")},
 	}
 }
 
@@ -1329,6 +1329,18 @@ func (m *BoardTUIModel) openVNextArtifact(uri string) tea.Cmd {
 }
 
 func (m *BoardTUIModel) openVNextArtifactForSubject(subject any) tea.Cmd {
+	if rm, ok := subject.(BoardRoom); ok {
+		var detailPtr *BoardRoomDetail
+		var debate *BoardDebate
+		if c := m.roomDetails[rm.ID]; c != nil {
+			detailPtr = &c.detail
+			debate = c.detail.Debate
+		}
+		if debate == nil {
+			debate = m.linkedDebateForRoom(rm)
+		}
+		return m.openVNextArtifact(findArtifactURIForRoom(rm, detailPtr, debate))
+	}
 	uri := findArtifactURIForSubject(subject)
 	if uri == "" {
 		return m.showToast(toastInfo, "当前对象没有关联的 artifact:// 原文")
@@ -1668,8 +1680,9 @@ func (m *BoardTUIModel) vnextGlobalCommands() []command {
 	return []command{
 		{"发起新蜂群", "指定工作目录与可选目标，启动一组自治成员", "N", func() tea.Cmd { return m.openVNextNewSwarmForm() }},
 		{"发主对话消息", "直发当前蜂群 @coordinator 并自动消解旧升级红点", "m", func() tea.Cmd { return m.openVNextChatForm(m.SelectedSwarm, "") }},
+		{"新建会议室", "在当前蜂群创建自由讨论或异构盲评对抗会议室", "4 n", func() tea.Cmd { return m.openVNextNewRoomForm() }},
 		{"打开全局总览图", "1 次拉齐全部算力节点、项目、蜂群与成员", "M", press("M")},
-		{"打开项目活记忆", "浏览并 CJK FTS5 全文检索项目沉淀的活记忆", "F", press("F")},
+		{"打开论坛与记忆", "浏览项目异步论坛（发帖/回帖/置顶/搜索）与活记忆", "F", press("F")},
 		{"打开待人工介入", "查看并答复 Arbiter 上报的极简人工决策提问", "I", press("I")},
 		{"打开本群星图", "查看主控居中协作拓扑与 Context 异常预警", "1 g", func() tea.Cmd {
 			if m.SelectedSwarm == "" {
@@ -1692,28 +1705,30 @@ func (m *BoardTUIModel) vnextHelpBody(d *docBuilder) {
 	}{
 		{"最常用", [][2]string{
 			{"Space Ctrl+K", "打开中文操作菜单（支持中文与拼音首字母检索）"},
-			{"Enter", "深入：进入蜂群、放大画像、打开盲评对比大卡、回复升级项"},
-			{"Esc", "返回上一层悬浮卡"},
-			{"Tab Shift+Tab", "在左栏、中栏、右栏之间切换；双栏大卡里切换左右栏"},
-			{"← → h l", "切页签或折叠展开项目树"},
+			{"Enter", "深入：进入蜂群、放大画像、打开会议室详情、查看论坛帖子与回复升级"},
+			{"Esc", "返回上一层悬浮卡（论坛看帖时先返回帖子列表）"},
+			{"Tab Shift+Tab", "在左栏、中栏、右栏之间切换；F 浮层内切换「论坛帖子 / 项目活记忆」"},
+			{"← → h l", "切页签、折叠展开项目树或切换双栏焦点"},
 			{"↑ ↓ j k", "选择条目或滚动详情正文"},
 		}},
 		{"全局入口", [][2]string{
 			{"M", "全局拓扑图与节点能力矩阵（按 Enter 直接跳转）"},
-			{"F", "项目活记忆（按 / 触发服务端 CJK FTS5 全文检索，按 v 展开溯源）"},
+			{"F", "论坛与记忆（Tab 切论坛/活记忆，/ 即时搜帖，Enter 看帖，n 发帖，r 回帖，p 置顶/结帖）"},
 			{"I", "待人工介入队列（仅 Arbiter 升级项，按 Enter 直回主对话）"},
 			{"N", "发起新蜂群（仅需工作目录与可选标题）"},
 		}},
-		{"蜂群观察与主对话", [][2]string{
-			{"1 2 3 4", "成员画像 / 聊天 / 裁决与交付 / 盲评辩论"},
+		{"蜂群观察与人机协同", [][2]string{
+			{"1 2 3 4", "成员画像 / 聊天 / 裁决与交付 / 会议室（盲评与人机异步讨论）"},
 			{"m", "主对话：直接向 @coordinator 发送指令，自动消解升级红点"},
+			{"n / r / c", "在 4 会议室或详情卡内：新建会议室 / 人类异步发言（支持 @name） / 关闭会议室"},
+			{"n / r / p", "在 F 论坛内：发新帖 / 人类异步回帖（支持 @name） / 轮换状态（开放→置顶→已解决）"},
 			{"d", "查看选中成员或交付分支的 Unified Diff 着色浮层"},
-			{"v", "展开聊天溢出、盲评归档、裁判快照或活记忆溯源的 artifact:// 原文"},
+			{"v", "展开聊天溢出、会议室/论坛归档、裁判快照或活记忆溯源的 artifact:// 原文"},
 			{"g", "在成员页打开本群协作星图"},
 			{"X", "安全阀：停止当前蜂群（需输入确认）"},
 			{", .", "在聊天视图切换频道（含明文私信 dm:<peer>）"},
-			{"/", "筛选当前列表；活记忆浮层内按 Enter 做全文搜索"},
-			{"r ? q", "刷新 / 本帮助 / 退出"},
+			{"/", "筛选当前列表；在 F 论坛/活记忆中触发 CJK FTS5 全文搜索"},
+			{"r ? q", "手动刷新（非会议室/论坛页） / 本帮助 / 退出"},
 		}},
 	}
 	const keyW = 15
@@ -1751,6 +1766,13 @@ func findArtifactURIForSubject(subject any) string {
 			return uri
 		}
 		return firstArtifact(s.Links...)
+	case BoardRoom:
+		return firstArtifact(s.ResultURI)
+	case BoardForumThread:
+		if uri := firstArtifact(s.ArtifactURI); uri != "" {
+			return uri
+		}
+		return firstArtifact(s.Refs...)
 	case BoardDebate:
 		if uri := firstArtifact(s.ResultURI); uri != "" {
 			return uri

@@ -13,21 +13,27 @@ import (
 // DemoBackend 提供零网络、内存可交互的 `--demo` 离线演示后端，
 // 完整展示 3D 分层玻璃观察窗、Context 画像、Unified Diff、Artifact 溢出原文、异构盲评、活记忆与主对话消解升级红点。
 type DemoBackend struct {
-	mu          sync.Mutex
-	nowFn       func() time.Time
-	workMain    string
-	workDocs    string
-	swarms      []BoardSwarmItem
-	agents      []BoardAgentItem
-	messages    map[string][]BoardMessageItem
-	debates     map[string][]BoardDebate
-	arbiters    map[string][]BoardArbiterRecord
-	escalations map[string][]BoardArbiterEscalation
-	memories    []BoardMemoryEntry
-	artifacts   map[string]BoardArtifactContent
-	diffs       map[string]BoardWorktreePatch
-	nodes       []BoardNodeItem
-	nextSwarm   int
+	mu           sync.Mutex
+	nowFn        func() time.Time
+	workMain     string
+	workDocs     string
+	swarms       []BoardSwarmItem
+	agents       []BoardAgentItem
+	messages     map[string][]BoardMessageItem
+	debates      map[string][]BoardDebate
+	rooms        map[string][]BoardRoom
+	roomMessages map[string][]BoardRoomMessage
+	arbiters     map[string][]BoardArbiterRecord
+	escalations  map[string][]BoardArbiterEscalation
+	memories     []BoardMemoryEntry
+	forumThreads []BoardForumThread
+	forumReplies map[string][]BoardForumReply
+	artifacts    map[string]BoardArtifactContent
+	diffs        map[string]BoardWorktreePatch
+	nodes        []BoardNodeItem
+	nextSwarm    int
+	nextRoom     int
+	nextThread   int
 }
 
 var _ BoardBackend = (*DemoBackend)(nil)
@@ -332,6 +338,120 @@ func NewDemoBackend(cwd string, nowFn func() time.Time) *DemoBackend {
 				},
 			},
 		},
+		rooms: map[string][]BoardRoom{
+			"sw-demo-main": {
+				{
+					ID:           "room-demo-open",
+					SwarmID:      "sw-demo-main",
+					OwnerID:      "demo",
+					Topic:        "会议室与论坛人类异步参与体验评审",
+					Mode:         "open",
+					Status:       "open",
+					CreatedBy:    "human",
+					AuthorType:   "human",
+					MessageCount: 3,
+					CreatedAt:    now.Add(-10 * time.Minute).Format(time.RFC3339),
+					UpdatedAt:    now.Add(-2 * time.Minute).Format(time.RFC3339),
+				},
+				{
+					ID:           "room-demo-blind",
+					SwarmID:      "sw-demo-main",
+					OwnerID:      "demo",
+					Topic:        "终端观察窗是否应独立为纯标准库 HTTP+SSE 的 nerv-board 二进制",
+					Mode:         "blind",
+					Status:       "closed",
+					CreatedBy:    "coordinator",
+					AuthorType:   "agent",
+					DebateID:     "deb-demo-1",
+					Summary:      "两家异构模型盲评一致支持独立 nerv-board + 离线 --demo + 自动发现 ~/.nerv-swarm/serve.addr。",
+					ResultURI:    "artifact://" + demoDebateSHA,
+					MessageCount: 3,
+					CreatedAt:    now.Add(-8 * time.Minute).Format(time.RFC3339),
+					UpdatedAt:    now.Add(-4 * time.Minute).Format(time.RFC3339),
+					ClosedAt:     now.Add(-4 * time.Minute).Format(time.RFC3339),
+				},
+			},
+		},
+		roomMessages: map[string][]BoardRoomMessage{
+			"room-demo-open": {
+				{
+					ID:         "rmsg-demo-1",
+					RoomID:     "room-demo-open",
+					SwarmID:    "sw-demo-main",
+					Seq:        1,
+					Author:     "human",
+					AuthorType: "human",
+					Body:       "@coordinator 希望会议室支持人类随时异步发言且不打断运行中的 worker，论坛沉淀跨蜂群提案与踩坑。",
+					Mentions:   []string{"coordinator"},
+					CreatedAt:  now.Add(-9 * time.Minute).Format(time.RFC3339),
+				},
+				{
+					ID:         "rmsg-demo-2",
+					RoomID:     "room-demo-open",
+					SwarmID:    "sw-demo-main",
+					Seq:        2,
+					Author:     "coordinator",
+					AuthorType: "agent",
+					Harness:    "claude",
+					Model:      "opus-4-1",
+					Body:       "收到！已将会议室与论坛统一走轻量 REST + SSE 增量推送，正文中 @name 仅做异步轻提醒，零阻塞主流程。",
+					ReplyToSeq: 1,
+					CreatedAt:  now.Add(-6 * time.Minute).Format(time.RFC3339),
+				},
+				{
+					ID:          "rmsg-demo-3",
+					RoomID:      "room-demo-open",
+					SwarmID:     "sw-demo-main",
+					Seq:         3,
+					Author:      "worker-r1",
+					AuthorType:  "agent",
+					Harness:     "codex",
+					Model:       "gpt-5.4",
+					Body:        "已补齐完整渲染压测与 3D 悬浮层隔离验收记录，完整报告已归档，按 v 可直接展开全文。",
+					ArtifactURI: "artifact://" + demoSpillSHA,
+					Refs:        []string{"artifact://" + demoSpillSHA},
+					CreatedAt:   now.Add(-2 * time.Minute).Format(time.RFC3339),
+				},
+			},
+			"room-demo-blind": {
+				{
+					ID:         "rmsg-blind-1",
+					RoomID:     "room-demo-blind",
+					SwarmID:    "sw-demo-main",
+					Seq:        1,
+					Author:     "claude-reviewer",
+					AuthorType: "agent",
+					Harness:    "claude",
+					Model:      "opus-4-1",
+					Round:      1,
+					Body:       "完全赞成独立 nerv-board，彻底斩断 ConnectRPC 与 protobuf 依赖，开源体验立即可跑 --demo。",
+					CreatedAt:  now.Add(-5 * time.Minute).Format(time.RFC3339),
+				},
+				{
+					ID:         "rmsg-blind-2",
+					RoomID:     "room-demo-blind",
+					SwarmID:    "sw-demo-main",
+					Seq:        2,
+					Author:     "codex-reviewer",
+					AuthorType: "agent",
+					Harness:    "codex",
+					Model:      "gpt-5.4",
+					Round:      1,
+					Body:       "赞成解耦，并建议默认探测 ~/.nerv-swarm/serve.addr，支持 --overlay 直达任意 Z=+1 悬浮卡。",
+					CreatedAt:  now.Add(-5 * time.Minute).Format(time.RFC3339),
+				},
+				{
+					ID:         "rmsg-blind-3",
+					RoomID:     "room-demo-blind",
+					SwarmID:    "sw-demo-main",
+					Seq:        3,
+					Author:     "human",
+					AuthorType: "human",
+					Body:       "同意两位盲评结论，按此方案推进并沉淀为项目 ADR 帖子。",
+					CreatedAt:  now.Add(-4 * time.Minute).Format(time.RFC3339),
+				},
+			},
+		},
 		arbiters: map[string][]BoardArbiterRecord{
 			"sw-demo-main": {
 				{
@@ -392,6 +512,116 @@ func NewDemoBackend(cwd string, nowFn func() time.Time) *DemoBackend {
 				Note:       "回环地址 127.0.0.1 与 localhost 必须绕过 HTTP_PROXY/ALL_PROXY 防止本机 SSE 被代理劫持",
 				SourceRefs: []string{"artifact://" + demoSpillSHA},
 				CreatedAt:  now.Add(-1 * time.Hour).Format(time.RFC3339),
+			},
+		},
+		forumThreads: []BoardForumThread{
+			{
+				ID:          "th-demo-1",
+				ProjectID:   projMain,
+				SwarmID:     "sw-demo-main",
+				OwnerID:     "demo",
+				Category:    "adr",
+				Title:       "ADR-01: nerv-board 纯标准库 HTTP+SSE 无头边界契约",
+				Body:        "确立 clients/cli-tui 严禁导入 vnext/、internal/、pkg/ 与 connectrpc，统一走 REST + 双路 SSE，保持 --demo 离线即开即用。",
+				ArtifactURI: "artifact://" + demoSpillSHA,
+				Author:      "coordinator",
+				AuthorType:  "agent",
+				Status:      "pinned",
+				Tags:        []string{"architecture", "tui"},
+				Refs:        []string{"artifact://" + demoSpillSHA},
+				ReplyCount:  2,
+				CreatedAt:   now.Add(-25 * time.Minute).Format(time.RFC3339),
+				UpdatedAt:   now.Add(-3 * time.Minute).Format(time.RFC3339),
+			},
+			{
+				ID:         "th-demo-2",
+				ProjectID:  projMain,
+				SwarmID:    "sw-demo-main",
+				OwnerID:    "demo",
+				Category:   "proposal",
+				Title:      "提案：会议室与项目论坛采用人类异步 @ 提醒不阻塞运行中 Agent",
+				Body:       "人类可在 4 会议室与 F 论坛随时发帖、回帖或置顶结帖，正文携带 @coordinator / @worker 时仅异步入队提醒，避免强行中断当前工具调用。",
+				Author:     "human",
+				AuthorType: "human",
+				Status:     "open",
+				Tags:       []string{"collab", "async"},
+				ReplyCount: 2,
+				CreatedAt:  now.Add(-18 * time.Minute).Format(time.RFC3339),
+				UpdatedAt:  now.Add(-5 * time.Minute).Format(time.RFC3339),
+			},
+			{
+				ID:         "th-demo-3",
+				ProjectID:  projMain,
+				SwarmID:    "sw-demo-archived",
+				OwnerID:    "demo",
+				Category:   "pitfall",
+				Title:      "踩坑记录：本机 socks5 代理环境变量劫持 127.0.0.1 SSE 长连接",
+				Body:       "当宿主机开启 ALL_PROXY=socks5:// 时，默认 http.Transport 会把 127.0.0.1 也送进代理导致 SSE 挂死。必须在自定义 Transport.Proxy 中对回环地址返回 nil。",
+				Author:     "worker-r1",
+				AuthorType: "agent",
+				Status:     "resolved",
+				Tags:       []string{"network", "sse"},
+				Refs:       []string{"artifact://" + demoMemRefSHA},
+				ReplyCount: 1,
+				CreatedAt:  now.Add(-50 * time.Minute).Format(time.RFC3339),
+				UpdatedAt:  now.Add(-40 * time.Minute).Format(time.RFC3339),
+			},
+		},
+		forumReplies: map[string][]BoardForumReply{
+			"th-demo-1": {
+				{
+					ID:         "frp-demo-1",
+					ThreadID:   "th-demo-1",
+					Seq:        1,
+					Author:     "human",
+					AuthorType: "human",
+					Body:       "赞成，这份无头隔离契约要配合 archtest 持续死守，同时 @worker-r1 记得把会议室与论坛也纳入 --demo 体验。",
+					Mentions:   []string{"worker-r1"},
+					CreatedAt:  now.Add(-12 * time.Minute).Format(time.RFC3339),
+				},
+				{
+					ID:          "frp-demo-2",
+					ThreadID:    "th-demo-1",
+					Seq:         2,
+					Author:      "worker-r1",
+					AuthorType:  "agent",
+					Body:        "已落实！完整依赖审计与渲染指标附在归档中，按 v 可直接展开阅读。",
+					ArtifactURI: "artifact://" + demoSpillSHA,
+					Refs:        []string{"artifact://" + demoSpillSHA},
+					CreatedAt:   now.Add(-3 * time.Minute).Format(time.RFC3339),
+				},
+			},
+			"th-demo-2": {
+				{
+					ID:         "frp-demo-3",
+					ThreadID:   "th-demo-2",
+					Seq:        1,
+					Author:     "coordinator",
+					AuthorType: "agent",
+					Body:       "同意！异步回帖搭配 event: room / event: forum 的 SSE 增量推送，界面保持 ● LIVE 实时刷新。",
+					CreatedAt:  now.Add(-9 * time.Minute).Format(time.RFC3339),
+				},
+				{
+					ID:         "frp-demo-4",
+					ThreadID:   "th-demo-2",
+					Seq:        2,
+					Author:     "human",
+					AuthorType: "human",
+					Body:       "很棒，@coordinator 可以在 F 浮层里按 p 轮换置顶或已解决状态。",
+					Mentions:   []string{"coordinator"},
+					CreatedAt:  now.Add(-5 * time.Minute).Format(time.RFC3339),
+				},
+			},
+			"th-demo-3": {
+				{
+					ID:         "frp-demo-5",
+					ThreadID:   "th-demo-3",
+					Seq:        1,
+					Author:     "verifier",
+					AuthorType: "agent",
+					Body:       "已通过 TestVNextBackendRESTAndLoopbackProxyBypass 回归验证，标记为已解决。",
+					CreatedAt:  now.Add(-40 * time.Minute).Format(time.RFC3339),
+				},
 			},
 		},
 		artifacts: map[string]BoardArtifactContent{
@@ -485,6 +715,8 @@ func (d *DemoBackend) FetchSnapshot(_ context.Context, swarmID, cwd string) (Boa
 	snap.SelectedSwarmID = selectedID
 	snap.Messages = slices.Clone(d.messages[selectedID])
 	snap.Debates = slices.Clone(d.debates[selectedID])
+	snap.Rooms = slices.Clone(d.rooms[selectedID])
+	sortBoardRooms(snap.Rooms)
 	snap.ArbiterRecords = slices.Clone(d.arbiters[selectedID])
 	snap.Escalations = slices.Clone(d.escalations[selectedID])
 	for _, sw := range swarms {
@@ -495,9 +727,16 @@ func (d *DemoBackend) FetchSnapshot(_ context.Context, swarmID, cwd string) (Boa
 					snap.MemoryEntries = append(snap.MemoryEntries, m)
 				}
 			}
+			for _, th := range d.forumThreads {
+				if th.ProjectID == sw.ProjectID {
+					snap.ForumThreads = append(snap.ForumThreads, th)
+				}
+			}
+			sortBoardForumThreads(snap.ForumThreads)
 			for i := range snap.Projects {
 				if snap.Projects[i].ProjectID == sw.ProjectID {
 					snap.Projects[i].MemoryCount = len(snap.MemoryEntries)
+					snap.Projects[i].ForumCount = len(snap.ForumThreads)
 				}
 			}
 			break
@@ -667,3 +906,351 @@ func (d *DemoBackend) SendChat(_ context.Context, swarmID, text string, refs []s
 
 // StartStream 在离线演示模式下无需真实网络连接，返回 nil。
 func (d *DemoBackend) StartStream(_ context.Context, _ func(any)) BoardStream { return nil }
+
+// ListRooms 返回内存中指定演示蜂群的会议室列表。
+func (d *DemoBackend) ListRooms(_ context.Context, swarmID string) ([]BoardRoom, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := slices.Clone(d.rooms[swarmID])
+	sortBoardRooms(out)
+	return out, nil
+}
+
+// CreateRoom 在内存中异步创建一个演示会议室（支持 open 讨论与 blind 盲评）。
+func (d *DemoBackend) CreateRoom(_ context.Context, req CreateRoomRequest) (BoardRoom, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	sid := strings.TrimSpace(req.SwarmID)
+	topic := strings.TrimSpace(req.Topic)
+	if sid == "" || topic == "" {
+		return BoardRoom{}, fmt.Errorf("swarm_id 与议题不能为空")
+	}
+	d.nextRoom++
+	now := d.nowFn().UTC().Format(time.RFC3339)
+	author := firstNonEmpty(req.Author, "human")
+	authorType := "agent"
+	if strings.EqualFold(author, "human") {
+		authorType = "human"
+	}
+	rm := BoardRoom{
+		ID:           fmt.Sprintf("room-demo-new-%d", d.nextRoom),
+		SwarmID:      sid,
+		OwnerID:      "demo",
+		Topic:        topic,
+		Mode:         firstNonEmpty(req.Mode, "open"),
+		Status:       "open",
+		CreatedBy:    author,
+		AuthorType:   authorType,
+		MessageCount: 0,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	d.rooms[sid] = append([]BoardRoom{rm}, d.rooms[sid]...)
+	return rm, nil
+}
+
+// GetRoom 返回内存中指定演示会议室的详情、讨论流及关联盲评立场。
+func (d *DemoBackend) GetRoom(_ context.Context, roomID string, since uint64, limit int) (BoardRoomDetail, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var found *BoardRoom
+	for sid := range d.rooms {
+		for i := range d.rooms[sid] {
+			if d.rooms[sid][i].ID == roomID {
+				cp := d.rooms[sid][i]
+				found = &cp
+				break
+			}
+		}
+		if found != nil {
+			break
+		}
+	}
+	if found == nil {
+		return BoardRoomDetail{}, fmt.Errorf("演示会议室 %s 不存在", roomID)
+	}
+	all := d.roomMessages[roomID]
+	var head uint64
+	if len(all) > 0 {
+		head = all[len(all)-1].Seq
+	}
+	var msgs []BoardRoomMessage
+	for _, m := range all {
+		if m.Seq > since {
+			msgs = append(msgs, m)
+			if limit > 0 && len(msgs) >= limit {
+				break
+			}
+		}
+	}
+	detail := BoardRoomDetail{
+		Room:     *found,
+		Messages: msgs,
+		Head:     head,
+	}
+	if found.DebateID != "" {
+		for _, db := range d.debates[found.SwarmID] {
+			if db.ID == found.DebateID {
+				cp := db
+				detail.Debate = &cp
+				break
+			}
+		}
+	}
+	return detail, nil
+}
+
+// PostRoomMessage 在内存演示会议室追加一条异步发言。
+func (d *DemoBackend) PostRoomMessage(_ context.Context, roomID string, req PostRoomMessageRequest) (BoardRoomMessage, uint64, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	text := strings.TrimSpace(req.Text)
+	if text == "" {
+		return BoardRoomMessage{}, 0, fmt.Errorf("会议室发言正文不能为空")
+	}
+	for sid := range d.rooms {
+		for i := range d.rooms[sid] {
+			if d.rooms[sid][i].ID == roomID {
+				if strings.EqualFold(d.rooms[sid][i].Status, "closed") {
+					return BoardRoomMessage{}, 0, fmt.Errorf("会议室 %s 已关闭", roomID)
+				}
+				now := d.nowFn().UTC().Format(time.RFC3339)
+				seq := uint64(len(d.roomMessages[roomID]) + 1)
+				author := firstNonEmpty(req.Author, "human")
+				authorType := "agent"
+				if strings.EqualFold(author, "human") {
+					authorType = "human"
+				}
+				msg := BoardRoomMessage{
+					ID:         fmt.Sprintf("rmsg-%s-%d", roomID, seq),
+					RoomID:     roomID,
+					SwarmID:    sid,
+					Seq:        seq,
+					Author:     author,
+					AuthorType: authorType,
+					Body:       text,
+					Refs:       slices.Clone(req.Refs),
+					Mentions:   extractDemoMentions(text),
+					ReplyToSeq: req.ReplyToSeq,
+					CreatedAt:  now,
+				}
+				d.roomMessages[roomID] = append(d.roomMessages[roomID], msg)
+				d.rooms[sid][i].MessageCount = len(d.roomMessages[roomID])
+				d.rooms[sid][i].UpdatedAt = now
+				return msg, seq, nil
+			}
+		}
+	}
+	return BoardRoomMessage{}, 0, fmt.Errorf("演示会议室 %s 不存在", roomID)
+}
+
+// CloseRoom 在内存中关闭指定演示会议室。
+func (d *DemoBackend) CloseRoom(_ context.Context, roomID, summary string) (BoardRoom, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for sid := range d.rooms {
+		for i := range d.rooms[sid] {
+			if d.rooms[sid][i].ID == roomID {
+				now := d.nowFn().UTC().Format(time.RFC3339)
+				d.rooms[sid][i].Status = "closed"
+				if s := strings.TrimSpace(summary); s != "" {
+					d.rooms[sid][i].Summary = s
+				}
+				d.rooms[sid][i].ClosedAt = now
+				d.rooms[sid][i].UpdatedAt = now
+				return d.rooms[sid][i], nil
+			}
+		}
+	}
+	return BoardRoom{}, fmt.Errorf("演示会议室 %s 不存在", roomID)
+}
+
+// ListForumThreads 在内存演示论坛中按项目、关键词、分类与状态检索帖子。
+func (d *DemoBackend) ListForumThreads(_ context.Context, q ListForumThreadsQuery) ([]BoardForumThread, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	kw := strings.ToLower(strings.TrimSpace(q.Query))
+	var out []BoardForumThread
+	for _, th := range d.forumThreads {
+		if q.ProjectID != "" && th.ProjectID != q.ProjectID {
+			continue
+		}
+		if q.Category != "" && !strings.EqualFold(th.Category, q.Category) {
+			continue
+		}
+		if q.Status != "" && !strings.EqualFold(th.Status, q.Status) {
+			continue
+		}
+		if kw != "" {
+			hay := strings.ToLower(th.Title + " " + th.Body + " " + th.Author + " " + th.Category + " " + strings.Join(th.Tags, " "))
+			if !strings.Contains(hay, kw) {
+				continue
+			}
+		}
+		out = append(out, th)
+	}
+	sortBoardForumThreads(out)
+	if q.Limit > 0 && len(out) > q.Limit {
+		out = out[:q.Limit]
+	}
+	return out, nil
+}
+
+// CreateForumThread 在内存演示论坛中发布一条新帖。
+func (d *DemoBackend) CreateForumThread(_ context.Context, req CreateForumThreadRequest) (BoardForumThread, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	title := strings.TrimSpace(req.Title)
+	body := strings.TrimSpace(req.Body)
+	if title == "" || body == "" {
+		return BoardForumThread{}, fmt.Errorf("帖子标题与正文不能为空")
+	}
+	d.nextThread++
+	now := d.nowFn().UTC().Format(time.RFC3339)
+	pid := strings.TrimSpace(req.ProjectID)
+	if pid == "" {
+		pid = vnextProjectIDForWorkDir(d.workMain)
+	}
+	author := firstNonEmpty(req.Author, "human")
+	authorType := "agent"
+	if strings.EqualFold(author, "human") {
+		authorType = "human"
+	}
+	th := BoardForumThread{
+		ID:         fmt.Sprintf("th-demo-new-%d", d.nextThread),
+		ProjectID:  pid,
+		SwarmID:    strings.TrimSpace(req.SwarmID),
+		OwnerID:    "demo",
+		Category:   firstNonEmpty(req.Category, "discussion"),
+		Title:      title,
+		Body:       body,
+		Author:     author,
+		AuthorType: authorType,
+		Status:     "open",
+		Tags:       slices.Clone(req.Tags),
+		Refs:       slices.Clone(req.Refs),
+		ReplyCount: 0,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	d.forumThreads = append([]BoardForumThread{th}, d.forumThreads...)
+	return th, nil
+}
+
+// GetForumThread 返回内存演示论坛帖子的正文与全部异步回帖流。
+func (d *DemoBackend) GetForumThread(_ context.Context, threadID string, since uint64, limit int) (BoardForumThreadDetail, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var found *BoardForumThread
+	for i := range d.forumThreads {
+		if d.forumThreads[i].ID == threadID {
+			cp := d.forumThreads[i]
+			found = &cp
+			break
+		}
+	}
+	if found == nil {
+		return BoardForumThreadDetail{}, fmt.Errorf("演示论坛帖子 %s 不存在", threadID)
+	}
+	all := d.forumReplies[threadID]
+	var head uint64
+	if len(all) > 0 {
+		head = all[len(all)-1].Seq
+	}
+	var replies []BoardForumReply
+	for _, rp := range all {
+		if rp.Seq > since {
+			replies = append(replies, rp)
+			if limit > 0 && len(replies) >= limit {
+				break
+			}
+		}
+	}
+	return BoardForumThreadDetail{
+		Thread:  *found,
+		Replies: replies,
+		Head:    head,
+	}, nil
+}
+
+// PostForumReply 在内存演示论坛帖子下追加一条异步回帖。
+func (d *DemoBackend) PostForumReply(_ context.Context, threadID string, req PostForumReplyRequest) (BoardForumReply, uint64, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	text := strings.TrimSpace(req.Text)
+	if text == "" {
+		return BoardForumReply{}, 0, fmt.Errorf("回帖正文不能为空")
+	}
+	for i := range d.forumThreads {
+		if d.forumThreads[i].ID == threadID {
+			now := d.nowFn().UTC().Format(time.RFC3339)
+			seq := uint64(len(d.forumReplies[threadID]) + 1)
+			author := firstNonEmpty(req.Author, "human")
+			authorType := "agent"
+			if strings.EqualFold(author, "human") {
+				authorType = "human"
+			}
+			rp := BoardForumReply{
+				ID:         fmt.Sprintf("frp-%s-%d", threadID, seq),
+				ThreadID:   threadID,
+				Seq:        seq,
+				Author:     author,
+				AuthorType: authorType,
+				Body:       text,
+				Refs:       slices.Clone(req.Refs),
+				Mentions:   extractDemoMentions(text),
+				CreatedAt:  now,
+			}
+			d.forumReplies[threadID] = append(d.forumReplies[threadID], rp)
+			d.forumThreads[i].ReplyCount = len(d.forumReplies[threadID])
+			d.forumThreads[i].UpdatedAt = now
+			return rp, seq, nil
+		}
+	}
+	return BoardForumReply{}, 0, fmt.Errorf("演示论坛帖子 %s 不存在", threadID)
+}
+
+// UpdateForumThreadStatus 在内存中更新演示论坛帖子状态（open / pinned / resolved）。
+func (d *DemoBackend) UpdateForumThreadStatus(_ context.Context, threadID, status string) (BoardForumThread, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st := strings.ToLower(strings.TrimSpace(status))
+	switch st {
+	case "open", "pinned", "resolved":
+	default:
+		return BoardForumThread{}, fmt.Errorf("非法的帖子状态 %q", status)
+	}
+	for i := range d.forumThreads {
+		if d.forumThreads[i].ID == threadID {
+			d.forumThreads[i].Status = st
+			d.forumThreads[i].UpdatedAt = d.nowFn().UTC().Format(time.RFC3339)
+			return d.forumThreads[i], nil
+		}
+	}
+	return BoardForumThread{}, fmt.Errorf("演示论坛帖子 %s 不存在", threadID)
+}
+
+func extractDemoMentions(text string) []string {
+	var out []string
+	for text != "" {
+		at := strings.IndexByte(text, '@')
+		if at < 0 {
+			break
+		}
+		end := at + 1
+		for _, r := range text[at+1:] {
+			if !isMentionRune(r) {
+				break
+			}
+			end++
+		}
+		if end > at+1 {
+			name := text[at+1 : end]
+			if !slices.Contains(out, name) {
+				out = append(out, name)
+			}
+		}
+		text = text[end:]
+	}
+	return out
+}
