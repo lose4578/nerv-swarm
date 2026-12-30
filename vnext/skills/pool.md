@@ -29,3 +29,8 @@ disable-slash-command: true
 | **回合中断与改向** | 8 套驱动全量支持 `cancel`；部分驱动不支持中途 `steer` | 跨驱动统一用 `agent(action="cancel")` 终止当前回合，再用 `@name` 下发新指令，绝不依赖 `steer` |
 | **Compact / Token 用量遥测** | `claude`/`codex` 增量上报原生遥测；其余驱动返回 `unknown` | 旁路腐化监测对全部 8 驱动通用（依赖 `age_turns`/同指纹 `error_streak`/diff 停滞），`unknown` 属正常诚实上报 |
 | **跨重启保活** | 全驱动复用 `nerv-swarm holder` OS 级保活 | 守护进程重启后直接 `agent(status)` 查看状态并 `@name` 唤醒 `stopped`/`waiting` 成员 |
+
+## 3. 异构路由与模型分级实证指引
+
+- **主控与高耦合长程 Worker 守住前沿强模型**：蜂群协同会显著放大强弱模型的能力差距；主控编排、复杂架构修改与高耦合长程代码实现，切勿为省单价盲目降级弱小模型。
+- **按任务形态异构混编降本**：前沿强模型承担高耦合写代码与主控拍板；大规模记忆/文档综合、长上下文日志归因或只读交叉审验，可经 `agent(action="pool")` 路由至高性价比大上下文模型家族，并用跨模型家族盲评降低同源偏误。

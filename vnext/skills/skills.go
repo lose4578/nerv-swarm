@@ -13,15 +13,12 @@ import (
 
 const (
 	// BaselineRev 为 nerv-swarm Skill 基线的规范修订号，任何规范正文变更须递增。
-	BaselineRev = 5
+	BaselineRev = 6
 
-	// L2 / L3 / L4 严格篇幅与 Token 估算硬预算（由 CI 单测死守，防止 Prompt 膨胀）。
-	MinCoreLines      = 110
-	MaxCoreLines      = 160
-	MaxCoreTokens     = 2200
-	MinWorkerLines    = 18
+	// L2 / L3 / L4 篇幅与 Token 估算预算上限（只设上限不设下限，防止 Prompt 膨胀同时鼓励精炼）。
+	MaxCoreLines      = 95
+	MaxCoreTokens     = 1600
 	MaxWorkerLines    = 25
-	MinArbiterLines   = 20
 	MaxArbiterLines   = 28
 	MaxRoleCardTokens = 500
 	MaxGuideLines     = 45

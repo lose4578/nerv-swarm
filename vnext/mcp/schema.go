@@ -1,5 +1,5 @@
-// Package mcp 实现 NERV vNext 单一甜点 MCP 执行内核（1 → 5 / 6 / 2 工具面）、
-// 确定性静态冻结 Schema 与 Golden SHA-256 守卫、受管静态 HTTP 端点池及外部宿主 Stdio 传输层。
+// Package mcp 实现 NERV vNext 单一甜点 MCP 执行内核（1 → 7 / 8 / 2 工具面）、
+// 确定性静态冻结 Schema 与契约守卫、受管静态 HTTP 端点池及外部宿主 Stdio 传输层。
 // 本包仅依赖 Go 标准库、vnext/core 与 vnext/skills。
 package mcp
 
@@ -37,11 +37,11 @@ const (
 	// PathAttributedPrefix 为带会话归因令牌的受管静态 HTTP MCP 路径前缀（/mcp/a/{token}/{role}）。
 	PathAttributedPrefix = "/mcp/a/"
 
-	// L1 静态 MCP Schema 估算 Token 硬预算上限。
+	// L1 静态 MCP Schema 估算 Token 预算上限（宽容显式原语，防止 Schema 无序膨胀）。
 	MaxPreSwarmTokens    = 250
-	MaxWorkerTokens      = 1450
-	MaxCoordinatorTokens = 1650
-	MaxArbiterTokens     = 350
+	MaxWorkerTokens      = 1850
+	MaxCoordinatorTokens = 2050
+	MaxArbiterTokens     = 450
 )
 
 // Valid 报告 EndpointRole 是否为已定义端点角色。
@@ -233,7 +233,7 @@ func preSwarmTools() []ToolSpec {
 	return []ToolSpec{
 		{
 			Name:        "nerv",
-			Description: "启停或附着蜂群；start/attach后解锁8工具",
+			Description: fmt.Sprintf("启停或附着蜂群；start/attach后解锁%d工具", len(coordinatorTools())),
 			Properties: []ToolProperty{
 				{Name: "action", Type: "string", Description: "操作类型", Enum: []string{"start", "attach", "status", "stop"}},
 				{Name: "title", Type: "string", Description: "蜂群标题"},
@@ -247,9 +247,9 @@ func preSwarmTools() []ToolSpec {
 func recallToolSpec() ToolSpec {
 	return ToolSpec{
 		Name:        "recall",
-		Description: "只读召回对象、消息、指南或活记忆",
+		Description: "只读召回对象、消息、会议室、论坛、指南或活记忆",
 		Properties: []ToolProperty{
-			{Name: "uri", Type: "string", Description: "artifact://|msg://|mem://|guide://"},
+			{Name: "uri", Type: "string", Description: "artifact://|msg://|mem://|guide://|room://|forum://"},
 			{Name: "query", Type: "string", Description: "活记忆检索词"},
 			{Name: "limit", Type: "integer", Description: "上限(默认10)"},
 		},
