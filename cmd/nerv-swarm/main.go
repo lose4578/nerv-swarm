@@ -128,6 +128,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 		CORSAllowOrigin:   *corsOrigin,
 		AdvertiseHTTPAddr: *advertiseHTTP,
 		HarnessEnv:        harnessEnv,
+		LogWriter:         stderr,
 	})
 	if err != nil {
 		return err
@@ -207,6 +208,7 @@ func runJoin(ctx context.Context, args []string, stderr io.Writer) error {
 		CORSAllowOrigin:   *corsOrigin,
 		AdvertiseHTTPAddr: *advertiseHTTP,
 		HarnessEnv:        harnessEnv,
+		LogWriter:         stderr,
 	})
 	if err != nil {
 		return err
