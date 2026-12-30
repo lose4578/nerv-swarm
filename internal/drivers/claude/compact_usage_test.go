@@ -107,13 +107,14 @@ func TestClaudeCompactBoundaryAndUsageExtraction(t *testing.T) {
 		},
 	})
 
-	// 5. result 同时携带 usage 与多模型 modelUsage：主模型优先取 claude-sonnet-4-6 的 contextWindow=200000
+	// 5. result 同时携带 usage、total_cost_usd 与多模型 modelUsage：主模型优先取 claude-sonnet-4-6 的 contextWindow=200000
 	pushClaudeFrame(t, sess, 5, map[string]any{
-		"type":       "result",
-		"subtype":    "success",
-		"is_error":   false,
-		"session_id": "sess-cu-1",
-		"result":     "完成",
+		"type":           "result",
+		"subtype":        "success",
+		"is_error":       false,
+		"session_id":     "sess-cu-1",
+		"result":         "完成",
+		"total_cost_usd": 0.0123,
 		"usage": map[string]any{
 			"input_tokens":                4,
 			"cache_creation_input_tokens": 100,
@@ -168,14 +169,14 @@ func TestClaudeCompactBoundaryAndUsageExtraction(t *testing.T) {
 		},
 	})
 
-	facts := drainClaudeFacts(t, stream, 8)
+	facts := drainClaudeFacts(t, stream, 9)
 
 	// f[0]: token_delta
 	if facts[0].Kind != spi.FactSurfaceChunk || facts[0].SurfaceChunkKind != "token_delta" || facts[0].InputTokens != 0 || facts[0].ContextWindow != 0 {
 		t.Fatalf("f[0] 应为纯文本 token_delta 且不携带用量，实际: %+v", facts[0])
 	}
 	// f[1]: assistant usage (ContextWindow 未知为 0)
-	if facts[1].Kind != spi.DriverFactUsage || facts[1].TurnID != "turn-1" ||
+	if facts[1].Kind != spi.DriverFactUsage || facts[1].UsageScope != spi.UsageScopeContextSnapshot || facts[1].TurnID != "turn-1" ||
 		facts[1].InputTokens != 20000 || facts[1].OutputTokens != 240 || facts[1].ContextWindow != 0 {
 		t.Fatalf("f[1] assistant usage 解析不符合预期: %+v", facts[1])
 	}
@@ -183,29 +184,34 @@ func TestClaudeCompactBoundaryAndUsageExtraction(t *testing.T) {
 	if facts[2].Kind != spi.DriverFactContextCompacted || facts[2].TurnID != "turn-1" || facts[2].CompactCount != 1 {
 		t.Fatalf("f[2] 第 1 次 compact_boundary 不符合预期: %+v", facts[2])
 	}
-	// f[3]: result 阶段拿到 modelUsage.contextWindow 后，优先复用本回合最后一次单请求 assistant.usage（20000/240）
-	// 而非整回合累计 result.usage（23526/13），避免多步工具回合 fill_ratio 虚高。
-	if facts[3].Kind != spi.DriverFactUsage || facts[3].TurnID != "turn-1" ||
+	// f[3]: result 阶段上下文占用快照优先复用本回合最后一次单请求 assistant.usage（20000/240）+ contextWindow=200000
+	if facts[3].Kind != spi.DriverFactUsage || facts[3].UsageScope != spi.UsageScopeContextSnapshot || facts[3].TurnID != "turn-1" ||
 		facts[3].InputTokens != 20000 || facts[3].OutputTokens != 240 || facts[3].ContextWindow != 200000 {
-		t.Fatalf("f[3] result usage 解析不符合预期: %+v", facts[3])
+		t.Fatalf("f[3] result context_snapshot 解析不符合预期: %+v", facts[3])
 	}
-	// f[4]: TurnClosed
-	if facts[4].Kind != spi.FactTurnClosed || facts[4].TurnID != "turn-1" || facts[4].CloseReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED {
-		t.Fatalf("f[4] 应为正常 TurnClosed，实际: %+v", facts[4])
+	// f[4]: result 独立发射 turn_total 计费事实（拆分非缓存输入/缓存建/缓存读/输出/原生美元）
+	if facts[4].Kind != spi.DriverFactUsage || facts[4].UsageScope != spi.UsageScopeTurnTotal || facts[4].TurnID != "turn-1" ||
+		facts[4].BillableInputTokens != 4 || facts[4].CacheWriteTokens != 100 || facts[4].CacheReadTokens != 23422 ||
+		facts[4].BillableOutputTokens != 13 || facts[4].CostUSD == nil || *facts[4].CostUSD != 0.0123 {
+		t.Fatalf("f[4] result turn_total 计费事实不符合预期: %+v", facts[4])
 	}
-	// f[5]: 第 2 次 compact_boundary
-	if facts[5].Kind != spi.DriverFactContextCompacted || facts[5].TurnID != "turn-2" || facts[5].CompactCount != 2 {
-		t.Fatalf("f[5] 第 2 次 compact_boundary 累计计数不符: %+v", facts[5])
+	// f[5]: TurnClosed
+	if facts[5].Kind != spi.FactTurnClosed || facts[5].TurnID != "turn-1" || facts[5].CloseReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED {
+		t.Fatalf("f[5] 应为正常 TurnClosed，实际: %+v", facts[5])
 	}
-	// f[6]: 同模型 assistant usage 复用已实测 contextWindow
-	if facts[6].Kind != spi.DriverFactUsage || facts[6].TurnID != "turn-2" ||
-		facts[6].InputTokens != 50000 || facts[6].OutputTokens != 300 || facts[6].ContextWindow != 200000 {
-		t.Fatalf("f[6] 第 2 回合同模型 assistant usage 不符: %+v", facts[6])
+	// f[6]: 第 2 次 compact_boundary
+	if facts[6].Kind != spi.DriverFactContextCompacted || facts[6].TurnID != "turn-2" || facts[6].CompactCount != 2 {
+		t.Fatalf("f[6] 第 2 次 compact_boundary 累计计数不符: %+v", facts[6])
 	}
-	// f[7]: 未见模型 assistant usage 绝不借用其他模型窗口
-	if facts[7].Kind != spi.DriverFactUsage || facts[7].TurnID != "turn-2" ||
-		facts[7].InputTokens != 1000 || facts[7].OutputTokens != 50 || facts[7].ContextWindow != 0 {
-		t.Fatalf("f[7] 未见模型 ContextWindow 必须保持 0，实际: %+v", facts[7])
+	// f[7]: 同模型 assistant usage 复用已实测 contextWindow
+	if facts[7].Kind != spi.DriverFactUsage || facts[7].UsageScope != spi.UsageScopeContextSnapshot || facts[7].TurnID != "turn-2" ||
+		facts[7].InputTokens != 50000 || facts[7].OutputTokens != 300 || facts[7].ContextWindow != 200000 {
+		t.Fatalf("f[7] 第 2 回合同模型 assistant usage 不符: %+v", facts[7])
+	}
+	// f[8]: 未见模型 assistant usage 绝不借用其他模型窗口
+	if facts[8].Kind != spi.DriverFactUsage || facts[8].UsageScope != spi.UsageScopeContextSnapshot || facts[8].TurnID != "turn-2" ||
+		facts[8].InputTokens != 1000 || facts[8].OutputTokens != 50 || facts[8].ContextWindow != 0 {
+		t.Fatalf("f[8] 未见模型 ContextWindow 必须保持 0，实际: %+v", facts[8])
 	}
 }
 
@@ -266,12 +272,18 @@ func TestClaudeResultFallbackToModelUsageWhenUsageOmitted(t *testing.T) {
 		},
 	})
 
-	facts := drainClaudeFacts(t, stream, 2)
-	if facts[0].Kind != spi.DriverFactUsage || facts[0].InputTokens != 3300 || facts[0].OutputTokens != 80 || facts[0].ContextWindow != 1000000 {
-		t.Fatalf("从 modelUsage 回退提取真实用量失败: %+v", facts[0])
+	facts := drainClaudeFacts(t, stream, 3)
+	if facts[0].Kind != spi.DriverFactUsage || facts[0].UsageScope != spi.UsageScopeContextSnapshot ||
+		facts[0].InputTokens != 3300 || facts[0].OutputTokens != 80 || facts[0].ContextWindow != 1000000 {
+		t.Fatalf("从 modelUsage 回退提取上下文占用快照失败: %+v", facts[0])
 	}
-	if facts[1].Kind != spi.FactTurnClosed {
-		t.Fatalf("第 2 条应为 FactTurnClosed，实际: %+v", facts[1])
+	if facts[1].Kind != spi.DriverFactUsage || facts[1].UsageScope != spi.UsageScopeTurnTotal ||
+		facts[1].BillableInputTokens != 100 || facts[1].CacheWriteTokens != 200 || facts[1].CacheReadTokens != 3000 ||
+		facts[1].BillableOutputTokens != 80 || facts[1].CostUSD != nil {
+		t.Fatalf("从 modelUsage 回退提取 turn_total 计费事实失败: %+v", facts[1])
+	}
+	if facts[2].Kind != spi.FactTurnClosed {
+		t.Fatalf("第 3 条应为 FactTurnClosed，实际: %+v", facts[2])
 	}
 }
 
@@ -315,12 +327,13 @@ func TestClaudeMultiStepToolTurnUsesLastAssistantUsageNotCumulativeResult(t *tes
 			},
 		},
 	})
-	// result.usage 累计了多次 API 调用达到 50,887（虚高约 2 倍）
+	// result.usage 累计了多次 API 调用达到 50,887（虚高约 2 倍），同时携带原生 total_cost_usd
 	pushClaudeFrame(t, sess, 4, map[string]any{
-		"type":       "result",
-		"subtype":    "success",
-		"is_error":   false,
-		"session_id": "f926ecf7-55ba-4c14-b3f4-4a892ae7b1ce",
+		"type":           "result",
+		"subtype":        "success",
+		"is_error":       false,
+		"session_id":     "f926ecf7-55ba-4c14-b3f4-4a892ae7b1ce",
+		"total_cost_usd": 0.0418,
 		"usage": map[string]any{
 			"input_tokens":                1072,
 			"cache_creation_input_tokens": 1500,
@@ -338,7 +351,7 @@ func TestClaudeMultiStepToolTurnUsesLastAssistantUsageNotCumulativeResult(t *tes
 		},
 	})
 
-	// 第 2 回合无 assistant usage 时，应正常回退 result.usage
+	// 第 2 回合无 assistant usage 时，应正常回退 result.usage 且同时发 turn_total
 	sess.stateMu.Lock()
 	sess.activeTurnID = "turn-fallback"
 	sess.stateMu.Unlock()
@@ -357,28 +370,42 @@ func TestClaudeMultiStepToolTurnUsesLastAssistantUsageNotCumulativeResult(t *tes
 		},
 	})
 
-	facts := drainClaudeFacts(t, stream, 6)
+	facts := drainClaudeFacts(t, stream, 8)
 	// f[0]: assistant#1 (contextWindow 尚未知)
-	if facts[0].Kind != spi.DriverFactUsage || facts[0].InputTokens != 18000 || facts[0].ContextWindow != 0 {
+	if facts[0].Kind != spi.DriverFactUsage || facts[0].UsageScope != spi.UsageScopeContextSnapshot || facts[0].InputTokens != 18000 || facts[0].ContextWindow != 0 {
 		t.Fatalf("f[0] assistant#1 用量不符: %+v", facts[0])
 	}
 	// f[1]: assistant#2 (contextWindow 尚未知)
-	if facts[1].Kind != spi.DriverFactUsage || facts[1].InputTokens != 25572 || facts[1].ContextWindow != 0 {
+	if facts[1].Kind != spi.DriverFactUsage || facts[1].UsageScope != spi.UsageScopeContextSnapshot || facts[1].InputTokens != 25572 || facts[1].ContextWindow != 0 {
 		t.Fatalf("f[1] assistant#2 用量不符: %+v", facts[1])
 	}
-	// f[2]: result 阶段必须使用最后一次单请求 assistant#2（25572/220）+ contextWindow=1000000，绝非累计 50887
-	if facts[2].Kind != spi.DriverFactUsage || facts[2].InputTokens != 25572 || facts[2].OutputTokens != 220 || facts[2].ContextWindow != 1000000 {
-		t.Fatalf("f[2] 多步回合 result 用量不得被累计口径覆写，期望 InputTokens=25572 OutputTokens=220 ContextWindow=1000000，实际: %+v", facts[2])
+	// f[2]: result 阶段上下文占用快照必须使用最后一次单请求 assistant#2（25572/220）+ contextWindow=1000000，绝非累计 50887
+	if facts[2].Kind != spi.DriverFactUsage || facts[2].UsageScope != spi.UsageScopeContextSnapshot ||
+		facts[2].InputTokens != 25572 || facts[2].OutputTokens != 220 || facts[2].ContextWindow != 1000000 {
+		t.Fatalf("f[2] 多步回合 result 上下文快照不得被累计口径覆写，实际: %+v", facts[2])
 	}
-	if facts[3].Kind != spi.FactTurnClosed {
-		t.Fatalf("f[3] 应为 TurnClosed，实际: %+v", facts[3])
+	// f[3]: result 独立发射 turn_total 计费事实，不再因 lastAssistantValid==true 而丢弃累计计费
+	if facts[3].Kind != spi.DriverFactUsage || facts[3].UsageScope != spi.UsageScopeTurnTotal ||
+		facts[3].BillableInputTokens != 1072 || facts[3].CacheWriteTokens != 1500 || facts[3].CacheReadTokens != 48315 ||
+		facts[3].BillableOutputTokens != 320 || facts[3].CostUSD == nil || *facts[3].CostUSD != 0.0418 ||
+		facts[3].InputTokens != 0 || facts[3].ContextWindow != 0 {
+		t.Fatalf("f[3] 多步回合 result turn_total 计费事实不符: %+v", facts[3])
 	}
-	// f[4]: 无 assistant usage 回合回退 result.usage
-	if facts[4].Kind != spi.DriverFactUsage || facts[4].TurnID != "turn-fallback" || facts[4].InputTokens != 3000 || facts[4].OutputTokens != 90 || facts[4].ContextWindow != 1000000 {
-		t.Fatalf("f[4] 无 assistant usage 回合未正确回退 result.usage: %+v", facts[4])
+	if facts[4].Kind != spi.FactTurnClosed {
+		t.Fatalf("f[4] 应为 TurnClosed，实际: %+v", facts[4])
 	}
-	if facts[5].Kind != spi.FactTurnClosed {
-		t.Fatalf("f[5] 应为 TurnClosed，实际: %+v", facts[5])
+	// f[5]: 无 assistant usage 回合回退 result.usage 作为上下文快照
+	if facts[5].Kind != spi.DriverFactUsage || facts[5].UsageScope != spi.UsageScopeContextSnapshot ||
+		facts[5].TurnID != "turn-fallback" || facts[5].InputTokens != 3000 || facts[5].OutputTokens != 90 || facts[5].ContextWindow != 1000000 {
+		t.Fatalf("f[5] 无 assistant usage 回合未正确回退 result.usage 快照: %+v", facts[5])
+	}
+	// f[6]: 无 assistant usage 回合同样发射 turn_total（无 total_cost_usd 时 CostUSD 必须保持 nil）
+	if facts[6].Kind != spi.DriverFactUsage || facts[6].UsageScope != spi.UsageScopeTurnTotal ||
+		facts[6].TurnID != "turn-fallback" || facts[6].BillableInputTokens != 3000 || facts[6].BillableOutputTokens != 90 || facts[6].CostUSD != nil {
+		t.Fatalf("f[6] 无 assistant usage 回合 turn_total 不符: %+v", facts[6])
+	}
+	if facts[7].Kind != spi.FactTurnClosed {
+		t.Fatalf("f[7] 应为 TurnClosed，实际: %+v", facts[7])
 	}
 }
 

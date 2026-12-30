@@ -427,3 +427,49 @@ func TestArbiterPersistenceConcurrentRaceSafe(t *testing.T) {
 		t.Fatalf("零值 before 批量解决并发升级事项数不符: resolved=%d want=%d err=%v", resolved, workers*perWorker, err)
 	}
 }
+
+// TestResolveEscalationsByIDsSelectiveAndIdempotent 验证 P0-4 逐条消解升级项：
+// 仅消解当前蜂群中匹配且未解决的指定 ID，不影响同群其他待处理项及其他蜂群，幂等且去重。
+func TestResolveEscalationsByIDsSelectiveAndIdempotent(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	t0 := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+	for _, e := range []core.ArbiterEscalation{
+		{ID: "esc-1", SwarmID: "sw-a", TargetAgent: "w1", Question: "问题1", CreatedAt: t0},
+		{ID: "esc-2", SwarmID: "sw-a", TargetAgent: "w2", Question: "问题2", CreatedAt: t0.Add(time.Second)},
+		{ID: "esc-3", SwarmID: "sw-a", TargetAgent: "w3", Question: "问题3", CreatedAt: t0.Add(2 * time.Second)},
+		{ID: "esc-b1", SwarmID: "sw-b", TargetAgent: "wb", Question: "群B问题", CreatedAt: t0},
+	} {
+		if err := st.SaveEscalation(ctx, e); err != nil {
+			t.Fatalf("SaveEscalation(%s) 失败: %v", e.ID, err)
+		}
+	}
+
+	// 传入重复 ID、空字符串、不存在 ID 及其他蜂群 ID，应仅消解 sw-a 的 esc-1 与 esc-3
+	n, err := st.ResolveEscalationsByIDs(ctx, "sw-a", []string{" esc-1 ", "esc-1", "", "esc-3", "esc-missing", "esc-b1"})
+	if err != nil || n != 2 {
+		t.Fatalf("ResolveEscalationsByIDs 期望消解 2 条，实际 n=%d err=%v", n, err)
+	}
+	// 幂等重调返回 0
+	if n2, err := st.ResolveEscalationsByIDs(ctx, "sw-a", []string{"esc-1", "esc-3"}); err != nil || n2 != 0 {
+		t.Fatalf("幂等重调 ResolveEscalationsByIDs 期望返回 0，实际 n=%d err=%v", n2, err)
+	}
+	// 空列表返回 0 且不报错
+	if n0, err := st.ResolveEscalationsByIDs(ctx, "sw-a", []string{" ", ""}); err != nil || n0 != 0 {
+		t.Fatalf("空列表 ResolveEscalationsByIDs 期望返回 0，实际 n=%d err=%v", n0, err)
+	}
+
+	remA, err := st.ListEscalations(ctx, "sw-a", false)
+	if err != nil || len(remA) != 1 || remA[0].ID != "esc-2" {
+		t.Fatalf("sw-a 应仅保留未消解的 esc-2，实际: %+v err=%v", remA, err)
+	}
+	remB, err := st.ListEscalations(ctx, "sw-b", false)
+	if err != nil || len(remB) != 1 || remB[0].ID != "esc-b1" {
+		t.Fatalf("sw-b 的升级项绝不能被 sw-a 消解影响，实际: %+v err=%v", remB, err)
+	}
+
+	if _, err := st.ResolveEscalationsByIDs(ctx, " ", []string{"esc-2"}); !errors.Is(err, core.ErrInvalidArgument) {
+		t.Fatalf("空 swarmID 期望 ErrInvalidArgument，实际: %v", err)
+	}
+}

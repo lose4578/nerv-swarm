@@ -147,7 +147,7 @@ func TestCodexCompactAndTokenUsageExtraction(t *testing.T) {
 		"params": map[string]any{"threadId": "thr-main", "turn": map[string]any{"id": "turn-2", "status": "completed"}},
 	})
 
-	facts := drainCodexFacts(t, stream, 9)
+	facts := drainCodexFacts(t, stream, 11)
 
 	if facts[0].Kind != spi.FactTurnOpened || facts[0].TurnID != "turn-1" {
 		t.Fatalf("f[0] 应为 turn-1 TurnOpened，实际: %+v", facts[0])
@@ -155,28 +155,36 @@ func TestCodexCompactAndTokenUsageExtraction(t *testing.T) {
 	if facts[1].Kind != spi.FactSurfaceChunk || facts[1].SurfaceChunkKind != "token_delta" || facts[1].InputTokens != 0 {
 		t.Fatalf("f[1] 应为纯文本 token_delta 且不携带用量，实际: %+v", facts[1])
 	}
-	if facts[2].Kind != spi.DriverFactUsage || facts[2].TurnID != "turn-1" ||
+	if facts[2].Kind != spi.DriverFactUsage || facts[2].UsageScope != spi.UsageScopeContextSnapshot || facts[2].TurnID != "turn-1" ||
 		facts[2].InputTokens != 45000 || facts[2].OutputTokens != 1200 || facts[2].ContextWindow != 200000 {
-		t.Fatalf("f[2] 应优先采用 last 用量与 modelContextWindow，实际: %+v", facts[2])
+		t.Fatalf("f[2] 应优先采用 last 用量与 modelContextWindow 作为 context_snapshot，实际: %+v", facts[2])
 	}
-	if facts[3].Kind != spi.DriverFactUsage || facts[3].TurnID != "turn-1" ||
-		facts[3].InputTokens != 64000 || facts[3].OutputTokens != 1500 || facts[3].ContextWindow != 0 {
-		t.Fatalf("f[3] last 全零时应回退 total 且 null 窗口保持 0，实际: %+v", facts[3])
+	if facts[3].Kind != spi.DriverFactUsage || facts[3].UsageScope != spi.UsageScopeTurnTotal || facts[3].TurnID != "turn-1" ||
+		facts[3].BillableInputTokens != 60000 || facts[3].CacheReadTokens != 120000 || facts[3].BillableOutputTokens != 8000 || facts[3].CostUSD != nil {
+		t.Fatalf("f[3] 应从 usage.Total 拆分出 turn_total 计费事实，实际: %+v", facts[3])
 	}
-	if facts[4].Kind != spi.DriverFactContextCompacted || facts[4].TurnID != "turn-1" || facts[4].CompactCount != 1 {
-		t.Fatalf("f[4] thread/compacted 解析不符合预期: %+v", facts[4])
+	if facts[4].Kind != spi.DriverFactUsage || facts[4].UsageScope != spi.UsageScopeContextSnapshot || facts[4].TurnID != "turn-1" ||
+		facts[4].InputTokens != 64000 || facts[4].OutputTokens != 1500 || facts[4].ContextWindow != 0 {
+		t.Fatalf("f[4] last 全零时应回退 total 且 null 窗口保持 0，实际: %+v", facts[4])
 	}
-	if facts[5].Kind != spi.FactTurnClosed || facts[5].TurnID != "turn-1" || facts[5].CloseReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED {
-		t.Fatalf("f[5] 应为 turn-1 TurnClosed，实际: %+v", facts[5])
+	if facts[5].Kind != spi.DriverFactUsage || facts[5].UsageScope != spi.UsageScopeTurnTotal || facts[5].TurnID != "turn-1" ||
+		facts[5].BillableInputTokens != 64000 || facts[5].BillableOutputTokens != 1500 {
+		t.Fatalf("f[5] total 重置后应输出修正后的 turn_total，实际: %+v", facts[5])
 	}
-	if facts[6].Kind != spi.FactTurnOpened || facts[6].TurnID != "turn-2" {
-		t.Fatalf("f[6] 应为 turn-2 TurnOpened，实际: %+v", facts[6])
+	if facts[6].Kind != spi.DriverFactContextCompacted || facts[6].TurnID != "turn-1" || facts[6].CompactCount != 1 {
+		t.Fatalf("f[6] thread/compacted 解析不符合预期: %+v", facts[6])
 	}
-	if facts[7].Kind != spi.DriverFactContextCompacted || facts[7].TurnID != "turn-2" || facts[7].CompactCount != 2 {
-		t.Fatalf("f[7] item/completed(contextCompaction) 解析不符合预期: %+v", facts[7])
+	if facts[7].Kind != spi.FactTurnClosed || facts[7].TurnID != "turn-1" || facts[7].CloseReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED {
+		t.Fatalf("f[7] 应为 turn-1 TurnClosed，实际: %+v", facts[7])
 	}
-	if facts[8].Kind != spi.FactTurnClosed || facts[8].TurnID != "turn-2" {
-		t.Fatalf("f[8] 应为 turn-2 TurnClosed，实际: %+v", facts[8])
+	if facts[8].Kind != spi.FactTurnOpened || facts[8].TurnID != "turn-2" {
+		t.Fatalf("f[8] 应为 turn-2 TurnOpened，实际: %+v", facts[8])
+	}
+	if facts[9].Kind != spi.DriverFactContextCompacted || facts[9].TurnID != "turn-2" || facts[9].CompactCount != 2 {
+		t.Fatalf("f[9] item/completed(contextCompaction) 解析不符合预期: %+v", facts[9])
+	}
+	if facts[10].Kind != spi.FactTurnClosed || facts[10].TurnID != "turn-2" {
+		t.Fatalf("f[10] 应为 turn-2 TurnClosed，实际: %+v", facts[10])
 	}
 }
 
@@ -302,8 +310,109 @@ func TestCodexTokenUsageSnakeCaseAndInvalidPayloads(t *testing.T) {
 	})
 
 	facts := drainCodexFacts(t, stream, 1)
-	if facts[0].Kind != spi.DriverFactUsage || facts[0].TurnID != "t-snake-1" ||
+	if facts[0].Kind != spi.DriverFactUsage || facts[0].UsageScope != spi.UsageScopeContextSnapshot || facts[0].TurnID != "t-snake-1" ||
 		facts[0].InputTokens != 12000 || facts[0].OutputTokens != 350 || facts[0].ContextWindow != 128000 {
 		t.Fatalf("蛇形 token_usage 解析失败: %+v", facts[0])
+	}
+}
+
+// TestCodexDualScopeTurnTotalDeltaNoDoubleCounting 验证 Codex 拆离 usage.Last 与 usage.Total：
+// 1. 单回合内多步更新保持同一 turn 基线（下游按 TurnID 覆盖无双计）；
+// 2. 跨回合切换到新 turn 时，以旧回合最终 total 为基线计算增量，两回合汇总精确等于线程累计 total，绝无双计。
+func TestCodexDualScopeTurnTotalDeltaNoDoubleCounting(t *testing.T) {
+	sess := newTestCodexSession("thr-bill")
+	stream := sess.subscribe(0)
+	defer func() { _ = stream.Close() }()
+
+	// Turn 1 Step 1
+	pushCodexFrame(t, sess, 1, map[string]any{
+		"method": "turn/started",
+		"params": map[string]any{"threadId": "thr-bill", "turn": map[string]any{"id": "t-1"}},
+	})
+	pushCodexFrame(t, sess, 2, map[string]any{
+		"method": "thread/tokenUsage/updated",
+		"params": map[string]any{
+			"threadId": "thr-bill",
+			"turnId":   "t-1",
+			"tokenUsage": map[string]any{
+				"last":               map[string]any{"inputTokens": 10000, "cachedInputTokens": 6000, "outputTokens": 200},
+				"total":              map[string]any{"inputTokens": 10000, "cachedInputTokens": 6000, "outputTokens": 200},
+				"modelContextWindow": 200000,
+			},
+		},
+	})
+	// Turn 1 Step 2（同回合内二次模型调用，total 累加到 25000）
+	pushCodexFrame(t, sess, 3, map[string]any{
+		"method": "thread/tokenUsage/updated",
+		"params": map[string]any{
+			"threadId": "thr-bill",
+			"turnId":   "t-1",
+			"tokenUsage": map[string]any{
+				"last":               map[string]any{"inputTokens": 15000, "cachedInputTokens": 11000, "outputTokens": 300},
+				"total":              map[string]any{"inputTokens": 25000, "cachedInputTokens": 17000, "outputTokens": 500},
+				"modelContextWindow": 200000,
+			},
+		},
+	})
+	pushCodexFrame(t, sess, 4, map[string]any{
+		"method": "turn/completed",
+		"params": map[string]any{"threadId": "thr-bill", "turn": map[string]any{"id": "t-1", "status": "completed"}},
+	})
+
+	// Turn 2 Step 1（线程累计 total=45000，本回合净增 20000 输入、15000 缓存读、400 输出）
+	pushCodexFrame(t, sess, 5, map[string]any{
+		"method": "turn/started",
+		"params": map[string]any{"threadId": "thr-bill", "turn": map[string]any{"id": "t-2"}},
+	})
+	pushCodexFrame(t, sess, 6, map[string]any{
+		"method": "thread/tokenUsage/updated",
+		"params": map[string]any{
+			"threadId": "thr-bill",
+			"turnId":   "t-2",
+			"tokenUsage": map[string]any{
+				"last":               map[string]any{"inputTokens": 20000, "cachedInputTokens": 15000, "outputTokens": 400},
+				"total":              map[string]any{"inputTokens": 45000, "cachedInputTokens": 32000, "outputTokens": 900},
+				"modelContextWindow": 200000,
+			},
+		},
+	})
+	pushCodexFrame(t, sess, 7, map[string]any{
+		"method": "turn/completed",
+		"params": map[string]any{"threadId": "thr-bill", "turn": map[string]any{"id": "t-2", "status": "completed"}},
+	})
+
+	facts := drainCodexFacts(t, stream, 10)
+	latestTurnTotal := make(map[spi.TurnID]spi.DriverFact)
+	var snapshots []spi.DriverFact
+	for _, f := range facts {
+		if f.Kind != spi.DriverFactUsage {
+			continue
+		}
+		switch f.UsageScope {
+		case spi.UsageScopeContextSnapshot:
+			snapshots = append(snapshots, f)
+		case spi.UsageScopeTurnTotal:
+			latestTurnTotal[f.TurnID] = f
+		default:
+			t.Fatalf("未知 UsageScope: %+v", f)
+		}
+	}
+	if len(snapshots) != 3 || snapshots[0].InputTokens != 10000 || snapshots[1].InputTokens != 15000 || snapshots[2].InputTokens != 20000 {
+		t.Fatalf("context_snapshot 应严格取 usage.Last，实际: %+v", snapshots)
+	}
+	t1 := latestTurnTotal["t-1"]
+	t2 := latestTurnTotal["t-2"]
+	if t1.BillableInputTokens != 8000 || t1.CacheReadTokens != 17000 || t1.BillableOutputTokens != 500 || t1.CostUSD != nil {
+		t.Fatalf("t-1 最终 turn_total 不符: %+v", t1)
+	}
+	if t2.BillableInputTokens != 5000 || t2.CacheReadTokens != 15000 || t2.BillableOutputTokens != 400 || t2.CostUSD != nil {
+		t.Fatalf("t-2 增量 turn_total 不符: %+v", t2)
+	}
+	// 两回合合并总和必须严格等于线程最终 total（45000 = 13000 非缓存 + 32000 缓存读，900 输出）
+	sumBillableIn := t1.BillableInputTokens + t2.BillableInputTokens
+	sumCacheRead := t1.CacheReadTokens + t2.CacheReadTokens
+	sumOut := t1.BillableOutputTokens + t2.BillableOutputTokens
+	if sumBillableIn != 13000 || sumCacheRead != 32000 || sumOut != 900 {
+		t.Fatalf("跨回合汇总发生双计或漏计: billableIn=%d cacheRead=%d out=%d", sumBillableIn, sumCacheRead, sumOut)
 	}
 }

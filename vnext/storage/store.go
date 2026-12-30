@@ -341,6 +341,36 @@ CREATE VIRTUAL TABLE IF NOT EXISTS vnext_forum_fts USING fts5(
 );
 `,
 		},
+		{
+			Scope:   "vnext",
+			Version: 4,
+			SQL: `
+CREATE TABLE IF NOT EXISTS vnext_usage_ledger (
+	swarm_id TEXT NOT NULL,
+	agent_name TEXT NOT NULL,
+	agent_id TEXT NOT NULL DEFAULT '',
+	turn_id TEXT NOT NULL,
+	harness TEXT NOT NULL DEFAULT '',
+	model TEXT NOT NULL DEFAULT '',
+	usage_reported INTEGER NOT NULL DEFAULT 0,
+	billable_input_tokens INTEGER NOT NULL DEFAULT 0,
+	billable_output_tokens INTEGER NOT NULL DEFAULT 0,
+	cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+	cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+	cost_known INTEGER NOT NULL DEFAULT 0,
+	cost_usd REAL NOT NULL DEFAULT 0,
+	cost_source TEXT NOT NULL DEFAULT '',
+	duration_ms INTEGER NOT NULL DEFAULT 0,
+	failed INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (swarm_id, agent_name, turn_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_vnext_usage_ledger_swarm_agent
+	ON vnext_usage_ledger (swarm_id, agent_name, created_at ASC);
+`,
+		},
 	}
 }
 

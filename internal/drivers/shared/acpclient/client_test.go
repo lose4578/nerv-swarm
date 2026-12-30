@@ -325,15 +325,18 @@ func runMockACPClientServer() {
 						},
 					},
 				})
-				// 即使 result.usage 也带了累计值，也不应覆写 usage_update 的实时上下文占用
+				// result.usage 同时携带计费与缓存拆分，独立发射 turn_total 且绝不覆写 usage_update 的 context_snapshot
 				send(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      msg.ID,
 					"result": map[string]any{
 						"stopReason": "end_turn",
 						"usage": map[string]any{
-							"inputTokens":  99999,
-							"outputTokens": 500,
+							"inputTokens":       12000,
+							"cachedReadTokens":  87999,
+							"cachedWriteTokens": 400,
+							"outputTokens":      500,
+							"cost":              map[string]any{"amount": 0.0312, "currency": "USD"},
 						},
 					},
 				})
@@ -1247,26 +1250,35 @@ turn1Loop:
 			t.Fatal("等待 USAGE_UPDATE_TURN 结束超时")
 		}
 	}
-	if len(usageFacts) != 1 || usageFacts[0].InputTokens != 14396 || usageFacts[0].ContextWindow != 1048576 {
-		t.Fatalf("usage_update 应仅发射 1 条真实用量 (14396/1048576) 且不被 result.usage 覆写，实际: %+v", usageFacts)
+	if len(usageFacts) != 2 {
+		t.Fatalf("USAGE_UPDATE_TURN 应发射 1 条 context_snapshot + 1 条 turn_total，实际 %d 条: %+v", len(usageFacts), usageFacts)
+	}
+	if usageFacts[0].UsageScope != spi.UsageScopeContextSnapshot || usageFacts[0].InputTokens != 14396 || usageFacts[0].ContextWindow != 1048576 {
+		t.Fatalf("usageFacts[0] context_snapshot 不符: %+v", usageFacts[0])
+	}
+	if usageFacts[1].UsageScope != spi.UsageScopeTurnTotal ||
+		usageFacts[1].BillableInputTokens != 12000 || usageFacts[1].CacheReadTokens != 87999 ||
+		usageFacts[1].CacheWriteTokens != 400 || usageFacts[1].BillableOutputTokens != 500 ||
+		usageFacts[1].CostUSD == nil || *usageFacts[1].CostUSD != 0.0312 ||
+		usageFacts[1].InputTokens != 0 || usageFacts[1].ContextWindow != 0 {
+		t.Fatalf("usageFacts[1] turn_total 计费事实不符: %+v", usageFacts[1])
 	}
 
-	// 2b. 无 usage_update 时回退 result.usage
+	// 2b. 无 usage_update 时回退 result.usage（同时发射 context_snapshot 与 turn_total）
 	if _, err := eng.SubmitTurn(ctx, h, testOpKey("acp-u-t2"), &nervv1.DeliveryFrame{
 		DeliveryId: "d-u2",
 		Payload:    []byte("RESULT_USAGE_FALLBACK_TURN"),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	var fbUsage *spi.DriverFact
+	var fbUsages []spi.DriverFact
 	dl = time.After(5 * time.Second)
 turn2Loop:
 	for {
 		select {
 		case f := <-stream.Events():
 			if f.Kind == spi.DriverFactUsage {
-				cp := f
-				fbUsage = &cp
+				fbUsages = append(fbUsages, f)
 			}
 			if f.Kind == spi.FactTurnClosed {
 				if f.CloseReason != nervv1.TurnCloseReason_TURN_CLOSE_REASON_COMPLETED {
@@ -1278,8 +1290,10 @@ turn2Loop:
 			t.Fatal("等待 RESULT_USAGE_FALLBACK_TURN 结束超时")
 		}
 	}
-	if fbUsage == nil || fbUsage.InputTokens != 8192 || fbUsage.OutputTokens != 256 || fbUsage.ContextWindow != 1048576 {
-		t.Fatalf("无 usage_update 时应正确回退 result.usage，实际: %+v", fbUsage)
+	if len(fbUsages) != 2 ||
+		fbUsages[0].UsageScope != spi.UsageScopeContextSnapshot || fbUsages[0].InputTokens != 8192 || fbUsages[0].OutputTokens != 256 || fbUsages[0].ContextWindow != 1048576 ||
+		fbUsages[1].UsageScope != spi.UsageScopeTurnTotal || fbUsages[1].BillableInputTokens != 8192 || fbUsages[1].BillableOutputTokens != 256 || fbUsages[1].CostUSD != nil {
+		t.Fatalf("无 usage_update 时应正确回退 result.usage 并透传 turn_total，实际: %+v", fbUsages)
 	}
 
 	// 2c. 分片吐出 "⚠ failed to construct executor: ..." + stopReason=end_turn -> 必须标记为 CRASHED 失败回合

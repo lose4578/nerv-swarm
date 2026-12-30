@@ -193,11 +193,11 @@ func (c *runtimeSwarmController) SendHumanMessage(ctx context.Context, actor cor
 	if err != nil {
 		return core.Message{}, fmt.Errorf("定序写入人类指令失败: %w", err)
 	}
-	resolveAt := saved.CreatedAt
-	if resolveAt.IsZero() {
-		resolveAt = time.Now().UTC()
+	if ids := dedupeStrings(req.ResolveEscalationIDs); len(ids) > 0 {
+		if _, err := c.rt.resolveEscalationsByIDs(ctx, swarmID, ids); err != nil {
+			return core.Message{}, fmt.Errorf("按指定 ID 消解升级事项失败: %w", err)
+		}
 	}
-	_, _ = c.rt.store.ResolveEscalationsBefore(ctx, swarmID, resolveAt)
 	c.rt.bus.Publish(core.NewMessageEvent(saved))
 	return saved, nil
 }

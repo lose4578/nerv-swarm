@@ -171,8 +171,15 @@ const (
 	FactSurfaceChunk DriverFactKind = "SurfaceChunk"
 	// DriverFactContextCompacted 承载驱动原生上下文压缩边界事件（如 Claude compact_boundary、Codex thread/compacted），仅用于旁路观测绝不驱动状态机。
 	DriverFactContextCompacted DriverFactKind = "ContextCompacted"
-	// DriverFactUsage 承载驱动原生 Token 用量快照（绝非文本流 token_delta 估算），未知字段恒为 0，仅用于旁路观测绝不驱动状态机。
+	// DriverFactUsage 承载驱动原生 Token 用量快照或整回合累计计费事实（绝非文本流 token_delta 估算），未知字段恒为 0/nil，仅用于旁路观测绝不驱动状态机。
 	DriverFactUsage DriverFactKind = "Usage"
+)
+
+const (
+	// UsageScopeContextSnapshot 表示单次模型请求的实时上下文窗口占用快照（用于计算 FillRatio）。
+	UsageScopeContextSnapshot = "context_snapshot"
+	// UsageScopeTurnTotal 表示整回合累计计费口径（拆分非缓存输入、缓存读/写、输出与原生美元费用）。
+	UsageScopeTurnTotal = "turn_total"
 )
 
 // ActivityEvent 承载驱动提取的结构化活动语义（供 M4 有界持久化与活动时间线展示，绝不驱动状态机）。
@@ -213,6 +220,18 @@ type DriverFact struct {
 	OutputTokens int64
 	// ContextWindow 记录驱动原生上报的模型上下文窗口上限（未知为 0）。
 	ContextWindow int64
+	// UsageScope 区分上下文占用快照（context_snapshot）与整回合累计计费（turn_total）；空值兼容旧上下文快照语义。
+	UsageScope string
+	// BillableInputTokens 记录驱动原生上报的非缓存计费输入 Token 数量（未知为 0）。
+	BillableInputTokens int64
+	// BillableOutputTokens 记录驱动原生上报的计费输出 Token 数量（未知为 0）。
+	BillableOutputTokens int64
+	// CacheReadTokens 记录驱动原生上报的 Prompt Cache 命中读取 Token 数量（未知为 0）。
+	CacheReadTokens int64
+	// CacheWriteTokens 记录驱动原生上报的 Prompt Cache 创建写入 Token 数量（未知为 0）。
+	CacheWriteTokens int64
+	// CostUSD 记录驱动原生上报的美元费用；nil 表示未上报，绝不伪造。
+	CostUSD          *float64
 	ObservedAt       time.Time
 }
 
