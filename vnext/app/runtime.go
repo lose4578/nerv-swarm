@@ -504,6 +504,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		VerdictHandler:        verdictHandler,
 		PoolProvider:          rt.PoolNodes,
 		OnMemberCursorAdvance: rt.delivery.advanceSeen,
+		OnMemberSeqsSeen:      rt.delivery.markSeqsSeen,
 		OnAgentDone: func(swarmID, agentName string) {
 			if rt.arbiter != nil {
 				rt.arbiter.MarkDonePosted(swarmID, agentName)

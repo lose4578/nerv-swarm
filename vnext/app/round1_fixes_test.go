@@ -592,7 +592,7 @@ func TestRound1P03StateTransitionsAndDeliveryPump(t *testing.T) {
 		return e1 == nil && e2 == nil && a1.State == core.AgentStateWaiting && a2.State == core.AgentStateWaiting
 	})
 
-	// DM 通道 dm:worker-2 仅投递给 worker-2 且携带 [ch:dm:worker-2]。
+	// DM 通道 dm:worker-2 以规范键 dm:coordinator:worker-2 落盘，仅投递给 worker-2 且携带 [ch:dm:coordinator:worker-2]。
 	_, isErr, errMsg = httpCallTool(t, httpClient, rt.BaseURL()+mcp.PathCoordinator, coordHeaders, "post", map[string]any{
 		"to":   "dm:worker-2",
 		"text": "私聊指令不带 @ 符号",
@@ -603,8 +603,8 @@ func TestRound1P03StateTransitionsAndDeliveryPump(t *testing.T) {
 	waitUntil(t, 2*time.Second, "worker-2 收到 dm:worker-2 推送", func() bool {
 		return len(getTurns("worker-2")) == 3
 	})
-	if !strings.Contains(getTurns("worker-2")[2], "[ch:dm:worker-2]") {
-		t.Fatalf("DM 投递帧缺少通道标记:\n%s", getTurns("worker-2")[2])
+	if !strings.Contains(getTurns("worker-2")[2], "[ch:dm:coordinator:worker-2]") {
+		t.Fatalf("DM 投递帧缺少规范双向通道标记:\n%s", getTurns("worker-2")[2])
 	}
 	waitUntil(t, 2*time.Second, "worker-2 回到 waiting", func() bool {
 		a2, err := rt.Store().GetAgent(context.Background(), swarmID, "worker-2")

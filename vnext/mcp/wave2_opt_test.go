@@ -21,6 +21,11 @@ import (
 func TestWave2DMNoThirdPartyWakeAndNegationMentions(t *testing.T) {
 	env := newTestEnv(t, testEnvOpts{waitTimeout: 80 * time.Millisecond})
 	ctx := context.Background()
+	for _, name := range []string{"w1", "w2", "w3"} {
+		_ = env.store.SaveAgent(ctx, core.AgentInfo{
+			ID: "ag-" + name, SwarmID: env.swarmID, Name: name, Role: core.AgentRoleWorker, State: core.AgentStateWaiting,
+		})
+	}
 
 	// 在 dm:w1 中故意提及 @w2、@coordinator 与 @all。
 	raw, err := env.eng.InvokeTool(ctx, env.workerCall("w3"), "post", json.RawMessage(`{
@@ -35,8 +40,8 @@ func TestWave2DMNoThirdPartyWakeAndNegationMentions(t *testing.T) {
 	if !slices.Equal(mentions, []string{"w1"}) {
 		t.Fatalf("dm:w1 必须仅唤醒 w1，绝不能把正文第三人纳入 mentions，实际: %v", mentions)
 	}
-	if resp["channel"] != "dm:w1" {
-		t.Fatalf("期望 channel=dm:w1，实际 %v", resp["channel"])
+	if resp["channel"] != "dm:w1:w3" {
+		t.Fatalf("期望规范双向私聊通道 channel=dm:w1:w3，实际 %v", resp["channel"])
 	}
 
 	// w2 阻塞 wait 不应被 dm:w1 唤醒，应返回 quiet。

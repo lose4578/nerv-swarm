@@ -79,6 +79,7 @@ type Config struct {
 	VerdictHandler        VerdictHandler
 	PoolProvider          PoolProvider
 	OnMemberCursorAdvance func(swarmID, agentName string, seq int64)
+	OnMemberSeqsSeen      func(swarmID, agentName string, seqs []int64)
 	OnAgentDone           func(swarmID, agentName string)
 	MCPBaseURL            string
 	LocalNodeID        string
@@ -125,6 +126,7 @@ type Engine struct {
 	verdictHandler        VerdictHandler
 	poolProvider          PoolProvider
 	onMemberCursorAdvance func(swarmID, agentName string, seq int64)
+	onMemberSeqsSeen      func(swarmID, agentName string, seqs []int64)
 	onAgentDone           func(swarmID, agentName string)
 	mcpBaseURL            string
 	localNodeID        string
@@ -143,6 +145,7 @@ type Engine struct {
 	sessions            map[string]core.SessionHandle
 	sessionTokens       map[string]SessionBinding
 	worktreeBaseCommits map[string]string
+	memberSeenSeq       map[string]int64
 
 	waitMu     sync.RWMutex
 	waitCounts map[string]int
@@ -222,6 +225,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 		verdictHandler:        cfg.VerdictHandler,
 		poolProvider:          cfg.PoolProvider,
 		onMemberCursorAdvance: cfg.OnMemberCursorAdvance,
+		onMemberSeqsSeen:      cfg.OnMemberSeqsSeen,
 		onAgentDone:           cfg.OnAgentDone,
 		mcpBaseURL:            strings.TrimRight(strings.TrimSpace(cfg.MCPBaseURL), "/"),
 		localNodeID:        localNode,
@@ -238,7 +242,8 @@ func NewEngine(cfg Config) (*Engine, error) {
 		sessions:            make(map[string]core.SessionHandle),
 		sessionTokens:       make(map[string]SessionBinding),
 		worktreeBaseCommits: make(map[string]string),
-		waitCounts:         make(map[string]int),
+		memberSeenSeq:       make(map[string]int64),
+		waitCounts:          make(map[string]int),
 		bgCtx:              bgCtx,
 		bgCancel:           bgCancel,
 	}, nil
@@ -356,8 +361,24 @@ func (e *Engine) decWaitCount(swarmID, agentName string) {
 	e.waitMu.Unlock()
 }
 
+func (e *Engine) getMemberSeenSeq(ctx context.Context, swarmID, agentName string) int64 {
+	sid := strings.TrimSpace(swarmID)
+	name := strings.TrimSpace(agentName)
+	if sid == "" || name == "" {
+		return 0
+	}
+	k := sessionKey(sid, name)
+	e.mu.RLock()
+	seen := e.memberSeenSeq[k]
+	e.mu.RUnlock()
+	if a, found, err := e.lookupCallerAgent(ctx, sid, name); err == nil && found && a.LastSeq > seen {
+		seen = a.LastSeq
+	}
+	return seen
+}
+
 func (e *Engine) advanceMemberCursor(swarmID, agentName string, seq int64) {
-	if seq <= 0 || e.onMemberCursorAdvance == nil {
+	if seq <= 0 {
 		return
 	}
 	sid := strings.TrimSpace(swarmID)
@@ -365,7 +386,27 @@ func (e *Engine) advanceMemberCursor(swarmID, agentName string, seq int64) {
 	if sid == "" || name == "" {
 		return
 	}
-	e.onMemberCursorAdvance(sid, name, seq)
+	k := sessionKey(sid, name)
+	e.mu.Lock()
+	if seq > e.memberSeenSeq[k] {
+		e.memberSeenSeq[k] = seq
+	}
+	e.mu.Unlock()
+	if e.onMemberCursorAdvance != nil {
+		e.onMemberCursorAdvance(sid, name, seq)
+	}
+}
+
+func (e *Engine) markMemberSeqsSeen(swarmID, agentName string, seqs []int64) {
+	if len(seqs) == 0 || e.onMemberSeqsSeen == nil {
+		return
+	}
+	sid := strings.TrimSpace(swarmID)
+	name := strings.TrimSpace(agentName)
+	if sid == "" || name == "" {
+		return
+	}
+	e.onMemberSeqsSeen(sid, name, seqs)
 }
 
 // isToolCallPermitted 统一裁决端点角色是否允许调用指定工具：

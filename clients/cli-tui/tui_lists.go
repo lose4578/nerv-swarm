@@ -292,19 +292,36 @@ type channelChip struct {
 	count int
 }
 
-// channelLabel 返回频道展示名，支持主频道与明文私信 dm:<peer>。
+// channelLabel 返回频道展示名，支持主频道、双向私信 dm:<a>:<b> 与历史单段私信 dm:<peer>。
 func (m *BoardTUIModel) channelLabel(name string) string {
 	if name == mainChannel {
 		return "#" + mainChannelLabel
 	}
-	if peer, ok := strings.CutPrefix(name, "dm:"); ok && peer != "" {
-		return "私信 @" + m.displayName(peer)
+	if rest, ok := cutDMChannelPrefix(name); ok && rest != "" {
+		if a, b, hasColon := strings.Cut(rest, ":"); hasColon {
+			a = strings.TrimSpace(a)
+			b = strings.TrimSpace(b)
+			if a != "" && b != "" && !strings.Contains(b, ":") {
+				return "私信 @" + m.displayName(a) + " ↔ @" + m.displayName(b)
+			}
+		} else {
+			return "私信 @" + m.displayName(rest)
+		}
 	}
 	return "#" + name
 }
 
+func cutDMChannelPrefix(name string) (string, bool) {
+	trimmed := strings.TrimSpace(name)
+	if len(trimmed) < 3 || !strings.EqualFold(trimmed[:3], "dm:") {
+		return "", false
+	}
+	return strings.TrimSpace(trimmed[3:]), true
+}
+
 func isDMChannel(name string) bool {
-	return strings.HasPrefix(name, "dm:")
+	_, ok := cutDMChannelPrefix(name)
+	return ok
 }
 
 // boardChannels 返回 #全部、#主频道 及消息流中出现过的其他频道，私信排在最后。

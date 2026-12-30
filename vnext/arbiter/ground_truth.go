@@ -379,8 +379,8 @@ func messageBelongsToAlertSlice(msg core.Message, targetAgent, sliceID string, a
 	if ch == "" {
 		return false
 	}
-	if strings.HasPrefix(strings.ToLower(ch), "dm:") {
-		if matchesSliceMember(ch[3:], targetAgent, sliceID) {
+	if a, b, _ := core.ParseDMChannel(ch); a != "" {
+		if matchesSliceMember(a, targetAgent, sliceID) || (b != "" && matchesSliceMember(b, targetAgent, sliceID)) {
 			return true
 		}
 	}
