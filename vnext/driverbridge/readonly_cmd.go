@@ -2,9 +2,12 @@ package driverbridge
 
 import (
 	"encoding/json"
+	"path"
 	"path/filepath"
 	"strings"
 )
+
+const maxEnvWrapperDepth = 4
 
 type parsedCommandInput struct {
 	shellLine string
@@ -372,9 +375,13 @@ func isShellBoundary(s string, idx int) bool {
 	}
 }
 
-// isSafeReadOnlySegment 校验单个简单命令片段（可含前置安全环境变量赋值）是否属于允许的只读查验/测试命令。
+// isSafeReadOnlySegment 校验单个简单命令片段（可含前置安全环境变量赋值与纯运行型环境包装器）是否属于允许的只读查验/测试命令。
 func isSafeReadOnlySegment(tokens []string) bool {
-	if len(tokens) == 0 {
+	return isSafeReadOnlySegmentDepth(tokens, 0)
+}
+
+func isSafeReadOnlySegmentDepth(tokens []string, depth int) bool {
+	if depth > maxEnvWrapperDepth || len(tokens) == 0 {
 		return false
 	}
 	// 拒绝大括号分组 token（如 "{ rm -rf x; }"）
@@ -412,6 +419,10 @@ func isSafeReadOnlySegment(tokens []string) bool {
 		return len(args) == 0
 	case base == "command":
 		return len(args) == 2 && (args[0] == "-v" || args[0] == "-V")
+	case base == "mamba" || base == "micromamba" || base == "conda":
+		return isSafeCondaFamilyRunArgs(args, depth)
+	case base == "uv":
+		return isSafeUVRunArgs(args, depth)
 	case base == "git":
 		return isSafeGitArgs(args)
 	case base == "pytest" || base == "py.test":
@@ -433,6 +444,156 @@ func isSafeReadOnlySegment(tokens []string) bool {
 	default:
 		return false
 	}
+}
+
+func isSafeWrapperFlagValue(val string) bool {
+	trimmed := strings.TrimSpace(val)
+	return trimmed != "" && !strings.HasPrefix(trimmed, "-")
+}
+
+// isSafeCondaFamilyRunArgs 递归解包 mamba/micromamba/conda 的纯运行型 run 包装器：
+// 仅放行只读环境选择与输出参数，严禁放行 install/create/remove/update/env 注入参数，解包后递归审查内部子命令。
+func isSafeCondaFamilyRunArgs(args []string, depth int) bool {
+	if len(args) == 1 && (args[0] == "-V" || args[0] == "--version") {
+		return true
+	}
+	i := 0
+	for i < len(args) && strings.HasPrefix(args[i], "-") {
+		switch args[i] {
+		case "-q", "--quiet", "--no-banner":
+			i++
+		default:
+			return false
+		}
+	}
+	if i >= len(args) || args[i] != "run" {
+		return false
+	}
+	i++
+
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(a, "-") {
+			break
+		}
+		switch {
+		case a == "--no-capture-output" || a == "--live-stream" || a == "--offline" ||
+			a == "-q" || a == "--quiet" || a == "-v" || a == "--verbose" || a == "--no-banner":
+			i++
+		case a == "-n" || a == "--name" || a == "-p" || a == "--prefix" || a == "--cwd":
+			if i+1 >= len(args) || !isSafeWrapperFlagValue(args[i+1]) {
+				return false
+			}
+			i += 2
+		case strings.HasPrefix(a, "--name="):
+			if !isSafeWrapperFlagValue(strings.TrimPrefix(a, "--name=")) {
+				return false
+			}
+			i++
+		case strings.HasPrefix(a, "--prefix="):
+			if !isSafeWrapperFlagValue(strings.TrimPrefix(a, "--prefix=")) {
+				return false
+			}
+			i++
+		case strings.HasPrefix(a, "--cwd="):
+			if !isSafeWrapperFlagValue(strings.TrimPrefix(a, "--cwd=")) {
+				return false
+			}
+			i++
+		default:
+			return false
+		}
+	}
+	if i >= len(args) {
+		return false
+	}
+	return isSafeReadOnlySegmentDepth(args[i:], depth+1)
+}
+
+// isSafeUVRunArgs 递归解包 uv run 纯运行包装器：
+// 仅放行只读目录/离线/冻结/禁同步参数，严禁放行 --with/--with-requirements 等写环境或动态下载参数。
+func isSafeUVRunArgs(args []string, depth int) bool {
+	if len(args) == 1 && (args[0] == "-V" || args[0] == "--version") {
+		return true
+	}
+	i := 0
+	for i < len(args) && strings.HasPrefix(args[i], "-") {
+		a := args[i]
+		switch {
+		case a == "--offline" || a == "--no-progress" || a == "--no-color" ||
+			a == "-q" || a == "--quiet" || a == "-v" || a == "--verbose":
+			i++
+		case a == "--directory" || a == "--project":
+			if i+1 >= len(args) || !isSafeWrapperFlagValue(args[i+1]) {
+				return false
+			}
+			i += 2
+		case strings.HasPrefix(a, "--directory="):
+			if !isSafeWrapperFlagValue(strings.TrimPrefix(a, "--directory=")) {
+				return false
+			}
+			i++
+		case strings.HasPrefix(a, "--project="):
+			if !isSafeWrapperFlagValue(strings.TrimPrefix(a, "--project=")) {
+				return false
+			}
+			i++
+		default:
+			return false
+		}
+	}
+	if i >= len(args) || args[i] != "run" {
+		return false
+	}
+	i++
+
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(a, "-") {
+			break
+		}
+		switch {
+		case a == "--no-sync" || a == "--offline" || a == "--frozen" || a == "--locked" ||
+			a == "--no-project" || a == "--isolated" || a == "--active" ||
+			a == "--no-progress" || a == "--no-color" ||
+			a == "-q" || a == "--quiet" || a == "-v" || a == "--verbose":
+			i++
+		case a == "--directory" || a == "--project" || a == "--cwd":
+			if i+1 >= len(args) || !isSafeWrapperFlagValue(args[i+1]) {
+				return false
+			}
+			i += 2
+		case strings.HasPrefix(a, "--directory="):
+			if !isSafeWrapperFlagValue(strings.TrimPrefix(a, "--directory=")) {
+				return false
+			}
+			i++
+		case strings.HasPrefix(a, "--project="):
+			if !isSafeWrapperFlagValue(strings.TrimPrefix(a, "--project=")) {
+				return false
+			}
+			i++
+		case strings.HasPrefix(a, "--cwd="):
+			if !isSafeWrapperFlagValue(strings.TrimPrefix(a, "--cwd=")) {
+				return false
+			}
+			i++
+		default:
+			return false
+		}
+	}
+	if i >= len(args) {
+		return false
+	}
+	return isSafeReadOnlySegmentDepth(args[i:], depth+1)
 }
 
 func isEnvAssignmentToken(tok string) bool {
@@ -692,10 +853,45 @@ func isSafePythonArgs(args []string) bool {
 		case "-mpytest", "-munittest":
 			return true
 		default:
-			return false
+			if strings.HasPrefix(a, "-") {
+				return false
+			}
+			return isSafePythonTestScript(a)
 		}
 	}
 	return false
+}
+
+// isSafePythonTestScript 仅放行仓库相对路径下的测试运行脚本（如 scripts/run_tests.py、tests/test_*.py），
+// 严格拒绝绝对路径、父目录穿越与非测试用途脚本。
+func isSafePythonTestScript(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, "$\x00") {
+		return false
+	}
+	if filepath.IsAbs(trimmed) {
+		return false
+	}
+	norm := strings.ReplaceAll(trimmed, "\\", "/")
+	if strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "~") || (len(norm) >= 2 && norm[1] == ':') {
+		return false
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	base := strings.ToLower(path.Base(norm))
+	if !strings.HasSuffix(base, ".py") {
+		return false
+	}
+	stem := strings.TrimSuffix(base, ".py")
+	switch stem {
+	case "run_tests", "run_test", "run-tests", "run-test", "test_runner", "test-runner":
+		return true
+	}
+	return strings.HasPrefix(stem, "test_") || strings.HasPrefix(stem, "tests_") ||
+		strings.HasSuffix(stem, "_test") || strings.HasSuffix(stem, "_tests")
 }
 
 func isSafeGoArgs(args []string) bool {

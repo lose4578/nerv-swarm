@@ -3,6 +3,7 @@ package mcp_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -232,19 +233,19 @@ func TestMCPRoomBlindAndDebateUnified(t *testing.T) {
 		t.Fatalf("blind room 必须返回 room_id 与 debate_id: %+v", openRes)
 	}
 
-	// 等待盲评完结并同步到 Room。
+	// 等待盲评完结并同步到 Room，同时自动关闭关联盲评会议室。
 	deadline := time.Now().Add(3 * time.Second)
 	var doneRoom core.Room
 	for time.Now().Before(deadline) {
 		r, gErr := env.store.GetRoom(ctx, roomID)
-		if gErr == nil && r.ResultURI != "" && r.MessageCount == 2 {
+		if gErr == nil && r.ResultURI != "" && r.MessageCount == 2 && r.Status == core.RoomStatusClosed {
 			doneRoom = r
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if doneRoom.ResultURI == "" || doneRoom.Summary == "" || doneRoom.MessageCount != 2 {
-		t.Fatalf("盲评完结后未自动更新会议室 Summary/ResultURI/MessageCount: %+v", doneRoom)
+	if doneRoom.ResultURI == "" || doneRoom.Summary == "" || doneRoom.MessageCount != 2 || doneRoom.Status != core.RoomStatusClosed || doneRoom.ClosedAt == nil {
+		t.Fatalf("盲评完结后未自动关闭会议室并回填 Summary/ResultURI/ClosedAt: %+v", doneRoom)
 	}
 	msgs, head, err := env.store.ListRoomMessages(ctx, roomID, 0, 10)
 	if err != nil || head != 2 || len(msgs) != 2 {
@@ -256,20 +257,21 @@ func TestMCPRoomBlindAndDebateUnified(t *testing.T) {
 		}
 	}
 
-	// 核验 BusEventRoom 已广播更新后的房间。
+	// 核验 BusEventRoom 已广播更新并关闭后的房间。
 	sawDoneRoomEv := false
 	for !sawDoneRoomEv {
 		select {
 		case ev := <-evCh:
-			if ev.Kind == core.BusEventRoom && ev.Room != nil && ev.Room.ID == roomID && ev.Room.ResultURI != "" {
+			if ev.Kind == core.BusEventRoom && ev.Room != nil && ev.Room.ID == roomID &&
+				ev.Room.ResultURI != "" && ev.Room.Status == core.RoomStatusClosed && ev.Room.ClosedAt != nil {
 				sawDoneRoomEv = true
 			}
 		case <-time.After(1 * time.Second):
-			t.Fatal("盲评完结后未收到含 ResultURI 的 BusEventRoom 事件")
+			t.Fatal("盲评完结后未收到含 Status=closed 与 ResultURI 的 BusEventRoom 事件")
 		}
 	}
 
-	// 2. 直接调用 debate 工具同样自动创建并关联 mode="blind" 会议室。
+	// 2. 直接调用 debate 工具同样自动创建并关联 mode="blind" 会议室，结束后自动关闭。
 	debRaw, err := env.eng.InvokeTool(ctx, env.coordCall(), "debate", json.RawMessage(`{
 		"topic": "直接辩论自动建房测试",
 		"participants": ["claude", "codex"]
@@ -287,14 +289,100 @@ func TestMCPRoomBlindAndDebateUnified(t *testing.T) {
 	var linkedRoom core.Room
 	for time.Now().Before(deadline) {
 		r, gErr := env.store.GetRoom(ctx, linkedRoomID)
-		if gErr == nil && r.ResultURI != "" && r.MessageCount == 2 {
+		if gErr == nil && r.ResultURI != "" && r.MessageCount == 2 && r.Status == core.RoomStatusClosed {
 			linkedRoom = r
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if linkedRoom.Mode != core.RoomModeBlind || linkedRoom.DebateID != linkedDebateID || linkedRoom.MessageCount != 2 {
-		t.Fatalf("debate 自动关联的盲评会议室状态不符: %+v", linkedRoom)
+	if linkedRoom.Mode != core.RoomModeBlind || linkedRoom.DebateID != linkedDebateID ||
+		linkedRoom.MessageCount != 2 || linkedRoom.Status != core.RoomStatusClosed || linkedRoom.ClosedAt == nil {
+		t.Fatalf("debate 自动关联的盲评会议室完结后应自动关闭: %+v", linkedRoom)
+	}
+}
+
+// TestMCPBlindDebateAutoClosesRoomOnFailedAndTimedOut 验证盲评在 failed 与 timed_out 终态时同样自动关闭关联会议室并广播 BusEventRoom。
+func TestMCPBlindDebateAutoClosesRoomOnFailedAndTimedOut(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name       string
+		wantStatus core.DebateStatus
+		timeout    time.Duration
+		runner     mcp.DebateRunner
+	}{
+		{
+			name:       "failed",
+			wantStatus: core.DebateStatusFailed,
+			timeout:    2 * time.Second,
+			runner: func(_ context.Context, _ mcp.DebateParticipantRequest) (mcp.DebateParticipantResult, error) {
+				return mcp.DebateParticipantResult{}, errors.New("模拟参评失败")
+			},
+		},
+		{
+			name:       "timed_out",
+			wantStatus: core.DebateStatusTimedOut,
+			timeout:    80 * time.Millisecond,
+			runner: func(rctx context.Context, _ mcp.DebateParticipantRequest) (mcp.DebateParticipantResult, error) {
+				<-rctx.Done()
+				return mcp.DebateParticipantResult{}, rctx.Err()
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, testEnvOpts{
+				debateRoundTimeout: tc.timeout,
+				debateRunner:       tc.runner,
+			})
+			evCh, unsub := env.eng.Bus().Subscribe(env.swarmID)
+			defer unsub()
+
+			debRaw, err := env.eng.InvokeTool(ctx, env.coordCall(), "debate", json.RawMessage(`{
+				"topic": "盲评异常终态自动关房测试",
+				"participants": ["claude", "codex"]
+			}`))
+			if err != nil {
+				t.Fatalf("debate 失败: %v", err)
+			}
+			debRes := debRaw.(map[string]any)
+			roomID := debRes["room_id"].(string)
+			debateID := debRes["debate_id"].(string)
+
+			deadline := time.Now().Add(3 * time.Second)
+			var gotRoom core.Room
+			var gotDebate core.Debate
+			for time.Now().Before(deadline) {
+				r, rErr := env.store.GetRoom(ctx, roomID)
+				d, dErr := env.store.GetDebate(ctx, debateID)
+				if rErr == nil && dErr == nil && d.Status == tc.wantStatus && r.Status == core.RoomStatusClosed {
+					gotRoom = r
+					gotDebate = d
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			if gotDebate.Status != tc.wantStatus {
+				t.Fatalf("期望辩论状态 %s，实际: %+v", tc.wantStatus, gotDebate)
+			}
+			if gotRoom.Status != core.RoomStatusClosed || gotRoom.ClosedAt == nil || strings.TrimSpace(gotRoom.Summary) == "" {
+				t.Fatalf("辩论终态 %s 后关联会议室必须自动关闭并填充 ClosedAt/Summary: %+v", tc.wantStatus, gotRoom)
+			}
+
+			sawClosedEv := false
+			for !sawClosedEv {
+				select {
+				case ev := <-evCh:
+					if ev.Kind == core.BusEventRoom && ev.Room != nil && ev.Room.ID == roomID &&
+						ev.Room.Status == core.RoomStatusClosed && ev.Room.ClosedAt != nil {
+						sawClosedEv = true
+					}
+				case <-time.After(1 * time.Second):
+					t.Fatalf("辩论终态 %s 后未收到 Status=closed 的 BusEventRoom 广播", tc.wantStatus)
+				}
+			}
+		})
 	}
 }
 

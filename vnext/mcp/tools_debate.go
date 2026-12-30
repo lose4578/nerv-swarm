@@ -529,8 +529,19 @@ func (e *Engine) publishDebateResultToRoom(roomID string, debate core.Debate, al
 	if err != nil {
 		return
 	}
-	room.Summary = debate.Summary
+	summary := strings.TrimSpace(debate.Summary)
+	if summary == "" {
+		summary = fmt.Sprintf("盲评已结束（%s）", debate.Status)
+	}
+	room.Summary = summary
 	room.ResultURI = resultURI
+	if debate.Status == core.DebateStatusDone || debate.Status == core.DebateStatusFailed || debate.Status == core.DebateStatusTimedOut {
+		room.Status = core.RoomStatusClosed
+		if room.ClosedAt == nil {
+			closedAt := now
+			room.ClosedAt = &closedAt
+		}
+	}
 	room.UpdatedAt = now
 	if err := e.store.SaveRoom(e.bgCtx, room); err != nil {
 		return

@@ -367,7 +367,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	if meshPool != nil {
 		resolveAgentNode = meshPool.PooledRunner().NodeOf
 	}
-	rt.store = &footprintStore{
+	baseStore := &footprintStore{
 		Store:            pool.Store(),
 		tracker:          tracker,
 		resolveAgentNode: resolveAgentNode,
@@ -384,6 +384,9 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 			}
 		},
 		onAgentSaved: func(ag core.AgentInfo) {
+			if rt.runner != nil {
+				rt.runner.syncAgentMeta(ag)
+			}
 			if rt.delivery != nil {
 				rt.delivery.syncAgentMeta(ag)
 			}
@@ -402,11 +405,20 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 			})
 		},
 	}
+	rt.store = &turnActivityStore{
+		Store: baseStore,
+		onAgentPosted: func(swarmID, agentName string, done bool) {
+			if rt.runner != nil {
+				rt.runner.markPosted(swarmID, agentName, done)
+			}
+		},
+	}
 
 	rt.runner = &observingRunner{
-		Runner:   rt.poolRunner,
-		rt:       rt,
-		sessions: make(map[string]trackedSession),
+		Runner:     rt.poolRunner,
+		rt:         rt,
+		sessions:   make(map[string]trackedSession),
+		turnStates: make(map[string]*workerTurnState),
 	}
 
 	rt.delivery = newDeliveryPump(watchCtx, rawBus, rt.runner, func(swarmID, agentName string) bool {
@@ -518,6 +530,9 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		PoolProvider:          rt.PoolNodes,
 		OnMemberCursorAdvance: rt.delivery.advanceSeen,
 		OnAgentDone: func(swarmID, agentName string) {
+			if rt.runner != nil {
+				rt.runner.markPosted(swarmID, agentName, true)
+			}
 			if rt.arbiter != nil {
 				rt.arbiter.MarkDonePosted(swarmID, agentName)
 			}
@@ -1398,6 +1413,84 @@ func truncateContextText(s string, maxBytes int) string {
 	return fmt.Sprintf("%s\n... [已截断：展示前 %d / 共 %d 字节]", s[:cut], cut, len(s))
 }
 
+// turnActivityStore 轻量包裹存储层，在受管成员成功向主板、会议室或论坛发帖后标记本回合已发帖，
+// 配合 observingRunner 精准识别无发帖静默中止回合且对正常回合保持零额外消息噪音。
+type turnActivityStore struct {
+	core.Store
+	onAgentPosted func(swarmID, agentName string, done bool)
+}
+
+func (s *turnActivityStore) AppendMessage(ctx context.Context, msg core.Message) (core.Message, error) {
+	saved, err := s.Store.AppendMessage(ctx, msg)
+	if err != nil {
+		return core.Message{}, err
+	}
+	if s.onAgentPosted != nil && !strings.EqualFold(strings.TrimSpace(saved.SenderName), "system") {
+		s.onAgentPosted(saved.SwarmID, saved.SenderName, saved.Done)
+	}
+	return saved, nil
+}
+
+func (s *turnActivityStore) AppendRoomMessage(ctx context.Context, msg core.RoomMessage) (core.RoomMessage, error) {
+	saved, err := s.Store.AppendRoomMessage(ctx, msg)
+	if err != nil {
+		return core.RoomMessage{}, err
+	}
+	if s.onAgentPosted != nil && saved.AuthorType != core.AuthorTypeHuman {
+		s.onAgentPosted(saved.SwarmID, saved.Author, false)
+	}
+	return saved, nil
+}
+
+func (s *turnActivityStore) SaveForumThread(ctx context.Context, thread core.ForumThread) error {
+	if err := s.Store.SaveForumThread(ctx, thread); err != nil {
+		return err
+	}
+	if s.onAgentPosted != nil &&
+		thread.AuthorType != core.AuthorTypeHuman &&
+		thread.Status == core.ForumStatusOpen &&
+		thread.ReplyCount == 0 &&
+		(thread.CreatedAt.IsZero() || thread.UpdatedAt.Equal(thread.CreatedAt)) {
+		s.onAgentPosted(thread.SwarmID, thread.Author, false)
+	}
+	return nil
+}
+
+func (s *turnActivityStore) AppendForumReply(ctx context.Context, reply core.ForumReply) (core.ForumReply, error) {
+	saved, err := s.Store.AppendForumReply(ctx, reply)
+	if err != nil {
+		return core.ForumReply{}, err
+	}
+	if s.onAgentPosted != nil && saved.AuthorType != core.AuthorTypeHuman {
+		swarmID := ""
+		if th, gErr := s.Store.GetForumThread(ctx, saved.ThreadID); gErr == nil {
+			swarmID = th.SwarmID
+		}
+		s.onAgentPosted(swarmID, saved.Author, false)
+	}
+	return saved, nil
+}
+
+type workerTurnState struct {
+	swarmID           string
+	agentName         string
+	role              core.AgentRole
+	parentName        string
+	ownerID           string
+	turnActive        bool
+	postedInTurn      bool
+	donePosted        bool
+	cancelRequested   bool
+	pendingTurnStarts int
+}
+
+type silentTurnAlertTarget struct {
+	swarmID    string
+	agentName  string
+	parentName string
+	ownerID    string
+}
+
 type trackedSession struct {
 	handle      core.SessionHandle
 	swarmID     string
@@ -1408,9 +1501,223 @@ type trackedSession struct {
 
 type observingRunner struct {
 	core.Runner
-	rt       *Runtime
-	mu       sync.Mutex
-	sessions map[string]trackedSession
+	rt         *Runtime
+	mu         sync.Mutex
+	sessions   map[string]trackedSession
+	turnStates map[string]*workerTurnState
+}
+
+func isManagedWorkerRole(role core.AgentRole) bool {
+	return role != core.AgentRoleArbiter && role != core.AgentRoleCoordinator
+}
+
+func (o *observingRunner) registerTurnState(req core.SpawnRequest, agentID string) {
+	if agentID == "" || !isManagedWorkerRole(req.Role) {
+		return
+	}
+	initialActive := strings.TrimSpace(req.InitialPrompt) != ""
+	pendingStarts := 0
+	if initialActive {
+		pendingStarts = 1
+	}
+	o.mu.Lock()
+	o.turnStates[agentID] = &workerTurnState{
+		swarmID:           strings.TrimSpace(req.SwarmID),
+		agentName:         strings.TrimSpace(req.AgentName),
+		role:              req.Role,
+		turnActive:        initialActive,
+		pendingTurnStarts: pendingStarts,
+	}
+	o.mu.Unlock()
+}
+
+func (o *observingRunner) reconcileTurnStateID(req core.SpawnRequest, preID, actualID string) {
+	if !isManagedWorkerRole(req.Role) || actualID == "" || preID == actualID {
+		return
+	}
+	o.mu.Lock()
+	if preID != "" {
+		if st, ok := o.turnStates[preID]; ok {
+			delete(o.turnStates, preID)
+			o.turnStates[actualID] = st
+			o.mu.Unlock()
+			return
+		}
+	}
+	initialActive := strings.TrimSpace(req.InitialPrompt) != ""
+	pendingStarts := 0
+	if initialActive {
+		pendingStarts = 1
+	}
+	o.turnStates[actualID] = &workerTurnState{
+		swarmID:           strings.TrimSpace(req.SwarmID),
+		agentName:         strings.TrimSpace(req.AgentName),
+		role:              req.Role,
+		turnActive:        initialActive,
+		pendingTurnStarts: pendingStarts,
+	}
+	o.mu.Unlock()
+}
+
+func (o *observingRunner) removeTurnState(agentID string) {
+	if agentID == "" {
+		return
+	}
+	o.mu.Lock()
+	delete(o.turnStates, agentID)
+	o.mu.Unlock()
+}
+
+func (o *observingRunner) syncAgentMeta(ag core.AgentInfo) {
+	if strings.TrimSpace(ag.ID) == "" {
+		return
+	}
+	o.mu.Lock()
+	if st := o.turnStates[ag.ID]; st != nil {
+		if p := strings.TrimSpace(ag.ParentName); p != "" {
+			st.parentName = p
+		}
+		if owner := strings.TrimSpace(ag.OwnerID); owner != "" {
+			st.ownerID = owner
+		}
+		if ag.State == core.AgentStateKilled || ag.State == core.AgentStateStopped {
+			st.cancelRequested = true
+		}
+	}
+	o.mu.Unlock()
+}
+
+func (o *observingRunner) markPosted(swarmID, agentName string, done bool) {
+	name := strings.TrimSpace(agentName)
+	sid := strings.TrimSpace(swarmID)
+	if name == "" || strings.EqualFold(name, "coordinator") || strings.EqualFold(name, "system") {
+		return
+	}
+	o.mu.Lock()
+	for _, st := range o.turnStates {
+		if !isManagedWorkerRole(st.role) {
+			continue
+		}
+		if !strings.EqualFold(st.agentName, name) {
+			continue
+		}
+		if sid != "" && st.swarmID != sid {
+			continue
+		}
+		st.postedInTurn = true
+		if done {
+			st.donePosted = true
+		}
+	}
+	o.mu.Unlock()
+}
+
+func (o *observingRunner) onTurnStartedEvent(agentID string) {
+	o.mu.Lock()
+	if st := o.turnStates[agentID]; st != nil {
+		if st.pendingTurnStarts > 0 {
+			st.pendingTurnStarts--
+			st.turnActive = true
+		} else {
+			st.turnActive = true
+			st.postedInTurn = false
+			st.donePosted = false
+			st.cancelRequested = false
+		}
+	}
+	o.mu.Unlock()
+}
+
+func (o *observingRunner) consumeSilentTurnAlert(agentID string) (silentTurnAlertTarget, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	st := o.turnStates[agentID]
+	if st == nil || !isManagedWorkerRole(st.role) {
+		return silentTurnAlertTarget{}, false
+	}
+	shouldAlert := st.turnActive && !st.postedInTurn && !st.donePosted && !st.cancelRequested
+	target := silentTurnAlertTarget{
+		swarmID:    st.swarmID,
+		agentName:  st.agentName,
+		parentName: st.parentName,
+		ownerID:    st.ownerID,
+	}
+	st.turnActive = false
+	st.postedInTurn = false
+	st.cancelRequested = false
+	st.pendingTurnStarts = 0
+	return target, shouldAlert
+}
+
+func (o *observingRunner) emitSilentTurnAlert(ctx context.Context, target silentTurnAlertTarget, ev core.RunnerEvent) {
+	if ctx.Err() != nil || target.swarmID == "" || target.agentName == "" {
+		return
+	}
+	parentName := strings.TrimSpace(target.parentName)
+	ownerID := strings.TrimSpace(target.ownerID)
+
+	if ag, err := o.rt.rawStore.GetAgent(ctx, target.swarmID, target.agentName); err == nil {
+		if ag.State == core.AgentStateKilled || ag.State == core.AgentStateStopped {
+			return
+		}
+		if parentName == "" {
+			parentName = strings.TrimSpace(ag.ParentName)
+		}
+		if ownerID == "" {
+			ownerID = strings.TrimSpace(ag.OwnerID)
+		}
+	}
+	if sw, err := o.rt.rawStore.GetSwarm(ctx, target.swarmID); err == nil {
+		if sw.Status != core.SwarmStatusActive {
+			return
+		}
+		if ownerID == "" {
+			ownerID = strings.TrimSpace(sw.OwnerID)
+		}
+	}
+
+	parent := strings.ToLower(strings.TrimSpace(parentName))
+	if parent == "" || strings.EqualFold(parent, target.agentName) {
+		parent = "coordinator"
+	}
+	if ownerID == "" {
+		ownerID = o.rt.ownerID
+	}
+
+	reason := strings.TrimSpace(singleLineReplacer.Replace(ev.Error))
+	if runes := []rune(reason); len(runes) > 240 {
+		reason = string(runes[:240]) + "..."
+	}
+	stateDetail := "state=waiting"
+	if reason != "" {
+		stateDetail = fmt.Sprintf("state=waiting, reason=%s", reason)
+	}
+	text := fmt.Sprintf("[system] @%s 成员 %s 本回合已结束但未发帖汇报（%s），可能受权限拒绝或回合中断影响，请核查状态或追催。", parent, target.agentName, stateDetail)
+
+	now := ev.ObservedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	saved, err := o.rt.store.AppendMessage(ctx, core.Message{
+		SwarmID:    target.swarmID,
+		SenderName: "system",
+		ActorID:    "system",
+		OwnerID:    ownerID,
+		Mentions:   []string{parent},
+		Text:       text,
+		CreatedAt:  now,
+	})
+	if err != nil {
+		return
+	}
+	o.rt.bus.Publish(core.NewMessageEvent(saved))
+	if reason != "" {
+		o.rt.logf("成员静默结束回合未发帖 swarm=%s agent=%s parent=%s state=waiting reason=%s", target.swarmID, target.agentName, parent, reason)
+	} else {
+		o.rt.logf("成员静默结束回合未发帖 swarm=%s agent=%s parent=%s state=waiting", target.swarmID, target.agentName, parent)
+	}
 }
 
 func (o *observingRunner) Spawn(ctx context.Context, req core.SpawnRequest) (core.SessionHandle, error) {
@@ -1418,13 +1725,21 @@ func (o *observingRunner) Spawn(ctx context.Context, req core.SpawnRequest) (cor
 		return core.SessionHandle{}, err
 	}
 	req = o.attachAuthTokenEnv(req)
+	preAgentID := strings.TrimSpace(req.AgentID)
+	o.registerTurnState(req, preAgentID)
 	handle, err := o.Runner.Spawn(ctx, req)
 	if err != nil {
+		o.removeTurnState(preAgentID)
 		return core.SessionHandle{}, err
 	}
 	if strings.TrimSpace(handle.NodeID) == "" {
 		handle.NodeID = o.rt.nodeID
 	}
+	actualAgentID := preAgentID
+	if actualAgentID == "" {
+		actualAgentID = handle.AgentID
+	}
+	o.reconcileTurnStateID(req, preAgentID, actualAgentID)
 	harness := strings.TrimSpace(handle.Harness)
 	if harness == "" {
 		harness = strings.TrimSpace(req.Harness)
@@ -1454,13 +1769,21 @@ func (o *observingRunner) Fork(ctx context.Context, req core.ForkRequest) (core.
 		return core.SessionHandle{}, err
 	}
 	req.Spawn = o.attachAuthTokenEnv(req.Spawn)
+	preAgentID := strings.TrimSpace(req.Spawn.AgentID)
+	o.registerTurnState(req.Spawn, preAgentID)
 	handle, err := o.Runner.Fork(ctx, req)
 	if err != nil {
+		o.removeTurnState(preAgentID)
 		return core.SessionHandle{}, err
 	}
 	if strings.TrimSpace(handle.NodeID) == "" {
 		handle.NodeID = o.rt.nodeID
 	}
+	actualAgentID := preAgentID
+	if actualAgentID == "" {
+		actualAgentID = handle.AgentID
+	}
+	o.reconcileTurnStateID(req.Spawn, preAgentID, actualAgentID)
 	harness := strings.TrimSpace(handle.Harness)
 	if harness == "" {
 		harness = strings.TrimSpace(req.Spawn.Harness)
@@ -1472,6 +1795,45 @@ func (o *observingRunner) Fork(ctx context.Context, req core.ForkRequest) (core.
 	}
 	o.startWatching(req.Spawn, handle)
 	return handle, nil
+}
+
+func (o *observingRunner) SendTurn(ctx context.Context, handle core.SessionHandle, req core.TurnRequest) (string, error) {
+	var prevActive bool
+	o.mu.Lock()
+	if st := o.turnStates[handle.AgentID]; st != nil && isManagedWorkerRole(st.role) {
+		prevActive = st.turnActive
+		st.turnActive = true
+		st.postedInTurn = false
+		st.donePosted = false
+		st.cancelRequested = false
+		st.pendingTurnStarts++
+	}
+	o.mu.Unlock()
+
+	turnID, err := o.Runner.SendTurn(ctx, handle, req)
+	if err != nil {
+		o.mu.Lock()
+		if st := o.turnStates[handle.AgentID]; st != nil {
+			if st.pendingTurnStarts > 0 {
+				st.pendingTurnStarts--
+			}
+			if !prevActive && st.pendingTurnStarts == 0 {
+				st.turnActive = false
+			}
+		}
+		o.mu.Unlock()
+		return "", err
+	}
+	return turnID, nil
+}
+
+func (o *observingRunner) CancelTurn(ctx context.Context, handle core.SessionHandle, turnID string) error {
+	o.mu.Lock()
+	if st := o.turnStates[handle.AgentID]; st != nil {
+		st.cancelRequested = true
+	}
+	o.mu.Unlock()
+	return o.Runner.CancelTurn(ctx, handle, turnID)
 }
 
 func (o *observingRunner) validateSingleNodeTarget(nodeID string) error {
@@ -1489,6 +1851,10 @@ func (o *observingRunner) Kill(ctx context.Context, handle core.SessionHandle) e
 	o.mu.Lock()
 	ts, ok := o.sessions[handle.AgentID]
 	delete(o.sessions, handle.AgentID)
+	if st := o.turnStates[handle.AgentID]; st != nil {
+		st.cancelRequested = true
+		delete(o.turnStates, handle.AgentID)
+	}
 	o.mu.Unlock()
 
 	// 严格按「先取消 watcher -> 再注销 Arbiter 追踪 -> 最后 Kill 进程」顺序执行，
@@ -1532,6 +1898,10 @@ func (o *observingRunner) killAll(ctx context.Context) error {
 	for id, ts := range o.sessions {
 		list = append(list, ts)
 		delete(o.sessions, id)
+	}
+	for id, st := range o.turnStates {
+		st.cancelRequested = true
+		delete(o.turnStates, id)
 	}
 	o.mu.Unlock()
 
@@ -1724,10 +2094,14 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 
 				switch ev.Kind {
 				case core.RunnerEventTurnStarted:
+					o.onTurnStartedEvent(agentID)
 					if o.rt.delivery != nil {
 						o.rt.delivery.onTurnStarted(req.SwarmID, req.AgentName, agentID)
 					}
 				case core.RunnerEventTurnDone, core.RunnerEventTurnFailed:
+					if target, shouldAlert := o.consumeSilentTurnAlert(agentID); shouldAlert {
+						o.emitSilentTurnAlert(sessCtx, target, ev)
+					}
 					if o.rt.delivery != nil {
 						o.rt.delivery.onTurnIdle(req.SwarmID, req.AgentName, agentID)
 					}
@@ -1768,6 +2142,7 @@ func (o *observingRunner) startWatching(req core.SpawnRequest, handle core.Sessi
 					if cur, ok := o.sessions[handle.AgentID]; ok && cur.handle.SessionID == handle.SessionID {
 						delete(o.sessions, handle.AgentID)
 					}
+					delete(o.turnStates, agentID)
 					o.mu.Unlock()
 					return
 				}
