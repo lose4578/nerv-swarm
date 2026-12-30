@@ -1,9 +1,14 @@
 #!/bin/sh
-# nerv-swarm 一键安装脚本（同时安装无头内核 nerv-swarm 与可选 3D 观察窗 nerv-board）
+# nerv-swarm 一键安装脚本：
+#   1. 安装基础双二进制（无头内核 nerv-swarm + 可选 3D 观察窗 nerv-board）
+#   2. 自动检测本机已安装的 Agent 后端（Claude Code / Codex / Antigravity / OpenCode / Pi），
+#      默认全选已检测项，交互式允许用户取消或勾选并自动写入对应 MCP 配置。
+#
 # 用法：
 #   curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh -s -- --prefix /usr/local/bin
-#   curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh -s -- --version v0.1.0
+#   curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh -s -- --yes
+#   curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh -s -- --agents claude,codex
+#   curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh -s -- --no-mcp
 #   curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh -s -- --uninstall
 
 set -eu
@@ -13,17 +18,23 @@ PREFIX="${PREFIX:-$HOME/.local/bin}"
 VERSION="${NERV_SWARM_VERSION:-latest}"
 FROM_SOURCE="${NERV_SWARM_FROM_SOURCE:-0}"
 UNINSTALL=0
+SKIP_MCP=0
+AUTO_YES=0
+AGENTS=""
 
 usage() {
   cat <<EOF
 Usage: install.sh [options]
 
 Options:
-  --prefix <dir>      Install directory (default: \$HOME/.local/bin)
-  --version <tag>     Release version tag, e.g. v0.1.0 (default: latest)
-  --from-source       Build and install with 'go install' instead of prebuilt binaries
-  --uninstall         Remove nerv-swarm and nerv-board from install directory
-  -h, --help          Show this help message
+  --prefix <dir>       Install directory (default: \$HOME/.local/bin)
+  --version <tag>      Release version tag, e.g. v0.1.0 (default: latest)
+  --agents <list>      Explicit agent MCP targets (claude,codex,antigravity,opencode,pi,all,none)
+  -y, --yes            Non-interactive: configure MCP for all auto-detected agents
+  --no-mcp             Install binaries only; skip agent MCP setup
+  --from-source        Build and install with 'go install' instead of prebuilt binaries
+  --uninstall          Remove nerv-swarm MCP entries and uninstall binaries
+  -h, --help           Show this help message
 EOF
 }
 
@@ -38,6 +49,19 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { echo "Error: --version requires a tag" >&2; exit 1; }
       VERSION="$2"
       shift 2
+      ;;
+    --agents)
+      [ "$#" -ge 2 ] || { echo "Error: --agents requires a comma-separated list" >&2; exit 1; }
+      AGENTS="$2"
+      shift 2
+      ;;
+    -y|--yes)
+      AUTO_YES=1
+      shift
+      ;;
+    --no-mcp)
+      SKIP_MCP=1
+      shift
       ;;
     --from-source)
       FROM_SOURCE=1
@@ -60,23 +84,22 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$UNINSTALL" -eq 1 ]; then
-  rm -f "$PREFIX/nerv-swarm" "$PREFIX/nerv-board"
-  echo "Removed nerv-swarm and nerv-board from $PREFIX"
+  if [ "$SKIP_MCP" -eq 0 ] && [ -x "${PREFIX}/nerv-swarm" ]; then
+    "${PREFIX}/nerv-swarm" setup --uninstall --yes --binary "${PREFIX}/nerv-swarm" || true
+  fi
+  rm -f "${PREFIX}/nerv-swarm" "${PREFIX}/nerv-board"
+  echo "Removed nerv-swarm and nerv-board from ${PREFIX}"
   exit 0
 fi
 
-# 优先支持从源码构建
 install_from_source() {
   if ! command -v go >/dev/null 2>&1; then
     echo "Error: 'go' is required for --from-source (Go 1.27+)" >&2
     exit 1
   fi
   ref="$VERSION"
-  if [ "$ref" = "latest" ]; then
-    ref="latest"
-  fi
   mkdir -p "$PREFIX"
-  echo "Building nerv-swarm and nerv-board from source ($ref)..."
+  echo "Building nerv-swarm and nerv-board from source (${ref})..."
   GOBIN="$PREFIX" go install "github.com/${REPO}/cmd/nerv-swarm@${ref}"
   GOBIN="$PREFIX" go install "github.com/${REPO}/cmd/nerv-board@${ref}"
 }
@@ -88,7 +111,7 @@ detect_platform() {
     Linux)  OS="linux" ;;
     Darwin) OS="darwin" ;;
     *)
-      echo "Error: unsupported OS '$raw_os' (supported: Linux, macOS)" >&2
+      echo "Error: unsupported OS '${raw_os}' (supported: Linux, macOS)" >&2
       exit 1
       ;;
   esac
@@ -96,7 +119,7 @@ detect_platform() {
     x86_64|amd64)  ARCH="amd64" ;;
     aarch64|arm64) ARCH="arm64" ;;
     *)
-      echo "Error: unsupported architecture '$raw_arch' (supported: amd64, arm64)" >&2
+      echo "Error: unsupported architecture '${raw_arch}' (supported: amd64, arm64)" >&2
       exit 1
       ;;
   esac
@@ -173,9 +196,26 @@ else
 fi
 
 echo ""
-echo "Installed to ${PREFIX}:"
+echo "Installed binaries to ${PREFIX}:"
 echo "  - ${PREFIX}/nerv-swarm"
 echo "  - ${PREFIX}/nerv-board"
+
+# 第二步：自动探测本机 Agent 后端并引导用户选择要安装 MCP 的对象（默认全选，用户可取消）
+if [ "$SKIP_MCP" -eq 0 ]; then
+  if [ -n "$AGENTS" ]; then
+    "${PREFIX}/nerv-swarm" setup --binary "${PREFIX}/nerv-swarm" --agents "$AGENTS"
+  elif [ "$AUTO_YES" -eq 1 ]; then
+    "${PREFIX}/nerv-swarm" setup --binary "${PREFIX}/nerv-swarm" --yes
+  elif [ -t 0 ]; then
+    "${PREFIX}/nerv-swarm" setup --binary "${PREFIX}/nerv-swarm"
+  elif (exec </dev/tty >/dev/tty) 2>/dev/null; then
+    "${PREFIX}/nerv-swarm" setup --binary "${PREFIX}/nerv-swarm" </dev/tty >/dev/tty
+  else
+    echo ""
+    echo "Non-interactive terminal detected; skipping interactive MCP selection."
+    echo "Run '${PREFIX}/nerv-swarm setup' (or re-run with '--yes') to configure agent MCPs."
+  fi
+fi
 
 case ":${PATH}:" in
   *":${PREFIX}:"*) ;;
@@ -188,10 +228,6 @@ esac
 
 echo ""
 echo "Next steps:"
-echo "  nerv-swarm doctor                                   # Check local harnesses & env"
-echo "  nerv-swarm serve                                    # Start headless swarm kernel"
-echo "  nerv-board                                          # Open 3D terminal glass window"
-echo ""
-echo "Connect to your primary agent (MCP):"
-echo "  claude mcp add nerv-swarm -- nerv-swarm mcp         # Claude Code"
-echo "  codex mcp add nerv-swarm -- nerv-swarm mcp          # Codex"
+echo "  nerv-swarm serve          # Start headless swarm kernel"
+echo "  nerv-board                # Optional: open 3D terminal glass window"
+echo "  nerv-swarm setup          # Re-run agent MCP setup anytime"

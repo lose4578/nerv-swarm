@@ -57,26 +57,22 @@
 
 ## 快速开始
 
-### 1. 一键安装
+### 1. 一键安装（含 Agent MCP 自动检测与多选）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh
 ```
 
-自动检测 Linux / macOS 平台、校验 SHA-256 并将 `nerv-swarm` 与 `nerv-board` 安装到 `~/.local/bin`。支持通过 `sh -s -- --prefix <目录>`、`--from-source` 或 `--uninstall` 自定义。
+自动下载并校验 Linux / macOS 预编译的 `nerv-swarm` 与 `nerv-board`，安装完成后**自动检测本机已安装的 Agent 后端**（`Claude Code`、`Codex`、`Antigravity`、`OpenCode`、`Pi`），弹出交互勾选清单（**默认全选已检测项，可输入序号取消**），无损写入对应 MCP 配置、绝不破坏你原有的个人 MCP。
 
-### 2. 启动并接入你的主 Agent
+- 随时重新配置或卸载 MCP：`nerv-swarm setup`（支持 `--yes`、`--agents claude,codex`、`--dry-run`、`--uninstall`）
+- 无交互全自动 / 仅装基础组件：追加 `| sh -s -- --yes` 或 `| sh -s -- --no-mcp`
 
-```bash
-nerv-swarm serve                                # 启动无头蜂群内核（127.0.0.1:7620）
-nerv-board                                      # 可选：打开 3D 分层终端观察窗（--demo 可离线预览）
-```
-
-一行注册到你的主 Agent（自动探测 `~/.nerv-swarm/serve.addr` 共享控制面）：
+### 2. 启动内核与可选观察窗
 
 ```bash
-claude mcp add nerv-swarm -- nerv-swarm mcp     # Claude Code
-codex mcp add nerv-swarm -- nerv-swarm mcp      # Codex
+nerv-swarm serve                # 启动无头蜂群内核（127.0.0.1:7620）
+nerv-board                      # 可选：打开 3D 分层终端观察窗（--demo 可离线预览）
 ```
 
 > **常用键位：** `1`~`4` 成员 / 聊天 / 裁决与交付 / 盲评辩论 · `v` 归档原文 · `d` Diff · `F` 活记忆 · `M` 全局拓扑 · `I` 升级队列 · `m` 主对话 · `Space` 菜单

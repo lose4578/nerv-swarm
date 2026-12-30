@@ -62,6 +62,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runStatus(ctx, args[1:], stdout, stderr)
 	case "doctor":
 		return runDoctor(ctx, args[1:], stdout, stderr)
+	case "setup":
+		return runSetup(ctx, args[1:], stdin, stdout, stderr)
 	case "version", "-v", "--version":
 		_, err := fmt.Fprintf(stdout, "nerv-swarm %s\n", app.Version)
 		return err
@@ -586,6 +588,7 @@ func printUsage(w io.Writer) {
   nerv-swarm mcp    [--addr http://127.0.0.1:7620] [--token ...] [--harness-env ...] [--data-dir ~/.nerv-swarm] [--work-dir .]
   nerv-swarm status [--addr http://127.0.0.1:7620] [--token ...]
   nerv-swarm doctor [--harness-env ...] [--data-dir ~/.nerv-swarm] [--json]
+  nerv-swarm setup  [--agents claude,codex,...] [--yes] [--all] [--uninstall] [--dry-run] [--json]
   nerv-swarm holder [holder 参数]
   nerv-swarm version
 

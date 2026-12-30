@@ -57,26 +57,22 @@
 
 ## Quick Start
 
-### 1. Install
+### 1. One-Line Install
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh
 ```
 
-Installs prebuilt `nerv-swarm` and `nerv-board` binaries to `~/.local/bin` on Linux & macOS (SHA-256 verified). Use `--prefix <dir>`, `--from-source`, or `--uninstall` via `sh -s -- ...`.
+Automatically downloads SHA-256 verified `nerv-swarm` and `nerv-board` binaries (Linux & macOS), then **auto-detects installed agent backends** (`Claude Code`, `Codex`, `Antigravity`, `OpenCode`, `Pi`) with an interactive checklist (**all detected agents pre-selected by default** — toggle off any you don't want).
 
-### 2. Start & Connect Your Agent
+- Re-run MCP setup anytime: `nerv-swarm setup` (supports `--yes`, `--agents claude,codex`, `--dry-run`, `--uninstall`)
+- Non-interactive / binaries only: append `| sh -s -- --yes` or `| sh -s -- --no-mcp`
 
-```bash
-nerv-swarm serve                                # Start headless kernel (127.0.0.1:7620)
-nerv-board                                      # Optional: open 3D terminal glass window (--demo to preview)
-```
-
-Register the MCP server in your primary agent (auto-discovers `~/.nerv-swarm/serve.addr`):
+### 2. Start & Observe
 
 ```bash
-claude mcp add nerv-swarm -- nerv-swarm mcp     # Claude Code
-codex mcp add nerv-swarm -- nerv-swarm mcp      # Codex
+nerv-swarm serve                # Start headless kernel (127.0.0.1:7620)
+nerv-board                      # Optional: open 3D terminal glass window (--demo to preview offline)
 ```
 
 > **TUI Keybindings:** `1`–`4` Agents / Chat / Arbiter & Delivery / Blind Debates · `v` Artifacts · `d` Diff · `F` Memory · `M` Topology · `I` Escalations · `m` Chat · `Space` Palette
