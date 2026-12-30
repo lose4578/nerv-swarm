@@ -44,18 +44,40 @@ func (e *Engine) handlePost(ctx context.Context, call CallContext, rawArgs json.
 		return nil, err
 	}
 
-	channel, toMentions, err := parsePostTarget(args.To)
+	target, err := parsePostTarget(args.To, call.AgentName)
 	if err != nil {
 		return nil, err
 	}
-	// 私聊通道 dm:<peer> 严格仅唤醒目标 <peer>，避免私聊正文中提及第三人导致误唤醒；
+	// 私聊通道以双向规范键 dm:<min>:<max> 落盘且严格仅唤醒对方，避免私聊正文中提及第三人导致误唤醒；
 	// 非私聊通道在 Spill 裁剪前从完整原文提取否定语境感知的 @name 列表。
-	var mentions []string
-	if strings.HasPrefix(channel, "dm:") {
-		mentions = dedupeStrings(toMentions)
+	var (
+		mentions          []string
+		bodyMentions      []string
+		unmatchedMentions []string
+		mentionHints      map[string][]string
+	)
+	if target.isDM {
+		mentions = dedupeStrings(target.mentions)
 	} else {
-		mentions = dedupeStrings(append(toMentions, core.ExtractMentions(args.Text)...))
+		bodyMentions = core.ExtractMentions(args.Text)
+		mentions = dedupeStrings(append(append([]string(nil), target.mentions...), bodyMentions...))
 	}
+
+	// P0-4 分级 @mention 校验与提示：显式 to 拼错硬拒并附候选成员；正文未知 @word 绝不拒发，仅回传提示。
+	if target.explicitTarget != "" || len(bodyMentions) > 0 {
+		dir, dirErr := e.buildMentionDirectory(ctx, swarm.ID)
+		if dirErr != nil {
+			return nil, dirErr
+		}
+		if err := dir.validateExplicitTarget(target); err != nil {
+			return nil, err
+		}
+		if len(bodyMentions) > 0 {
+			unmatchedMentions, mentionHints = dir.inspectBodyMentions(bodyMentions)
+		}
+	}
+
+	channel := target.channel
 
 	// 处理受限目录大文件直读入柜（attach_paths）。
 	refs := dedupeStrings(args.Refs)
@@ -191,35 +213,271 @@ func (e *Engine) handlePost(ctx context.Context, call CallContext, rawArgs json.
 	if memoryURI != "" {
 		resp["memory_uri"] = memoryURI
 	}
+	if len(unmatchedMentions) > 0 {
+		resp["unmatched_mentions"] = unmatchedMentions
+	}
+	if len(mentionHints) > 0 {
+		resp["mention_hints"] = mentionHints
+	}
 	return resp, nil
 }
 
-func parsePostTarget(rawTo string) (channel string, mentions []string, err error) {
+type postTarget struct {
+	channel        string
+	mentions       []string
+	explicitTarget string
+	isDM           bool
+}
+
+func parsePostTarget(rawTo, callerName string) (postTarget, error) {
 	to := strings.TrimSpace(rawTo)
 	if to == "" {
-		return "", nil, nil
+		return postTarget{}, nil
 	}
 	switch {
 	case strings.HasPrefix(to, "#"):
 		if len(to) == 1 {
-			return "", nil, fmt.Errorf("%w: 频道名不能为空 %q", core.ErrInvalidArgument, to)
+			return postTarget{}, fmt.Errorf("%w: 频道名不能为空 %q", core.ErrInvalidArgument, to)
 		}
-		return to, nil, nil
-	case strings.HasPrefix(strings.ToLower(to), "dm:"):
-		peer := strings.ToLower(strings.TrimSpace(to[3:]))
-		if peer == "" {
-			return "", nil, fmt.Errorf("%w: 私聊目标不能为空 %q", core.ErrInvalidArgument, to)
+		return postTarget{channel: to}, nil
+	case core.IsDMChannel(to):
+		a, b, canonical := core.ParseDMChannel(to)
+		if a == "" {
+			return postTarget{}, fmt.Errorf("%w: 私聊目标格式非法 %q", core.ErrInvalidArgument, to)
 		}
-		return "dm:" + peer, []string{peer}, nil
+		peer := a
+		if canonical {
+			self := strings.ToLower(strings.TrimSpace(callerName))
+			switch self {
+			case a:
+				peer = b
+			case b:
+				peer = a
+			default:
+				return postTarget{}, fmt.Errorf("%w: 无权向第三方私聊频道 %q 发帖", core.ErrUnauthorized, to)
+			}
+		}
+		canonCh := core.CanonicalDMChannel(callerName, peer)
+		if canonCh == "" {
+			return postTarget{}, fmt.Errorf("%w: 私聊目标不能为空 %q", core.ErrInvalidArgument, to)
+		}
+		return postTarget{
+			channel:        canonCh,
+			mentions:       []string{peer},
+			explicitTarget: peer,
+			isDM:           true,
+		}, nil
 	case strings.HasPrefix(to, "@"):
 		target := strings.ToLower(strings.TrimSpace(to[1:]))
 		if target == "" {
-			return "", nil, fmt.Errorf("%w: @目标不能为空 %q", core.ErrInvalidArgument, to)
+			return postTarget{}, fmt.Errorf("%w: @目标不能为空 %q", core.ErrInvalidArgument, to)
 		}
-		return "", []string{target}, nil
+		return postTarget{
+			mentions:       []string{target},
+			explicitTarget: target,
+		}, nil
 	default:
-		return "", []string{strings.ToLower(to)}, nil
+		target := strings.ToLower(to)
+		return postTarget{
+			mentions:       []string{target},
+			explicitTarget: target,
+		}, nil
 	}
+}
+
+const (
+	mentionRecentHumanLookback = 100
+	maxMentionEditDistance     = 2
+	maxMentionHintsPerWord     = 3
+)
+
+type mentionDirectory struct {
+	dmTargets      map[string]struct{}
+	mentionTargets map[string]struct{}
+}
+
+// buildMentionDirectory 聚合当前群内合法的私聊与 @mention 目标：
+// 非 killed 活跃/可复活成员、编号组前缀、all、human 以及群内近期发过言的人类 SenderName。
+func (e *Engine) buildMentionDirectory(ctx context.Context, swarmID string) (mentionDirectory, error) {
+	agents, err := e.store.ListAgents(ctx, swarmID)
+	if err != nil {
+		return mentionDirectory{}, fmt.Errorf("查询群成员失败: %w", err)
+	}
+	dir := mentionDirectory{
+		dmTargets:      map[string]struct{}{"human": {}},
+		mentionTargets: map[string]struct{}{"all": {}, "human": {}},
+	}
+	allAgents := make(map[string]struct{}, len(agents))
+	for _, a := range agents {
+		name := strings.ToLower(strings.TrimSpace(a.Name))
+		if name == "" {
+			continue
+		}
+		allAgents[name] = struct{}{}
+		if a.State == core.AgentStateKilled {
+			continue
+		}
+		dir.dmTargets[name] = struct{}{}
+		dir.mentionTargets[name] = struct{}{}
+		if prefix, ok := extractGroupPrefix(name); ok {
+			dir.mentionTargets[prefix] = struct{}{}
+		}
+	}
+
+	// 纳入群内近期发过言的人类 SenderName，同时排除所有已注册 Agent（含已 killed 成员）与 arbiter。
+	res, err := e.store.ReadMessages(ctx, core.ReadMessagesQuery{
+		SwarmID:            swarmID,
+		Tail:               mentionRecentHumanLookback,
+		IncludeAllChannels: true,
+	})
+	if err != nil {
+		return mentionDirectory{}, fmt.Errorf("读取群内近期发言者失败: %w", err)
+	}
+	for _, m := range res.Messages {
+		sender := strings.ToLower(strings.TrimSpace(m.SenderName))
+		if sender == "" {
+			continue
+		}
+		if _, isAgent := allAgents[sender]; isAgent {
+			continue
+		}
+		if strings.HasPrefix(sender, "arbiter") {
+			continue
+		}
+		dir.dmTargets[sender] = struct{}{}
+		dir.mentionTargets[sender] = struct{}{}
+	}
+	return dir, nil
+}
+
+func (d mentionDirectory) validateExplicitTarget(target postTarget) error {
+	if target.explicitTarget == "" {
+		return nil
+	}
+	pool := d.mentionTargets
+	label := "@" + target.explicitTarget
+	if target.isDM {
+		pool = d.dmTargets
+		label = "dm:" + target.explicitTarget
+	}
+	if _, ok := pool[target.explicitTarget]; ok {
+		return nil
+	}
+	candidates := sortedMapKeys(pool)
+	hints := closestMentionCandidates(target.explicitTarget, candidates, maxMentionEditDistance, maxMentionHintsPerWord)
+	if len(hints) > 0 {
+		return fmt.Errorf("%w: 显式目标 %q 未命中群内有效成员（可能是：%s；合法候选：%s）",
+			core.ErrInvalidArgument, label, strings.Join(hints, ", "), strings.Join(candidates, ", "))
+	}
+	return fmt.Errorf("%w: 显式目标 %q 未命中群内有效成员（合法候选：%s）",
+		core.ErrInvalidArgument, label, strings.Join(candidates, ", "))
+}
+
+func (d mentionDirectory) inspectBodyMentions(bodyMentions []string) ([]string, map[string][]string) {
+	var (
+		unmatched  []string
+		hints      map[string][]string
+		candidates []string
+	)
+	for _, m := range bodyMentions {
+		if _, ok := d.mentionTargets[m]; ok {
+			continue
+		}
+		unmatched = append(unmatched, m)
+		if candidates == nil {
+			candidates = sortedMapKeys(d.mentionTargets)
+		}
+		if closeMatches := closestMentionCandidates(m, candidates, maxMentionEditDistance, maxMentionHintsPerWord); len(closeMatches) > 0 {
+			if hints == nil {
+				hints = make(map[string][]string)
+			}
+			hints[m] = closeMatches
+		}
+	}
+	return unmatched, hints
+}
+
+func extractGroupPrefix(name string) (string, bool) {
+	idx := strings.LastIndexByte(name, '-')
+	if idx <= 0 || idx >= len(name)-1 {
+		return "", false
+	}
+	suffix := name[idx+1:]
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return "", false
+		}
+	}
+	return name[:idx], true
+}
+
+func sortedMapKeys(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func closestMentionCandidates(word string, candidates []string, maxDist, maxResults int) []string {
+	type scored struct {
+		name string
+		dist int
+	}
+	var hits []scored
+	for _, cand := range candidates {
+		if cand == word {
+			continue
+		}
+		if d := levenshteinDistance(word, cand); d <= maxDist {
+			hits = append(hits, scored{name: cand, dist: d})
+		}
+	}
+	if len(hits) == 0 {
+		return nil
+	}
+	slices.SortFunc(hits, func(a, b scored) int {
+		if a.dist != b.dist {
+			return a.dist - b.dist
+		}
+		return strings.Compare(a.name, b.name)
+	})
+	if maxResults > 0 && len(hits) > maxResults {
+		hits = hits[:maxResults]
+	}
+	out := make([]string, len(hits))
+	for i, h := range hits {
+		out[i] = h.name
+	}
+	return out
+}
+
+func levenshteinDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	curr := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		curr[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 0
+			if ra[i-1] != rb[j-1] {
+				cost = 1
+			}
+			curr[j] = min(prev[j]+1, curr[j-1]+1, prev[j-1]+cost)
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(rb)]
 }
 
 func (e *Engine) resolveCallerWorkDir(ctx context.Context, swarm core.SwarmInfo, call CallContext) string {
@@ -376,6 +634,45 @@ type readArgs struct {
 	Limit   int     `json:"limit,omitempty"`
 }
 
+func canReadAllChannels(call CallContext) bool {
+	if call.Role == RoleWorker {
+		return false
+	}
+	return call.Role == RoleCoordinator ||
+		call.Role == RoleArbiter ||
+		call.AgentRole == core.AgentRoleCoordinator ||
+		call.AgentRole == core.AgentRoleArbiter ||
+		call.Actor.Kind == core.ActorKindHuman
+}
+
+// resolveReadDMChannel 规范化读板/等待入参的私聊频道并执行参与者 ACL 校验：
+//   - 单段 dm:<peer> 与调用者配对为规范键 dm:<min>:<max>；
+//   - 双段 dm:<a>:<b> 允许 Coordinator/人类/Arbiter 直查，Worker 必须为参与者之一否则返回 ErrUnauthorized。
+func resolveReadDMChannel(rawChannel string, call CallContext, includeAll bool) (string, error) {
+	ch := strings.TrimSpace(rawChannel)
+	if ch == "" || !core.IsDMChannel(ch) {
+		return ch, nil
+	}
+	a, b, canonical := core.ParseDMChannel(ch)
+	if a == "" {
+		return "", fmt.Errorf("%w: 非法私聊频道 %q", core.ErrInvalidArgument, rawChannel)
+	}
+	if canonical {
+		if !includeAll {
+			self := strings.ToLower(strings.TrimSpace(call.AgentName))
+			if self != a && self != b {
+				return "", fmt.Errorf("%w: 无权读取第三方私聊频道 %q", core.ErrUnauthorized, rawChannel)
+			}
+		}
+		return core.CanonicalDMChannel(a, b), nil
+	}
+	canonCh := core.CanonicalDMChannel(call.AgentName, a)
+	if canonCh == "" {
+		return "", fmt.Errorf("%w: 非法私聊频道 %q", core.ErrInvalidArgument, rawChannel)
+	}
+	return canonCh, nil
+}
+
 func (e *Engine) handleRead(ctx context.Context, call CallContext, rawArgs json.RawMessage) (any, error) {
 	var args readArgs
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
@@ -392,18 +689,31 @@ func (e *Engine) handleRead(ctx context.Context, call CallContext, rawArgs json.
 		return nil, err
 	}
 
+	rawChannel := strings.TrimSpace(args.Channel)
+	includeAll := canReadAllChannels(call)
+	viewerName := ""
+	if !includeAll {
+		viewerName = strings.TrimSpace(call.AgentName)
+	}
+	queryChannel, err := resolveReadDMChannel(rawChannel, call, includeAll)
+	if err != nil {
+		return nil, err
+	}
+
 	limit := args.Limit
 	if limit == 0 && len(args.Seqs) == 0 && args.Tail == 0 {
 		limit = 20
 	}
 
 	res, err := e.store.ReadMessages(ctx, core.ReadMessagesQuery{
-		SwarmID: swarm.ID,
-		Channel: strings.TrimSpace(args.Channel),
-		Since:   args.Since,
-		Seqs:    args.Seqs,
-		Tail:    args.Tail,
-		Limit:   limit,
+		SwarmID:            swarm.ID,
+		Channel:            queryChannel,
+		ViewerName:         viewerName,
+		IncludeAllChannels: includeAll,
+		Since:              args.Since,
+		Seqs:               args.Seqs,
+		Tail:               args.Tail,
+		Limit:              limit,
 	})
 	if err != nil {
 		return nil, err
@@ -412,18 +722,32 @@ func (e *Engine) handleRead(ctx context.Context, call CallContext, rawArgs json.
 	if msgs == nil {
 		msgs = []core.Message{}
 	}
-	var seenSeq int64
-	for _, m := range msgs {
-		if m.Seq > seenSeq {
-			seenSeq = m.Seq
+
+	// 仅无过滤连续前扫才推进全局连续水位，带 channel/seqs/tail 或跳号 since 的局部读仅精准摘除本次返回的 seq。
+	prevSeen := e.getMemberSeenSeq(ctx, swarm.ID, call.AgentName)
+	if rawChannel == "" && len(args.Seqs) == 0 && args.Tail == 0 && args.Since <= prevSeen {
+		var seenSeq int64
+		for _, m := range msgs {
+			if m.Seq > seenSeq {
+				seenSeq = m.Seq
+			}
 		}
+		if !res.Truncated && res.Head > seenSeq {
+			seenSeq = res.Head
+		}
+		if seenSeq > 0 {
+			e.advanceMemberCursor(swarm.ID, call.AgentName, seenSeq)
+		}
+	} else if len(msgs) > 0 {
+		returnedSeqs := make([]int64, 0, len(msgs))
+		for _, m := range msgs {
+			if m.Seq > 0 {
+				returnedSeqs = append(returnedSeqs, m.Seq)
+			}
+		}
+		e.markMemberSeqsSeen(swarm.ID, call.AgentName, returnedSeqs)
 	}
-	if len(args.Seqs) == 0 && strings.TrimSpace(args.Channel) == "" && !res.Truncated && res.Head > seenSeq {
-		seenSeq = res.Head
-	}
-	if seenSeq > 0 {
-		e.advanceMemberCursor(swarm.ID, call.AgentName, seenSeq)
-	}
+
 	return map[string]any{
 		"messages":  msgs,
 		"head":      res.Head,
@@ -465,6 +789,12 @@ func (e *Engine) handleWait(ctx context.Context, call CallContext, rawArgs json.
 		return nil, err
 	}
 
+	rawChannel := strings.TrimSpace(args.Channel)
+	waitChannel, err := resolveReadDMChannel(rawChannel, call, canReadAllChannels(call))
+	if err != nil {
+		return nil, err
+	}
+
 	mentionsOnly := true
 	if args.MentionsOnly != nil {
 		mentionsOnly = *args.MentionsOnly
@@ -479,7 +809,7 @@ func (e *Engine) handleWait(ctx context.Context, call CallContext, rawArgs json.
 	events, err := e.bus.Wait(waitCtx, core.WaitFilter{
 		SwarmID:      swarm.ID,
 		MemberName:   call.AgentName,
-		Channel:      strings.TrimSpace(args.Channel),
+		Channel:      waitChannel,
 		Since:        args.Since,
 		MentionsOnly: mentionsOnly,
 	})
@@ -502,10 +832,14 @@ func (e *Engine) handleWait(ctx context.Context, call CallContext, rawArgs json.
 	}
 
 	msgs := make([]core.Message, 0, len(events))
+	returnedSeqs := make([]int64, 0, len(events))
 	var maxSeq int64
 	for _, ev := range events {
 		if ev.Seq > maxSeq {
 			maxSeq = ev.Seq
+		}
+		if ev.Seq > 0 {
+			returnedSeqs = append(returnedSeqs, ev.Seq)
 		}
 		if ev.Message != nil {
 			msgs = append(msgs, *ev.Message)
@@ -519,7 +853,12 @@ func (e *Engine) handleWait(ctx context.Context, call CallContext, rawArgs json.
 		head = maxSeq
 	}
 	if maxSeq > 0 {
-		e.advanceMemberCursor(swarm.ID, call.AgentName, maxSeq)
+		prevSeen := e.getMemberSeenSeq(ctx, swarm.ID, call.AgentName)
+		if rawChannel == "" && args.Since <= prevSeen {
+			e.advanceMemberCursor(swarm.ID, call.AgentName, maxSeq)
+		} else {
+			e.markMemberSeqsSeen(swarm.ID, call.AgentName, returnedSeqs)
+		}
 	}
 	return map[string]any{
 		"status":   "events",
@@ -666,9 +1005,16 @@ func (e *Engine) recallByURI(ctx context.Context, call CallContext, uri string, 
 		if err != nil || seq <= 0 {
 			return nil, fmt.Errorf("%w: 非法消息 URI %q", core.ErrInvalidArgument, uri)
 		}
+		includeAll := canReadAllChannels(call)
+		viewerName := ""
+		if !includeAll {
+			viewerName = strings.TrimSpace(call.AgentName)
+		}
 		res, err := e.store.ReadMessages(ctx, core.ReadMessagesQuery{
-			SwarmID: swarm.ID,
-			Seqs:    []int64{seq},
+			SwarmID:            swarm.ID,
+			ViewerName:         viewerName,
+			IncludeAllChannels: includeAll,
+			Seqs:               []int64{seq},
 		})
 		if err != nil {
 			return nil, err

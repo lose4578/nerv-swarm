@@ -91,12 +91,14 @@ type Runner interface {
 
 // ReadMessagesQuery 定义顺序消息流的增量游标、定点回溯或尾部读取条件。
 type ReadMessagesQuery struct {
-	SwarmID string  `json:"swarm_id"`
-	Channel string  `json:"channel,omitempty"`
-	Since   int64   `json:"since,omitempty"`
-	Seqs    []int64 `json:"seqs,omitempty"`
-	Tail    int     `json:"tail,omitempty"`
-	Limit   int     `json:"limit,omitempty"`
+	SwarmID            string  `json:"swarm_id"`
+	Channel            string  `json:"channel,omitempty"`
+	ViewerName         string  `json:"viewer_name,omitempty"`
+	IncludeAllChannels bool    `json:"include_all_channels,omitempty"`
+	Since              int64   `json:"since,omitempty"`
+	Seqs               []int64 `json:"seqs,omitempty"`
+	Tail               int     `json:"tail,omitempty"`
+	Limit              int     `json:"limit,omitempty"`
 }
 
 // ReadMessagesResult 始终返回权威 Head 游标以遵循截断游标铁律。

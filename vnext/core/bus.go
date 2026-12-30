@@ -214,11 +214,17 @@ func matchesWaitFilter(ev BusEvent, f WaitFilter) bool {
 	if ev.SwarmID != f.SwarmID || ev.Seq <= f.Since {
 		return false
 	}
-	if f.Channel != "" && ev.Channel != f.Channel {
+	if f.Channel != "" && !channelMatchesWaitFilter(ev.Channel, ev.Sender, f.Channel) {
 		return false
 	}
 	if f.MemberName != "" && strings.EqualFold(ev.Sender, f.MemberName) {
 		return false
+	}
+	// 非主控成员绝不能通过 wait（含 mentions_only=false）窃听第三方私聊。
+	if IsDMChannel(ev.Channel) && f.MemberName != "" && !strings.EqualFold(f.MemberName, "coordinator") {
+		if !DMChannelInvolves(ev.Channel, ev.Sender, f.MemberName) {
+			return false
+		}
 	}
 	if !f.MentionsOnly {
 		return true
@@ -226,7 +232,7 @@ func matchesWaitFilter(ev BusEvent, f WaitFilter) bool {
 	if strings.EqualFold(f.MemberName, "coordinator") && ev.Message != nil && ev.Message.Done {
 		return true
 	}
-	if strings.EqualFold(ev.Channel, "dm:"+f.MemberName) {
+	if DMChannelInvolves(ev.Channel, ev.Sender, f.MemberName) {
 		return true
 	}
 	for _, m := range ev.Mentions {
@@ -235,6 +241,26 @@ func matchesWaitFilter(ev BusEvent, f WaitFilter) bool {
 		}
 	}
 	return false
+}
+
+// channelMatchesWaitFilter 判定事件频道是否命中等待过滤频道，支持规范双段私聊兼容历史单段行。
+func channelMatchesWaitFilter(evChannel, evSender, filterChannel string) bool {
+	if evChannel == filterChannel {
+		return true
+	}
+	a, b, canonical := ParseDMChannel(filterChannel)
+	if !canonical {
+		return false
+	}
+	ea, eb, ec := ParseDMChannel(evChannel)
+	if ea == "" {
+		return false
+	}
+	if ec {
+		return ea == a && eb == b
+	}
+	sender := strings.ToLower(strings.TrimSpace(evSender))
+	return (ea == a && sender == b) || (ea == b && sender == a)
 }
 
 // matchesGroupPrefix 判定形如 worker-1 的编号成员是否命中组前缀 @worker。

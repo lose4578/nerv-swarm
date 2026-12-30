@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	defaultDeliverySendTimeout = 10 * time.Second
-	maxWaitHandledSeqsPerAgent = 64
+	defaultDeliverySendTimeout  = 10 * time.Second
+	maxWaitHandledSeqsPerAgent  = 64
+	maxExplicitSeenSeqsPerAgent = 256
 )
 
 // deliveryBus 是 core.EventBus 的极薄包装：在底层 MemoryBus.Publish 唤醒阻塞中的 MCP wait
@@ -58,6 +59,8 @@ type deliveryTarget struct {
 
 	// 记录发布瞬间已由活跃 MCP wait 接管的消息 seq，防止异步消费时重复 SendTurn。
 	waitHandled map[int64]struct{}
+	// 记录通过局部读精确确认已读的单条 seq（严禁推高全局 seenSeq 吞掉其他未读）。
+	seenSeqs map[int64]struct{}
 }
 
 // deliveryPump 订阅 EventBus 的 BusEventMessage，为所有活跃受管 Worker/Verifier 提供确定性 @mention / DM 推送唤醒：
@@ -222,7 +225,7 @@ func (p *deliveryPump) syncAgentMeta(ag core.AgentInfo) {
 	}
 }
 
-// advanceSeen 在目标成员主动调用 MCP read / post / wait 消费或产出消息后推进已见游标，
+// advanceSeen 在目标成员主动调用 MCP 无过滤连续 read / post / wait 消费或产出消息后推进已见游标，
 // 并立即剪除队列中所有 seq <= seenSeq 的陈旧待投递项，避免回合结束时重复唤醒。
 func (p *deliveryPump) advanceSeen(swarmID, agentName string, seq int64) {
 	if p == nil || seq <= 0 {
@@ -238,7 +241,67 @@ func (p *deliveryPump) advanceSeen(swarmID, agentName string, seq int64) {
 	if seq > t.seenSeq {
 		t.seenSeq = seq
 	}
+	if len(t.seenSeqs) > 0 {
+		for s := range t.seenSeqs {
+			if s <= t.seenSeq {
+				delete(t.seenSeqs, s)
+			}
+		}
+	}
 	p.pruneSeenLocked(t)
+}
+
+// markSeqsSeen 仅从待投递队列精确摘除本次局部读返回的 seq 集合，绝不推高连续水位 t.seenSeq，
+// 防止带 channel/seqs/tail 或跳号 since 的局部读吞掉其他未读消息。
+func (p *deliveryPump) markSeqsSeen(swarmID, agentName string, seqs []int64) {
+	if p == nil || len(seqs) == 0 {
+		return
+	}
+	seenSet := make(map[int64]struct{}, len(seqs))
+	for _, seq := range seqs {
+		if seq > 0 {
+			seenSet[seq] = struct{}{}
+		}
+	}
+	if len(seenSet) == 0 {
+		return
+	}
+	key := fpKey(swarmID, agentName)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	t, ok := p.targets[key]
+	if !ok {
+		return
+	}
+	if len(t.queue) > 0 {
+		kept := t.queue[:0]
+		for _, m := range t.queue {
+			if _, drop := seenSet[m.Seq]; drop {
+				continue
+			}
+			kept = append(kept, m)
+		}
+		for i := len(kept); i < len(t.queue); i++ {
+			t.queue[i] = core.Message{}
+		}
+		if len(kept) == 0 {
+			t.queue = nil
+		} else {
+			t.queue = kept
+		}
+	}
+	for seq := range seenSet {
+		if seq <= t.seenSeq {
+			continue
+		}
+		if t.seenSeqs == nil {
+			t.seenSeqs = make(map[int64]struct{}, len(seenSet))
+		}
+		if len(t.seenSeqs) >= maxExplicitSeenSeqsPerAgent {
+			clear(t.seenSeqs)
+		}
+		t.seenSeqs[seq] = struct{}{}
+	}
 }
 
 func (p *deliveryPump) pruneSeenLocked(t *deliveryTarget) {
@@ -388,6 +451,12 @@ func (p *deliveryPump) handleMessage(msg core.Message) {
 				continue
 			}
 		}
+		if t.seenSeqs != nil {
+			if _, alreadySeen := t.seenSeqs[msg.Seq]; alreadySeen {
+				delete(t.seenSeqs, msg.Seq)
+				continue
+			}
+		}
 		if p.isWaiting != nil && p.isWaiting(t.swarmID, t.agentName) {
 			continue
 		}
@@ -457,7 +526,7 @@ func (p *deliveryPump) flushLocked(t *deliveryTarget) {
 }
 
 // messageMatchesAgent 判定一条群板消息是否应唤醒目标受管成员：
-// 发送者本人跳过；命中 dm:<name>、@all、@<name> 或数字后缀组前缀 @<prefix>（如 worker-1 命中 @worker）返回 true。
+// 发送者本人跳过；私聊频道仅由 core.DMChannelInvolves 裁决参与者；非私聊频道命中 @all、@<name> 或数字后缀组前缀 @<prefix> 返回 true。
 func messageMatchesAgent(msg core.Message, agentName string) bool {
 	name := strings.TrimSpace(agentName)
 	if name == "" {
@@ -466,8 +535,8 @@ func messageMatchesAgent(msg core.Message, agentName string) bool {
 	if strings.EqualFold(strings.TrimSpace(msg.SenderName), name) {
 		return false
 	}
-	if strings.EqualFold(strings.TrimSpace(msg.Channel), "dm:"+name) {
-		return true
+	if core.IsDMChannel(msg.Channel) {
+		return core.DMChannelInvolves(msg.Channel, msg.SenderName, name)
 	}
 	for _, m := range msg.Mentions {
 		if strings.EqualFold(m, "all") || strings.EqualFold(m, name) || matchesGroupPrefix(name, m) {

@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -51,12 +52,19 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg core.Message) (core
 	}
 
 	err = s.proj.ApplyBatch(ctx, func(tx *localstore.ProjectionTx) error {
-		var curSeq int64
-		if err := tx.QueryRow(ctx,
-			"SELECT COALESCE(MAX(seq), 0) FROM vnext_messages WHERE swarm_id = ?",
+		var (
+			curSeq        int64
+			prevCreatedNS int64
+		)
+		rowErr := tx.QueryRow(ctx,
+			"SELECT seq, created_at FROM vnext_messages WHERE swarm_id = ? ORDER BY seq DESC LIMIT 1",
 			msg.SwarmID,
-		).Scan(&curSeq); err != nil {
-			return err
+		).Scan(&curSeq, &prevCreatedNS)
+		if rowErr != nil && !errors.Is(rowErr, sql.ErrNoRows) {
+			return rowErr
+		}
+		if rowErr == nil && prevCreatedNS > msg.CreatedAt.UnixNano() {
+			msg.CreatedAt = nanoToUTC(prevCreatedNS)
 		}
 		msg.Seq = curSeq + 1
 
@@ -130,8 +138,11 @@ func (s *SQLiteStore) ReadMessages(ctx context.Context, q core.ReadMessagesQuery
 		return core.ReadMessagesResult{Head: 0}, nil
 	}
 
+	channel := strings.TrimSpace(q.Channel)
+	viewer := strings.ToLower(strings.TrimSpace(q.ViewerName))
+
 	var sb strings.Builder
-	args := make([]any, 0, len(uniqueSeqs)+5)
+	args := make([]any, 0, len(uniqueSeqs)+10)
 	sb.WriteString(`
 SELECT swarm_id, seq, channel, sender_name, actor_id, owner_id,
        mentions_json, text, summary, spilled_uri, links_json, refs_json,
@@ -140,9 +151,57 @@ FROM vnext_messages
 WHERE swarm_id = ? AND seq <= ?`)
 	args = append(args, q.SwarmID, head)
 
-	if q.Channel != "" {
-		sb.WriteString(" AND channel = ?")
-		args = append(args, q.Channel)
+	if channel != "" {
+		if a, b, canonical := core.ParseDMChannel(channel); canonical {
+			if !q.IncludeAllChannels && viewer != "" && viewer != a && viewer != b {
+				return core.ReadMessagesResult{Head: head}, nil
+			}
+			canon := core.CanonicalDMChannel(a, b)
+			sb.WriteString(` AND (lower(channel) = ? OR (lower(channel) = ? AND lower(sender_name) = ?) OR (lower(channel) = ? AND lower(sender_name) = ?))`)
+			args = append(args, canon, "dm:"+a, b, "dm:"+b, a)
+		} else if core.IsDMChannel(channel) {
+			peer, _, _ := core.ParseDMChannel(channel)
+			if !q.IncludeAllChannels && viewer != "" {
+				if peer == "" {
+					return core.ReadMessagesResult{Head: head}, nil
+				}
+				if viewer != peer {
+					sb.WriteString(" AND lower(channel) = ? AND lower(sender_name) = ?")
+					args = append(args, "dm:"+peer, viewer)
+				} else {
+					sb.WriteString(" AND lower(channel) = ?")
+					args = append(args, "dm:"+peer)
+				}
+			} else {
+				sb.WriteString(" AND channel = ?")
+				args = append(args, channel)
+			}
+		} else {
+			sb.WriteString(" AND channel = ?")
+			args = append(args, channel)
+		}
+	} else if !q.IncludeAllChannels && viewer != "" {
+		// 仅隔离第三方私聊，保持主板与所有非 DM 公共频道跨区可见；
+		// 精确拆段匹配避免 SQLite LIKE 通配符（_/%）与前缀碰撞。
+		sb.WriteString(` AND (
+			substr(lower(channel), 1, 3) != 'dm:'
+			OR (
+				instr(substr(lower(channel), 4), ':') = 0
+				AND length(channel) > 3
+				AND (substr(lower(channel), 4) = ? OR lower(sender_name) = ?)
+			)
+			OR (
+				instr(substr(lower(channel), 4), ':') > 0
+				AND substr(substr(lower(channel), 4), 1, instr(substr(lower(channel), 4), ':') - 1) != ''
+				AND substr(substr(lower(channel), 4), instr(substr(lower(channel), 4), ':') + 1) != ''
+				AND instr(substr(substr(lower(channel), 4), instr(substr(lower(channel), 4), ':') + 1), ':') = 0
+				AND (
+					substr(substr(lower(channel), 4), 1, instr(substr(lower(channel), 4), ':') - 1) = ?
+					OR substr(substr(lower(channel), 4), instr(substr(lower(channel), 4), ':') + 1) = ?
+				)
+			)
+		)`)
+		args = append(args, viewer, viewer, viewer, viewer)
 	}
 	if q.Since > 0 {
 		sb.WriteString(" AND seq > ?")

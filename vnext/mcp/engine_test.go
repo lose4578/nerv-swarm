@@ -67,6 +67,35 @@ func (s *memStore) ReadMessages(_ context.Context, q core.ReadMessagesQuery) (co
 	all := s.messages[q.SwarmID]
 	head := int64(len(all))
 
+	ch := strings.TrimSpace(q.Channel)
+	viewer := strings.ToLower(strings.TrimSpace(q.ViewerName))
+	matchesChannel := func(m core.Message) bool {
+		if ch != "" {
+			if a, b, canonical := core.ParseDMChannel(ch); canonical {
+				if !q.IncludeAllChannels && viewer != "" && viewer != a && viewer != b {
+					return false
+				}
+				ma, mb, mc := core.ParseDMChannel(m.Channel)
+				if ma == "" {
+					return false
+				}
+				if mc {
+					return ma == a && mb == b
+				}
+				sender := strings.ToLower(strings.TrimSpace(m.SenderName))
+				return (ma == a && sender == b) || (ma == b && sender == a)
+			}
+			if core.IsDMChannel(ch) && !q.IncludeAllChannels && viewer != "" {
+				return strings.EqualFold(m.Channel, ch) && core.DMChannelInvolves(m.Channel, m.SenderName, viewer)
+			}
+			return m.Channel == ch
+		}
+		if !q.IncludeAllChannels && viewer != "" && core.IsDMChannel(m.Channel) {
+			return core.DMChannelInvolves(m.Channel, m.SenderName, viewer)
+		}
+		return true
+	}
+
 	var filtered []core.Message
 	switch {
 	case len(q.Seqs) > 0:
@@ -75,13 +104,13 @@ func (s *memStore) ReadMessages(_ context.Context, q core.ReadMessagesQuery) (co
 			want[seq] = true
 		}
 		for _, m := range all {
-			if want[m.Seq] && (q.Channel == "" || m.Channel == q.Channel) {
+			if want[m.Seq] && matchesChannel(m) {
 				filtered = append(filtered, m)
 			}
 		}
 	case q.Tail > 0:
 		for _, m := range all {
-			if q.Channel == "" || m.Channel == q.Channel {
+			if matchesChannel(m) {
 				filtered = append(filtered, m)
 			}
 		}
@@ -90,7 +119,7 @@ func (s *memStore) ReadMessages(_ context.Context, q core.ReadMessagesQuery) (co
 		}
 	default:
 		for _, m := range all {
-			if m.Seq > q.Since && (q.Channel == "" || m.Channel == q.Channel) {
+			if m.Seq > q.Since && matchesChannel(m) {
 				filtered = append(filtered, m)
 			}
 		}
@@ -855,6 +884,9 @@ func (e *testEnv) arbiterCall() mcp.CallContext {
 func TestPostSpillAttachPathsMemoryAndRecall(t *testing.T) {
 	env := newTestEnv(t, testEnvOpts{})
 	ctx := context.Background()
+	_ = env.store.SaveAgent(ctx, core.AgentInfo{
+		ID: "ag-alice", SwarmID: env.swarmID, Name: "alice", Role: core.AgentRoleWorker, State: core.AgentStateWaiting,
+	})
 
 	// 1. 构造 >4096B 长文，且中段埋藏 @reviewer 点名，验证 Spill 前提取 mention + 自动溢出入柜 + recall 还原原文。
 	var longBuf strings.Builder
@@ -1491,6 +1523,9 @@ func TestVerdictArbiterOnlyAndValidation(t *testing.T) {
 func TestChannelsDMsAndNervAttachLifecycle(t *testing.T) {
 	env := newTestEnv(t, testEnvOpts{waitTimeout: 500 * time.Millisecond})
 	ctx := context.Background()
+	_ = env.store.SaveAgent(ctx, core.AgentInfo{
+		ID: "ag-alice", SwarmID: env.swarmID, Name: "alice", Role: core.AgentRoleWorker, State: core.AgentStateWaiting,
+	})
 
 	// 发送频道帖与私聊帖。
 	if _, err := env.eng.InvokeTool(ctx, env.coordCall(), "post", json.RawMessage(`{"text":"后端架构同步","to":"#backend"}`)); err != nil {
@@ -1515,8 +1550,8 @@ func TestChannelsDMsAndNervAttachLifecycle(t *testing.T) {
 		t.Fatalf("tail 读板失败: %v", err)
 	}
 	tailMsgs := tailRaw.(map[string]any)["messages"].([]core.Message)
-	if len(tailMsgs) != 1 || tailMsgs[0].Channel != "dm:alice" {
-		t.Fatalf("tail=1 应返回最新私聊消息，实际 %+v", tailMsgs)
+	if len(tailMsgs) != 1 || tailMsgs[0].Channel != "dm:alice:coordinator" {
+		t.Fatalf("tail=1 应返回最新规范私聊消息 dm:alice:coordinator，实际 %+v", tailMsgs)
 	}
 
 	// alice 调用 wait(since=0) 应被 dm:alice 即时唤醒。
