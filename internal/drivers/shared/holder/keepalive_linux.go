@@ -257,16 +257,24 @@ func redirectProcessStdio(logPath string) error {
 		outFile = devNull
 	}
 
-	if err := syscall.Dup2(int(devNull.Fd()), 0); err != nil {
+	// Linux arm64 无 SYS_DUP2，统一使用全架构通用的 Dup3（oldfd==newfd 时跳过，语义与 dup2 一致）
+	if err := dup2FD(int(devNull.Fd()), 0); err != nil {
 		return err
 	}
-	if err := syscall.Dup2(int(outFile.Fd()), 1); err != nil {
+	if err := dup2FD(int(outFile.Fd()), 1); err != nil {
 		return err
 	}
-	if err := syscall.Dup2(int(outFile.Fd()), 2); err != nil {
+	if err := dup2FD(int(outFile.Fd()), 2); err != nil {
 		return err
 	}
 	return nil
+}
+
+func dup2FD(oldfd, newfd int) error {
+	if oldfd == newfd {
+		return nil
+	}
+	return syscall.Dup3(oldfd, newfd, 0)
 }
 
 func detectCgroupEscaped() bool {

@@ -57,24 +57,34 @@
 
 ## 快速开始
 
-### 1. 构建（纯 Go，零前端 / Node / Rust 依赖）
+### 1. 一键安装
 
 ```bash
-make build          # 编译 bin/nerv-swarm（无头内核）与 bin/nerv-board（可选 3D TUI）
-make install        # 可选：安装到 ~/.local/bin（可通过 PREFIX 覆写）
+curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh
 ```
 
-### 2. 环境体检与启动无头内核
+自动检测 Linux / macOS 平台、校验 SHA-256 并将 `nerv-swarm` 与 `nerv-board` 安装到 `~/.local/bin`。支持通过 `sh -s -- --prefix <目录>`、`--from-source` 或 `--uninstall` 自定义。
+
+### 2. 启动并接入你的主 Agent
 
 ```bash
-./bin/nerv-swarm doctor    # 探测本机 Harness、RLIMIT_AS、代理冲突与陈旧套接字（支持 --json）
-./bin/nerv-swarm serve     # 监听 127.0.0.1:7620，写入 ~/.nerv-swarm/serve.addr（可选 --auth-token）
-./bin/nerv-swarm status    # 查看运行中的蜂群、成员与算力节点状态
+nerv-swarm serve                                # 启动无头蜂群内核（127.0.0.1:7620）
+nerv-board                                      # 可选：打开 3D 分层终端观察窗（--demo 可离线预览）
 ```
 
-### 3. 接入你的主 Agent（标准 MCP）
+一行注册到你的主 Agent（自动探测 `~/.nerv-swarm/serve.addr` 共享控制面）：
 
-在任意支持 MCP 的宿主中配置 `nerv-swarm mcp`，会自动发现 `~/.nerv-swarm/serve.addr` 共享运行中的控制面（未启动 `serve` 时自动回退为进程内运行时）；亦可直连 HTTP `http://127.0.0.1:7620/mcp/coordinator`。
+```bash
+claude mcp add nerv-swarm -- nerv-swarm mcp     # Claude Code
+codex mcp add nerv-swarm -- nerv-swarm mcp      # Codex
+```
+
+> **常用键位：** `1`~`4` 成员 / 聊天 / 裁决与交付 / 盲评辩论 · `v` 归档原文 · `d` Diff · `F` 活记忆 · `M` 全局拓扑 · `I` 升级队列 · `m` 主对话 · `Space` 菜单
+
+<details>
+<summary><strong>更多用法：通用 MCP JSON · 环境体检 · 多机一键入网 · 源码构建</strong></summary>
+
+**任意 MCP 宿主配置（`mcpServers` JSON）** — 亦可直连 HTTP `http://127.0.0.1:7620/mcp/coordinator`：
 
 ```json
 {
@@ -87,25 +97,31 @@ make install        # 可选：安装到 ~/.local/bin（可通过 PREFIX 覆写�
 }
 ```
 
-### 4. 打开可选 3D 终端观察窗
+**环境体检与状态查询：**
 
 ```bash
-./bin/nerv-board                # 自动发现 ~/.nerv-swarm/serve.addr 并接入双路实时 SSE
-./bin/nerv-board --demo         # 零服务离线一键预览 3D 分层玻璃观察窗
-./bin/nerv-board --json --watch # 管道友好模式：按周期输出 NDJSON 状态流
+nerv-swarm doctor          # 探测本机 Harness、RLIMIT_AS、代理冲突与陈旧套接字（支持 --json）
+nerv-swarm status          # 查看运行中的蜂群、成员与算力节点
 ```
 
-> **常用键位：** `1`~`4` 成员 / 聊天 / 裁决与交付 / 盲评辩论 · `v` 展开归档原文 · `d` Unified Diff · `F` 项目活记忆 · `M` 全局拓扑 · `I` 升级队列 · `m` 直达 `@coordinator` · `Space` 操作菜单
-
-### 5. 多机一键入网（可选，单机默认零 NATS 开销）
+**多机算力池**（单机默认零 NATS 开销；推荐外层配合 Tailscale / WireGuard）：
 
 ```bash
-# Hub 节点（推荐外层配合 Tailscale / WireGuard 私有组网）
-./bin/nerv-swarm serve --mode hub --leaf-listen 0.0.0.0:7422 --pool-token <token>
+# Hub 节点
+nerv-swarm serve --mode hub --leaf-listen 0.0.0.0:7422 --pool-token <token>
 
-# Worker 节点一行加入异构算力池
-./bin/nerv-swarm join --hub nats-leaf://<hub>:7422 --pool-token <token>
+# Worker 节点一行接入
+nerv-swarm join --hub nats-leaf://<hub>:7422 --pool-token <token>
 ```
+
+**源码构建**（纯 Go，零前端 / Node / Rust 依赖）：
+
+```bash
+git clone https://github.com/lose4578/nerv-swarm.git && cd nerv-swarm
+make build && make install
+```
+
+</details>
 
 ---
 

@@ -1,0 +1,197 @@
+#!/bin/sh
+# nerv-swarm 一键安装脚本（同时安装无头内核 nerv-swarm 与可选 3D 观察窗 nerv-board）
+# 用法：
+#   curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh -s -- --prefix /usr/local/bin
+#   curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh -s -- --version v0.1.0
+#   curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh -s -- --uninstall
+
+set -eu
+
+REPO="${NERV_SWARM_REPO:-lose4578/nerv-swarm}"
+PREFIX="${PREFIX:-$HOME/.local/bin}"
+VERSION="${NERV_SWARM_VERSION:-latest}"
+FROM_SOURCE="${NERV_SWARM_FROM_SOURCE:-0}"
+UNINSTALL=0
+
+usage() {
+  cat <<EOF
+Usage: install.sh [options]
+
+Options:
+  --prefix <dir>      Install directory (default: \$HOME/.local/bin)
+  --version <tag>     Release version tag, e.g. v0.1.0 (default: latest)
+  --from-source       Build and install with 'go install' instead of prebuilt binaries
+  --uninstall         Remove nerv-swarm and nerv-board from install directory
+  -h, --help          Show this help message
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --prefix)
+      [ "$#" -ge 2 ] || { echo "Error: --prefix requires a directory" >&2; exit 1; }
+      PREFIX="$2"
+      shift 2
+      ;;
+    --version)
+      [ "$#" -ge 2 ] || { echo "Error: --version requires a tag" >&2; exit 1; }
+      VERSION="$2"
+      shift 2
+      ;;
+    --from-source)
+      FROM_SOURCE=1
+      shift
+      ;;
+    --uninstall)
+      UNINSTALL=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown option '$1'" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  rm -f "$PREFIX/nerv-swarm" "$PREFIX/nerv-board"
+  echo "Removed nerv-swarm and nerv-board from $PREFIX"
+  exit 0
+fi
+
+# 优先支持从源码构建
+install_from_source() {
+  if ! command -v go >/dev/null 2>&1; then
+    echo "Error: 'go' is required for --from-source (Go 1.27+)" >&2
+    exit 1
+  fi
+  ref="$VERSION"
+  if [ "$ref" = "latest" ]; then
+    ref="latest"
+  fi
+  mkdir -p "$PREFIX"
+  echo "Building nerv-swarm and nerv-board from source ($ref)..."
+  GOBIN="$PREFIX" go install "github.com/${REPO}/cmd/nerv-swarm@${ref}"
+  GOBIN="$PREFIX" go install "github.com/${REPO}/cmd/nerv-board@${ref}"
+}
+
+detect_platform() {
+  raw_os="$(uname -s)"
+  raw_arch="$(uname -m)"
+  case "$raw_os" in
+    Linux)  OS="linux" ;;
+    Darwin) OS="darwin" ;;
+    *)
+      echo "Error: unsupported OS '$raw_os' (supported: Linux, macOS)" >&2
+      exit 1
+      ;;
+  esac
+  case "$raw_arch" in
+    x86_64|amd64)  ARCH="amd64" ;;
+    aarch64|arm64) ARCH="arm64" ;;
+    *)
+      echo "Error: unsupported architecture '$raw_arch' (supported: amd64, arm64)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+# 通过 HTTP 重定向解析最新 Release Tag，规避 GitHub API 匿名限流
+resolve_latest_tag() {
+  effective_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+  tag="${effective_url##*/}"
+  if [ -z "$tag" ] || [ "$tag" = "releases" ] || [ "$tag" = "latest" ]; then
+    return 1
+  fi
+  printf '%s' "$tag"
+}
+
+verify_sha256() {
+  file="$1"
+  expected="$2"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+  else
+    echo "Error: neither sha256sum nor shasum found to verify download" >&2
+    exit 1
+  fi
+  if [ "$actual" != "$expected" ]; then
+    echo "Error: SHA-256 mismatch for $(basename "$file")" >&2
+    echo "  expected: $expected" >&2
+    echo "  actual:   $actual" >&2
+    exit 1
+  fi
+}
+
+install_prebuilt() {
+  command -v curl >/dev/null 2>&1 || { echo "Error: 'curl' is required" >&2; exit 1; }
+  command -v tar >/dev/null 2>&1 || { echo "Error: 'tar' is required" >&2; exit 1; }
+
+  detect_platform
+  if [ "$VERSION" = "latest" ]; then
+    VERSION="$(resolve_latest_tag)" || {
+      echo "Error: failed to resolve latest release for https://github.com/${REPO}" >&2
+      exit 1
+    }
+  fi
+
+  archive="nerv-swarm_${VERSION}_${OS}_${ARCH}.tar.gz"
+  base_url="https://github.com/${REPO}/releases/download/${VERSION}"
+
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "$tmpdir"' EXIT INT TERM
+
+  echo "Downloading nerv-swarm ${VERSION} (${OS}/${ARCH})..."
+  curl -fsSL "${base_url}/${archive}" -o "${tmpdir}/${archive}"
+  curl -fsSL "${base_url}/checksums.txt" -o "${tmpdir}/checksums.txt"
+
+  expected_sum="$(awk -v name="$archive" '$2 == name {print $1}' "${tmpdir}/checksums.txt")"
+  if [ -z "$expected_sum" ]; then
+    echo "Error: checksum entry for ${archive} not found in checksums.txt" >&2
+    exit 1
+  fi
+  verify_sha256 "${tmpdir}/${archive}" "$expected_sum"
+
+  tar -xzf "${tmpdir}/${archive}" -C "$tmpdir"
+  mkdir -p "$PREFIX"
+  install -m 755 "${tmpdir}/nerv-swarm" "${PREFIX}/nerv-swarm"
+  install -m 755 "${tmpdir}/nerv-board" "${PREFIX}/nerv-board"
+}
+
+if [ "$FROM_SOURCE" = "1" ]; then
+  install_from_source
+else
+  install_prebuilt
+fi
+
+echo ""
+echo "Installed to ${PREFIX}:"
+echo "  - ${PREFIX}/nerv-swarm"
+echo "  - ${PREFIX}/nerv-board"
+
+case ":${PATH}:" in
+  *":${PREFIX}:"*) ;;
+  *)
+    echo ""
+    echo "Add ${PREFIX} to your PATH:"
+    echo "  export PATH=\"${PREFIX}:\$PATH\""
+    ;;
+esac
+
+echo ""
+echo "Next steps:"
+echo "  nerv-swarm doctor                                   # Check local harnesses & env"
+echo "  nerv-swarm serve                                    # Start headless swarm kernel"
+echo "  nerv-board                                          # Open 3D terminal glass window"
+echo ""
+echo "Connect to your primary agent (MCP):"
+echo "  claude mcp add nerv-swarm -- nerv-swarm mcp         # Claude Code"
+echo "  codex mcp add nerv-swarm -- nerv-swarm mcp          # Codex"

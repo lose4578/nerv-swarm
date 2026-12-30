@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run architecture guard and race tests
+        run: |
+          make test-arch
+          make test
+
+      - name: Build cross-platform release archives
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            stage="dist/stage-${os}-${arch}"
+            mkdir -p "$stage"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$stage/nerv-swarm" ./cmd/nerv-swarm
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$stage/nerv-board" ./cmd/nerv-board
+            cp LICENSE README.md README.zh-CN.md "$stage/"
+            tar -czf "dist/nerv-swarm_${TAG}_${os}_${arch}.tar.gz" -C "$stage" .
+            rm -rf "$stage"
+          done
+          (cd dist && sha256sum nerv-swarm_*.tar.gz > checksums.txt)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/nerv-swarm_*.tar.gz dist/checksums.txt --clobber
+          else
+            gh release create "$TAG" dist/nerv-swarm_*.tar.gz dist/checksums.txt \
+              --title "nerv-swarm $TAG" \
+              --generate-notes
+          fi

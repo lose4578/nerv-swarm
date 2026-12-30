@@ -57,24 +57,34 @@
 
 ## Quick Start
 
-### 1. Build (Pure Go — zero Node, Rust, or web toolchain)
+### 1. Install
 
 ```bash
-make build          # Builds bin/nerv-swarm (kernel) and bin/nerv-board (optional 3D TUI)
-make install        # Optional: installs to ~/.local/bin (override with PREFIX=...)
+curl -fsSL https://raw.githubusercontent.com/lose4578/nerv-swarm/main/install.sh | sh
 ```
 
-### 2. Inspect Environment & Start Headless Kernel
+Installs prebuilt `nerv-swarm` and `nerv-board` binaries to `~/.local/bin` on Linux & macOS (SHA-256 verified). Use `--prefix <dir>`, `--from-source`, or `--uninstall` via `sh -s -- ...`.
+
+### 2. Start & Connect Your Agent
 
 ```bash
-./bin/nerv-swarm doctor    # Checks installed harnesses, RLIMIT_AS, proxy env & stale sockets (--json)
-./bin/nerv-swarm serve     # Listens on 127.0.0.1:7620, writes ~/.nerv-swarm/serve.addr (optional --auth-token)
-./bin/nerv-swarm status    # Prints live swarms, agents & pool nodes
+nerv-swarm serve                                # Start headless kernel (127.0.0.1:7620)
+nerv-board                                      # Optional: open 3D terminal glass window (--demo to preview)
 ```
 
-### 3. Connect Your Primary Agent (MCP)
+Register the MCP server in your primary agent (auto-discovers `~/.nerv-swarm/serve.addr`):
 
-Point any MCP-capable host to `nerv-swarm mcp`. It auto-discovers `~/.nerv-swarm/serve.addr` to share the running daemon (or falls back to an in-process runtime when `serve` is not running). Direct HTTP is also available at `http://127.0.0.1:7620/mcp/coordinator`.
+```bash
+claude mcp add nerv-swarm -- nerv-swarm mcp     # Claude Code
+codex mcp add nerv-swarm -- nerv-swarm mcp      # Codex
+```
+
+> **TUI Keybindings:** `1`–`4` Agents / Chat / Arbiter & Delivery / Blind Debates · `v` Artifacts · `d` Diff · `F` Memory · `M` Topology · `I` Escalations · `m` Chat · `Space` Palette
+
+<details>
+<summary><strong>More options: Generic MCP JSON · Environment Check · Multi-Machine Pool · Build from Source</strong></summary>
+
+**Any MCP Host (`mcpServers` JSON)** — also reachable over HTTP at `http://127.0.0.1:7620/mcp/coordinator`:
 
 ```json
 {
@@ -87,25 +97,31 @@ Point any MCP-capable host to `nerv-swarm mcp`. It auto-discovers `~/.nerv-swarm
 }
 ```
 
-### 4. Observe with the Optional 3D Terminal Glass Window
+**Environment Diagnostics & Status:**
 
 ```bash
-./bin/nerv-board                # Auto-discovers ~/.nerv-swarm/serve.addr and streams dual SSE
-./bin/nerv-board --demo         # Instant zero-backend interactive preview of the 3D layered TUI
-./bin/nerv-board --json --watch # Scriptable NDJSON stream for CI or piping
+nerv-swarm doctor          # Checks installed harnesses, RLIMIT_AS, proxy env & stale sockets (--json)
+nerv-swarm status          # Prints live swarms, agents & pool nodes
 ```
 
-> **Keybindings:** `1`–`4` Agents / Chat / Arbiter & Delivery / Blind Debates · `v` Artifacts & Spills · `d` Unified Diff · `F` Project Memory · `M` Node Topology · `I` Escalations · `m` Chat `@coordinator` · `Space` Palette
-
-### 5. Multi-Machine Pool (Optional — zero NATS overhead in local mode)
+**Multi-Machine Pool** (zero NATS overhead in default local mode; pair with Tailscale / WireGuard):
 
 ```bash
-# Hub node (pair with Tailscale / WireGuard for private mesh networking)
-./bin/nerv-swarm serve --mode hub --leaf-listen 0.0.0.0:7422 --pool-token <token>
+# Hub node
+nerv-swarm serve --mode hub --leaf-listen 0.0.0.0:7422 --pool-token <token>
 
-# Worker node joins the heterogeneous compute pool in one command
-./bin/nerv-swarm join --hub nats-leaf://<hub>:7422 --pool-token <token>
+# Worker node joins in one command
+nerv-swarm join --hub nats-leaf://<hub>:7422 --pool-token <token>
 ```
+
+**Build from Source** (Pure Go — zero Node, Rust, or web toolchain):
+
+```bash
+git clone https://github.com/lose4578/nerv-swarm.git && cd nerv-swarm
+make build && make install
+```
+
+</details>
 
 ---
 
