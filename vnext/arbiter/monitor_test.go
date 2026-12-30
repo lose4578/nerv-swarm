@@ -135,7 +135,7 @@ func TestMonitorErrorFingerprintDeduplicationAndStreak(t *testing.T) {
 		StartedAt: clk.Now(),
 	})
 
-	// 跨 3 个回合持续命中同一命令+同指纹错误：前两次不告警，第 3 次命中 L2 SignalErrorStreak。
+	// 跨 3 个回合持续命中同指纹 TurnFailed：前两次不告警，第 3 次命中 L2 SignalErrorStreak。
 	for i := 1; i <= 3; i++ {
 		clk.Advance(time.Minute)
 		mon.Observe("sw-err", "worker-err", core.RunnerEvent{
@@ -144,10 +144,8 @@ func TestMonitorErrorFingerprintDeduplicationAndStreak(t *testing.T) {
 			ObservedAt: clk.Now(),
 		})
 		alert, triggered := mon.Observe("sw-err", "worker-err", core.RunnerEvent{
-			Kind:       core.RunnerEventToolCall,
+			Kind:       core.RunnerEventTurnFailed,
 			AgentID:    "ag-err",
-			ToolName:   "bash",
-			ToolArgs:   `{"command":"go test ./vnext/arbiter"}`,
 			Error:      fmt.Sprintf("2026-12-29T10:0%d:00Z FAIL TestX expected 1 got 2 (0.%ds)", i, i*11),
 			ObservedAt: clk.Now(),
 		})
@@ -164,100 +162,86 @@ func TestMonitorErrorFingerprintDeduplicationAndStreak(t *testing.T) {
 			if len(alert.RecentErrors) != 3 {
 				t.Fatalf("期望保留 3 条客观报错证据，实际 %d", len(alert.RecentErrors))
 			}
+			if alert.RecentErrors[0].Command != "" {
+				t.Fatalf("协议层 TurnFailed 不应凭空构造命令字段，实际为 %q", alert.RecentErrors[0].Command)
+			}
 		}
-		mon.Observe("sw-err", "worker-err", core.RunnerEvent{
-			Kind:       core.RunnerEventTurnDone,
-			AgentID:    "ag-err",
-			ObservedAt: clk.Now(),
-		})
 	}
 
-	// 同命令测试通过后应清零 error_streak。
+	// 随后正常完成一回合（RunnerEventTurnDone）应清零 ErrorStreak 与 LastErrorFingerprint。
 	mon.Observe("sw-err", "worker-err", core.RunnerEvent{
-		Kind:       core.RunnerEventToolCall,
+		Kind:       core.RunnerEventTurnDone,
 		AgentID:    "ag-err",
-		ToolName:   "bash",
-		ToolArgs:   `{"command":"go test ./vnext/arbiter"}`,
 		ObservedAt: clk.Now(),
 	})
 	fp, _ := mon.Footprint("sw-err", "worker-err")
-	if fp.ErrorStreak != 0 {
-		t.Fatalf("测试通过后 ErrorStreak 应清零，实际为 %d", fp.ErrorStreak)
+	if fp.ErrorStreak != 0 || fp.LastErrorFingerprint != "" {
+		t.Fatalf("正常回合完成后 ErrorStreak 与 LastErrorFingerprint 应清零，实际 streak=%d fp=%q", fp.ErrorStreak, fp.LastErrorFingerprint)
 	}
 }
 
-func TestMonitorEditRevertOscillation(t *testing.T) {
+func TestMonitorIgnoresRunnerEventToolCall(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
 	mon, err := NewMonitor(MonitorConfig{Now: clk.Now})
 	if err != nil {
 		t.Fatalf("创建 Monitor 失败: %v", err)
 	}
 	mon.RegisterAgent(AgentMeta{
-		SwarmID:   "sw-osc",
-		AgentID:   "ag-osc",
-		AgentName: "worker-osc",
+		SwarmID:   "sw-tool",
+		AgentID:   "ag-tool",
+		AgentName: "worker-tool",
 		Role:      core.AgentRoleWorker,
+		Harness:   "claude",
 		StartedAt: clk.Now(),
 	})
 
-	// 只读工具连续读同一文件绝不应误报为 Edit-Revert 震荡。
-	for i := 0; i < 5; i++ {
-		if alert, triggered := mon.Observe("sw-osc", "worker-osc", core.RunnerEvent{
-			Kind:       core.RunnerEventToolCall,
-			AgentID:    "ag-osc",
-			ToolName:   "read_file",
-			ToolArgs:   `{"path":"internal/foo.go"}`,
-			ObservedAt: clk.Now(),
-		}); triggered || alert != nil {
-			t.Fatalf("只读操作不应触发震荡告警: %+v", alert)
+	// 连续注入各类 RunnerEventToolCall（报错、硬错关键字、编辑回环、git revert、artifact 引用）均必须静默忽略。
+	toolEvents := []core.RunnerEvent{
+		{Kind: core.RunnerEventToolCall, AgentID: "ag-tool", ToolName: "bash", ToolArgs: `{"command":"go test ./..."}`, Error: "FAIL: compile error"},
+		{Kind: core.RunnerEventToolCall, AgentID: "ag-tool", ToolName: "bash", ToolArgs: `{"command":"go test ./..."}`, Error: "FAIL: compile error"},
+		{Kind: core.RunnerEventToolCall, AgentID: "ag-tool", ToolName: "bash", ToolArgs: `{"command":"go test ./..."}`, Error: "FAIL: compile error"},
+		{Kind: core.RunnerEventToolCall, AgentID: "ag-tool", ToolName: "bash", ToolArgs: `{"command":"go test ./..."}`, Error: "CONTEXT_OVERFLOW: exceeded window"},
+		{Kind: core.RunnerEventToolCall, AgentID: "ag-tool", ToolName: "edit_file", ToolArgs: `{"path":"pkg/a.go","content":"state-A"}`},
+		{Kind: core.RunnerEventToolCall, AgentID: "ag-tool", ToolName: "edit_file", ToolArgs: `{"path":"pkg/a.go","content":"state-B"}`},
+		{Kind: core.RunnerEventToolCall, AgentID: "ag-tool", ToolName: "edit_file", ToolArgs: `{"path":"pkg/a.go","content":"state-A"}`},
+		{Kind: core.RunnerEventToolCall, AgentID: "ag-tool", ToolName: "bash", ToolArgs: `{"command":"git checkout -- pkg/a.go"}`, Text: "artifact://" + strings.Repeat("a", 64)},
+	}
+	for i, ev := range toolEvents {
+		ev.ObservedAt = clk.Now()
+		if alert, triggered := mon.Observe("sw-tool", "worker-tool", ev); triggered || alert != nil {
+			t.Fatalf("第 %d 条 RunnerEventToolCall 必须被静默忽略，不得触发告警: %+v", i, alert)
 		}
 	}
 
-	// 场景 A：修改 -> 测试通过 -> 修改 -> 测试通过，有正增量进展不触发震荡。
-	for i := 0; i < 3; i++ {
-		if _, triggered := mon.Observe("sw-osc", "worker-osc", core.RunnerEvent{
-			Kind:       core.RunnerEventToolCall,
-			AgentID:    "ag-osc",
-			ToolName:   "edit_file",
-			ToolArgs:   fmt.Sprintf(`{"path":"pkg/a.go","new_string":"v%d"}`, i),
-			ObservedAt: clk.Now(),
-		}); triggered {
-			t.Fatalf("每次修改后测试均通过，不应触发震荡告警 (round=%d)", i)
-		}
-		mon.Observe("sw-osc", "worker-osc", core.RunnerEvent{
-			Kind:       core.RunnerEventToolCall,
-			AgentID:    "ag-osc",
-			ToolName:   "bash",
-			ToolArgs:   `{"command":"go test ./pkg/..."}`,
-			ObservedAt: clk.Now(),
-		})
+	fp, ok := mon.Footprint("sw-tool", "worker-tool")
+	if !ok {
+		t.Fatal("期望读取到 worker-tool 的 Footprint")
+	}
+	if len(fp.TouchedPaths) != 0 {
+		t.Fatalf("RunnerEventToolCall 不得污染 TouchedPaths，实际: %v", fp.TouchedPaths)
+	}
+	if fp.ErrorStreak != 0 || fp.AgeTurns != 0 || fp.Badge != core.HealthBadgeFresh {
+		t.Fatalf("RunnerEventToolCall 不得修改错误计数、回合数或健康标牌，实际: %+v", fp)
+	}
+	if errs := mon.RecentErrors("sw-tool", "worker-tool"); len(errs) != 0 {
+		t.Fatalf("RunnerEventToolCall 不得记录错误证据，实际: %+v", errs)
+	}
+	if refs := mon.ArtifactRefs("sw-tool", "worker-tool"); len(refs) != 0 {
+		t.Fatalf("RunnerEventToolCall 不得解析文本中的 artifact 引用，实际: %v", refs)
 	}
 
-	// 场景 B：同一文件 Edit -> Revert（git checkout --），无测试通过应立即命中 Edit-Revert 震荡。
-	if _, triggered := mon.Observe("sw-osc", "worker-osc", core.RunnerEvent{
+	// 未注册成员收到 RunnerEventToolCall 也不得自动创建监测轨迹。
+	if alert, triggered := mon.Observe("sw-tool", "untracked-worker", core.RunnerEvent{
 		Kind:       core.RunnerEventToolCall,
-		AgentID:    "ag-osc",
+		AgentID:    "ag-untracked",
 		ToolName:   "edit_file",
-		ToolArgs:   `{"path":"pkg/osc.go","new_string":"attempt-1"}`,
+		ToolArgs:   `{"path":"pkg/b.go"}`,
 		ObservedAt: clk.Now(),
-	}); triggered {
-		t.Fatal("首次修改不应触发震荡")
+	}); triggered || alert != nil {
+		t.Fatalf("未注册成员收到 RunnerEventToolCall 不应触发告警: %+v", alert)
 	}
-	alert, triggered := mon.Observe("sw-osc", "worker-osc", core.RunnerEvent{
-		Kind:       core.RunnerEventToolCall,
-		AgentID:    "ag-osc",
-		ToolName:   "bash",
-		ToolArgs:   `{"command":"git checkout -- pkg/osc.go"}`,
-		ObservedAt: clk.Now(),
-	})
-	if !triggered || alert == nil {
-		t.Fatal("Edit 后立刻 Revert 同一文件必须触发 L2 edit_oscillation 告警")
-	}
-	if !hasSignal(alert.Signals, SignalLayerL2, SignalEditOscillation) {
-		t.Fatalf("期望包含 L2/edit_oscillation，实际: %+v", alert.Signals)
-	}
-	if alert.OscillatingPath != "pkg/osc.go" {
-		t.Fatalf("期望震荡路径为 pkg/osc.go，实际为 %q", alert.OscillatingPath)
+	if _, exists := mon.AgentSnapshot("sw-tool", "untracked-worker"); exists {
+		t.Fatal("未注册成员收到 RunnerEventToolCall 不得创建监测轨迹")
 	}
 }
 
@@ -310,10 +294,8 @@ func TestMonitorCompactBaselineCombinedWithSymptomsAndL3Audit(t *testing.T) {
 	// 组合场景 1：compact_count>=2 叠加 L2 同指纹连撞症状，告警中必须同时携带 L1 + L2 证据。
 	for i := 1; i <= 3; i++ {
 		alert, triggered := mon.Observe("sw-cmp", "worker-cmp", core.RunnerEvent{
-			Kind:       core.RunnerEventToolCall,
+			Kind:       core.RunnerEventTurnFailed,
 			AgentID:    "ag-cmp",
-			ToolName:   "bash",
-			ToolArgs:   `{"command":"go test ./..."}`,
 			Error:      "panic: nil pointer dereference",
 			ObservedAt: clk.Now(),
 		})
@@ -474,12 +456,9 @@ func TestMonitorSoftBudgetStallAndContinueExtension(t *testing.T) {
 	}
 }
 
-func TestMonitorEditOscillationViaContentCycleAndDiffRevert(t *testing.T) {
+func TestMonitorWorktreeDiffOscillation(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
-	mon, err := NewMonitor(MonitorConfig{
-		OscillationThreshold: 4,
-		Now:                  clk.Now,
-	})
+	mon, err := NewMonitor(MonitorConfig{Now: clk.Now})
 	if err != nil {
 		t.Fatalf("创建 Monitor 失败: %v", err)
 	}
@@ -491,22 +470,45 @@ func TestMonitorEditOscillationViaContentCycleAndDiffRevert(t *testing.T) {
 		StartedAt: clk.Now(),
 	})
 
-	// A -> B -> A 内容回环即使未到连续 4 次也应检测为 Edit-Revert 震荡。
-	mon.Observe("sw-cyc", "worker-cyc", core.RunnerEvent{Kind: core.RunnerEventToolCall, AgentID: "ag-cyc", ToolName: "edit_file", ToolArgs: `{"path":"a.go","content":"state-A"}`, ObservedAt: clk.Now()})
-	mon.Observe("sw-cyc", "worker-cyc", core.RunnerEvent{Kind: core.RunnerEventToolCall, AgentID: "ag-cyc", ToolName: "edit_file", ToolArgs: `{"path":"a.go","content":"state-B"}`, ObservedAt: clk.Now()})
-	alert, triggered := mon.Observe("sw-cyc", "worker-cyc", core.RunnerEvent{Kind: core.RunnerEventToolCall, AgentID: "ag-cyc", ToolName: "edit_file", ToolArgs: `{"path":"a.go","content":"state-A"}`, ObservedAt: clk.Now()})
-	if !triggered || alert == nil || !hasSignal(alert.Signals, SignalLayerL2, SignalEditOscillation) {
-		t.Fatalf("A->B->A 内容回环必须触发 L2/edit_oscillation，实际: %+v", alert)
+	// 场景 A：持续净增量推进不应误报震荡，且仅记录业务文件到 TouchedPaths（过滤 .git 元数据）。
+	for i := 1; i <= 3; i++ {
+		if alert, triggered := mon.RecordDiffStat("sw-cyc", "worker-cyc", core.WorktreeDiff{
+			ChangedFiles: []string{"pkg/a.go", ".git/index.lock"},
+			Insertions:   i * 5,
+			Dirty:        true,
+		}); triggered || alert != nil {
+			t.Fatalf("持续净增量 diff 不应触发震荡告警 (step=%d): %+v", i, alert)
+		}
+	}
+	fp, _ := mon.Footprint("sw-cyc", "worker-cyc")
+	if len(fp.TouchedPaths) != 1 || fp.TouchedPaths[0] != "pkg/a.go" {
+		t.Fatalf("RecordDiffStat 应仅记录真实业务路径 pkg/a.go，实际: %v", fp.TouchedPaths)
 	}
 
-	// 新有效进展清空震荡后，验证 DiffStat 回退到历史签名也能检测。
-	mon.RecordProgress("sw-cyc", "worker-cyc", ProgressReport{Kind: "test_pass", ObservedAt: clk.Now()})
+	// 场景 B：单文件工作树 diff 反复在历史签名之间回退（含空改动状态），触发 L2/edit_oscillation。
+	mon.RecordProgress("sw-cyc", "worker-cyc", ProgressReport{Kind: "board_post", ObservedAt: clk.Now()})
 	mon.RecordDiffStat("sw-cyc", "worker-cyc", core.WorktreeDiff{ChangedFiles: []string{"b.go"}, Insertions: 10, Dirty: true})
 	mon.RecordDiffStat("sw-cyc", "worker-cyc", core.WorktreeDiff{ChangedFiles: []string{"b.go"}, Insertions: 0, Dirty: false})
 	mon.RecordDiffStat("sw-cyc", "worker-cyc", core.WorktreeDiff{ChangedFiles: []string{"b.go"}, Insertions: 10, Dirty: true})
-	alert2, trig2 := mon.RecordDiffStat("sw-cyc", "worker-cyc", core.WorktreeDiff{ChangedFiles: []string{"b.go"}, Insertions: 0, Dirty: false})
+	alert, triggered := mon.RecordDiffStat("sw-cyc", "worker-cyc", core.WorktreeDiff{ChangedFiles: []string{"b.go"}, Insertions: 0, Dirty: false})
+	if !triggered || alert == nil || !hasSignal(alert.Signals, SignalLayerL2, SignalEditOscillation) {
+		t.Fatalf("工作树 diff 反复回退历史状态应触发 L2/edit_oscillation，实际: %+v", alert)
+	}
+	if alert.OscillatingPath != "b.go" {
+		t.Fatalf("期望震荡路径为 b.go，实际为 %q", alert.OscillatingPath)
+	}
+
+	// 场景 C：有效进展清空震荡后，单文件脏改动反复回退至完全干净（ChangedFiles 为空）同样可检测震荡。
+	mon.RecordProgress("sw-cyc", "worker-cyc", ProgressReport{Kind: "artifact_put", ObservedAt: clk.Now()})
+	mon.RecordDiffStat("sw-cyc", "worker-cyc", core.WorktreeDiff{ChangedFiles: []string{"c.go"}, Insertions: 8, Dirty: true})
+	mon.RecordDiffStat("sw-cyc", "worker-cyc", core.WorktreeDiff{Dirty: false})
+	mon.RecordDiffStat("sw-cyc", "worker-cyc", core.WorktreeDiff{ChangedFiles: []string{"c.go"}, Insertions: 8, Dirty: true})
+	alert2, trig2 := mon.RecordDiffStat("sw-cyc", "worker-cyc", core.WorktreeDiff{Dirty: false})
 	if !trig2 || alert2 == nil || !hasSignal(alert2.Signals, SignalLayerL2, SignalEditOscillation) {
-		t.Fatalf("工作树 diff 反复回退历史状态应触发 L2/edit_oscillation，实际: %+v", alert2)
+		t.Fatalf("单文件反复回退至干净工作树应触发 L2/edit_oscillation，实际: %+v", alert2)
+	}
+	if alert2.OscillatingPath != "c.go" {
+		t.Fatalf("期望震荡路径为 c.go，实际为 %q", alert2.OscillatingPath)
 	}
 }
 

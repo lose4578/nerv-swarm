@@ -1444,7 +1444,7 @@ func TestEngineObserveEventEndToEndColdStartAndSwarmHardCaps(t *testing.T) {
 		Bus:   bus,
 		Now:   clk.Now,
 		GuardConfig: GuardConfig{
-			ColdStartGraceTurns:    3,
+			ColdStartGraceTurns:    5,
 			ColdStartGraceDuration: 3 * time.Minute,
 			MaxConcurrentArbiters:  2,
 			MaxArbitersPerSwarm:    6,
@@ -1466,13 +1466,13 @@ func TestEngineObserveEventEndToEndColdStartAndSwarmHardCaps(t *testing.T) {
 		t.Fatalf("创建 Engine 失败: %v", err)
 	}
 
-	// 1. 新 Worker 在冷启动宽限期内（第 1 分钟）连续 3 次同错误测试失败，应被 Guard 抑制（防 TDD 红测误报）。
+	// 1. 新 Worker 在冷启动宽限期内（第 1 分钟）连续 3 次同错误回合失败，应被 Guard 抑制（防冷启动误报）。
 	eng.TrackAgent(AgentMeta{SwarmID: "sw-e2e", SliceID: "worker-1", AgentID: "ag-1", AgentName: "worker-1", Role: core.AgentRoleWorker, Harness: "claude", StartedAt: clk.Now()}, nil)
 	clk.Advance(time.Minute)
 	var coldRes HandleResult
 	for i := 0; i < 3; i++ {
 		coldRes, err = eng.ObserveEvent(ctx, "sw-e2e", "worker-1", core.RunnerEvent{
-			Kind: core.RunnerEventToolCall, AgentID: "ag-1", ToolName: "bash", ToolArgs: `{"command":"go test ./..."}`, Error: "FAIL: red test", ObservedAt: clk.Now(),
+			Kind: core.RunnerEventTurnFailed, AgentID: "ag-1", Error: "FAIL: red test", ObservedAt: clk.Now(),
 		})
 		if err != nil {
 			t.Fatalf("ObserveEvent 失败: %v", err)

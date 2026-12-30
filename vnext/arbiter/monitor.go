@@ -6,7 +6,6 @@ package arbiter
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -23,9 +22,9 @@ const (
 	DefaultCompactThreshold = 2
 	// DefaultAgeTurnThreshold 为 L1 代理指标回合数衰老基线默认阈值。
 	DefaultAgeTurnThreshold = 25
-	// DefaultErrorStreakThreshold 为 L2 同命令+错误指纹连撞默认阈值。
+	// DefaultErrorStreakThreshold 为 L2 同错误指纹连撞默认阈值。
 	DefaultErrorStreakThreshold = 3
-	// DefaultOscillationThreshold 为 L2 同文件连续反复改写默认阈值。
+	// DefaultOscillationThreshold 为 L2 工作树单文件回退震荡配置默认阈值（保留导出兼容）。
 	DefaultOscillationThreshold = 3
 	// DefaultSoftTurnBudget 为 L2 默认软回合预算上限。
 	DefaultSoftTurnBudget = 30
@@ -119,7 +118,7 @@ type AgentMeta struct {
 	StartedAt      time.Time
 }
 
-// ProgressReport 描述一次客观有效进展（新 diff、新产出对象或通过验证测试）。
+// ProgressReport 描述一次客观有效进展（协议层 post、新 artifact:// 或外部工作树 diff）。
 type ProgressReport struct {
 	Kind         string
 	ArtifactURI  string
@@ -206,33 +205,29 @@ type agentTrack struct {
 	meta AgentMeta
 	fp   core.ContextFootprint
 
-	startedAt                time.Time
-	lastEffectiveProgressAt  time.Time
-	turnsSinceEffectiveProg  int
-	softTurnBudget           int
-	softDurationBudget       time.Duration
-	auditAnchor              time.Time
-	lastStallAlertAt         time.Time
-	lastErrorCommand         string
-	turnHadError             bool
-	donePosted               bool
-	doneAt                   time.Time
-	exited                   bool
-	hardTriggered            bool
-	recentErrors             []ErrorEvidence
-	artifactRefs             []string
-	lastDiffSignature        string
-	seenDiffSignatures       map[string]int
-	lastEditedPath           string
-	consecutiveSamePathEdits int
-	pathEditsSinceProgress   map[string]int
-	pathHasRevert            map[string]bool
-	pathContentHashes        map[string][]string
-	oscillatingPath          string
-	oscillationDetected      bool
+	startedAt               time.Time
+	lastEffectiveProgressAt time.Time
+	turnsSinceEffectiveProg int
+	softTurnBudget          int
+	softDurationBudget      time.Duration
+	auditAnchor             time.Time
+	lastStallAlertAt        time.Time
+	donePosted              bool
+	doneAt                  time.Time
+	exited                  bool
+	hardTriggered           bool
+	recentErrors            []ErrorEvidence
+	artifactRefs            []string
+	lastDiffSignature       string
+	lastDiffSinglePath      string
+	seenDiffSignatures      map[string]int
+	pathRevertsSinceProg    map[string]int
+	oscillatingPath         string
+	oscillationDetected     bool
 }
 
-// Monitor 消费 core.RunnerEvent 与客观差异快照，维护单 Agent 健康轨迹并产出三层告警信号。
+// Monitor 仅消费协议层客观 core.RunnerEvent 与外部 Git Worktree 差异快照，
+// 维护单 Agent 健康轨迹并产出三层告警信号，严禁窥探 Agent 内部工具调用。
 // 严格遵守：不伪造 CompactCount/FillRatio（未收到原生事件恒保持 nil）、永不监测 Arbiter 角色。
 type Monitor struct {
 	cfg MonitorConfig
@@ -310,9 +305,7 @@ func (m *Monitor) RegisterAgent(meta AgentMeta) {
 		softDurationBudget:      m.cfg.SoftDurationBudget,
 		auditAnchor:             now,
 		seenDiffSignatures:      make(map[string]int),
-		pathEditsSinceProgress:  make(map[string]int),
-		pathHasRevert:           make(map[string]bool),
-		pathContentHashes:       make(map[string][]string),
+		pathRevertsSinceProg:    make(map[string]int),
 	}
 	for _, uri := range extractArtifactURIs(meta.OriginalBrief) {
 		track.artifactRefs = appendUniqueString(track.artifactRefs, uri)
@@ -455,19 +448,23 @@ func (m *Monitor) RecordDiffStat(swarmID, agentName string, diff core.WorktreeDi
 		tr.fp.TouchedPaths = mergeTrackedPaths(tr.fp.TouchedPaths, diff.ChangedFiles)
 	}
 
+	var singleFile string
+	if len(diff.ChangedFiles) == 1 {
+		singleFile = normalizePath(diff.ChangedFiles[0])
+	}
+
 	sig := fmt.Sprintf("%s|+%d|-%d|%v", strings.Join(diff.ChangedFiles, ","), diff.Insertions, diff.Deletions, diff.Dirty)
 	var triggers []Signal
 	if sig != tr.lastDiffSignature {
 		if prevCount := tr.seenDiffSignatures[sig]; prevCount > 0 && len(diff.ChangedFiles) <= 1 {
 			// diff 回到历史状态且仅在单文件范围内来回变更，记为回滚震荡信号。
-			target := tr.lastEditedPath
-			if target == "" && len(diff.ChangedFiles) == 1 {
-				target = normalizePath(diff.ChangedFiles[0])
+			target := singleFile
+			if target == "" {
+				target = tr.lastDiffSinglePath
 			}
 			if target != "" {
-				tr.pathHasRevert[target] = true
-				tr.pathEditsSinceProgress[target]++
-				if tr.pathEditsSinceProgress[target] >= 2 {
+				tr.pathRevertsSinceProg[target]++
+				if tr.pathRevertsSinceProg[target] >= 2 {
 					tr.oscillatingPath = target
 					tr.oscillationDetected = true
 					triggers = append(triggers, Signal{
@@ -484,6 +481,11 @@ func (m *Monitor) RecordDiffStat(swarmID, agentName string, diff core.WorktreeDi
 		}
 		tr.lastDiffSignature = sig
 		tr.seenDiffSignatures[sig]++
+		if singleFile != "" {
+			tr.lastDiffSinglePath = singleFile
+		} else if len(diff.ChangedFiles) > 1 {
+			tr.lastDiffSinglePath = ""
+		}
 	}
 
 	tr.fp.Badge = tr.computeBadgeLocked(m.cfg)
@@ -493,9 +495,22 @@ func (m *Monitor) RecordDiffStat(swarmID, agentName string, diff core.WorktreeDi
 	return tr.buildAlertLocked(m.cfg, triggers, now), true
 }
 
-// Observe 消费单条标准化 core.RunnerEvent，更新客观 ContextFootprint 并在命中 L2/L3 时返回告警。
-// 注意：纯 L1 衰老信号（如原生 Auto-Compact >= 2）仅更新标牌并作为上下文基线，不单独触发强杀告警。
+// Observe 消费单条协议层客观 core.RunnerEvent，更新 ContextFootprint 并在命中 L2/L3 时返回告警。
+// 注意：纯 L1 衰老信号（如原生 Auto-Compact >= 2）仅更新标牌并作为上下文基线，不单独触发强杀告警；
+// 内部工具调用等非协议事件一律静默忽略。
 func (m *Monitor) Observe(swarmID, agentName string, ev core.RunnerEvent) (*Alert, bool) {
+	switch ev.Kind {
+	case core.RunnerEventTurnStarted,
+		core.RunnerEventTurnDone,
+		core.RunnerEventTurnFailed,
+		core.RunnerEventCompacted,
+		core.RunnerEventUsage,
+		core.RunnerEventExited,
+		core.RunnerEventOutputDelta:
+	default:
+		return nil, false
+	}
+
 	swarmID = strings.TrimSpace(swarmID)
 	agentName = strings.TrimSpace(agentName)
 	if swarmID == "" || agentName == "" {
@@ -534,9 +549,7 @@ func (m *Monitor) Observe(swarmID, agentName string, ev core.RunnerEvent) (*Aler
 			softDurationBudget:      m.cfg.SoftDurationBudget,
 			auditAnchor:             observed,
 			seenDiffSignatures:      make(map[string]int),
-			pathEditsSinceProgress:  make(map[string]int),
-			pathHasRevert:           make(map[string]bool),
-			pathContentHashes:       make(map[string][]string),
+			pathRevertsSinceProg:    make(map[string]int),
 		}
 		m.agents[key] = tr
 	}
@@ -557,7 +570,6 @@ func (m *Monitor) Observe(swarmID, agentName string, ev core.RunnerEvent) (*Aler
 	var triggers []Signal
 	switch ev.Kind {
 	case core.RunnerEventTurnStarted:
-		tr.turnHadError = false
 		if tr.donePosted && !tr.doneAt.IsZero() {
 			idleDur := max(observed.Sub(tr.doneAt), time.Duration(0))
 			tr.softDurationBudget += idleDur
@@ -574,62 +586,21 @@ func (m *Monitor) Observe(swarmID, agentName string, ev core.RunnerEvent) (*Aler
 		tr.turnsSinceEffectiveProg++
 		ts := observed
 		tr.fp.LastProgressAt = &ts
-		if !tr.turnHadError {
-			tr.fp.ErrorStreak = 0
-			tr.fp.LastErrorFingerprint = ""
-			tr.lastErrorCommand = ""
-		}
-		tr.turnHadError = false
+		tr.fp.ErrorStreak = 0
+		tr.fp.LastErrorFingerprint = ""
 		triggers = append(triggers, tr.checkBudgetAndAuditLocked(m.cfg, observed)...)
 
 	case core.RunnerEventTurnFailed:
 		tr.fp.AgeTurns++
 		tr.turnsSinceEffectiveProg++
-		tr.turnHadError = true
 		if hardSig, ok := classifyHardError(ev.Error, observed); ok {
 			tr.hardTriggered = true
-			tr.recordErrorLocked(m.cfg, tr.lastErrorCommand, ev.Error, observed)
+			tr.recordErrorLocked(m.cfg, "", ev.Error, observed)
 			triggers = append(triggers, hardSig)
-		} else {
-			if streakSig, ok := tr.recordErrorLocked(m.cfg, tr.lastErrorCommand, ev.Error, observed); ok {
-				triggers = append(triggers, streakSig)
-			}
+		} else if streakSig, ok := tr.recordErrorLocked(m.cfg, "", ev.Error, observed); ok {
+			triggers = append(triggers, streakSig)
 		}
 		triggers = append(triggers, tr.checkBudgetAndAuditLocked(m.cfg, observed)...)
-
-	case core.RunnerEventToolCall:
-		paths := extractPathsFromToolEvent(ev)
-		if len(paths) > 0 {
-			tr.fp.TouchedPaths = mergeTrackedPaths(tr.fp.TouchedPaths, paths)
-		}
-		cmd := extractCommandFromToolEvent(ev)
-		if strings.TrimSpace(ev.Error) != "" {
-			tr.turnHadError = true
-			if hardSig, ok := classifyHardError(ev.Error, observed); ok {
-				tr.hardTriggered = true
-				tr.recordErrorLocked(m.cfg, cmd, ev.Error, observed)
-				triggers = append(triggers, hardSig)
-			} else if streakSig, ok := tr.recordErrorLocked(m.cfg, cmd, ev.Error, observed); ok {
-				triggers = append(triggers, streakSig)
-			}
-		} else {
-			ts := observed
-			tr.fp.LastProgressAt = &ts
-			if isVerificationCommand(ev.ToolName, cmd) {
-				// 测试或构建命令成功视为正增量进展，清空错误连撞与震荡计数。
-				tr.markEffectiveProgressLocked(observed)
-				tr.fp.ErrorStreak = 0
-				tr.fp.LastErrorFingerprint = ""
-				tr.lastErrorCommand = ""
-			} else if cmd != "" && tr.lastErrorCommand != "" && normalizeCommand(cmd) == tr.lastErrorCommand {
-				tr.fp.ErrorStreak = 0
-				tr.fp.LastErrorFingerprint = ""
-				tr.lastErrorCommand = ""
-			}
-			if oscSig, ok := tr.recordEditActivityLocked(m.cfg, ev, paths, observed); ok {
-				triggers = append(triggers, oscSig)
-			}
-		}
 
 	case core.RunnerEventCompacted:
 		// 严格仅消费驱动真实原生 CompactCount 指针，绝不伪造。
@@ -763,13 +734,10 @@ func (tr *agentTrack) markEffectiveProgressLocked(at time.Time) {
 	tr.fp.LastProgressAt = &ts
 	tr.lastEffectiveProgressAt = at
 	tr.turnsSinceEffectiveProg = 0
-	tr.lastEditedPath = ""
-	tr.consecutiveSamePathEdits = 0
+	tr.lastDiffSinglePath = ""
 	tr.oscillatingPath = ""
 	tr.oscillationDetected = false
-	clear(tr.pathEditsSinceProgress)
-	clear(tr.pathHasRevert)
-	clear(tr.pathContentHashes)
+	clear(tr.pathRevertsSinceProg)
 }
 
 func (tr *agentTrack) recordErrorLocked(cfg MonitorConfig, command, rawErr string, observed time.Time) (Signal, bool) {
@@ -784,7 +752,6 @@ func (tr *agentTrack) recordErrorLocked(cfg MonitorConfig, command, rawErr strin
 		tr.fp.LastErrorFingerprint = fp
 		tr.fp.ErrorStreak = 1
 	}
-	tr.lastErrorCommand = normCmd
 
 	ev := ErrorEvidence{
 		Command:     normCmd,
@@ -798,62 +765,16 @@ func (tr *agentTrack) recordErrorLocked(cfg MonitorConfig, command, rawErr strin
 	}
 
 	if tr.fp.ErrorStreak >= cfg.ErrorStreakThreshold {
+		detail := fmt.Sprintf("同错误指纹 %s 连续命中 %d 次", fp, tr.fp.ErrorStreak)
+		if normCmd != "" {
+			detail = fmt.Sprintf("同命令+错误指纹 %s 连续命中 %d 次（命令=%s）", fp, tr.fp.ErrorStreak, normCmd)
+		}
 		return Signal{
 			Layer:      SignalLayerL2,
 			Kind:       SignalErrorStreak,
-			Detail:     fmt.Sprintf("同命令+错误指纹 %s 连续命中 %d 次（命令=%s）", fp, tr.fp.ErrorStreak, firstNonEmpty(normCmd, "unknown")),
+			Detail:     detail,
 			ObservedAt: observed,
 		}, true
-	}
-	return Signal{}, false
-}
-
-func (tr *agentTrack) recordEditActivityLocked(cfg MonitorConfig, ev core.RunnerEvent, paths []string, observed time.Time) (Signal, bool) {
-	isEdit, isRevert := classifyEditTool(ev)
-	if !isEdit && !isRevert {
-		return Signal{}, false
-	}
-	if len(paths) == 0 {
-		return Signal{}, false
-	}
-
-	contentHash := hashEditContent(ev.ToolArgs)
-	for _, p := range paths {
-		if p == tr.lastEditedPath {
-			tr.consecutiveSamePathEdits++
-		} else {
-			tr.lastEditedPath = p
-			tr.consecutiveSamePathEdits = 1
-		}
-		tr.pathEditsSinceProgress[p]++
-		if isRevert {
-			tr.pathHasRevert[p] = true
-		}
-
-		if contentHash != "" {
-			hist := tr.pathContentHashes[p]
-			// A -> B -> A 内容回环检测：出现非相邻重复内容哈希视为来回震荡。
-			if len(hist) >= 2 && slices.Contains(hist[:len(hist)-1], contentHash) {
-				tr.pathHasRevert[p] = true
-			}
-			hist = append(hist, contentHash)
-			if len(hist) > 8 {
-				hist = hist[len(hist)-8:]
-			}
-			tr.pathContentHashes[p] = hist
-		}
-
-		if tr.consecutiveSamePathEdits >= cfg.OscillationThreshold ||
-			(tr.pathHasRevert[p] && tr.pathEditsSinceProgress[p] >= 2) {
-			tr.oscillatingPath = p
-			tr.oscillationDetected = true
-			return Signal{
-				Layer:      SignalLayerL2,
-				Kind:       SignalEditOscillation,
-				Detail:     fmt.Sprintf("文件 %s 在无正增量进展下发生来回改写/回滚震荡（连续=%d，累计=%d，回滚=%v）", p, tr.consecutiveSamePathEdits, tr.pathEditsSinceProgress[p], tr.pathHasRevert[p]),
-				ObservedAt: observed,
-			}, true
-		}
 	}
 	return Signal{}, false
 }
@@ -1047,170 +968,6 @@ func classifyHardError(rawErr string, observed time.Time) (Signal, bool) {
 	default:
 		return Signal{}, false
 	}
-}
-
-func extractCommandFromToolEvent(ev core.RunnerEvent) string {
-	args := strings.TrimSpace(ev.ToolArgs)
-	if strings.HasPrefix(args, "{") {
-		var obj struct {
-			Command string `json:"command"`
-			Cmd     string `json:"cmd"`
-			Script  string `json:"script"`
-		}
-		if json.Unmarshal([]byte(args), &obj) == nil {
-			if c := firstNonEmpty(obj.Command, obj.Cmd, obj.Script); c != "" {
-				return c
-			}
-		}
-	}
-	tool := strings.ToLower(strings.TrimSpace(ev.ToolName))
-	if tool == "bash" || tool == "shell" || tool == "command" || tool == "run_command" || tool == "exec" {
-		if args != "" {
-			line, _, _ := strings.Cut(args, "\n")
-			return strings.TrimSpace(line)
-		}
-	}
-	return strings.TrimSpace(ev.ToolName)
-}
-
-func isVerificationCommand(toolName, command string) bool {
-	lower := strings.ToLower(strings.TrimSpace(command))
-	if lower == "" {
-		lower = strings.ToLower(strings.TrimSpace(toolName))
-	}
-	for _, kw := range []string{
-		"go test", "go build", "pytest", "npm test", "pnpm test", "pnpm -r test",
-		"cargo test", "jest", "vitest", "make test", "make build", "mvn test", "gradle test",
-	} {
-		if strings.Contains(lower, kw) {
-			return true
-		}
-	}
-	return false
-}
-
-func classifyEditTool(ev core.RunnerEvent) (isEdit bool, isRevert bool) {
-	tool := strings.ToLower(strings.TrimSpace(ev.ToolName))
-	cmd := strings.ToLower(extractCommandFromToolEvent(ev))
-
-	if strings.Contains(tool, "revert") || strings.Contains(tool, "restore") ||
-		strings.Contains(cmd, "git checkout --") || strings.Contains(cmd, "git restore") ||
-		strings.Contains(cmd, "git reset --hard") {
-		return true, true
-	}
-
-	for _, ro := range []string{"read", "view", "grep", "search", "find", "glob", "list", "stat", "ls"} {
-		if tool == ro || strings.HasPrefix(tool, ro+"_") || strings.HasSuffix(tool, "_"+ro) {
-			return false, false
-		}
-	}
-
-	for _, kw := range []string{"edit", "write", "patch", "replace", "file_change", "tool_diff", "modify", "update_file", "create_file"} {
-		if strings.Contains(tool, kw) {
-			return true, false
-		}
-	}
-
-	if strings.Contains(ev.ToolArgs, "+++ b/") || strings.Contains(ev.ToolArgs, "--- a/") {
-		return true, false
-	}
-	return false, false
-}
-
-func extractPathsFromToolEvent(ev core.RunnerEvent) []string {
-	var paths []string
-	args := strings.TrimSpace(ev.ToolArgs)
-	if strings.HasPrefix(args, "{") {
-		var obj struct {
-			Path       string   `json:"path"`
-			File       string   `json:"file"`
-			FilePath   string   `json:"file_path"`
-			TargetFile string   `json:"target_file"`
-			Paths      []string `json:"paths"`
-			Command    string   `json:"command"`
-			Cmd        string   `json:"cmd"`
-		}
-		if json.Unmarshal([]byte(args), &obj) == nil {
-			for _, p := range append([]string{obj.Path, obj.File, obj.FilePath, obj.TargetFile}, obj.Paths...) {
-				if norm := normalizePath(p); norm != "" {
-					paths = append(paths, norm)
-				}
-			}
-			for _, c := range []string{obj.Command, obj.Cmd} {
-				paths = append(paths, extractGitRevertPaths(c)...)
-			}
-		}
-	} else {
-		paths = append(paths, extractGitRevertPaths(args)...)
-	}
-
-	for _, line := range strings.Split(args, "\n") {
-		trimmed := strings.TrimSpace(line)
-		var raw string
-		switch {
-		case strings.HasPrefix(trimmed, "+++ b/"):
-			raw = strings.TrimPrefix(trimmed, "+++ b/")
-		case strings.HasPrefix(trimmed, "--- a/"):
-			raw = strings.TrimPrefix(trimmed, "--- a/")
-		}
-		if norm := normalizePath(raw); norm != "" {
-			paths = append(paths, norm)
-		}
-	}
-	return mergeTrackedPaths(nil, paths)
-}
-
-func extractGitRevertPaths(cmd string) []string {
-	lower := strings.ToLower(strings.TrimSpace(cmd))
-	if !strings.Contains(lower, "git checkout --") && !strings.Contains(lower, "git restore") {
-		return nil
-	}
-	fields := strings.Fields(cmd)
-	var out []string
-	afterDoubleDash := false
-	inRestore := false
-	for i := 0; i < len(fields); i++ {
-		f := fields[i]
-		if f == "--" {
-			afterDoubleDash = true
-			continue
-		}
-		if i > 0 && strings.EqualFold(fields[i-1], "git") && strings.EqualFold(f, "restore") {
-			inRestore = true
-			continue
-		}
-		if afterDoubleDash || (inRestore && !strings.HasPrefix(f, "-")) {
-			if norm := normalizePath(f); norm != "" {
-				out = append(out, norm)
-			}
-		}
-	}
-	return out
-}
-
-func hashEditContent(toolArgs string) string {
-	trimmed := strings.TrimSpace(toolArgs)
-	if trimmed == "" {
-		return ""
-	}
-	if strings.HasPrefix(trimmed, "{") {
-		var obj struct {
-			Content     string `json:"content"`
-			NewString   string `json:"new_string"`
-			Replacement string `json:"replacement"`
-			Diff        string `json:"diff"`
-			Patch       string `json:"patch"`
-		}
-		if json.Unmarshal([]byte(trimmed), &obj) == nil {
-			body := firstNonEmpty(obj.Content, obj.NewString, obj.Replacement, obj.Diff, obj.Patch)
-			if body != "" {
-				sum := sha256.Sum256([]byte(body))
-				return hex.EncodeToString(sum[:8])
-			}
-		}
-	}
-	sum := sha256.Sum256([]byte(trimmed))
-	return hex.EncodeToString(sum[:8])
 }
 
 func normalizePath(raw string) string {
