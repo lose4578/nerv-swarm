@@ -152,6 +152,100 @@ func TestMemoryBusDMChannelAndTimeout(t *testing.T) {
 	}
 }
 
+func TestMemoryBusCoordinatorWakesOnDoneMessageWithoutMention(t *testing.T) {
+	bus, err := NewMemoryBus(0)
+	if err != nil {
+		t.Fatalf("创建 MemoryBus 失败: %v", err)
+	}
+
+	// 1. 阻塞等待中的主控（MentionsOnly=true）：Worker 结单漏写 @coordinator 也必须立刻唤醒，
+	//    同时其他未点名的 Worker 不得被误唤醒。
+	coordDone := make(chan []BusEvent, 1)
+	coordErr := make(chan error, 1)
+	go func() {
+		evs, werr := bus.Wait(context.Background(), WaitFilter{
+			SwarmID:      "s1",
+			MemberName:   "Coordinator",
+			Since:        0,
+			MentionsOnly: true,
+		})
+		if werr != nil {
+			coordErr <- werr
+			return
+		}
+		coordDone <- evs
+	}()
+
+	otherCtx, otherCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer otherCancel()
+	otherErr := make(chan error, 1)
+	go func() {
+		_, werr := bus.Wait(otherCtx, WaitFilter{
+			SwarmID:      "s1",
+			MemberName:   "worker-2",
+			Since:        0,
+			MentionsOnly: true,
+		})
+		otherErr <- werr
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+
+	// 主控自身发出的 Done=true 消息不应唤醒主控自己。
+	bus.Publish(NewMessageEvent(Message{
+		Seq:        1,
+		SwarmID:    "s1",
+		SenderName: "coordinator",
+		Done:       true,
+		Text:       "主控自发结单",
+	}))
+
+	select {
+	case evs := <-coordDone:
+		t.Fatalf("主控自身发出的 Done 消息不应唤醒自己: %+v", evs)
+	case werr := <-coordErr:
+		t.Fatalf("主控 Wait 意外失败: %v", werr)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// Worker 结单但漏写 @coordinator（甚至仅写了 @verifier）：主控必须立刻唤醒。
+	bus.Publish(NewMessageEvent(Message{
+		Seq:        2,
+		SwarmID:    "s1",
+		SenderName: "worker-1",
+		Mentions:   []string{"verifier"},
+		Done:       true,
+		Text:       "[done] @verifier 已完成任务（漏写主控点名）",
+	}))
+
+	select {
+	case evs := <-coordDone:
+		if len(evs) != 1 || evs[0].Seq != 2 {
+			t.Fatalf("主控应被 Worker 结单消息 #2 唤醒，实际: %+v", evs)
+		}
+	case werr := <-coordErr:
+		t.Fatalf("主控 Wait 失败: %v", werr)
+	case <-time.After(time.Second):
+		t.Fatal("主控等待 Worker 结单唤醒超时")
+	}
+
+	// 未被点名的 worker-2 应正常超时，不得因 worker-1 结单被误唤醒。
+	if werr := <-otherErr; !errors.Is(werr, context.DeadlineExceeded) {
+		t.Fatalf("未点名 worker-2 不应被他人结单唤醒，期望 DeadlineExceeded，实际 %v", werr)
+	}
+
+	// 2. 历史命中：后入场的主控调用 Wait(since=1) 也能立即命中 #2 结单消息。
+	hist, err := bus.Wait(context.Background(), WaitFilter{
+		SwarmID:      "s1",
+		MemberName:   "coordinator",
+		Since:        1,
+		MentionsOnly: true,
+	})
+	if err != nil || len(hist) != 1 || hist[0].Seq != 2 {
+		t.Fatalf("历史命中主控结单唤醒失败: got=%+v err=%v", hist, err)
+	}
+}
+
 func TestMemoryBusValidationAndSubscribeRace(t *testing.T) {
 	if _, err := NewMemoryBus(-1); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("负历史上限期望 ErrInvalidArgument，实际 %v", err)

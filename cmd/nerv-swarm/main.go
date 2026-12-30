@@ -594,5 +594,6 @@ func printUsage(w io.Writer) {
 
 环境变量:
   NERV_SWARM_DATA_DIR / NERV_DATA_DIR  默认状态目录覆盖（默认 ~/.nerv-swarm）
+  NERV_SWARM_WAIT_TIMEOUT_SEC          覆写 MCP wait 默认休眠心跳秒数（1..1800，默认 300）
 `, app.Version)
 }

@@ -108,11 +108,19 @@ func TestSchemaBudgetsToolCountsAndDeterminism(t *testing.T) {
 
 	// 4 个角色的 Golden SHA-256 必须两两不同，且 pre_swarm 与 arbiter 保持 100% 零改动冻结。
 	const (
-		wantPreSwarmPrefix = "546843ff4fb594b6"
-		wantArbiterPrefix  = "68ea7ff3460fffb2"
+		wantPreSwarmPrefix    = "546843ff4fb594b6"
+		wantWorkerPrefix      = "73b4a69570977a5e"
+		wantCoordinatorPrefix = "672dc326ada4b4bc"
+		wantArbiterPrefix     = "68ea7ff3460fffb2"
 	)
 	if !strings.HasPrefix(digests[mcp.RolePreSwarm], wantPreSwarmPrefix) {
 		t.Fatalf("RolePreSwarm Golden SHA-256 不得漂移: got=%s want_prefix=%s", digests[mcp.RolePreSwarm], wantPreSwarmPrefix)
+	}
+	if !strings.HasPrefix(digests[mcp.RoleWorker], wantWorkerPrefix) {
+		t.Fatalf("RoleWorker Golden SHA-256 漂移: got=%s want_prefix=%s", digests[mcp.RoleWorker], wantWorkerPrefix)
+	}
+	if !strings.HasPrefix(digests[mcp.RoleCoordinator], wantCoordinatorPrefix) {
+		t.Fatalf("RoleCoordinator Golden SHA-256 漂移: got=%s want_prefix=%s", digests[mcp.RoleCoordinator], wantCoordinatorPrefix)
 	}
 	if !strings.HasPrefix(digests[mcp.RoleArbiter], wantArbiterPrefix) {
 		t.Fatalf("RoleArbiter Golden SHA-256 不得漂移: got=%s want_prefix=%s", digests[mcp.RoleArbiter], wantArbiterPrefix)
@@ -158,6 +166,7 @@ func TestSchemaBannedLegacyFieldsAndStrictActions(t *testing.T) {
 	}
 	var agentSpec *mcp.ToolSpec
 	var postSpec *mcp.ToolSpec
+	var waitSpec *mcp.ToolSpec
 	var roomSpec *mcp.ToolSpec
 	var forumSpec *mcp.ToolSpec
 	for i := range coordTools {
@@ -166,14 +175,26 @@ func TestSchemaBannedLegacyFieldsAndStrictActions(t *testing.T) {
 			agentSpec = &coordTools[i]
 		case "post":
 			postSpec = &coordTools[i]
+		case "wait":
+			waitSpec = &coordTools[i]
 		case "room":
 			roomSpec = &coordTools[i]
 		case "forum":
 			forumSpec = &coordTools[i]
 		}
 	}
-	if agentSpec == nil || postSpec == nil || roomSpec == nil || forumSpec == nil {
-		t.Fatal("coordinator 端点缺少 agent/post/room/forum 工具")
+	if agentSpec == nil || postSpec == nil || waitSpec == nil || roomSpec == nil || forumSpec == nil {
+		t.Fatal("coordinator 端点缺少 agent/post/wait/room/forum 工具")
+	}
+
+	foundTimeoutSec := false
+	for _, prop := range waitSpec.Properties {
+		if prop.Name == "timeout_sec" && prop.Type == "integer" {
+			foundTimeoutSec = true
+		}
+	}
+	if !foundTimeoutSec {
+		t.Fatal("wait Schema 缺少整数类型 timeout_sec 字段")
 	}
 
 	wantRoomActions := []string{"open", "list", "read", "post", "close"}

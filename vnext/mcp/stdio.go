@@ -15,12 +15,16 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/lose4578/nerv-swarm/vnext/core"
 )
 
 // DefaultStdioMaxFrameBytes 为 Stdio JSON-RPC 单行帧上限（4 MiB，采用有界流读取，严禁使用 64KB 截断的 bufio.Scanner）。
 const DefaultStdioMaxFrameBytes = 4 * 1024 * 1024
+
+// DefaultStdioProgressInterval 为 wait 阻塞期间向宿主推送 MCP notifications/progress 的默认保活间隔。
+const DefaultStdioProgressInterval = 15 * time.Second
 
 const maxProxyHTTPBodyBytes = 32 * 1024 * 1024
 
@@ -33,24 +37,26 @@ var _ StdioClient = (*Engine)(nil)
 
 // StdioOptions 配置外部宿主 Stdio MCP 传输服务。
 type StdioOptions struct {
-	Engine         *Engine
-	Client         StdioClient
-	Actor          core.Actor
-	AgentName      string
-	DefaultWorkDir string
-	InitialSwarmID string
-	MaxFrameBytes  int
+	Engine           *Engine
+	Client           StdioClient
+	Actor            core.Actor
+	AgentName        string
+	DefaultWorkDir   string
+	InitialSwarmID   string
+	MaxFrameBytes    int
+	ProgressInterval time.Duration // 可选覆写 wait 进度保活间隔（零值默认 DefaultStdioProgressInterval）
 }
 
 // StdioProxyConfig 配置将外部宿主 Stdio MCP 实时代理至唯一运行中的 nerv-swarm serve 实例的参数。
 type StdioProxyConfig struct {
-	BaseURL       string       // 运行中的 nerv-swarm serve 基地址（如 http://127.0.0.1:7620）
-	AuthToken     string       // 可选 Bearer / X-Nerv-Token 访问令牌
-	WorkDir       string       // 默认项目工作目录（在 nerv(start) 未显式指定 work_dir 时自动透传）
-	SwarmID       string       // 可选初始已附着蜂群 ID（非空时直接解锁 6 工具）
-	AgentName     string       // 可选调用者名称（默认 coordinator）
-	HTTPClient    *http.Client // 可选自定义 HTTP 客户端（零值使用支持长阻塞 wait 且自动绕过回环代理的客户端）
-	MaxFrameBytes int          // 可选单行帧上限（零值使用 DefaultStdioMaxFrameBytes）
+	BaseURL          string        // 运行中的 nerv-swarm serve 基地址（如 http://127.0.0.1:7620）
+	AuthToken        string        // 可选 Bearer / X-Nerv-Token 访问令牌
+	WorkDir          string        // 默认项目工作目录（在 nerv(start) 未显式指定 work_dir 时自动透传）
+	SwarmID          string        // 可选初始已附着蜂群 ID（非空时直接解锁 8 工具）
+	AgentName        string        // 可选调用者名称（默认 coordinator）
+	HTTPClient       *http.Client  // 可选自定义 HTTP 客户端（零值使用支持长阻塞 wait 且自动绕过回环代理的客户端）
+	MaxFrameBytes    int           // 可选单行帧上限（零值使用 DefaultStdioMaxFrameBytes）
+	ProgressInterval time.Duration // 可选覆写 wait 进度保活间隔（零值默认 DefaultStdioProgressInterval）
 }
 
 // ServeStdioProxy 启动外部宿主 Stdio MCP 代理循环：
@@ -89,11 +95,12 @@ func ServeStdioProxy(ctx context.Context, r io.Reader, w io.Writer, cfg StdioPro
 	}
 
 	return ServeStdio(ctx, r, w, StdioOptions{
-		Client:         proxyClient,
-		AgentName:      agentName,
-		DefaultWorkDir: cfg.WorkDir,
-		InitialSwarmID: cfg.SwarmID,
-		MaxFrameBytes:  cfg.MaxFrameBytes,
+		Client:           proxyClient,
+		AgentName:        agentName,
+		DefaultWorkDir:   cfg.WorkDir,
+		InitialSwarmID:   cfg.SwarmID,
+		MaxFrameBytes:    cfg.MaxFrameBytes,
+		ProgressInterval: cfg.ProgressInterval,
 	})
 }
 
@@ -267,6 +274,10 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions
 	if maxFrame <= 0 {
 		maxFrame = DefaultStdioMaxFrameBytes
 	}
+	progressInterval := opts.ProgressInterval
+	if progressInterval <= 0 {
+		progressInterval = DefaultStdioProgressInterval
+	}
 
 	agentName := strings.TrimSpace(opts.AgentName)
 	if agentName == "" {
@@ -411,7 +422,14 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions
 				Actor:     actor,
 				WorkDir:   opts.DefaultWorkDir,
 			}
+			stopProgress := func() {}
+			if params.Name == "wait" {
+				if tok := extractProgressToken(params.Meta); len(tok) > 0 {
+					stopProgress = startWaitProgressKeepalive(ctx, progressInterval, tok, writeLine)
+				}
+			}
 			result, callErr := backend.InvokeTool(ctx, callCtx, params.Name, params.Arguments)
+			stopProgress()
 			if callErr != nil {
 				if werr := writeLine(rpcSuccessResponse(req.ID, mcpToolErrorResult(callErr))); werr != nil {
 					return werr
@@ -459,6 +477,73 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions
 				return err
 			}
 		}
+	}
+}
+
+func extractProgressToken(meta *mcpToolCallMeta) json.RawMessage {
+	if meta == nil {
+		return nil
+	}
+	tok := bytes.TrimSpace(meta.ProgressToken)
+	if len(tok) == 0 || bytes.Equal(tok, []byte("null")) || bytes.Equal(tok, []byte(`""`)) {
+		return nil
+	}
+	return bytes.Clone(tok)
+}
+
+// startWaitProgressKeepalive 在 wait 长休眠期间按固定周期向宿主推送 MCP notifications/progress 保活，
+// 返回的 stop 函数会严格停表并等待保活协程完全退出，确保绝不与最终响应交错或晚于响应写出。
+func startWaitProgressKeepalive(
+	ctx context.Context,
+	interval time.Duration,
+	token json.RawMessage,
+	writeLine func(any) error,
+) func() {
+	if len(token) == 0 || interval <= 0 {
+		return func() {}
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		progress := 0
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				select {
+				case <-stopCh:
+					return
+				case <-ctx.Done():
+					return
+				default:
+				}
+				progress++
+				if err := writeLine(rpcNotification{
+					JSONRPC: "2.0",
+					Method:  "notifications/progress",
+					Params: mcpProgressParams{
+						ProgressToken: token,
+						Progress:      progress,
+						Message:       "waiting for swarm events",
+					},
+				}); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(stopCh)
+			<-doneCh
+		})
 	}
 }
 

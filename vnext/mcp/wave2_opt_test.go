@@ -384,3 +384,33 @@ func TestWave2DebateDurationMsAndModelBackfill(t *testing.T) {
 		}
 	}
 }
+
+// TestWaitTimeoutSecOverrideAndValidation 验证默认等待时长为 300s、wait.timeout_sec 范围强校验（1..1800）
+// 以及显式 timeout_sec=1 覆盖长默认等待时长并正常返回 quiet。
+func TestWaitTimeoutSecOverrideAndValidation(t *testing.T) {
+	if mcp.DefaultWaitTimeout != 300*time.Second {
+		t.Fatalf("DefaultWaitTimeout 应为 300s，实际 %s", mcp.DefaultWaitTimeout)
+	}
+
+	env := newTestEnv(t, testEnvOpts{waitTimeout: 30 * time.Second})
+	ctx := context.Background()
+
+	for _, bad := range []string{`{"since":0,"timeout_sec":0}`, `{"since":0,"timeout_sec":-3}`, `{"since":0,"timeout_sec":1801}`} {
+		if _, err := env.eng.InvokeTool(ctx, env.coordCall(), "wait", json.RawMessage(bad)); err == nil || !strings.Contains(err.Error(), "timeout_sec") {
+			t.Fatalf("非法参数 %s 必须被拒绝，实际 err=%v", bad, err)
+		}
+	}
+
+	start := time.Now()
+	resRaw, err := env.eng.InvokeTool(ctx, env.coordCall(), "wait", json.RawMessage(`{"since":0,"timeout_sec":1}`))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("wait(timeout_sec=1) 失败: %v", err)
+	}
+	if resRaw.(map[string]any)["status"] != "quiet" {
+		t.Fatalf("期望 quiet，实际: %+v", resRaw)
+	}
+	if elapsed < 800*time.Millisecond || elapsed > 3*time.Second {
+		t.Fatalf("timeout_sec=1 实际耗时异常: %s", elapsed)
+	}
+}

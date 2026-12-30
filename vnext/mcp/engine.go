@@ -23,8 +23,11 @@ import (
 const (
 	// ProtocolVersion 为 MCP JSON-RPC 2.0 握手协议版本。
 	ProtocolVersion = "2025-03-26"
-	// DefaultWaitTimeout 为 wait 默认心跳超时（适配 60s MCP 传输上限）。
-	DefaultWaitTimeout = 45 * time.Second
+	// DefaultWaitTimeout 为 wait 默认休眠心跳超时（5 分钟，搭配 MCP notifications/progress 协议保活）。
+	DefaultWaitTimeout = 300 * time.Second
+	// MinWaitTimeoutSec 与 MaxWaitTimeoutSec 为 wait.timeout_sec 的合法秒数范围（1 秒至 30 分钟）。
+	MinWaitTimeoutSec = 1
+	MaxWaitTimeoutSec = 1800
 	// DefaultDebateRoundTimeout 为异步盲评单轮硬超时。
 	DefaultDebateRoundTimeout = 120 * time.Second
 	// MaxAgentDepth 为 Worker 派生 Helper 的最大递归深度（Coordinator=0, Worker=1, Helper=2）。

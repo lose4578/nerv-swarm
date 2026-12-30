@@ -132,7 +132,8 @@ func TestCoreSkillBudgetAndAnchors(t *testing.T) {
 		"quiet",
 		"cancel",
 		"steer",
-		"nervctl",
+		"野生 CLI",
+		"严禁循环轮询",
 		`recall(uri="guide://debate")`,
 		`recall(uri="guide://pool")`,
 	}

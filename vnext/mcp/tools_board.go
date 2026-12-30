@@ -435,6 +435,7 @@ type waitArgs struct {
 	Since        int64  `json:"since,omitempty"`
 	MentionsOnly *bool  `json:"mentions_only,omitempty"`
 	Channel      string `json:"channel,omitempty"`
+	TimeoutSec   *int   `json:"timeout_sec,omitempty"`
 }
 
 func (e *Engine) handleWait(ctx context.Context, call CallContext, rawArgs json.RawMessage) (any, error) {
@@ -444,6 +445,13 @@ func (e *Engine) handleWait(ctx context.Context, call CallContext, rawArgs json.
 	}
 	if args.Since < 0 {
 		return nil, fmt.Errorf("%w: wait.since 不能为负数 (%d)", core.ErrInvalidArgument, args.Since)
+	}
+	waitTimeout := e.waitTimeout
+	if args.TimeoutSec != nil {
+		if *args.TimeoutSec < MinWaitTimeoutSec || *args.TimeoutSec > MaxWaitTimeoutSec {
+			return nil, fmt.Errorf("%w: wait.timeout_sec 必须在 %d..%d 之间 (%d)", core.ErrInvalidArgument, MinWaitTimeoutSec, MaxWaitTimeoutSec, *args.TimeoutSec)
+		}
+		waitTimeout = time.Duration(*args.TimeoutSec) * time.Second
 	}
 	swarm, err := e.requireSwarm(ctx, call.SwarmID)
 	if err != nil {
@@ -455,7 +463,7 @@ func (e *Engine) handleWait(ctx context.Context, call CallContext, rawArgs json.
 		mentionsOnly = *args.MentionsOnly
 	}
 
-	waitCtx, cancel := context.WithTimeout(ctx, e.waitTimeout)
+	waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
 	defer cancel()
 
 	e.incWaitCount(swarm.ID, call.AgentName)

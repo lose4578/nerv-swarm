@@ -719,6 +719,7 @@ func applyAgentMCPSetup(spec setupAgentSpec, env setupEnv, binPath string, unins
 			"type":    "local",
 			"command": []string{binPath, setupMCPSubcmd},
 			"enabled": true,
+			"timeout": 600000,
 		}
 		defaults := map[string]any{"$schema": openCodeSchemaURL}
 		ch, err := applyJSONMCPFile(spec.ID, cfgPath, "mcp", entry, defaults, uninstall, dryRun)
@@ -983,8 +984,9 @@ func applyCodexTOMLFile(agentID, cfgPath, binPath string, uninstall, dryRun bool
 }
 
 func renderCodexTOMLSection(binPath string) string {
-	// Codex 按 command 自动推断 stdio，不写 type = "stdio" 避免告警；TOML bare key 合法支持连字符。
-	return fmt.Sprintf("[mcp_servers.%s]\ncommand = %s\nargs = [%s]\n",
+	// Codex 按 command 自动推断 stdio，不写 type = "stdio" 避免告警；
+	// tool_timeout_sec = 600 放行 5 分钟零消耗 wait 心跳（TOML bare key 合法支持连字符）。
+	return fmt.Sprintf("[mcp_servers.%s]\ncommand = %s\nargs = [%s]\ntool_timeout_sec = 600\n",
 		setupMCPServerKey,
 		strconv.Quote(binPath),
 		strconv.Quote(setupMCPSubcmd),

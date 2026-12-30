@@ -35,11 +35,11 @@
 
 ## 为什么是 nerv-swarm
 
-- **单窗口干净对话，后台自主蜂群** — 人类只需在一个窗口下达目标与验收结果；后台由模型通过极简 MCP 原语（`1 → 6/5/2`）动态拉人、并行、辩论与收口，零写死状态机。
+- **单窗口干净对话，零轮询事件唤醒蜂群** — 人类只需在一个窗口下达目标与验收结果；后台由模型通过极简 MCP 原语（`1 → 8/7/2`）动态派活与合议，发完活直接 `wait` 零消耗休眠（默认 5m + MCP `notifications/progress` 协议保活，遇 `@` 或任意成员结单秒级唤醒），彻底杜绝轮询烧 Token。
 - **8 套原生 Harness × 跨机协作，零行为干预** — 原生驱动 `claude`、`codex`、`antigravity`、`opencode`、`acp`、`pi`、`dsh` 与 `sdk`，多机靠嵌入式 NATS LeafNode 一行入网。**绝不劫持个人 MCP、记忆、工具发现与原生 Auto-Compact**。
 - **Clean Context Economy（干净上下文经济）** — 每位 Worker 拥有隔离 Git Worktree 与仅其所需的干净上下文；超 `4 KB` 产物自动溢出为 SHA-256 归档按需召回，跨会话经验沉淀在 CJK FTS5 项目活记忆中。
 - **Fresh Arbiter 自监督 + 逐级管理升格** — 遇到异常退出、空转或上下文腐化时，按需拉起空白上下文的独立只读裁判，基于 Git 客观真相裁决（继续 / 纠偏 / 带快照换人 / 按 `Helper → Parent → Coordinator` 逐级向上升格，不写死人工阻塞卡点）。
-- **异构盲评辩论 + 可选 3D 终端玻璃窗** — 一键发起多模型、多 Harness 隔离上下文独立盲评对抗，打破单模型盲区；默认无头运行（可选轻鉴权），附零内核耦合的 3D 分层终端观察窗 `nerv-board` 随时透视全局。
+- **异步会议室、论坛与 3D 终端玻璃窗** — 内置零阻塞开放讨论/盲评对抗会议室（`room`）与支持 CJK FTS5 检索的项目/全局论坛（`forum`），人类可在 TUI 中随时异步发帖、回帖与关房；默认无头运行，附零内核耦合 `nerv-board` 观察窗实时透视全局。
 
 ---
 
@@ -84,7 +84,7 @@ nerv-board                      # 可选：打开 3D 分层终端观察窗（--d
 | **Pi** | `/skill:nerv <你的任务>` |
 | **任意 MCP 宿主** | MCP Prompt `/mcp__nerv-swarm__nerv` 或直接自然语言（"用 nerv-swarm ..."） |
 
-> **常用键位：** `1`~`4` 成员 / 聊天 / 裁决与交付 / 盲评辩论 · `v` 归档原文 · `d` Diff · `F` 活记忆 · `M` 全局拓扑 · `I` 升级队列 · `m` 主对话 · `Space` 菜单
+> **常用键位：** `1`~`4` 成员 / 聊天 / 裁决与交付 / 会议室（自由讨论与盲评） · `v` 归档原文 · `d` Diff · `F` 论坛与记忆 · `M` 全局拓扑 · `I` 升级队列 · `m` 主对话 · `Space` 菜单
 
 <details>
 <summary><strong>更多用法：通用 MCP JSON · 环境体检 · 多机一键入网 · 源码构建</strong></summary>
@@ -137,9 +137,11 @@ make build && make install
 | 阶段 / 角色 | 工具数 | 暴露原语 | L1 硬预算 |
 | :--- | :---: | :--- | :---: |
 | **未启群** (`pre_swarm`) | `1` | `nerv` | ≤ 250 tok |
-| **Coordinator** | `6` | `agent` · `post` · `read` · `wait` · `recall` · `debate` | ≤ 1200 tok |
-| **Worker / Verifier** | `5` | `agent` · `post` · `read` · `wait` · `recall` | ≤ 900 tok |
+| **Coordinator** | `8` | `agent` · `post` · `read` · `wait` · `recall` · `room` · `forum` · `debate` | ≤ 1650 tok |
+| **Worker / Verifier** | `7` | `agent` · `post` · `read` · `wait` · `recall` · `room` · `forum` | ≤ 1450 tok |
 | **Fresh Arbiter** | `2` | `recall` · `verdict` | ≤ 350 tok |
+
+> **零轮询长休眠唤醒：** `wait` 默认 5 分钟零消耗休眠（支持 `timeout_sec` 1–1800 与环境变量 `NERV_SWARM_WAIT_TIMEOUT_SEC`），阻塞期间每 15 秒推送标准 MCP `notifications/progress` 协议保活，遇 `@name` 或任意 Worker 结单（`done=true`）即刻唤醒。
 
 ---
 

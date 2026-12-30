@@ -943,3 +943,178 @@ func TestServeStdioProxyEndToEnd(t *testing.T) {
 		}
 	})
 }
+
+// TestStdioWaitProgressKeepaliveAndOrdering 验证 Stdio 模式下 wait 携带 _meta.progressToken 时：
+// 1. 阻塞期间按 ProgressInterval 持续发送合法的 notifications/progress（支持字符串与数字 progressToken）；
+// 2. 唤醒或超时返回前严格停表并回收协程，所有 progress 通知均严格早于 tools/call 响应，零交错与数据竞争；
+// 3. 未传 progressToken 或非 wait 工具绝不误发 notifications/progress。
+func TestStdioWaitProgressKeepaliveAndOrdering(t *testing.T) {
+	type rpcFrame struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id,omitempty"`
+		Method  string          `json:"method,omitempty"`
+		Params  json.RawMessage `json:"params,omitempty"`
+		Result  json.RawMessage `json:"result,omitempty"`
+		Error   *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error,omitempty"`
+	}
+
+	t.Run("字符串 progressToken 实时保活且事件唤醒后严格停表", func(t *testing.T) {
+		env := newTestEnv(t, testEnvOpts{waitTimeout: 3 * time.Second})
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- mcp.ServeStdio(ctx, inR, outW, mcp.StdioOptions{
+				Engine:           env.eng,
+				InitialSwarmID:   env.swarmID,
+				ProgressInterval: 15 * time.Millisecond,
+			})
+			_ = outW.Close()
+		}()
+
+		outReader := bufio.NewReader(outR)
+		send := func(line string) {
+			t.Helper()
+			if _, err := io.WriteString(inW, line+"\n"); err != nil {
+				t.Fatalf("写入请求失败: %v", err)
+			}
+		}
+		readFrame := func() rpcFrame {
+			t.Helper()
+			line, err := outReader.ReadBytes('\n')
+			if err != nil {
+				t.Fatalf("读取帧失败: %v", err)
+			}
+			var f rpcFrame
+			if uerr := json.Unmarshal(bytes.TrimSpace(line), &f); uerr != nil {
+				t.Fatalf("解析帧失败: %v (raw=%s)", uerr, line)
+			}
+			return f
+		}
+
+		// 发起带字符串 _meta.progressToken 的 wait 请求，等待至少收到 2 次 progress 保活通知后由 Worker 结单唤醒。
+		send(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"wait","arguments":{"since":0},"_meta":{"progressToken":"pt-wait-1"}}}`)
+
+		var progressCount int
+		for progressCount < 2 {
+			f := readFrame()
+			if f.Method != "notifications/progress" {
+				t.Fatalf("唤醒前期望 notifications/progress 通知，实际: %+v", f)
+			}
+			var p struct {
+				ProgressToken string `json:"progressToken"`
+				Progress      int    `json:"progress"`
+				Message       string `json:"message"`
+			}
+			if err := json.Unmarshal(f.Params, &p); err != nil {
+				t.Fatalf("解析 progress params 失败: %v (%s)", err, f.Params)
+			}
+			progressCount++
+			if p.ProgressToken != "pt-wait-1" || p.Progress != progressCount || p.Message != "waiting for swarm events" {
+				t.Fatalf("progress 通知内容异常: got=%+v want_progress=%d", p, progressCount)
+			}
+		}
+
+		// Worker 发结单消息（故意不写 @coordinator）立即唤醒主控 wait。
+		if _, err := env.eng.InvokeTool(ctx, env.workerCall("w-done"), "post", json.RawMessage(`{"text":"工作完成","done":true}`)); err != nil {
+			t.Fatalf("worker 结单 post 失败: %v", err)
+		}
+
+		// 持续读帧直到拿到 id=10 的 tools/call 响应；响应之前允许有少量竞态内的 progress 帧。
+		var waitResp rpcFrame
+		for {
+			f := readFrame()
+			if f.Method == "notifications/progress" {
+				continue
+			}
+			waitResp = f
+			break
+		}
+		if string(waitResp.ID) != "10" || waitResp.Error != nil || !strings.Contains(string(waitResp.Result), "工作完成") {
+			t.Fatalf("wait 响应异常: %+v (result=%s)", waitResp, waitResp.Result)
+		}
+
+		// 响应发出后停顿超过 3 个保活周期再发 ping，确认中间绝对没有迟到的 notifications/progress 交错写出。
+		time.Sleep(55 * time.Millisecond)
+		send(`{"jsonrpc":"2.0","id":11,"method":"ping"}`)
+		fPing := readFrame()
+		if fPing.Method != "" || string(fPing.ID) != "11" {
+			t.Fatalf("wait 返回后绝不允许滞后 notifications/progress 交错写出，期望 ping 响应 id=11，实际: %+v", fPing)
+		}
+
+		_ = inW.Close()
+		if err := <-errCh; err != nil {
+			t.Fatalf("ServeStdio 退出异常: %v", err)
+		}
+	})
+
+	t.Run("数字 progressToken、无 token 及非 wait 工具行为正确", func(t *testing.T) {
+		env := newTestEnv(t, testEnvOpts{waitTimeout: 60 * time.Millisecond})
+		input := strings.Join([]string{
+			// 1. 非 wait 工具即便传 progressToken 也不发 progress
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"since":0},"_meta":{"progressToken":99}}}`,
+			// 2. wait 不传 progressToken 不发 progress，正常返回 quiet
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wait","arguments":{"since":0}}}`,
+			// 3. wait 传数字 progressToken 收到 progress 通知后以 quiet 结束
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wait","arguments":{"since":0},"_meta":{"progressToken":42}}}`,
+		}, "\n") + "\n"
+
+		var out bytes.Buffer
+		if err := mcp.ServeStdio(context.Background(), strings.NewReader(input), &out, mcp.StdioOptions{
+			Engine:           env.eng,
+			InitialSwarmID:   env.swarmID,
+			ProgressInterval: 15 * time.Millisecond,
+		}); err != nil {
+			t.Fatalf("ServeStdio 执行失败: %v", err)
+		}
+
+		var frames []rpcFrame
+		for _, rawLine := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+			var f rpcFrame
+			if err := json.Unmarshal([]byte(rawLine), &f); err != nil {
+				t.Fatalf("解析输出帧失败: %v (line=%s)", err, rawLine)
+			}
+			frames = append(frames, f)
+		}
+
+		if len(frames) < 4 {
+			t.Fatalf("期望至少 4 帧（id=1、id=2、>=1 个 progress、id=3），实际 %d:\n%s", len(frames), out.String())
+		}
+		if string(frames[0].ID) != "1" || string(frames[1].ID) != "2" {
+			t.Fatalf("前两帧应直接是 id=1 与 id=2 响应（无 progress），实际: %+v %+v", frames[0], frames[1])
+		}
+		last := frames[len(frames)-1]
+		var waitCallRes struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+			IsError bool `json:"isError"`
+		}
+		if err := json.Unmarshal(last.Result, &waitCallRes); err != nil || waitCallRes.IsError || len(waitCallRes.Content) == 0 {
+			t.Fatalf("解析尾帧 wait 结果失败: %+v (result=%s)", last, last.Result)
+		}
+		if string(last.ID) != "3" || !strings.Contains(waitCallRes.Content[0].Text, `"status":"quiet"`) {
+			t.Fatalf("尾帧必须为 id=3 quiet 响应，实际: %+v (text=%s)", last, waitCallRes.Content[0].Text)
+		}
+		for _, pf := range frames[2 : len(frames)-1] {
+			if pf.Method != "notifications/progress" {
+				t.Fatalf("id=3 响应前中间帧必须均为 notifications/progress，实际: %+v", pf)
+			}
+			var p struct {
+				ProgressToken int    `json:"progressToken"`
+				Progress      int    `json:"progress"`
+				Message       string `json:"message"`
+			}
+			if err := json.Unmarshal(pf.Params, &p); err != nil || p.ProgressToken != 42 || p.Progress < 1 || p.Message != "waiting for swarm events" {
+				t.Fatalf("数字 progressToken 帧不合法: err=%v params=%s", err, pf.Params)
+			}
+		}
+	})
+}

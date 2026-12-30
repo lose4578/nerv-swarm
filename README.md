@@ -35,11 +35,11 @@
 
 ## Why nerv-swarm
 
-- **One Clean Chat, Autonomous Swarm** — Give goals and review deliverables in a single conversation. Behind the scenes, models dynamically spawn workers, parallelize, debate, and finish via minimal MCP primitives (`1 → 6/5/2`) — zero hardcoded workflows.
+- **One Clean Chat, Zero-Polling Swarm** — Give goals and review deliverables in a single conversation. Behind the scenes, models orchestrate via minimal MCP primitives (`1 → 8/7/2`) and sleep at zero token cost via `wait` (5m default with MCP `notifications/progress` keepalive; instant wake on `@mention` or worker completion) — zero polling loops, zero hardcoded workflows.
 - **8 Native Harnesses, Zero Interference** — Natively drives `claude`, `codex`, `antigravity`, `opencode`, `acp`, `pi`, `dsh`, and `sdk` across machines via embedded NATS LeafNode. Never hijacks personal MCP servers, memories, tool discovery, or native auto-compact.
 - **Clean Context Economy** — Every worker gets an isolated Git worktree and only the context it needs. Outputs `>4 KB` auto-spill to SHA-256 artifacts for on-demand recall; shared knowledge lives in CJK-ready FTS5 project memory.
 - **Fresh Arbiter & Hierarchical Escalation** — On crash, stall, or context rot, a blank-slate read-only Arbiter judges from Git ground truth (`continue` / `nudge` / `replace` / escalate up `Helper → Parent → Coordinator`) — never hardcoding human blockers.
-- **Blind Debate & Optional 3D Glass TUI** — Break single-model blind spots with isolated multi-model blind debates. Runs headless by default (lightweight optional auth), paired with a zero-coupling 3D layered terminal viewer (`nerv-board`) whenever you want to look inside.
+- **Async Rooms, Forums & 3D Glass TUI** — Run non-blocking open discussions or multi-model blind-debate rooms (`room`) and searchable project/global forums (`forum`) with full human async participation. Runs headless by default, paired with a zero-coupling 3D layered terminal viewer (`nerv-board`).
 
 ---
 
@@ -84,7 +84,7 @@ Then type directly in your agent chat (uses `/nerv` so it never collides with bu
 | **Pi** | `/skill:nerv <your task>` |
 | **Any MCP host** | MCP prompt `/mcp__nerv-swarm__nerv` or natural language (`"use nerv-swarm to ..."`) |
 
-> **TUI Keybindings:** `1`–`4` Agents / Chat / Arbiter & Delivery / Blind Debates · `v` Artifacts · `d` Diff · `F` Memory · `M` Topology · `I` Escalations · `m` Chat · `Space` Palette
+> **TUI Keybindings:** `1`–`4` Agents / Chat / Arbiter & Delivery / Rooms (Open & Blind) · `v` Artifacts · `d` Diff · `F` Forum & Memory · `M` Topology · `I` Escalations · `m` Chat · `Space` Palette
 
 <details>
 <summary><strong>More options: Generic MCP JSON · Environment Check · Multi-Machine Pool · Build from Source</strong></summary>
@@ -137,9 +137,11 @@ Tools are disclosed progressively by stage and role — keeping every model's sc
 | Stage / Role | Tools | Primitives | L1 Budget |
 | :--- | :---: | :--- | :---: |
 | **Pre-swarm** | `1` | `nerv` | ≤ 250 tok |
-| **Coordinator** | `6` | `agent` · `post` · `read` · `wait` · `recall` · `debate` | ≤ 1200 tok |
-| **Worker / Verifier** | `5` | `agent` · `post` · `read` · `wait` · `recall` | ≤ 900 tok |
+| **Coordinator** | `8` | `agent` · `post` · `read` · `wait` · `recall` · `room` · `forum` · `debate` | ≤ 1650 tok |
+| **Worker / Verifier** | `7` | `agent` · `post` · `read` · `wait` · `recall` · `room` · `forum` | ≤ 1450 tok |
 | **Fresh Arbiter** | `2` | `recall` · `verdict` | ≤ 350 tok |
+
+> **Zero-Polling Event Wakeup:** `wait` sleeps up to `300s` by default (`timeout_sec`: `1–1800`, overridable via `NERV_SWARM_WAIT_TIMEOUT_SEC`), keeps MCP stdio hosts alive with `notifications/progress` every 15s, and wakes immediately on `@mention` or any worker `done=true`.
 
 ---
 

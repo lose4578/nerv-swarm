@@ -297,11 +297,12 @@ func workerTools() []ToolSpec {
 		},
 		{
 			Name:        "wait",
-			Description: "零消耗阻塞；45s返quiet+head心跳",
+			Description: "零消耗休眠等唤醒，5m心跳+进度保活，有@或结单即返",
 			Properties: []ToolProperty{
-				{Name: "since", Type: "integer", Description: "上次已读seq"},
-				{Name: "mentions_only", Type: "boolean", Description: "仅点名(默认true)"},
-				{Name: "channel", Type: "string", Description: "频道过滤"},
+				{Name: "since", Type: "integer", Description: "已读seq"},
+				{Name: "mentions_only", Type: "boolean", Description: "仅@"},
+				{Name: "channel", Type: "string", Description: "频道"},
+				{Name: "timeout_sec", Type: "integer", Description: "1-1800s"},
 			},
 		},
 		recallToolSpec(),

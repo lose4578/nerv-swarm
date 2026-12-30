@@ -11,7 +11,7 @@
 | **纯标准库核心** | `vnext/core`、`vnext/worktree`、`vnext/skills` | **100% 纯 Go 标准库**（零第三方依赖、零 `internal/**` 或 `pkg/**` 耦合）；`vnext/skills` 为唯一 Skill/角色卡真源 |
 | **三窄桥层** | `vnext/driverbridge`、`vnext/storage`、`vnext/transport` | 严格窄桥：`driverbridge` 仅桥接 `internal/drivers/**` + `pkg/spi` + `pkg/nervpb`；`storage` 仅桥接 `internal/platform/localstore`；`transport` 仅桥接 NATS |
 | **协作与编排内核** | `vnext/mcp`、`vnext/arbiter`、`vnext/api`、`vnext/app` | 零第三方重依赖（禁 `charm.land` / `bubbletea` / `connectrpc` / `nats` / `sqlite`）；`vnext/app` 为运行时组合根 |
-| **主二进制入口** | `cmd/nerv-swarm` | 单二进制 Headless 运行时（`serve \| join \| mcp \| status \| doctor \| holder \| version`）；传递闭包严禁 `charm.land` / `bubbletea` / `connectrpc` / `clients/**` |
+| **主二进制入口** | `cmd/nerv-swarm` | 单二进制 Headless 运行时（`serve \| join \| mcp \| status \| doctor \| setup \| holder \| version`）；传递闭包严禁 `charm.land` / `bubbletea` / `connectrpc` / `clients/**` |
 | **底层驱动与底座** | `internal/drivers/`、`internal/platform/localstore/`、`pkg/spi/`、`pkg/nervpb/` | 8 套原生 `HarnessDriver` + OS `holder` 跨重启保活；子驱动间零互导、零 `localstore`/`nats`/SQLite、协议读路径禁用 `bufio.Scanner`；单向隔离禁导 `vnext/**` |
 | **Headless 观察窗** | `clients/cli-tui/`、`cmd/nerv-board/` | 严格无头隔离：仅通过 HTTP/JSON + SSE 对接 `nerv-swarm`，严禁导入 `vnext/**`、`internal/**`、`pkg/**` 与 `connectrpc` |
 
@@ -42,11 +42,11 @@ make test                                             # Go 全仓竞态测试（
 
 ### 铁尺二：反直觉事故准入
 每条写入 Prompt 或工具描述的规则，都必须对应**真实线上踩坑**或**模型凭常识无法推知的系统机制**；通用工程、Git、编码与调试常识一律不写。
-- 合法准入例：`@name` 是计费唤醒门铃而非 CC、`wait` 45s 返回 `quiet` 属正常心跳、`kill` 不可逆且删除干净托管 worktree、跨驱动中断统一用 `agent(cancel)` 替代 `steer`、异步 `debate` `<1s` 返回完结自动回推主板、严禁绕道 shell 跑外部 CLI。
+- 合法准入例：`@name` 是计费唤醒门铃而非 CC、`wait` 默认 5m（`timeout_sec` 1–1800）零消耗休眠并带 `notifications/progress` 协议保活（返 `quiet` 属正常心跳、主控遇结单必唤醒）、`kill` 不可逆且删除干净托管 worktree、跨驱动中断统一用 `agent(cancel)` 替代 `steer`、异步 `debate` `<1s` 返回完结自动回推主板、严禁绕道 shell 跑外部 CLI。
 
 ### 铁尺三：L1–L4 严格 Token 预算与渐进式披露
 按角色与触发阶段实施硬预算分层，并在 `vnext/mcp/schema_test.go` 与 `vnext/skills/skills_test.go` 中用 CI 单测死守：
-- **L1（MCP 工具 Schema）**：未启群最小入口（仅 `nerv`）**≤ 250 tok**；启群按角色静态冻结最小工具面（Worker 5 工具 ≤ 900 tok、Coordinator 6 工具 ≤ 1200 tok、Arbiter 2 工具 ≤ 350 tok），并由 Golden SHA-256 守卫确定性字节序。
+- **L1（MCP 工具 Schema）**：未启群最小入口（仅 `nerv`）**≤ 250 tok**；启群按角色静态冻结最小工具面（Worker 7 工具 ≤ 1450 tok、Coordinator 8 工具 ≤ 1650 tok、Arbiter 2 工具 ≤ 350 tok），并由 Golden SHA-256 守卫确定性字节序。
 - **L2（主控心法：`vnext/skills/nerv-core.md`）**：严格控在 **110–160 行 / ≤ 2200 tok**，只覆盖高频主干与 5 条核心踩坑；高阶能力文末仅留 2 行 `recall(uri="guide://...")` 路由，**正文零展开**。
 - **L3（Worker / Arbiter 角色卡）**：`worker.md`（18–25 行）与 `arbiter.md`（20–28 行）均 **≤ 500 tok**，完全免疫 L2 与全部 L4。
 - **L4（按需指南池：`debate.md`、`pool.md`）**：每份 **≤ 45 行 / ≤ 950 tok**，头部均配 `disable-slash-command: true` 与双重 `ONLY load when` 防误载声明。

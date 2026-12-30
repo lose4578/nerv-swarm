@@ -100,14 +100,18 @@ func TestSetupDetectAndInteractiveToggle(t *testing.T) {
 	}
 	var codexDoc struct {
 		MCPServers map[string]struct {
-			Command string   `toml:"command"`
-			Args    []string `toml:"args"`
+			Command        string   `toml:"command"`
+			Args           []string `toml:"args"`
+			ToolTimeoutSec int      `toml:"tool_timeout_sec"`
 		} `toml:"mcp_servers"`
 	}
 	if _, err := toml.Decode(codexStr, &codexDoc); err != nil {
 		t.Fatalf("生成的 config.toml 语法非法: %v\n%s", err, codexStr)
 	}
-	if codexDoc.MCPServers["nerv-swarm"].Command != binPath || len(codexDoc.MCPServers["nerv-swarm"].Args) != 1 || codexDoc.MCPServers["nerv-swarm"].Args[0] != "mcp" {
+	if codexDoc.MCPServers["nerv-swarm"].Command != binPath ||
+		len(codexDoc.MCPServers["nerv-swarm"].Args) != 1 ||
+		codexDoc.MCPServers["nerv-swarm"].Args[0] != "mcp" ||
+		codexDoc.MCPServers["nerv-swarm"].ToolTimeoutSec != 600 {
 		t.Fatalf("Codex nerv-swarm TOML 节异常: %+v", codexDoc.MCPServers["nerv-swarm"])
 	}
 
@@ -258,7 +262,7 @@ func TestSetupOpenCodePiAndDryRunSkip(t *testing.T) {
 		t.Fatalf("opencode.json 缺少 $schema: %s", string(ocRaw))
 	}
 	ocEntry := ocDoc["mcp"].(map[string]any)["nerv-swarm"].(map[string]any)
-	if ocEntry["type"] != "local" || ocEntry["enabled"] != true {
+	if ocEntry["type"] != "local" || ocEntry["enabled"] != true || ocEntry["timeout"] != float64(600000) {
 		t.Fatalf("opencode MCP 条目异常: %+v", ocEntry)
 	}
 

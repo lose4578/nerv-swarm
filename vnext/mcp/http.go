@@ -57,9 +57,20 @@ type mcpInitializeParams struct {
 	ProtocolVersion string `json:"protocolVersion,omitempty"`
 }
 
+type mcpToolCallMeta struct {
+	ProgressToken json.RawMessage `json:"progressToken,omitempty"`
+}
+
 type mcpToolCallParams struct {
-	Name      string          `json:"name"`
-	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Name      string           `json:"name"`
+	Arguments json.RawMessage  `json:"arguments,omitempty"`
+	Meta      *mcpToolCallMeta `json:"_meta,omitempty"`
+}
+
+type mcpProgressParams struct {
+	ProgressToken json.RawMessage `json:"progressToken"`
+	Progress      int             `json:"progress"`
+	Message       string          `json:"message"`
 }
 
 type mcpTextContent struct {
@@ -359,7 +370,7 @@ func buildInitializeResult(rawParams json.RawMessage, listChanged, exposePrompts
 		"capabilities":    caps,
 		"serverInfo": map[string]any{
 			"name":    "nerv-swarm",
-			"version": "0.1.3",
+			"version": "0.2.0",
 		},
 	}
 }

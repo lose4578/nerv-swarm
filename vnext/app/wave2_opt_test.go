@@ -481,3 +481,60 @@ func initWave2GitRepo(t *testing.T) string {
 	run("-c", "commit.gpgsign=false", "commit", "-m", "initial")
 	return dir
 }
+
+// TestRuntimeWaitTimeoutEnvOverride 验证 NERV_SWARM_WAIT_TIMEOUT_SEC 环境变量可覆写默认等待时长并严格校验边界。
+func TestRuntimeWaitTimeoutEnvOverride(t *testing.T) {
+	ctx := context.Background()
+	mockRunner := driverbridge.NewMockBridgeRunner()
+
+	for _, bad := range []string{"0", "-10", "1801", "not-a-number"} {
+		t.Setenv("NERV_SWARM_WAIT_TIMEOUT_SEC", bad)
+		if _, err := app.New(ctx, app.Config{
+			DataDir:    t.TempDir(),
+			WorkDir:    t.TempDir(),
+			ListenAddr: "127.0.0.1:0",
+			Runner:     mockRunner,
+		}); err == nil || !strings.Contains(err.Error(), "NERV_SWARM_WAIT_TIMEOUT_SEC") {
+			t.Fatalf("非法 NERV_SWARM_WAIT_TIMEOUT_SEC=%q 必须直接报错，实际 err=%v", bad, err)
+		}
+	}
+
+	t.Setenv("NERV_SWARM_WAIT_TIMEOUT_SEC", "1")
+	rt, err := app.New(ctx, app.Config{
+		DataDir:    t.TempDir(),
+		WorkDir:    t.TempDir(),
+		ListenAddr: "127.0.0.1:0",
+		Runner:     mockRunner,
+	})
+	if err != nil {
+		t.Fatalf("NERV_SWARM_WAIT_TIMEOUT_SEC=1 启动 Runtime 失败: %v", err)
+	}
+	defer rt.Close(ctx)
+
+	startRaw, err := rt.Engine().InvokeTool(ctx, mcp.CallContext{
+		Role:      mcp.RolePreSwarm,
+		AgentName: "coordinator",
+		WorkDir:   t.TempDir(),
+	}, "nerv", json.RawMessage(`{"action":"start","title":"wait env 测试"}`))
+	if err != nil {
+		t.Fatalf("nerv(start) 失败: %v", err)
+	}
+	swarmID := startRaw.(map[string]any)["swarm_id"].(string)
+
+	start := time.Now()
+	waitRaw, err := rt.Engine().InvokeTool(ctx, mcp.CallContext{
+		SwarmID:   swarmID,
+		Role:      mcp.RoleCoordinator,
+		AgentName: "coordinator",
+	}, "wait", json.RawMessage(`{"since":0}`))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("wait 失败: %v", err)
+	}
+	if waitRaw.(map[string]any)["status"] != "quiet" {
+		t.Fatalf("期望 quiet，实际: %+v", waitRaw)
+	}
+	if elapsed < 800*time.Millisecond || elapsed > 3*time.Second {
+		t.Fatalf("NERV_SWARM_WAIT_TIMEOUT_SEC=1 实际耗时异常: %s", elapsed)
+	}
+}

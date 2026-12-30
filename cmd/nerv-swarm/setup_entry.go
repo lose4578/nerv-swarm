@@ -33,7 +33,7 @@ func renderNervEntryFile(isSlashCommand bool) ([]byte, error) {
 		sb.WriteString("argument-hint: <目标任务>\n")
 		sb.WriteString("---\n")
 		sb.WriteString(nervEntryManagedMarker + "\n\n")
-		sb.WriteString("立即调用 MCP 工具 `nerv(action=\"start\", title=\"...\", work_dir=\".\")` 启动蜂群并解锁 6 枚协作工具，随后按下方主控心法推进用户目标。\n\n")
+		sb.WriteString("立即调用 MCP 工具 `nerv(action=\"start\", title=\"...\", work_dir=\".\")` 启动蜂群并解锁 8 枚协作工具，随后按下方主控心法推进用户目标。\n\n")
 		sb.WriteString("用户目标：$ARGUMENTS\n\n")
 	} else {
 		sb.WriteString("---\n")
@@ -43,7 +43,7 @@ func renderNervEntryFile(isSlashCommand bool) ([]byte, error) {
 		sb.WriteString("disable-model-invocation: true\n")
 		sb.WriteString("---\n")
 		sb.WriteString(nervEntryManagedMarker + "\n\n")
-		sb.WriteString("收到用户通过本指令发来的目标后，先调用 MCP 工具 `nerv(action=\"start\", title=\"...\", work_dir=\".\")` 启动蜂群并解锁 6 枚协作工具，再按下方主控心法组织后台蜂群推进任务。\n\n")
+		sb.WriteString("收到用户通过本指令发来的目标后，先调用 MCP 工具 `nerv(action=\"start\", title=\"...\", work_dir=\".\")` 启动蜂群并解锁 8 枚协作工具，再按下方主控心法组织后台蜂群推进任务。\n\n")
 	}
 	sb.WriteString(body)
 	if !strings.HasSuffix(body, "\n") {

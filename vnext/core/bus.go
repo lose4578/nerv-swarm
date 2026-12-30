@@ -223,6 +223,9 @@ func matchesWaitFilter(ev BusEvent, f WaitFilter) bool {
 	if !f.MentionsOnly {
 		return true
 	}
+	if strings.EqualFold(f.MemberName, "coordinator") && ev.Message != nil && ev.Message.Done {
+		return true
+	}
 	if strings.EqualFold(ev.Channel, "dm:"+f.MemberName) {
 		return true
 	}

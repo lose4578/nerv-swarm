@@ -32,7 +32,7 @@ import (
 )
 
 // Version 为 nerv-swarm 单二进制与 Headless 运行时版本号。
-const Version = "v0.1.3"
+const Version = "v0.2.0"
 
 const defaultArbiterEvalInterval = 30 * time.Second
 
@@ -181,6 +181,10 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	}
 	if cfg.ArbiterEvalInterval < 0 {
 		return nil, fmt.Errorf("%w: ArbiterEvalInterval 不能为负数 (%s)", core.ErrInvalidArgument, cfg.ArbiterEvalInterval)
+	}
+	waitTimeout, err := resolveWaitTimeout(cfg.WaitTimeout)
+	if err != nil {
+		return nil, err
 	}
 	evalInterval := cfg.ArbiterEvalInterval
 	if evalInterval == 0 {
@@ -490,7 +494,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		DefaultWorkDir:     workDir,
 		TempDir:            cfg.TempDir,
 		SpillThreshold:     cfg.SpillThreshold,
-		WaitTimeout:        cfg.WaitTimeout,
+		WaitTimeout:        waitTimeout,
 		DebateRoundTimeout: cfg.DebateRoundTimeout,
 	})
 	if err != nil {
@@ -1624,6 +1628,24 @@ func resolveDataDir(raw string) (string, error) {
 		return "", fmt.Errorf("解析数据目录失败 %s: %w", raw, err)
 	}
 	return filepath.Clean(abs), nil
+}
+
+func resolveWaitTimeout(explicit time.Duration) (time.Duration, error) {
+	if explicit < 0 {
+		return 0, fmt.Errorf("%w: WaitTimeout 不能为负数 (%s)", core.ErrInvalidArgument, explicit)
+	}
+	if explicit > 0 {
+		return explicit, nil
+	}
+	raw := strings.TrimSpace(os.Getenv("NERV_SWARM_WAIT_TIMEOUT_SEC"))
+	if raw == "" {
+		return 0, nil
+	}
+	sec, err := strconv.Atoi(raw)
+	if err != nil || sec < mcp.MinWaitTimeoutSec || sec > mcp.MaxWaitTimeoutSec {
+		return 0, fmt.Errorf("%w: 环境变量 NERV_SWARM_WAIT_TIMEOUT_SEC 必须为 %d..%d 的整数 (%q)", core.ErrInvalidArgument, mcp.MinWaitTimeoutSec, mcp.MaxWaitTimeoutSec, raw)
+	}
+	return time.Duration(sec) * time.Second, nil
 }
 
 func resolveWorkDir(raw string) (string, error) {
