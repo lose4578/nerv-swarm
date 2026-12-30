@@ -137,6 +137,19 @@ type Store interface {
 	ListEscalations(ctx context.Context, swarmID string, includeResolved bool) ([]ArbiterEscalation, error)
 	ResolveEscalationsBefore(ctx context.Context, swarmID string, before time.Time) (int, error)
 
+	SaveRoom(ctx context.Context, room Room) error
+	GetRoom(ctx context.Context, roomID string) (Room, error)
+	ListRooms(ctx context.Context, swarmID string) ([]Room, error)
+	AppendRoomMessage(ctx context.Context, msg RoomMessage) (RoomMessage, error)
+	ListRoomMessages(ctx context.Context, roomID string, sinceSeq uint64, limit int) ([]RoomMessage, uint64, error)
+
+	SaveForumThread(ctx context.Context, thread ForumThread) error
+	GetForumThread(ctx context.Context, threadID string) (ForumThread, error)
+	ListForumThreads(ctx context.Context, projectID, category, status string, limit int) ([]ForumThread, error)
+	SearchForumThreads(ctx context.Context, projectID, query string, limit int) ([]ForumThread, error)
+	AppendForumReply(ctx context.Context, reply ForumReply) (ForumReply, error)
+	ListForumReplies(ctx context.Context, threadID string, sinceSeq uint64, limit int) ([]ForumReply, uint64, error)
+
 	Close() error
 }
 
@@ -192,6 +205,8 @@ const (
 	BusEventAgentState BusEventKind = "agent_state"
 	BusEventDebate     BusEventKind = "debate"
 	BusEventArbiter    BusEventKind = "arbiter"
+	BusEventRoom       BusEventKind = "room"
+	BusEventForum      BusEventKind = "forum"
 )
 
 // ArbiterEventPayload 描述 Fresh Arbiter 裁决执行完成后的完整结构化事件载荷。
@@ -218,6 +233,10 @@ type BusEvent struct {
 	Agent       *AgentInfo           `json:"agent,omitempty"`
 	Debate      *Debate              `json:"debate,omitempty"`
 	Arbiter     *ArbiterEventPayload `json:"arbiter,omitempty"`
+	Room        *Room                `json:"room,omitempty"`
+	RoomMessage *RoomMessage         `json:"room_message,omitempty"`
+	ForumThread *ForumThread         `json:"forum_thread,omitempty"`
+	ForumReply  *ForumReply          `json:"forum_reply,omitempty"`
 	PublishedAt time.Time            `json:"published_at"`
 }
 

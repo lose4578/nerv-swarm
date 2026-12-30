@@ -21,6 +21,10 @@ type testMemStore struct {
 	artifacts      map[string]core.Artifact
 	arbiterRecords []core.ArbiterRecord
 	escalations    []core.ArbiterEscalation
+	rooms          map[string]core.Room
+	roomMessages   map[string][]core.RoomMessage
+	forumThreads   map[string]core.ForumThread
+	forumReplies   map[string][]core.ForumReply
 	getCount       atomic.Int64
 	putCount       atomic.Int64
 }
@@ -29,7 +33,11 @@ var _ core.Store = (*testMemStore)(nil)
 
 func newTestMemStore() *testMemStore {
 	return &testMemStore{
-		artifacts: make(map[string]core.Artifact),
+		artifacts:    make(map[string]core.Artifact),
+		rooms:        make(map[string]core.Room),
+		roomMessages: make(map[string][]core.RoomMessage),
+		forumThreads: make(map[string]core.ForumThread),
+		forumReplies: make(map[string][]core.ForumReply),
 	}
 }
 
@@ -167,6 +175,176 @@ func (s *testMemStore) ResolveEscalationsBefore(_ context.Context, swarmID strin
 		}
 	}
 	return n, nil
+}
+func (s *testMemStore) SaveRoom(_ context.Context, room core.Room) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.rooms == nil {
+		s.rooms = make(map[string]core.Room)
+	}
+	s.rooms[room.ID] = room
+	return nil
+}
+func (s *testMemStore) GetRoom(_ context.Context, roomID string) (core.Room, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	room, ok := s.rooms[roomID]
+	if !ok {
+		return core.Room{}, fmt.Errorf("%w: room %s", core.ErrNotFound, roomID)
+	}
+	return room, nil
+}
+func (s *testMemStore) ListRooms(_ context.Context, swarmID string) ([]core.Room, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []core.Room
+	for _, r := range s.rooms {
+		if swarmID == "" || r.SwarmID == swarmID {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+func (s *testMemStore) AppendRoomMessage(_ context.Context, msg core.RoomMessage) (core.RoomMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	room, ok := s.rooms[msg.RoomID]
+	if !ok {
+		return core.RoomMessage{}, fmt.Errorf("%w: room %s", core.ErrNotFound, msg.RoomID)
+	}
+	list := s.roomMessages[msg.RoomID]
+	msg.Seq = uint64(len(list) + 1)
+	if msg.SwarmID == "" {
+		msg.SwarmID = room.SwarmID
+	}
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = time.Now().UTC()
+	}
+	s.roomMessages[msg.RoomID] = append(list, msg)
+	room.MessageCount = len(s.roomMessages[msg.RoomID])
+	room.UpdatedAt = msg.CreatedAt
+	s.rooms[msg.RoomID] = room
+	return msg, nil
+}
+func (s *testMemStore) ListRoomMessages(_ context.Context, roomID string, sinceSeq uint64, limit int) ([]core.RoomMessage, uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	list := s.roomMessages[roomID]
+	head := uint64(len(list))
+	var out []core.RoomMessage
+	for _, m := range list {
+		if m.Seq > sinceSeq {
+			out = append(out, m)
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, head, nil
+}
+func (s *testMemStore) SaveForumThread(_ context.Context, thread core.ForumThread) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.forumThreads == nil {
+		s.forumThreads = make(map[string]core.ForumThread)
+	}
+	if thread.ProjectID == "" {
+		thread.ProjectID = core.GlobalForumProjectID
+	}
+	s.forumThreads[thread.ID] = thread
+	return nil
+}
+func (s *testMemStore) GetForumThread(_ context.Context, threadID string) (core.ForumThread, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	th, ok := s.forumThreads[threadID]
+	if !ok {
+		return core.ForumThread{}, fmt.Errorf("%w: forum_thread %s", core.ErrNotFound, threadID)
+	}
+	return th, nil
+}
+func (s *testMemStore) ListForumThreads(_ context.Context, projectID, category, status string, limit int) ([]core.ForumThread, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []core.ForumThread
+	for _, th := range s.forumThreads {
+		if projectID != "" {
+			if projectID == core.GlobalForumProjectID && th.ProjectID != core.GlobalForumProjectID {
+				continue
+			}
+			if projectID != core.GlobalForumProjectID && th.ProjectID != projectID && th.ProjectID != core.GlobalForumProjectID {
+				continue
+			}
+		}
+		if category != "" && th.Category != category {
+			continue
+		}
+		if status != "" && string(th.Status) != status {
+			continue
+		}
+		out = append(out, th)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+func (s *testMemStore) SearchForumThreads(ctx context.Context, projectID, query string, limit int) ([]core.ForumThread, error) {
+	all, err := s.ListForumThreads(ctx, projectID, "", "", 0)
+	if err != nil {
+		return nil, err
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		if limit > 0 && len(all) > limit {
+			return all[:limit], nil
+		}
+		return all, nil
+	}
+	var out []core.ForumThread
+	for _, th := range all {
+		if strings.Contains(strings.ToLower(th.Title+" "+th.Body), q) {
+			out = append(out, th)
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+func (s *testMemStore) AppendForumReply(_ context.Context, reply core.ForumReply) (core.ForumReply, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	th, ok := s.forumThreads[reply.ThreadID]
+	if !ok {
+		return core.ForumReply{}, fmt.Errorf("%w: forum_thread %s", core.ErrNotFound, reply.ThreadID)
+	}
+	list := s.forumReplies[reply.ThreadID]
+	reply.Seq = uint64(len(list) + 1)
+	if reply.CreatedAt.IsZero() {
+		reply.CreatedAt = time.Now().UTC()
+	}
+	s.forumReplies[reply.ThreadID] = append(list, reply)
+	th.ReplyCount = len(s.forumReplies[reply.ThreadID])
+	th.UpdatedAt = reply.CreatedAt
+	s.forumThreads[reply.ThreadID] = th
+	return reply, nil
+}
+func (s *testMemStore) ListForumReplies(_ context.Context, threadID string, sinceSeq uint64, limit int) ([]core.ForumReply, uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	list := s.forumReplies[threadID]
+	head := uint64(len(list))
+	var out []core.ForumReply
+	for _, r := range list {
+		if r.Seq > sinceSeq {
+			out = append(out, r)
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, head, nil
 }
 func (s *testMemStore) Close() error { return nil }
 

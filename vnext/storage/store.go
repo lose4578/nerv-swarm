@@ -23,6 +23,7 @@ const (
 	dbFilename               = "vnext.db"
 	artifactsDirName         = "artifacts"
 	defaultMemorySearchLimit = 20
+	defaultForumSearchLimit  = 20
 )
 
 // ErrArtifactCorrupted 表示对象柜落盘文件与预期 SHA-256 或大小不一致。
@@ -234,6 +235,110 @@ CREATE TABLE IF NOT EXISTS vnext_escalations (
 
 CREATE INDEX IF NOT EXISTS idx_vnext_escalations_swarm_resolved_created
 	ON vnext_escalations (swarm_id, resolved, created_at ASC, id ASC);
+`,
+		},
+		{
+			Scope:   "vnext",
+			Version: 3,
+			SQL: `
+CREATE TABLE IF NOT EXISTS vnext_rooms (
+	id TEXT PRIMARY KEY,
+	swarm_id TEXT NOT NULL,
+	owner_id TEXT NOT NULL DEFAULT '',
+	topic TEXT NOT NULL,
+	mode TEXT NOT NULL DEFAULT 'open',
+	status TEXT NOT NULL DEFAULT 'open',
+	created_by TEXT NOT NULL DEFAULT '',
+	author_type TEXT NOT NULL DEFAULT '',
+	debate_id TEXT NOT NULL DEFAULT '',
+	summary TEXT NOT NULL DEFAULT '',
+	result_uri TEXT NOT NULL DEFAULT '',
+	message_count INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	closed_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_vnext_rooms_swarm_updated
+	ON vnext_rooms (swarm_id, updated_at DESC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_vnext_rooms_updated
+	ON vnext_rooms (updated_at DESC, id ASC);
+
+CREATE TABLE IF NOT EXISTS vnext_room_messages (
+	id TEXT PRIMARY KEY,
+	room_id TEXT NOT NULL,
+	swarm_id TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	author TEXT NOT NULL,
+	author_type TEXT NOT NULL DEFAULT '',
+	harness TEXT NOT NULL DEFAULT '',
+	model TEXT NOT NULL DEFAULT '',
+	round INTEGER NOT NULL DEFAULT 0,
+	body TEXT NOT NULL,
+	artifact_uri TEXT NOT NULL DEFAULT '',
+	refs_json TEXT NOT NULL DEFAULT '[]',
+	mentions_json TEXT NOT NULL DEFAULT '[]',
+	reply_to_seq INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	UNIQUE (room_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_vnext_room_messages_room_seq
+	ON vnext_room_messages (room_id, seq ASC);
+
+CREATE TABLE IF NOT EXISTS vnext_forum_threads (
+	id TEXT PRIMARY KEY,
+	project_id TEXT NOT NULL,
+	swarm_id TEXT NOT NULL DEFAULT '',
+	owner_id TEXT NOT NULL DEFAULT '',
+	category TEXT NOT NULL DEFAULT 'discussion',
+	title TEXT NOT NULL,
+	body TEXT NOT NULL,
+	artifact_uri TEXT NOT NULL DEFAULT '',
+	author TEXT NOT NULL,
+	author_type TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'open',
+	tags_json TEXT NOT NULL DEFAULT '[]',
+	refs_json TEXT NOT NULL DEFAULT '[]',
+	reply_count INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_vnext_forum_threads_project_updated
+	ON vnext_forum_threads (project_id, updated_at DESC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_vnext_forum_threads_updated
+	ON vnext_forum_threads (updated_at DESC, id ASC);
+
+CREATE TABLE IF NOT EXISTS vnext_forum_replies (
+	id TEXT PRIMARY KEY,
+	thread_id TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	author TEXT NOT NULL,
+	author_type TEXT NOT NULL DEFAULT '',
+	body TEXT NOT NULL,
+	artifact_uri TEXT NOT NULL DEFAULT '',
+	refs_json TEXT NOT NULL DEFAULT '[]',
+	mentions_json TEXT NOT NULL DEFAULT '[]',
+	created_at INTEGER NOT NULL,
+	UNIQUE (thread_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_vnext_forum_replies_thread_seq
+	ON vnext_forum_replies (thread_id, seq ASC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS vnext_forum_fts USING fts5(
+	thread_id UNINDEXED,
+	project_id UNINDEXED,
+	title,
+	body,
+	tags,
+	replies,
+	author,
+	tokenize = 'trigram'
+);
 `,
 		},
 	}

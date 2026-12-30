@@ -455,3 +455,56 @@ func TestTransparentStoreArbiterPersistencePassthrough(t *testing.T) {
 		t.Fatalf("消解后未解决列表应为空: %+v err=%v", afterPending, err)
 	}
 }
+
+func TestTransparentStoreCollabPersistencePassthrough(t *testing.T) {
+	ctx := context.Background()
+	local := newTestMemStore()
+	ts, err := NewTransparentStore(local, nil, nil)
+	if err != nil {
+		t.Fatalf("构造 TransparentStore 失败: %v", err)
+	}
+	defer ts.Close()
+
+	if err := ts.SaveRoom(ctx, core.Room{
+		ID: "room-tr", SwarmID: "sw-tr", Topic: "透传验证", Mode: core.RoomModeOpen, Status: core.RoomStatusOpen,
+	}); err != nil {
+		t.Fatalf("SaveRoom 透传失败: %v", err)
+	}
+	if _, err := ts.GetRoom(ctx, "room-tr"); err != nil {
+		t.Fatalf("GetRoom 透传失败: %v", err)
+	}
+	if rooms, err := ts.ListRooms(ctx, "sw-tr"); err != nil || len(rooms) != 1 {
+		t.Fatalf("ListRooms 透传异常: rooms=%+v err=%v", rooms, err)
+	}
+	if msg, err := ts.AppendRoomMessage(ctx, core.RoomMessage{
+		ID: "rm-1", RoomID: "room-tr", Author: "w1", Body: "hello",
+	}); err != nil || msg.Seq != 1 {
+		t.Fatalf("AppendRoomMessage 透传异常: msg=%+v err=%v", msg, err)
+	}
+	if msgs, head, err := ts.ListRoomMessages(ctx, "room-tr", 0, 10); err != nil || head != 1 || len(msgs) != 1 {
+		t.Fatalf("ListRoomMessages 透传异常: msgs=%+v head=%d err=%v", msgs, head, err)
+	}
+
+	if err := ts.SaveForumThread(ctx, core.ForumThread{
+		ID: "th-tr", ProjectID: "proj-tr", Category: core.ForumCategoryADR, Title: "透传主题", Body: "正文内容", Author: "alice", Status: core.ForumStatusOpen,
+	}); err != nil {
+		t.Fatalf("SaveForumThread 透传失败: %v", err)
+	}
+	if _, err := ts.GetForumThread(ctx, "th-tr"); err != nil {
+		t.Fatalf("GetForumThread 透传失败: %v", err)
+	}
+	if threads, err := ts.ListForumThreads(ctx, "proj-tr", core.ForumCategoryADR, string(core.ForumStatusOpen), 10); err != nil || len(threads) != 1 {
+		t.Fatalf("ListForumThreads 透传异常: threads=%+v err=%v", threads, err)
+	}
+	if hits, err := ts.SearchForumThreads(ctx, "proj-tr", "透传主题", 10); err != nil || len(hits) != 1 {
+		t.Fatalf("SearchForumThreads 透传异常: hits=%+v err=%v", hits, err)
+	}
+	if rep, err := ts.AppendForumReply(ctx, core.ForumReply{
+		ID: "fr-1", ThreadID: "th-tr", Author: "bob", Body: "reply",
+	}); err != nil || rep.Seq != 1 {
+		t.Fatalf("AppendForumReply 透传异常: rep=%+v err=%v", rep, err)
+	}
+	if reps, head, err := ts.ListForumReplies(ctx, "th-tr", 0, 10); err != nil || head != 1 || len(reps) != 1 {
+		t.Fatalf("ListForumReplies 透传异常: reps=%+v head=%d err=%v", reps, head, err)
+	}
+}

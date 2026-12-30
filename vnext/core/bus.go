@@ -69,11 +69,14 @@ func (b *MemoryBus) ensureInitLocked() {
 }
 
 // Publish 写入事件历史，即时唤醒匹配的 Wait 调用方并向订阅者非阻塞广播。
+// BusEventForum 允许不绑定特定 SwarmID（跨项目全局论坛事件），直接广播至全局订阅者。
 func (b *MemoryBus) Publish(event BusEvent) {
-	if strings.TrimSpace(event.SwarmID) == "" {
+	swarmID := strings.TrimSpace(event.SwarmID)
+	if swarmID == "" && event.Kind != BusEventForum {
 		return
 	}
 	ev := cloneBusEvent(event)
+	ev.SwarmID = swarmID
 	if ev.PublishedAt.IsZero() {
 		ev.PublishedAt = time.Now().UTC()
 	}
@@ -82,17 +85,19 @@ func (b *MemoryBus) Publish(event BusEvent) {
 	defer b.mu.Unlock()
 	b.ensureInitLocked()
 
-	hist := append(b.history[ev.SwarmID], ev)
-	if len(hist) > b.historyLimit {
-		hist = append([]BusEvent(nil), hist[len(hist)-b.historyLimit:]...)
-	}
-	b.history[ev.SwarmID] = hist
+	if swarmID != "" {
+		hist := append(b.history[swarmID], ev)
+		if len(hist) > b.historyLimit {
+			hist = append([]BusEvent(nil), hist[len(hist)-b.historyLimit:]...)
+		}
+		b.history[swarmID] = hist
 
-	for _, w := range b.waiters {
-		if matchesWaitFilter(ev, w.filter) {
-			select {
-			case w.ch <- struct{}{}:
-			default:
+		for _, w := range b.waiters {
+			if matchesWaitFilter(ev, w.filter) {
+				select {
+				case w.ch <- struct{}{}:
+				default:
+				}
 			}
 		}
 	}
@@ -309,6 +314,44 @@ func cloneBusEvent(ev BusEvent) BusEvent {
 	if ev.Arbiter != nil {
 		arb := *ev.Arbiter
 		cp.Arbiter = &arb
+	}
+	if ev.Room != nil {
+		r := *ev.Room
+		if r.ClosedAt != nil {
+			t := *r.ClosedAt
+			r.ClosedAt = &t
+		}
+		cp.Room = &r
+	}
+	if ev.RoomMessage != nil {
+		rm := *ev.RoomMessage
+		if len(rm.Refs) > 0 {
+			rm.Refs = append([]string(nil), rm.Refs...)
+		}
+		if len(rm.Mentions) > 0 {
+			rm.Mentions = append([]string(nil), rm.Mentions...)
+		}
+		cp.RoomMessage = &rm
+	}
+	if ev.ForumThread != nil {
+		ft := *ev.ForumThread
+		if len(ft.Tags) > 0 {
+			ft.Tags = append([]string(nil), ft.Tags...)
+		}
+		if len(ft.Refs) > 0 {
+			ft.Refs = append([]string(nil), ft.Refs...)
+		}
+		cp.ForumThread = &ft
+	}
+	if ev.ForumReply != nil {
+		fr := *ev.ForumReply
+		if len(fr.Refs) > 0 {
+			fr.Refs = append([]string(nil), fr.Refs...)
+		}
+		if len(fr.Mentions) > 0 {
+			fr.Mentions = append([]string(nil), fr.Mentions...)
+		}
+		cp.ForumReply = &fr
 	}
 	return cp
 }
