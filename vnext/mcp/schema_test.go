@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -72,7 +73,7 @@ func TestSchemaBudgetsToolCountsAndDeterminism(t *testing.T) {
 			}
 		}
 
-		// 多次序列化字节级确定性与合法 JSON 校验（确保 Prompt Cache 前缀稳定）。
+		// 校验公开接口返回的冻结线缆 JSON 合法、多次读取一致且返回防御性拷贝（真实重复序列化确定性由 schema_determinism_test.go 守卫）。
 		baseline, err := mcp.CanonicalToolsListJSON(role)
 		if err != nil {
 			t.Fatalf("CanonicalToolsListJSON(%s) 失败: %v", role, err)
@@ -80,14 +81,12 @@ func TestSchemaBudgetsToolCountsAndDeterminism(t *testing.T) {
 		if !json.Valid(baseline) {
 			t.Fatalf("角色 %s tools/list 输出非法 JSON: %s", role, baseline)
 		}
-		for i := 0; i < 16; i++ {
-			again, err := mcp.CanonicalToolsListJSON(role)
-			if err != nil {
-				t.Fatalf("第 %d 次 CanonicalToolsListJSON(%s) 失败: %v", i+1, role, err)
-			}
-			if !bytes.Equal(baseline, again) {
-				t.Fatalf("角色 %s 第 %d 次 tools/list 序列化出现字节漂移", role, i+1)
-			}
+		again, err := mcp.CanonicalToolsListJSON(role)
+		if err != nil {
+			t.Fatalf("二次 CanonicalToolsListJSON(%s) 失败: %v", role, err)
+		}
+		if !bytes.Equal(baseline, again) {
+			t.Fatalf("角色 %s 二次读取 tools/list JSON 不一致", role)
 		}
 
 		// 验证防御性拷贝：修改返回字节切片不得影响内部冻结副本。
@@ -97,6 +96,9 @@ func TestSchemaBudgetsToolCountsAndDeterminism(t *testing.T) {
 		if err != nil || !bytes.Equal(fresh, mutated) {
 			t.Fatalf("CanonicalToolsListJSON(%s) 未返回防御性拷贝: err=%v", role, err)
 		}
+
+		// 按流式解码逐字段核对实际线缆 JSON 的结构、属性键序、类型/枚举/items/required 与 ToolsForRole 严格一致。
+		assertWireJSONMatchesSpecs(t, string(role), fresh, tools)
 
 		// 验证运行期摘要与规范 JSON 字节严格一致，且 4 个角色互不碰撞。
 		sum := sha256.Sum256(fresh)
@@ -147,7 +149,7 @@ func TestCanonicalStaticCoordinatorToolsListJSONAndToolCountConsistency(t *testi
 	}
 	wantUnlocked := len(coordTools)
 
-	// 1. 静态主控工具列表的多次序列化字节级确定性与防御性拷贝。
+	// 1. 静态主控工具列表的合法 JSON、二次读取一致与防御性拷贝（重复重新序列化由 schema_determinism_test.go 守卫）。
 	raw1, err := mcp.CanonicalStaticCoordinatorToolsListJSON()
 	if err != nil {
 		t.Fatalf("CanonicalStaticCoordinatorToolsListJSON 失败: %v", err)
@@ -155,11 +157,9 @@ func TestCanonicalStaticCoordinatorToolsListJSONAndToolCountConsistency(t *testi
 	if !json.Valid(raw1) {
 		t.Fatalf("静态主控工具列表输出非法 JSON: %s", raw1)
 	}
-	for i := 0; i < 16; i++ {
-		rawNext, err := mcp.CanonicalStaticCoordinatorToolsListJSON()
-		if err != nil || !bytes.Equal(raw1, rawNext) {
-			t.Fatalf("静态主控工具列表第 %d 次序列化不具备字节级确定性: err=%v", i+1, err)
-		}
+	raw2, err := mcp.CanonicalStaticCoordinatorToolsListJSON()
+	if err != nil || !bytes.Equal(raw1, raw2) {
+		t.Fatalf("静态主控工具列表二次读取不一致: err=%v", err)
 	}
 	snapshot := bytes.Clone(raw1)
 	raw1[0] = 'X'
@@ -177,11 +177,13 @@ func TestCanonicalStaticCoordinatorToolsListJSONAndToolCountConsistency(t *testi
 	if err := json.Unmarshal(raw3, &parsed); err != nil {
 		t.Fatalf("解析静态主控工具列表失败: %v", err)
 	}
-	wantNames := make([]string, 0, len(preTools)+len(coordTools))
-	for _, tool := range preTools {
-		wantNames = append(wantNames, tool.Name)
-	}
-	for _, tool := range coordTools {
+	wantStaticSpecs := make([]mcp.ToolSpec, 0, len(preTools)+len(coordTools))
+	wantStaticSpecs = append(wantStaticSpecs, preTools...)
+	wantStaticSpecs = append(wantStaticSpecs, coordTools...)
+	assertWireJSONMatchesSpecs(t, "static_coordinator", raw3, wantStaticSpecs)
+
+	wantNames := make([]string, 0, len(wantStaticSpecs))
+	for _, tool := range wantStaticSpecs {
 		wantNames = append(wantNames, tool.Name)
 	}
 	gotNames := make([]string, len(parsed.Tools))
@@ -401,4 +403,177 @@ func TestSchemaContractsCoreParametersAndBannedLegacyFields(t *testing.T) {
 	if err == nil {
 		t.Fatal("agent.action=stop 已移除，调用必须报错拒绝")
 	}
+}
+
+// assertWireJSONMatchesSpecs 使用 json.NewDecoder 流式顺序解码实际发往 MCP 线缆的 tools/list JSON，
+// 逐工具校验顶层结构、字段顺序、inputSchema.type、properties 键输出顺序、每项属性契约与 required 均与 ToolSpec 完全一致。
+func assertWireJSONMatchesSpecs(t *testing.T, label string, raw []byte, wantSpecs []mcp.ToolSpec) {
+	t.Helper()
+
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	expectDelim(t, dec, label, '{')
+	expectKey(t, dec, label, "tools")
+	expectDelim(t, dec, label+".tools", '[')
+
+	for i, want := range wantSpecs {
+		toolLabel := fmt.Sprintf("%s.tools[%d](%s)", label, i, want.Name)
+		if !dec.More() {
+			t.Fatalf("%s 提前结束，期望至少 %d 个工具", toolLabel, len(wantSpecs))
+		}
+		expectDelim(t, dec, toolLabel, '{')
+
+		expectKey(t, dec, toolLabel, "name")
+		if gotName := expectString(t, dec, toolLabel+".name"); gotName != want.Name {
+			t.Fatalf("%s name 不匹配: got=%q want=%q", toolLabel, gotName, want.Name)
+		}
+
+		expectKey(t, dec, toolLabel, "description")
+		if gotDesc := expectString(t, dec, toolLabel+".description"); gotDesc != want.Description {
+			t.Fatalf("%s description 不匹配: got=%q want=%q", toolLabel, gotDesc, want.Description)
+		}
+
+		expectKey(t, dec, toolLabel, "inputSchema")
+		assertWireInputSchema(t, dec, toolLabel+".inputSchema", want)
+
+		expectDelim(t, dec, toolLabel, '}')
+	}
+
+	if dec.More() {
+		t.Fatalf("%s.tools 存在超出预期的多余工具（期望 %d 个）", label, len(wantSpecs))
+	}
+	expectDelim(t, dec, label+".tools", ']')
+	if dec.More() {
+		t.Fatalf("%s 顶层对象存在未预期的多余字段", label)
+	}
+	expectDelim(t, dec, label, '}')
+	if tok, err := dec.Token(); err != io.EOF {
+		t.Fatalf("%s 尾部存在多余 JSON Token: tok=%v err=%v", label, tok, err)
+	}
+}
+
+func assertWireInputSchema(t *testing.T, dec *json.Decoder, label string, want mcp.ToolSpec) {
+	t.Helper()
+	expectDelim(t, dec, label, '{')
+
+	expectKey(t, dec, label, "type")
+	if gotType := expectString(t, dec, label+".type"); gotType != "object" {
+		t.Fatalf("%s.type 必须为 \"object\"，实际 %q", label, gotType)
+	}
+
+	expectKey(t, dec, label, "properties")
+	expectDelim(t, dec, label+".properties", '{')
+	for j, wantProp := range want.Properties {
+		propLabel := fmt.Sprintf("%s.properties[%d](%s)", label, j, wantProp.Name)
+		if !dec.More() {
+			t.Fatalf("%s 提前结束，期望 %d 个属性", propLabel, len(want.Properties))
+		}
+		gotPropName := expectString(t, dec, propLabel)
+		if gotPropName != wantProp.Name {
+			t.Fatalf("%s 属性键顺序或名称不匹配: got=%q want=%q", propLabel, gotPropName, wantProp.Name)
+		}
+		assertWireProperty(t, dec, propLabel, wantProp)
+	}
+	if dec.More() {
+		t.Fatalf("%s.properties 存在超出预期的多余属性（期望 %d 个）", label, len(want.Properties))
+	}
+	expectDelim(t, dec, label+".properties", '}')
+
+	if len(want.Required) > 0 {
+		expectKey(t, dec, label, "required")
+		gotReq := expectStringSlice(t, dec, label+".required")
+		if !slices.Equal(gotReq, want.Required) {
+			t.Fatalf("%s.required 不匹配: got=%v want=%v", label, gotReq, want.Required)
+		}
+	}
+	if dec.More() {
+		t.Fatalf("%s 存在未预期的多余字段（如不应出现的 required 或未知键）", label)
+	}
+	expectDelim(t, dec, label, '}')
+}
+
+func assertWireProperty(t *testing.T, dec *json.Decoder, label string, want mcp.ToolProperty) {
+	t.Helper()
+	expectDelim(t, dec, label, '{')
+
+	expectKey(t, dec, label, "type")
+	if gotType := expectString(t, dec, label+".type"); gotType != want.Type {
+		t.Fatalf("%s.type 不匹配: got=%q want=%q", label, gotType, want.Type)
+	}
+
+	if want.Description != "" {
+		expectKey(t, dec, label, "description")
+		if gotDesc := expectString(t, dec, label+".description"); gotDesc != want.Description {
+			t.Fatalf("%s.description 不匹配: got=%q want=%q", label, gotDesc, want.Description)
+		}
+	}
+
+	if len(want.Enum) > 0 {
+		expectKey(t, dec, label, "enum")
+		gotEnum := expectStringSlice(t, dec, label+".enum")
+		if !slices.Equal(gotEnum, want.Enum) {
+			t.Fatalf("%s.enum 不匹配: got=%v want=%v", label, gotEnum, want.Enum)
+		}
+	}
+
+	if want.Type == "array" && want.ItemType != "" {
+		expectKey(t, dec, label, "items")
+		expectDelim(t, dec, label+".items", '{')
+		expectKey(t, dec, label+".items", "type")
+		if gotItemType := expectString(t, dec, label+".items.type"); gotItemType != want.ItemType {
+			t.Fatalf("%s.items.type 不匹配: got=%q want=%q", label, gotItemType, want.ItemType)
+		}
+		if dec.More() {
+			t.Fatalf("%s.items 存在未预期的多余字段", label)
+		}
+		expectDelim(t, dec, label+".items", '}')
+	}
+
+	if dec.More() {
+		t.Fatalf("%s 存在未预期的多余字段", label)
+	}
+	expectDelim(t, dec, label, '}')
+}
+
+func expectDelim(t *testing.T, dec *json.Decoder, label string, want json.Delim) {
+	t.Helper()
+	tok, err := dec.Token()
+	if err != nil {
+		t.Fatalf("%s 读取分隔符 %q 失败: %v", label, want, err)
+	}
+	got, ok := tok.(json.Delim)
+	if !ok || got != want {
+		t.Fatalf("%s 期望分隔符 %q，实际 %T(%v)", label, want, tok, tok)
+	}
+}
+
+func expectKey(t *testing.T, dec *json.Decoder, label, want string) {
+	t.Helper()
+	got := expectString(t, dec, label)
+	if got != want {
+		t.Fatalf("%s 字段键名或顺序不匹配: got=%q want=%q", label, got, want)
+	}
+}
+
+func expectString(t *testing.T, dec *json.Decoder, label string) string {
+	t.Helper()
+	tok, err := dec.Token()
+	if err != nil {
+		t.Fatalf("%s 读取字符串 Token 失败: %v", label, err)
+	}
+	s, ok := tok.(string)
+	if !ok {
+		t.Fatalf("%s 期望字符串 Token，实际 %T(%v)", label, tok, tok)
+	}
+	return s
+}
+
+func expectStringSlice(t *testing.T, dec *json.Decoder, label string) []string {
+	t.Helper()
+	expectDelim(t, dec, label, '[')
+	var out []string
+	for dec.More() {
+		out = append(out, expectString(t, dec, label))
+	}
+	expectDelim(t, dec, label, ']')
+	return out
 }
