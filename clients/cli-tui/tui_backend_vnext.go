@@ -37,6 +37,7 @@ const (
 	vnextMaxArtifactBytes      = 2 * 1024 * 1024
 	vnextDefaultMessageTail    = 100
 	vnextDefaultMemoryLimit    = 50
+	vnextDefaultForumLimit     = 50
 )
 
 // VNextBackendConfig 配置 vNext HTTP/JSON + SSE 客户端适配器。
@@ -440,10 +441,119 @@ type vnextDebateWire struct {
 	CompletedAt  *time.Time                   `json:"completed_at"`
 }
 
+type vnextRoomWire struct {
+	ID           string     `json:"id"`
+	SwarmID      string     `json:"swarm_id"`
+	OwnerID      string     `json:"owner_id"`
+	Topic        string     `json:"topic"`
+	Mode         string     `json:"mode"`
+	Status       string     `json:"status"`
+	CreatedBy    string     `json:"created_by"`
+	AuthorType   string     `json:"author_type"`
+	DebateID     string     `json:"debate_id"`
+	Summary      string     `json:"summary"`
+	ResultURI    string     `json:"result_uri"`
+	MessageCount int        `json:"message_count"`
+	CreatedAt    *time.Time `json:"created_at"`
+	UpdatedAt    *time.Time `json:"updated_at"`
+	ClosedAt     *time.Time `json:"closed_at"`
+}
+
+type vnextRoomMessageWire struct {
+	ID          string     `json:"id"`
+	RoomID      string     `json:"room_id"`
+	SwarmID     string     `json:"swarm_id"`
+	Seq         uint64     `json:"seq"`
+	Author      string     `json:"author"`
+	AuthorType  string     `json:"author_type"`
+	Harness     string     `json:"harness"`
+	Model       string     `json:"model"`
+	Round       int        `json:"round"`
+	Body        string     `json:"body"`
+	ArtifactURI string     `json:"artifact_uri"`
+	Refs        []string   `json:"refs"`
+	Mentions    []string   `json:"mentions"`
+	ReplyToSeq  uint64     `json:"reply_to_seq"`
+	CreatedAt   *time.Time `json:"created_at"`
+}
+
+type vnextRoomsResponse struct {
+	Rooms []vnextRoomWire `json:"rooms"`
+}
+
+type vnextRoomResponse struct {
+	Room vnextRoomWire `json:"room"`
+}
+
+type vnextRoomDetailResponse struct {
+	Room     vnextRoomWire          `json:"room"`
+	Messages []vnextRoomMessageWire `json:"messages"`
+	Head     uint64                 `json:"head"`
+	Debate   *vnextDebateWire       `json:"debate"`
+}
+
+type vnextRoomMessageResponse struct {
+	Message vnextRoomMessageWire `json:"message"`
+	Head    uint64               `json:"head"`
+}
+
+type vnextForumThreadWire struct {
+	ID          string     `json:"id"`
+	ProjectID   string     `json:"project_id"`
+	SwarmID     string     `json:"swarm_id"`
+	OwnerID     string     `json:"owner_id"`
+	Category    string     `json:"category"`
+	Title       string     `json:"title"`
+	Body        string     `json:"body"`
+	ArtifactURI string     `json:"artifact_uri"`
+	Author      string     `json:"author"`
+	AuthorType  string     `json:"author_type"`
+	Status      string     `json:"status"`
+	Tags        []string   `json:"tags"`
+	Refs        []string   `json:"refs"`
+	ReplyCount  int        `json:"reply_count"`
+	CreatedAt   *time.Time `json:"created_at"`
+	UpdatedAt   *time.Time `json:"updated_at"`
+}
+
+type vnextForumReplyWire struct {
+	ID          string     `json:"id"`
+	ThreadID    string     `json:"thread_id"`
+	Seq         uint64     `json:"seq"`
+	Author      string     `json:"author"`
+	AuthorType  string     `json:"author_type"`
+	Body        string     `json:"body"`
+	ArtifactURI string     `json:"artifact_uri"`
+	Refs        []string   `json:"refs"`
+	Mentions    []string   `json:"mentions"`
+	CreatedAt   *time.Time `json:"created_at"`
+}
+
+type vnextForumThreadsResponse struct {
+	ProjectID string                 `json:"project_id"`
+	Threads   []vnextForumThreadWire `json:"threads"`
+}
+
+type vnextForumThreadResponse struct {
+	Thread vnextForumThreadWire `json:"thread"`
+}
+
+type vnextForumThreadDetailResponse struct {
+	Thread  vnextForumThreadWire  `json:"thread"`
+	Replies []vnextForumReplyWire `json:"replies"`
+	Head    uint64                `json:"head"`
+}
+
+type vnextForumReplyResponse struct {
+	Reply vnextForumReplyWire `json:"reply"`
+	Head  uint64              `json:"head"`
+}
+
 type vnextSwarmDetailResponse struct {
 	Swarm          vnextSwarmInfoWire       `json:"swarm"`
 	Agents         []vnextAgentWire         `json:"agents"`
 	Debates        []vnextDebateWire        `json:"debates"`
+	Rooms          []vnextRoomWire          `json:"rooms"`
 	ArbiterRecords []vnextArbiterRecordWire `json:"arbiter_records"`
 	Escalations    []vnextEscalationWire    `json:"escalations"`
 	Head           int64                    `json:"head"`
@@ -573,6 +683,8 @@ func (b *VNextBackend) FetchSnapshot(ctx context.Context, requestedSwarmID, cwd 
 		Agents:         []BoardAgentItem{},
 		Messages:       []BoardMessageItem{},
 		Debates:        []BoardDebate{},
+		Rooms:          []BoardRoom{},
+		ForumThreads:   []BoardForumThread{},
 		ArbiterRecords: []BoardArbiterRecord{},
 		Escalations:    []BoardArbiterEscalation{},
 		MemoryEntries:  []BoardMemoryEntry{},
@@ -682,18 +794,22 @@ func (b *VNextBackend) FetchSnapshot(ctx context.Context, requestedSwarmID, cwd 
 		selectedProjectID = vnextProjectIDForWorkDir(normCWD)
 	}
 
-	// 第二波并发：选中蜂群详情（含 WorktreeDiff/Debates/ArbiterRecords/Escalations）+ 消息流 + 当前项目活记忆。
+	// 第二波并发：选中蜂群详情（含 WorktreeDiff/Debates/Rooms/ArbiterRecords/Escalations）+ 消息流 + 当前项目活记忆与论坛帖子。
 	var (
-		detailResp vnextSwarmDetailResponse
-		detailErr  error
-		msgResp    vnextMessagesResponse
-		msgErr     error
-		memEntries []BoardMemoryEntry
-		memErr     error
+		detailResp   vnextSwarmDetailResponse
+		detailErr    error
+		msgResp      vnextMessagesResponse
+		msgErr       error
+		listRooms    []BoardRoom
+		listRoomsErr error
+		memEntries   []BoardMemoryEntry
+		memErr       error
+		forumThreads []BoardForumThread
+		forumErr     error
 	)
 	var wg2 sync.WaitGroup
 	if selectedID != "" {
-		wg2.Add(2)
+		wg2.Add(3)
 		go func() {
 			defer wg2.Done()
 			detailErr = b.doJSON(reqCtx, http.MethodGet, "/v1/swarms/"+url.PathEscape(selectedID), nil, &detailResp)
@@ -703,12 +819,23 @@ func (b *VNextBackend) FetchSnapshot(ctx context.Context, requestedSwarmID, cwd 
 			path := fmt.Sprintf("/v1/swarms/%s/messages?tail=%d", url.PathEscape(selectedID), vnextDefaultMessageTail)
 			msgErr = b.doJSON(reqCtx, http.MethodGet, path, nil, &msgResp)
 		}()
+		go func() {
+			defer wg2.Done()
+			listRooms, listRoomsErr = b.ListRooms(reqCtx, selectedID)
+		}()
 	}
 	if selectedProjectID != "" {
-		wg2.Add(1)
+		wg2.Add(2)
 		go func() {
 			defer wg2.Done()
 			memEntries, memErr = b.SearchMemory(reqCtx, selectedProjectID, "", vnextDefaultMemoryLimit)
+		}()
+		go func() {
+			defer wg2.Done()
+			forumThreads, forumErr = b.ListForumThreads(reqCtx, ListForumThreadsQuery{
+				ProjectID: selectedProjectID,
+				Limit:     vnextDefaultForumLimit,
+			})
 		}()
 	}
 	wg2.Wait()
@@ -755,6 +882,14 @@ func (b *VNextBackend) FetchSnapshot(ctx context.Context, requestedSwarmID, cwd 
 			}
 			return strings.Compare(b.CreatedAt, a.CreatedAt)
 		})
+		if detailResp.Rooms != nil {
+			for _, rm := range detailResp.Rooms {
+				snap.Rooms = append(snap.Rooms, mapVNextRoom(rm))
+			}
+		} else if listRoomsErr == nil && listRooms != nil {
+			snap.Rooms = append(snap.Rooms, listRooms...)
+		}
+		sortBoardRooms(snap.Rooms)
 		for _, rec := range detailResp.ArbiterRecords {
 			snap.ArbiterRecords = append(snap.ArbiterRecords, mapVNextArbiterRecord(rec))
 		}
@@ -788,12 +923,16 @@ func (b *VNextBackend) FetchSnapshot(ctx context.Context, requestedSwarmID, cwd 
 	if memErr == nil && memEntries != nil {
 		snap.MemoryEntries = memEntries
 	}
+	if forumErr == nil && forumThreads != nil {
+		snap.ForumThreads = forumThreads
+	}
 
 	snap.Agents = allAgents
 	snap.Projects = aggregateBoardProjects(nil, snap.Swarms, snap.Agents, normCWD)
 	for i := range snap.Projects {
 		if snap.Projects[i].ProjectID == selectedProjectID {
 			snap.Projects[i].MemoryCount = len(snap.MemoryEntries)
+			snap.Projects[i].ForumCount = len(snap.ForumThreads)
 		}
 	}
 
@@ -982,6 +1121,278 @@ func (b *VNextBackend) SendChat(ctx context.Context, swarmID, text string, refs 
 		return BoardMessageItem{}, 0, err
 	}
 	return mapVNextMessage(resp.Message), resp.Head, nil
+}
+
+// ListRooms 调用 GET /v1/rooms?swarm_id= 获取会议室列表。
+func (b *VNextBackend) ListRooms(ctx context.Context, swarmID string) ([]BoardRoom, error) {
+	path := "/v1/rooms"
+	if sid := strings.TrimSpace(swarmID); sid != "" {
+		path += "?swarm_id=" + url.QueryEscape(sid)
+	}
+	var resp vnextRoomsResponse
+	if err := b.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]BoardRoom, 0, len(resp.Rooms))
+	for _, rm := range resp.Rooms {
+		out = append(out, mapVNextRoom(rm))
+	}
+	sortBoardRooms(out)
+	return out, nil
+}
+
+// CreateRoom 调用 POST /v1/rooms 异步创建开放式讨论或盲评对抗会议室。
+func (b *VNextBackend) CreateRoom(ctx context.Context, req CreateRoomRequest) (BoardRoom, error) {
+	sid := strings.TrimSpace(req.SwarmID)
+	topic := strings.TrimSpace(req.Topic)
+	if sid == "" {
+		return BoardRoom{}, errors.New("swarm_id 不能为空")
+	}
+	if topic == "" {
+		return BoardRoom{}, errors.New("会议室议题不能为空")
+	}
+	mode := firstNonEmpty(req.Mode, "open")
+	author := firstNonEmpty(req.Author, "human")
+	payload := map[string]any{
+		"swarm_id": sid,
+		"topic":    topic,
+		"mode":     mode,
+		"author":   author,
+	}
+	if len(req.Participants) > 0 {
+		payload["participants"] = req.Participants
+	}
+	if req.Rounds > 0 {
+		payload["rounds"] = req.Rounds
+	}
+	var resp vnextRoomResponse
+	if err := b.doJSON(ctx, http.MethodPost, "/v1/rooms", payload, &resp); err != nil {
+		return BoardRoom{}, err
+	}
+	return mapVNextRoom(resp.Room), nil
+}
+
+// GetRoom 调用 GET /v1/rooms/{id}?since=&limit= 拉取会议室详情、讨论消息流及关联盲评立场。
+func (b *VNextBackend) GetRoom(ctx context.Context, roomID string, since uint64, limit int) (BoardRoomDetail, error) {
+	rid := strings.TrimSpace(roomID)
+	if rid == "" {
+		return BoardRoomDetail{}, errors.New("room_id 不能为空")
+	}
+	vals := url.Values{}
+	if since > 0 {
+		vals.Set("since", fmt.Sprint(since))
+	}
+	if limit > 0 {
+		vals.Set("limit", fmt.Sprint(limit))
+	}
+	path := "/v1/rooms/" + url.PathEscape(rid)
+	if encoded := vals.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var resp vnextRoomDetailResponse
+	if err := b.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		return BoardRoomDetail{}, err
+	}
+	msgs := make([]BoardRoomMessage, 0, len(resp.Messages))
+	for _, m := range resp.Messages {
+		msgs = append(msgs, mapVNextRoomMessage(m))
+	}
+	detail := BoardRoomDetail{
+		Room:     mapVNextRoom(resp.Room),
+		Messages: msgs,
+		Head:     resp.Head,
+	}
+	if resp.Debate != nil {
+		db := mapVNextDebate(*resp.Debate)
+		detail.Debate = &db
+	}
+	return detail, nil
+}
+
+// PostRoomMessage 调用 POST /v1/rooms/{id}/messages 发表人类异步会议室发言（零阻塞）。
+func (b *VNextBackend) PostRoomMessage(ctx context.Context, roomID string, req PostRoomMessageRequest) (BoardRoomMessage, uint64, error) {
+	rid := strings.TrimSpace(roomID)
+	text := strings.TrimSpace(req.Text)
+	if rid == "" {
+		return BoardRoomMessage{}, 0, errors.New("room_id 不能为空")
+	}
+	if text == "" {
+		return BoardRoomMessage{}, 0, errors.New("会议室发言正文不能为空")
+	}
+	payload := map[string]any{
+		"text":   text,
+		"author": firstNonEmpty(req.Author, "human"),
+	}
+	if req.ReplyToSeq > 0 {
+		payload["reply_to_seq"] = req.ReplyToSeq
+	}
+	if len(req.Refs) > 0 {
+		payload["refs"] = req.Refs
+	}
+	var resp vnextRoomMessageResponse
+	if err := b.doJSON(ctx, http.MethodPost, "/v1/rooms/"+url.PathEscape(rid)+"/messages", payload, &resp); err != nil {
+		return BoardRoomMessage{}, 0, err
+	}
+	return mapVNextRoomMessage(resp.Message), resp.Head, nil
+}
+
+// CloseRoom 调用 POST /v1/rooms/{id}/close 关闭会议室。
+func (b *VNextBackend) CloseRoom(ctx context.Context, roomID, summary string) (BoardRoom, error) {
+	rid := strings.TrimSpace(roomID)
+	if rid == "" {
+		return BoardRoom{}, errors.New("room_id 不能为空")
+	}
+	payload := map[string]any{}
+	if s := strings.TrimSpace(summary); s != "" {
+		payload["summary"] = s
+	}
+	var resp vnextRoomResponse
+	if err := b.doJSON(ctx, http.MethodPost, "/v1/rooms/"+url.PathEscape(rid)+"/close", payload, &resp); err != nil {
+		return BoardRoom{}, err
+	}
+	return mapVNextRoom(resp.Room), nil
+}
+
+// ListForumThreads 调用 GET /v1/forum/threads 列出或按 CJK FTS5 搜索项目论坛帖子。
+func (b *VNextBackend) ListForumThreads(ctx context.Context, q ListForumThreadsQuery) ([]BoardForumThread, error) {
+	vals := url.Values{}
+	if pid := strings.TrimSpace(q.ProjectID); pid != "" {
+		vals.Set("project_id", pid)
+	}
+	if kw := strings.TrimSpace(q.Query); kw != "" {
+		vals.Set("q", kw)
+	}
+	if cat := strings.TrimSpace(q.Category); cat != "" {
+		vals.Set("category", cat)
+	}
+	if st := strings.TrimSpace(q.Status); st != "" {
+		vals.Set("status", st)
+	}
+	if q.Limit > 0 {
+		vals.Set("limit", fmt.Sprint(q.Limit))
+	}
+	path := "/v1/forum/threads"
+	if encoded := vals.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var resp vnextForumThreadsResponse
+	if err := b.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]BoardForumThread, 0, len(resp.Threads))
+	for _, th := range resp.Threads {
+		out = append(out, mapVNextForumThread(th))
+	}
+	sortBoardForumThreads(out)
+	return out, nil
+}
+
+// CreateForumThread 调用 POST /v1/forum/threads 发布项目论坛新帖。
+func (b *VNextBackend) CreateForumThread(ctx context.Context, req CreateForumThreadRequest) (BoardForumThread, error) {
+	title := strings.TrimSpace(req.Title)
+	body := strings.TrimSpace(req.Body)
+	if title == "" {
+		return BoardForumThread{}, errors.New("帖子标题不能为空")
+	}
+	if body == "" {
+		return BoardForumThread{}, errors.New("帖子正文不能为空")
+	}
+	payload := map[string]any{
+		"category": firstNonEmpty(req.Category, "discussion"),
+		"title":    title,
+		"body":     body,
+		"author":   firstNonEmpty(req.Author, "human"),
+	}
+	if pid := strings.TrimSpace(req.ProjectID); pid != "" {
+		payload["project_id"] = pid
+	}
+	if sid := strings.TrimSpace(req.SwarmID); sid != "" {
+		payload["swarm_id"] = sid
+	}
+	if len(req.Tags) > 0 {
+		payload["tags"] = req.Tags
+	}
+	if len(req.Refs) > 0 {
+		payload["refs"] = req.Refs
+	}
+	var resp vnextForumThreadResponse
+	if err := b.doJSON(ctx, http.MethodPost, "/v1/forum/threads", payload, &resp); err != nil {
+		return BoardForumThread{}, err
+	}
+	return mapVNextForumThread(resp.Thread), nil
+}
+
+// GetForumThread 调用 GET /v1/forum/threads/{id}?since=&limit= 读取论坛帖子正文与全部异步回帖。
+func (b *VNextBackend) GetForumThread(ctx context.Context, threadID string, since uint64, limit int) (BoardForumThreadDetail, error) {
+	tid := strings.TrimSpace(threadID)
+	if tid == "" {
+		return BoardForumThreadDetail{}, errors.New("thread_id 不能为空")
+	}
+	vals := url.Values{}
+	if since > 0 {
+		vals.Set("since", fmt.Sprint(since))
+	}
+	if limit > 0 {
+		vals.Set("limit", fmt.Sprint(limit))
+	}
+	path := "/v1/forum/threads/" + url.PathEscape(tid)
+	if encoded := vals.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var resp vnextForumThreadDetailResponse
+	if err := b.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		return BoardForumThreadDetail{}, err
+	}
+	replies := make([]BoardForumReply, 0, len(resp.Replies))
+	for _, rp := range resp.Replies {
+		replies = append(replies, mapVNextForumReply(rp))
+	}
+	return BoardForumThreadDetail{
+		Thread:  mapVNextForumThread(resp.Thread),
+		Replies: replies,
+		Head:    resp.Head,
+	}, nil
+}
+
+// PostForumReply 调用 POST /v1/forum/threads/{id}/replies 发表人类异步回帖。
+func (b *VNextBackend) PostForumReply(ctx context.Context, threadID string, req PostForumReplyRequest) (BoardForumReply, uint64, error) {
+	tid := strings.TrimSpace(threadID)
+	text := strings.TrimSpace(req.Text)
+	if tid == "" {
+		return BoardForumReply{}, 0, errors.New("thread_id 不能为空")
+	}
+	if text == "" {
+		return BoardForumReply{}, 0, errors.New("回帖正文不能为空")
+	}
+	payload := map[string]any{
+		"text":   text,
+		"author": firstNonEmpty(req.Author, "human"),
+	}
+	if len(req.Refs) > 0 {
+		payload["refs"] = req.Refs
+	}
+	var resp vnextForumReplyResponse
+	if err := b.doJSON(ctx, http.MethodPost, "/v1/forum/threads/"+url.PathEscape(tid)+"/replies", payload, &resp); err != nil {
+		return BoardForumReply{}, 0, err
+	}
+	return mapVNextForumReply(resp.Reply), resp.Head, nil
+}
+
+// UpdateForumThreadStatus 调用 PATCH /v1/forum/threads/{id} 更新论坛帖子状态（open / pinned / resolved）。
+func (b *VNextBackend) UpdateForumThreadStatus(ctx context.Context, threadID, status string) (BoardForumThread, error) {
+	tid := strings.TrimSpace(threadID)
+	st := strings.TrimSpace(status)
+	if tid == "" {
+		return BoardForumThread{}, errors.New("thread_id 不能为空")
+	}
+	if st == "" {
+		return BoardForumThread{}, errors.New("帖子状态不能为空")
+	}
+	var resp vnextForumThreadResponse
+	if err := b.doJSON(ctx, http.MethodPatch, "/v1/forum/threads/"+url.PathEscape(tid), map[string]string{"status": st}, &resp); err != nil {
+		return BoardForumThread{}, err
+	}
+	return mapVNextForumThread(resp.Thread), nil
 }
 
 // StartStream 创建双路 SSE 流管理器（全局 /v1/events + 当前蜂群 /v1/swarms/{id}/events）。
@@ -1247,6 +1658,116 @@ func mapVNextMemoryEntry(e vnextMemoryEntryWire) BoardMemoryEntry {
 	}
 }
 
+func mapVNextRoom(r vnextRoomWire) BoardRoom {
+	return BoardRoom{
+		ID:           r.ID,
+		SwarmID:      r.SwarmID,
+		OwnerID:      r.OwnerID,
+		Topic:        r.Topic,
+		Mode:         firstNonEmpty(r.Mode, "open"),
+		Status:       firstNonEmpty(r.Status, "open"),
+		CreatedBy:    r.CreatedBy,
+		AuthorType:   r.AuthorType,
+		DebateID:     r.DebateID,
+		Summary:      r.Summary,
+		ResultURI:    r.ResultURI,
+		MessageCount: r.MessageCount,
+		CreatedAt:    formatTimePtrRFC3339(r.CreatedAt),
+		UpdatedAt:    formatTimePtrRFC3339(r.UpdatedAt),
+		ClosedAt:     formatTimePtrRFC3339(r.ClosedAt),
+	}
+}
+
+func mapVNextRoomMessage(m vnextRoomMessageWire) BoardRoomMessage {
+	return BoardRoomMessage{
+		ID:          m.ID,
+		RoomID:      m.RoomID,
+		SwarmID:     m.SwarmID,
+		Seq:         m.Seq,
+		Author:      m.Author,
+		AuthorType:  m.AuthorType,
+		Harness:     m.Harness,
+		Model:       m.Model,
+		Round:       m.Round,
+		Body:        m.Body,
+		ArtifactURI: m.ArtifactURI,
+		Refs:        slices.Clone(m.Refs),
+		Mentions:    slices.Clone(m.Mentions),
+		ReplyToSeq:  m.ReplyToSeq,
+		CreatedAt:   formatTimePtrRFC3339(m.CreatedAt),
+	}
+}
+
+func mapVNextForumThread(th vnextForumThreadWire) BoardForumThread {
+	return BoardForumThread{
+		ID:          th.ID,
+		ProjectID:   th.ProjectID,
+		SwarmID:     th.SwarmID,
+		OwnerID:     th.OwnerID,
+		Category:    firstNonEmpty(th.Category, "discussion"),
+		Title:       th.Title,
+		Body:        th.Body,
+		ArtifactURI: th.ArtifactURI,
+		Author:      th.Author,
+		AuthorType:  th.AuthorType,
+		Status:      firstNonEmpty(th.Status, "open"),
+		Tags:        slices.Clone(th.Tags),
+		Refs:        slices.Clone(th.Refs),
+		ReplyCount:  th.ReplyCount,
+		CreatedAt:   formatTimePtrRFC3339(th.CreatedAt),
+		UpdatedAt:   formatTimePtrRFC3339(th.UpdatedAt),
+	}
+}
+
+func mapVNextForumReply(rp vnextForumReplyWire) BoardForumReply {
+	return BoardForumReply{
+		ID:          rp.ID,
+		ThreadID:    rp.ThreadID,
+		Seq:         rp.Seq,
+		Author:      rp.Author,
+		AuthorType:  rp.AuthorType,
+		Body:        rp.Body,
+		ArtifactURI: rp.ArtifactURI,
+		Refs:        slices.Clone(rp.Refs),
+		Mentions:    slices.Clone(rp.Mentions),
+		CreatedAt:   formatTimePtrRFC3339(rp.CreatedAt),
+	}
+}
+
+func sortBoardRooms(rooms []BoardRoom) {
+	slices.SortStableFunc(rooms, func(a, b BoardRoom) int {
+		aOpen := !strings.EqualFold(a.Status, "closed")
+		bOpen := !strings.EqualFold(b.Status, "closed")
+		if aOpen != bOpen {
+			if aOpen {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(
+			strings.Compare(firstNonEmpty(b.UpdatedAt, b.CreatedAt), firstNonEmpty(a.UpdatedAt, a.CreatedAt)),
+			strings.Compare(a.ID, b.ID),
+		)
+	})
+}
+
+func sortBoardForumThreads(threads []BoardForumThread) {
+	slices.SortStableFunc(threads, func(a, b BoardForumThread) int {
+		aPinned := strings.EqualFold(a.Status, "pinned")
+		bPinned := strings.EqualFold(b.Status, "pinned")
+		if aPinned != bPinned {
+			if aPinned {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(
+			strings.Compare(firstNonEmpty(b.UpdatedAt, b.CreatedAt), firstNonEmpty(a.UpdatedAt, a.CreatedAt)),
+			strings.Compare(a.ID, b.ID),
+		)
+	})
+}
+
 // sortVNextSwarmAgents 按「coordinator 置顶 → 父子层级深度优先」排序，使 1 成员页的 Depth 缩进清晰自然。
 func sortVNextSwarmAgents(agents []BoardAgentItem) []BoardAgentItem {
 	if len(agents) <= 1 {
@@ -1324,9 +1845,11 @@ type vnextStreamManager struct {
 	swarmLive     bool
 	swarmGen      uint64
 	lastLive      bool
-	lastEmitAt    time.Time
-	trailingTimer *time.Timer
-	activeSwarmID string
+	lastEmitAt     time.Time
+	trailingTimer  *time.Timer
+	trailingSource string
+	trailingEvent  string
+	activeSwarmID  string
 	swarmCancel   context.CancelFunc
 	swarmWG       sync.WaitGroup
 	lastEventByID map[string]string
@@ -1443,7 +1966,7 @@ func (sm *vnextStreamManager) publishLiveState() {
 }
 
 // emitThrottledEvent 对高频 SSE 事件执行 180ms 前缘+尾缘防抖节流。
-func (sm *vnextStreamManager) emitThrottledEvent(source string) {
+func (sm *vnextStreamManager) emitThrottledEvent(source, event string) {
 	const window = 180 * time.Millisecond
 	now := time.Now()
 	sm.mu.Lock()
@@ -1460,10 +1983,12 @@ func (sm *vnextStreamManager) emitThrottledEvent(source string) {
 		}
 		sm.mu.Unlock()
 		if sm.send != nil {
-			sm.send(streamEventMsg{source: source})
+			sm.send(streamEventMsg{source: source, event: event})
 		}
 		return
 	}
+	sm.trailingSource = source
+	sm.trailingEvent = event
 	if sm.trailingTimer == nil {
 		wait := window - elapsed
 		sm.trailingTimer = time.AfterFunc(wait, func() {
@@ -1473,10 +1998,11 @@ func (sm *vnextStreamManager) emitThrottledEvent(source string) {
 				sm.mu.Unlock()
 				return
 			}
+			src, ev := sm.trailingSource, sm.trailingEvent
 			sm.lastEmitAt = time.Now()
 			sm.mu.Unlock()
 			if sm.send != nil {
-				sm.send(streamEventMsg{source: source})
+				sm.send(streamEventMsg{source: src, event: ev})
 			}
 		})
 	}
@@ -1591,7 +2117,7 @@ func (sm *vnextStreamManager) consumeSSEStream(r io.Reader, cursorKey, source st
 			sm.setLastEventID(cursorKey, evID)
 		}
 		if hasDat && isVNextRefreshSSEEvent(evName) {
-			sm.emitThrottledEvent(source)
+			sm.emitThrottledEvent(source, strings.ToLower(strings.TrimSpace(evName)))
 		}
 		evName, evID, hasDat = "", "", false
 	}
@@ -1623,7 +2149,7 @@ func (sm *vnextStreamManager) consumeSSEStream(r io.Reader, cursorKey, source st
 
 func isVNextRefreshSSEEvent(eventName string) bool {
 	switch strings.ToLower(strings.TrimSpace(eventName)) {
-	case "", "message", "agent_state", "debate", "arbiter", "snapshot":
+	case "", "message", "agent_state", "debate", "arbiter", "snapshot", "room", "forum":
 		return true
 	default:
 		return false

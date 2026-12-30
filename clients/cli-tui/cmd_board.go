@@ -57,6 +57,8 @@ type BoardSnapshot struct {
 	UpdatedAt       string                   `json:"updated_at"`
 	NodeID          string                   `json:"node_id,omitempty"`
 	Debates         []BoardDebate            `json:"debates,omitempty"`
+	Rooms           []BoardRoom              `json:"rooms,omitempty"`
+	ForumThreads    []BoardForumThread       `json:"forum_threads,omitempty"`
 	ArbiterRecords  []BoardArbiterRecord     `json:"arbiter_records,omitempty"`
 	Escalations     []BoardArbiterEscalation `json:"escalations,omitempty"`
 	MemoryEntries   []BoardMemoryEntry       `json:"memory_entries,omitempty"`
@@ -102,6 +104,7 @@ type BoardProjectItem struct {
 	LiveAgents         int      `json:"live_agents"`
 	PendingEscalations int      `json:"pending_escalations"`
 	MemoryCount        int      `json:"memory_count,omitempty"`
+	ForumCount         int      `json:"forum_count,omitempty"`
 }
 
 // BoardSwarmItem 表示看板中的单个蜂群摘要行。
@@ -221,7 +224,7 @@ func runBoardCLI(ctx context.Context, args []string, ioStreams IOStreams) error 
 	fs.StringVar(&swarmID, "swarm", "", "启动时默认选中的蜂群 ID")
 	fs.StringVar(&project, "project", "", "启动时默认定位的项目 ID 或项目名称")
 	fs.StringVar(&cwd, "cwd", "", "工作目录（用于按项目路径置顶匹配蜂群，默认当前目录）")
-	fs.StringVar(&overlay, "overlay", "", "启动时直达的 Z=+1 浮层（map|nodes|memory|inbox|star|palette|help）")
+	fs.StringVar(&overlay, "overlay", "", "启动时直达的 Z=+1 浮层（map|nodes|forum|memory|inbox|star|palette|help）")
 	fs.StringVar(&intervalRaw, "interval", "2s", "保底刷新与 --watch 轮询周期（如 2s、500ms）")
 	fs.BoolVar(&jsonOut, "json", false, "以结构化 JSON 输出观测快照（搭配 --watch 持续输出 NDJSON）")
 	fs.BoolVar(&watch, "watch", false, "与 --json 或非 TTY 管道联用，按 --interval 持续输出 NDJSON 快照")
@@ -330,6 +333,8 @@ func normalizeOverlayOption(raw string) (string, error) {
 		return "map", nil
 	case "nodes":
 		return "nodes", nil
+	case "forum":
+		return "forum", nil
 	case "memory", "mem":
 		return "memory", nil
 	case "inbox", "escalations":
@@ -341,7 +346,7 @@ func normalizeOverlayOption(raw string) (string, error) {
 	case "help":
 		return "help", nil
 	default:
-		return "", fmt.Errorf("不支持的 --overlay 取值 %q（可选: map | nodes | memory | inbox | star | palette | help）", raw)
+		return "", fmt.Errorf("不支持的 --overlay 取值 %q（可选: map | nodes | forum | memory | inbox | star | palette | help）", raw)
 	}
 }
 
@@ -358,7 +363,7 @@ func printBoardUsage(w io.Writer) {
   --swarm <id>        启动时默认选中的蜂群 ID
   --project <id|name> 启动时默认定位的项目 ID 或名称
   --cwd <dir>         工作目录（用于置顶匹配当前目录项目，默认当前目录）
-  --overlay <name>    启动时直达的 Z=+1 悬浮浮层: map | nodes | memory | inbox | star | palette | help
+  --overlay <name>    启动时直达的 Z=+1 悬浮浮层: map | nodes | forum | memory | inbox | star | palette | help
   --interval <dur>    保底轮询周期（默认 2s，最小 200ms）
   --json              以结构化 JSON 输出单次观测快照
   --watch             持续按 --interval 流式输出紧凑 NDJSON 快照

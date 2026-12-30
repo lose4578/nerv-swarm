@@ -39,8 +39,74 @@ type BoardBackend interface {
 	StopSwarm(ctx context.Context, swarmID string) error
 	// SendChat 通过唯一干净人类主对话向 Coordinator 投递消息（POST /v1/swarms/{id}/chat）。
 	SendChat(ctx context.Context, swarmID, text string, refs []string) (BoardMessageItem, int64, error)
+	// ListRooms 列出指定蜂群的全部会议室（GET /v1/rooms?swarm_id=）。
+	ListRooms(ctx context.Context, swarmID string) ([]BoardRoom, error)
+	// CreateRoom 异步创建会议室，支持 open 自由讨论与 blind 盲评对抗（POST /v1/rooms）。
+	CreateRoom(ctx context.Context, req CreateRoomRequest) (BoardRoom, error)
+	// GetRoom 获取会议室详情、时间序讨论流与关联盲评立场（GET /v1/rooms/{id}?since=&limit=）。
+	GetRoom(ctx context.Context, roomID string, since uint64, limit int) (BoardRoomDetail, error)
+	// PostRoomMessage 在会议室发表人类异步发言（POST /v1/rooms/{id}/messages）。
+	PostRoomMessage(ctx context.Context, roomID string, req PostRoomMessageRequest) (BoardRoomMessage, uint64, error)
+	// CloseRoom 关闭当前打开的会议室（POST /v1/rooms/{id}/close）。
+	CloseRoom(ctx context.Context, roomID, summary string) (BoardRoom, error)
+	// ListForumThreads 查询项目论坛帖子列表或执行 CJK FTS5 检索（GET /v1/forum/threads）。
+	ListForumThreads(ctx context.Context, q ListForumThreadsQuery) ([]BoardForumThread, error)
+	// CreateForumThread 发布新的项目论坛帖子（POST /v1/forum/threads）。
+	CreateForumThread(ctx context.Context, req CreateForumThreadRequest) (BoardForumThread, error)
+	// GetForumThread 读取论坛帖子正文与全部异步回帖流（GET /v1/forum/threads/{id}?since=&limit=）。
+	GetForumThread(ctx context.Context, threadID string, since uint64, limit int) (BoardForumThreadDetail, error)
+	// PostForumReply 在论坛帖子下发表异步回帖（POST /v1/forum/threads/{id}/replies）。
+	PostForumReply(ctx context.Context, threadID string, req PostForumReplyRequest) (BoardForumReply, uint64, error)
+	// UpdateForumThreadStatus 更新论坛帖子状态：open / pinned / resolved（PATCH /v1/forum/threads/{id}）。
+	UpdateForumThreadStatus(ctx context.Context, threadID, status string) (BoardForumThread, error)
 	// StartStream 创建实时事件流管理器；send 负责向 Bubble Tea 投递 streamStatusMsg / streamEventMsg。
 	StartStream(ctx context.Context, send func(any)) BoardStream
+}
+
+// CreateRoomRequest 描述新建会议室请求参数。
+type CreateRoomRequest struct {
+	SwarmID      string   `json:"swarm_id"`
+	Topic        string   `json:"topic"`
+	Mode         string   `json:"mode"` // "open" | "blind"
+	Author       string   `json:"author,omitempty"`
+	Participants []string `json:"participants,omitempty"`
+	Rounds       int      `json:"rounds,omitempty"`
+}
+
+// PostRoomMessageRequest 描述在会议室异步发言的请求参数。
+type PostRoomMessageRequest struct {
+	Text       string   `json:"text"`
+	Author     string   `json:"author,omitempty"`
+	ReplyToSeq uint64   `json:"reply_to_seq,omitempty"`
+	Refs       []string `json:"refs,omitempty"`
+}
+
+// ListForumThreadsQuery 描述论坛帖子列表与 CJK FTS5 检索过滤条件。
+type ListForumThreadsQuery struct {
+	ProjectID string
+	Query     string
+	Category  string
+	Status    string
+	Limit     int
+}
+
+// CreateForumThreadRequest 描述发布论坛新帖请求参数。
+type CreateForumThreadRequest struct {
+	ProjectID string   `json:"project_id,omitempty"`
+	SwarmID   string   `json:"swarm_id,omitempty"`
+	Category  string   `json:"category"` // "discussion" | "proposal" | "adr" | "pitfall" | "question"
+	Title     string   `json:"title"`
+	Body      string   `json:"body"`
+	Author    string   `json:"author,omitempty"`
+	Tags      []string `json:"tags,omitempty"`
+	Refs      []string `json:"refs,omitempty"`
+}
+
+// PostForumReplyRequest 描述论坛异步回帖请求参数。
+type PostForumReplyRequest struct {
+	Text   string   `json:"text"`
+	Author string   `json:"author,omitempty"`
+	Refs   []string `json:"refs,omitempty"`
 }
 
 // BoardContextFootprint 描述旁路采集的二维亲和性与上下文健康画像。
@@ -172,6 +238,93 @@ type BoardDebate struct {
 	CompletedAt  string                   `json:"completed_at,omitempty"`
 }
 
+// BoardRoom 描述蜂群内的协作会议室（涵盖盲评对抗与开放式人机异步讨论）。
+type BoardRoom struct {
+	ID           string `json:"id"`
+	SwarmID      string `json:"swarm_id"`
+	OwnerID      string `json:"owner_id,omitempty"`
+	Topic        string `json:"topic"`
+	Mode         string `json:"mode"`                  // "open" | "blind"
+	Status       string `json:"status"`                // "open" | "closed"
+	CreatedBy    string `json:"created_by,omitempty"`
+	AuthorType   string `json:"author_type,omitempty"` // "human" | "agent"
+	DebateID     string `json:"debate_id,omitempty"`
+	Summary      string `json:"summary,omitempty"`
+	ResultURI    string `json:"result_uri,omitempty"`
+	MessageCount int    `json:"message_count"`
+	CreatedAt    string `json:"created_at,omitempty"`
+	UpdatedAt    string `json:"updated_at,omitempty"`
+	ClosedAt     string `json:"closed_at,omitempty"`
+}
+
+// BoardRoomMessage 描述会议室时间序人机异步讨论流中的单条消息。
+type BoardRoomMessage struct {
+	ID          string   `json:"id"`
+	RoomID      string   `json:"room_id"`
+	SwarmID     string   `json:"swarm_id,omitempty"`
+	Seq         uint64   `json:"seq"`
+	Author      string   `json:"author"`
+	AuthorType  string   `json:"author_type,omitempty"` // "human" | "agent"
+	Harness     string   `json:"harness,omitempty"`
+	Model       string   `json:"model,omitempty"`
+	Round       int      `json:"round,omitempty"`
+	Body        string   `json:"body"`
+	ArtifactURI string   `json:"artifact_uri,omitempty"`
+	Refs        []string `json:"refs,omitempty"`
+	Mentions    []string `json:"mentions,omitempty"`
+	ReplyToSeq  uint64   `json:"reply_to_seq,omitempty"`
+	CreatedAt   string   `json:"created_at,omitempty"`
+}
+
+// BoardRoomDetail 描述单个会议室的完整详情、讨论消息流及可选关联盲评立场。
+type BoardRoomDetail struct {
+	Room     BoardRoom          `json:"room"`
+	Messages []BoardRoomMessage `json:"messages"`
+	Head     uint64             `json:"head"`
+	Debate   *BoardDebate       `json:"debate,omitempty"`
+}
+
+// BoardForumThread 描述按项目共享的异步论坛主帖。
+type BoardForumThread struct {
+	ID          string   `json:"id"`
+	ProjectID   string   `json:"project_id"`
+	SwarmID     string   `json:"swarm_id,omitempty"`
+	OwnerID     string   `json:"owner_id,omitempty"`
+	Category    string   `json:"category"` // "discussion" | "proposal" | "adr" | "pitfall" | "question"
+	Title       string   `json:"title"`
+	Body        string   `json:"body"`
+	ArtifactURI string   `json:"artifact_uri,omitempty"`
+	Author      string   `json:"author"`
+	AuthorType  string   `json:"author_type,omitempty"` // "human" | "agent"
+	Status      string   `json:"status"`                // "open" | "pinned" | "resolved"
+	Tags        []string `json:"tags,omitempty"`
+	Refs        []string `json:"refs,omitempty"`
+	ReplyCount  int      `json:"reply_count"`
+	CreatedAt   string   `json:"created_at,omitempty"`
+	UpdatedAt   string   `json:"updated_at,omitempty"`
+}
+
+// BoardForumReply 描述论坛帖子下的单条异步回帖。
+type BoardForumReply struct {
+	ID          string   `json:"id"`
+	ThreadID    string   `json:"thread_id"`
+	Seq         uint64   `json:"seq"`
+	Author      string   `json:"author"`
+	AuthorType  string   `json:"author_type,omitempty"` // "human" | "agent"
+	Body        string   `json:"body"`
+	ArtifactURI string   `json:"artifact_uri,omitempty"`
+	Refs        []string `json:"refs,omitempty"`
+	Mentions    []string `json:"mentions,omitempty"`
+	CreatedAt   string   `json:"created_at,omitempty"`
+}
+
+// BoardForumThreadDetail 描述单条论坛帖子的完整正文与全部异步回帖流。
+type BoardForumThreadDetail struct {
+	Thread  BoardForumThread  `json:"thread"`
+	Replies []BoardForumReply `json:"replies"`
+	Head    uint64            `json:"head"`
+}
+
 // BoardMemoryEntry 描述按项目共享且带溯源引用的活记忆条目（mem://）。
 type BoardMemoryEntry struct {
 	ID         string   `json:"id"`
@@ -200,6 +353,7 @@ type streamStatusMsg struct {
 // streamEventMsg 表示从双路 SSE 收到实时变更信号，驱动快照刷新。
 type streamEventMsg struct {
 	source string
+	event  string
 }
 
 // snapshotResultMsg 承载异步快照拉取结果（携带递增代次，自动丢弃过期返回）。
@@ -220,6 +374,11 @@ type actionDoneMsg struct {
 	selectList listID
 	selectKey  string
 	openKey    string
+
+	// 会议室/论坛写操作完成后触发对应详情与检索流的即时刷新。
+	reloadRoomID   string
+	reloadThreadID string
+	refreshForum   bool
 }
 
 // pollTickMsg 触发周期性保底快照刷新。

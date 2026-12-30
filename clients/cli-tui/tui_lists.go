@@ -90,14 +90,16 @@ func (m *BoardTUIModel) listDocOf(id listID, items []any, w int) (doc *listDoc, 
 		return m.vnextBoardDoc(items, w), ""
 	case tabVerdicts:
 		return m.vnextInboxDoc(items, w), ""
-	case tabDebates:
-		return m.vnextDebatesDoc(items, w)
+	case tabRooms:
+		return m.vnextRoomsDoc(items, w)
 	case listMap:
 		return m.mapDoc(w - 2).indent(), ""
 	case listNodes:
 		return m.vnextNodesDoc(items, w)
 	case listStar:
 		return m.starDoc(w - 2).indent(), ""
+	case listForum:
+		return m.vnextForumDoc(items, w), ""
 	case listMemory:
 		return m.vnextMemoryDoc(items, w), ""
 	default:

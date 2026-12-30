@@ -447,7 +447,7 @@ func (m *BoardTUIModel) projectHead(w int) []string {
 	if more := len(p.RepoPaths) - maxRepos; more > 0 {
 		d.kv(kvPair{"", fmt.Sprintf("另有 %d 个目录，Enter 查看项目详情", more)})
 	}
-	d.kv(kvPair{"项目活记忆", fmt.Sprintf("%d 条 · 按 F 查看活记忆", p.MemoryCount)})
+	d.kv(kvPair{"论坛与记忆", fmt.Sprintf("帖子 %d · 活记忆 %d · 按 F 打开", p.ForumCount, p.MemoryCount)})
 	out := make([]string, 0, len(d.lines)+2)
 	for _, ln := range d.lines {
 		out = append(out, " "+ln)
@@ -469,7 +469,7 @@ func (m *BoardTUIModel) projectFoot(w int) ([]string, []keyHit) {
 	}
 	out = append(out, t.sectionLine("接下来可以", "", toneAccent, w))
 	buttons := []keyAction{
-		act("N", "发起新蜂群"), actEnter("展开蜂群"), act("M", "打开全局总览图"), act("F", "查看活记忆"),
+		act("N", "发起新蜂群"), actEnter("展开蜂群"), act("M", "打开全局总览图"), act("F", "论坛与记忆"),
 	}
 	lines, hits := flowButtons(buttons, w-2, func(a keyAction, _ int) string { return t.tones[toneAccent].soft.Render("[" + a.hint + "] " + a.label) })
 	for i := range hits {

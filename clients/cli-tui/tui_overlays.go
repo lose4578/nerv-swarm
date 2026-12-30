@@ -18,10 +18,8 @@ func (m *BoardTUIModel) openMap() {
 	m.openCard(&overlayLayer{kind: layerMap, tone: toneAccent})
 }
 
-func (m *BoardTUIModel) openMemory() {
-	m.lists[listMemory] = listState{}
-	m.memory = memorySearch{gen: m.memory.gen + 1}
-	m.openCard(&overlayLayer{kind: layerMemory, tone: toneMauve})
+func (m *BoardTUIModel) openMemory() tea.Cmd {
+	return m.openForumOverlay(subTabForum)
 }
 
 // openInbox 打开待人工介入队列；key 非空时定位到指定升级项。
@@ -46,6 +44,8 @@ func (m *BoardTUIModel) openDetail(subject any) {
 // layerList 返回卡片所呈现的列表。
 func (m *BoardTUIModel) layerList(ly *overlayLayer) listID {
 	switch {
+	case ly.kind == layerMemory && m.memorySubTab == subTabForum:
+		return listForum
 	case ly.kind == layerMemory:
 		return listMemory
 	case ly.kind == layerStar:
@@ -68,7 +68,11 @@ func (m *BoardTUIModel) layerCrumb(ly *overlayLayer) string {
 	case layerMap:
 		return home + crumbSep + "全局总览图"
 	case layerMemory:
-		return home + crumbSep + "项目活记忆"
+		if m.inForumThreadDetail() {
+			th, _ := m.currentOpenForumThread()
+			return home + crumbSep + "论坛与记忆" + crumbSep + firstNonEmpty(th.Title, th.ID)
+		}
+		return home + crumbSep + "论坛与记忆"
 	case layerInbox:
 		return home + crumbSep + "待人工介入"
 	case layerPalette:
@@ -77,6 +81,9 @@ func (m *BoardTUIModel) layerCrumb(ly *overlayLayer) string {
 		return home + crumbSep + "快捷键帮助"
 	case layerStar:
 		return m.workspaceName() + crumbSep + "本群协作星图"
+	case layerRoom:
+		rm := m.currentRoomForLayer(ly)
+		return m.workspaceName() + crumbSep + "会议室：" + firstNonEmpty(rm.Topic, rm.ID)
 	case layerDebate:
 		db := ly.subject.(BoardDebate)
 		return m.workspaceName() + crumbSep + "异构盲评：" + firstNonEmpty(db.Topic, db.ID)
@@ -173,7 +180,8 @@ func (m *BoardTUIModel) listPane(ly *overlayLayer, r uiRect, titled bool) ([]str
 		title := map[listID]string{
 			listMap:    "节点 → 项目 → 蜂群 → 成员",
 			listNodes:  "全部算力节点",
-			listMemory: "活记忆",
+			listForum:  "论坛帖子",
+			listMemory: "项目活记忆",
 			listStar:   "成员",
 		}[id]
 		count := "0"
@@ -233,16 +241,45 @@ func (m *BoardTUIModel) listCardHead(ly *overlayLayer, w int) []string {
 		}
 		return []string{spread(line, t.subtle.Render("←→ 切换"), w)}
 	case layerMemory:
+		line, col := "", 0
+		for i, label := range []string{"论坛帖子", "项目活记忆"} {
+			seg := t.pill(label, toneNeutral)
+			segW := visibleDisplayWidth(seg)
+			if m.memorySubTab == i {
+				seg = t.solidPill(label, toneMauve)
+			} else {
+				ly.keys = append(ly.keys, keyHit{uiRect{ly.rect.x + 2 + col, ly.rect.y + 1, segW, 1}, "tab"})
+			}
+			line += seg + " "
+			col += segW + 1
+		}
+		tabBar := spread(line, t.subtle.Render("Tab 切换"), w)
+		if m.memorySubTab == subTabForum {
+			var status string
+			switch {
+			case m.forum.loading:
+				status = t.pill("正在 FTS5 搜帖「"+truncateDisplayWidth(m.forum.query, w/2)+"」…", toneInfo)
+			case m.forum.err != nil:
+				status = t.pill("搜帖失败", toneDanger) + " " + t.fg(toneDanger).Render(oneLine(m.forum.err.Error()))
+			case m.forum.query != "":
+				status = t.pill(fmt.Sprintf("「%s」命中 %d 条帖子", truncateDisplayWidth(m.forum.query, w/2), len(m.forum.hits)), toneOK) + t.muted.Render(" 按 / 改关键词，留空恢复全部")
+			default:
+				status = t.muted.Render(truncateDisplayWidth("项目异步论坛（CJK FTS5）· / 搜帖 · Enter 看帖 · n 发帖 · r 回帖 · p 置顶/结帖", w))
+			}
+			return []string{tabBar, status}
+		}
+		var status string
 		switch {
 		case m.memory.loading:
-			return []string{t.pill("正在 FTS5 检索「"+truncateDisplayWidth(m.memory.query, w/2)+"」…", toneInfo)}
+			status = t.pill("正在 FTS5 检索「"+truncateDisplayWidth(m.memory.query, w/2)+"」…", toneInfo)
 		case m.memory.err != nil:
-			return []string{t.pill("检索失败", toneDanger) + " " + t.fg(toneDanger).Render(oneLine(m.memory.err.Error()))}
+			status = t.pill("检索失败", toneDanger) + " " + t.fg(toneDanger).Render(oneLine(m.memory.err.Error()))
 		case m.memory.query != "":
-			return []string{t.pill(fmt.Sprintf("「%s」命中 %d 条活记忆", truncateDisplayWidth(m.memory.query, w/2), len(m.memory.hits)), toneOK) + t.muted.Render(" 按 / 改关键词，留空恢复全部")}
+			status = t.pill(fmt.Sprintf("「%s」命中 %d 条活记忆", truncateDisplayWidth(m.memory.query, w/2), len(m.memory.hits)), toneOK) + t.muted.Render(" 按 / 改关键词，留空恢复全部")
 		default:
-			return []string{t.muted.Render(truncateDisplayWidth("项目共享活记忆（CJK FTS5）· 按 / 全文搜索 · 按 v 展开溯源引用", w))}
+			status = t.muted.Render(truncateDisplayWidth("项目共享活记忆（CJK FTS5）· 按 / 全文搜索 · 按 v 展开溯源引用", w))
 		}
+		return []string{tabBar, status}
 	default:
 		return nil
 	}
@@ -259,10 +296,20 @@ func (m *BoardTUIModel) listCardActions(ly *overlayLayer) []keyAction {
 		}
 		actions = []keyAction{actEnter(label), {key: "right", hint: "←→", label: "切子视图"}, act("/", "筛选")}
 	case layerMemory:
+		if m.memorySubTab == subTabForum {
+			actions = []keyAction{actEnter("看帖"), act("n", "发新帖"), act("r", "异步回帖"), act("p", "置顶/结帖"), act("/", "搜帖")}
+			if findArtifactURIForSubject(m.layerSubject(ly)) != "" {
+				actions = append(actions, act("v", "展开原文"))
+			}
+			actions = append(actions, actTab("切活记忆"))
+			return actions
+		}
 		actions = []keyAction{actEnter("读全文"), act("/", "搜索")}
 		if findArtifactURIForSubject(m.layerSubject(ly)) != "" {
 			actions = append(actions, act("v", "展开引用"))
 		}
+		actions = append(actions, actTab("切论坛"))
+		return actions
 	default:
 		actions = []keyAction{act("m", "主对话"), actEnter("放大")}
 		if ag, ok := m.layerSubject(ly).(BoardAgentItem); ok && agentHasWorktree(ag) {

@@ -618,3 +618,124 @@ func newLiveLoopbackClient(timeout time.Duration) *http.Client {
 	}
 	return &http.Client{Transport: tr, Timeout: timeout}
 }
+
+// TestVNextLiveRoomAndForumE2E 由 NERV_LIVE_VNEXT_ADDR 触发，针对真实运行中的 nerv-swarm serve 进程
+// 端到端验证全部 10 个会议室（Room）与论坛（Forum）REST 端点及 SSE event: room / event: forum 实时推送。
+func TestVNextLiveRoomAndForumE2E(t *testing.T) {
+	addr := strings.TrimSpace(os.Getenv("NERV_LIVE_VNEXT_ADDR"))
+	if addr == "" {
+		t.Skip("未设置 NERV_LIVE_VNEXT_ADDR，跳过真进程 Room & Forum 契约联调")
+	}
+	repoDir := strings.TrimSpace(os.Getenv("NERV_LIVE_VNEXT_REPO"))
+	if repoDir == "" {
+		repoDir = initLiveTempGitRepo(t)
+	}
+	token := strings.TrimSpace(os.Getenv("NERV_LIVE_VNEXT_TOKEN"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	backend := clitui.NewVNextBackend(clitui.VNextBackendConfig{
+		BaseURL: addr,
+		Token:   token,
+	})
+
+	sw, err := backend.StartSwarm(ctx, repoDir, "真进程 Room & Forum 契约联调群")
+	if err != nil {
+		t.Fatalf("[Live Room/Forum] StartSwarm 失败: %v", err)
+	}
+	defer func() {
+		_ = backend.StopSwarm(context.Background(), sw.SwarmID)
+	}()
+
+	// 启动双路 SSE 监听，验证 event: room / event: forum 实时推送
+	eventCh := make(chan string, 32)
+	stream := backend.StartStream(ctx, func(msg any) {
+		s := fmt.Sprintf("%+v", msg)
+		if strings.Contains(s, "source:vnext_") {
+			select {
+			case eventCh <- s:
+			default:
+			}
+		}
+	})
+	stream.Start(sw.SwarmID)
+	defer stream.Close()
+	time.Sleep(150 * time.Millisecond)
+
+	// 1. 会议室全生命周期：CreateRoom → ListRooms → PostRoomMessage → GetRoom → CloseRoom
+	room, err := backend.CreateRoom(ctx, clitui.CreateRoomRequest{
+		SwarmID: sw.SwarmID,
+		Topic:   "真进程开放式会议室联调",
+		Mode:    "open",
+		Author:  "human",
+	})
+	if err != nil || room.ID == "" || room.Mode != "open" || room.Status != "open" {
+		t.Fatalf("[Live Room] CreateRoom 异常: room=%+v err=%v", room, err)
+	}
+	rooms, err := backend.ListRooms(ctx, sw.SwarmID)
+	if err != nil || len(rooms) == 0 {
+		t.Fatalf("[Live Room] ListRooms 异常: rooms=%+v err=%v", rooms, err)
+	}
+	msg, head, err := backend.PostRoomMessage(ctx, room.ID, clitui.PostRoomMessageRequest{
+		Text:   "@coordinator 真进程会议室人类异步发言验证",
+		Author: "human",
+	})
+	if err != nil || msg.Seq == 0 || head == 0 {
+		t.Fatalf("[Live Room] PostRoomMessage 异常: msg=%+v head=%d err=%v", msg, head, err)
+	}
+	detail, err := backend.GetRoom(ctx, room.ID, 0, 50)
+	if err != nil || detail.Room.ID != room.ID || len(detail.Messages) == 0 || detail.Head < head {
+		t.Fatalf("[Live Room] GetRoom 异常: detail=%+v err=%v", detail, err)
+	}
+	closed, err := backend.CloseRoom(ctx, room.ID, "真进程联调结束")
+	if err != nil || closed.Status != "closed" {
+		t.Fatalf("[Live Room] CloseRoom 异常: room=%+v err=%v", closed, err)
+	}
+
+	// 2. 论坛全生命周期：CreateForumThread → ListForumThreads(FTS5) → PostForumReply → GetForumThread → UpdateForumThreadStatus
+	thread, err := backend.CreateForumThread(ctx, clitui.CreateForumThreadRequest{
+		ProjectID: sw.ProjectID,
+		SwarmID:   sw.SwarmID,
+		Category:  "proposal",
+		Title:     "真进程论坛契约验证：中文全文检索与异步回帖",
+		Body:      "验证 POST/GET/PATCH 全部论坛契约与中文搜索索引。",
+		Author:    "human",
+		Tags:      []string{"live", "forum"},
+	})
+	if err != nil || thread.ID == "" || thread.Status != "open" {
+		t.Fatalf("[Live Forum] CreateForumThread 异常: thread=%+v err=%v", thread, err)
+	}
+	hits, err := backend.ListForumThreads(ctx, clitui.ListForumThreadsQuery{
+		ProjectID: sw.ProjectID,
+		Query:     "全文检索",
+		Limit:     20,
+	})
+	if err != nil || len(hits) == 0 {
+		t.Fatalf("[Live Forum] ListForumThreads(CJK 搜索) 异常: hits=%+v err=%v", hits, err)
+	}
+	reply, rpHead, err := backend.PostForumReply(ctx, thread.ID, clitui.PostForumReplyRequest{
+		Text:   "@coordinator 真进程异步回帖验证",
+		Author: "human",
+	})
+	if err != nil || reply.Seq == 0 || rpHead == 0 {
+		t.Fatalf("[Live Forum] PostForumReply 异常: reply=%+v head=%d err=%v", reply, rpHead, err)
+	}
+	thDetail, err := backend.GetForumThread(ctx, thread.ID, 0, 50)
+	if err != nil || thDetail.Thread.ID != thread.ID || len(thDetail.Replies) == 0 || thDetail.Head < rpHead {
+		t.Fatalf("[Live Forum] GetForumThread 异常: detail=%+v err=%v", thDetail, err)
+	}
+	for _, st := range []string{"pinned", "resolved", "open"} {
+		patched, err := backend.UpdateForumThreadStatus(ctx, thread.ID, st)
+		if err != nil || patched.Status != st {
+			t.Fatalf("[Live Forum] UpdateForumThreadStatus(%s) 异常: thread=%+v err=%v", st, patched, err)
+		}
+	}
+
+	// 校验至少收到过 SSE 实时刷新信号（room 或 forum）
+	select {
+	case <-eventCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("[Live Room/Forum SSE] 超时未收到实时 SSE 事件推送")
+	}
+}
