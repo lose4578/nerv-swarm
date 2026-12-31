@@ -18,7 +18,7 @@ import (
 )
 
 // Version 为 nerv-board 终端观察窗版本号（构建时可通过 -ldflags 覆写）。
-var Version = "v0.1.4"
+var Version = "v0.1.5"
 
 // IOStreams 封装命令行标准输入输出流，便于单测注入与管道探测。
 type IOStreams struct {

@@ -302,7 +302,7 @@ function createTrackingMockClient(
   const now = "2026-12-30T09:00:00Z";
   const statusResp: StatusResponse = {
     node_id: "node-mac-1",
-    version: "v0.1.4",
+    version: "v0.1.5",
     nodes: [],
     swarms: [
       {
@@ -368,7 +368,7 @@ function createTrackingMockClient(
   };
 
   return {
-    healthz: async () => ({ ok: true, time: now, node_id: "node-mac-1", version: "v0.1.4" }),
+    healthz: async () => ({ ok: true, time: now, node_id: "node-mac-1", version: "v0.1.5" }),
     getStatus: async () => {
       rec.statusCalls += 1;
       return statusResp;
@@ -421,7 +421,7 @@ test("Tauri 模式：启动自动发现本地端点、先注册托盘监听、�
           return {
             os: "macos",
             arch: "aarch64",
-            version: "0.1.4",
+            version: "0.1.5",
             endpoint: {
               endpoint_url: nativeEndpoint,
               endpoint_epoch: nativeEpoch,
@@ -469,7 +469,7 @@ test("Tauri 模式：启动自动发现本地端点、先注册托盘监听、�
           return {
             reachable: true,
             endpoint_url: target,
-            version: "v0.1.4",
+            version: "v0.1.5",
             node_id: "node-mac-1",
             active_swarms: 1,
             total_swarms: 2,
@@ -516,7 +516,7 @@ test("Tauri 模式：启动自动发现本地端点、先注册托盘监听、�
 
     const embeddedShell = env.root.findFirst((n) => n.classList.contains("shell-embedded"));
     assert.ok(embeddedShell, "必须以 embeddedInDesktop: true 内嵌 @nerv/web-console");
-    assert.ok(env.root.textAll().includes("v0.1.4 · node-mac-1 · 1/2 swarms · 8ms"));
+    assert.ok(env.root.textAll().includes("v0.1.5 · node-mac-1 · 1/2 swarms · 8ms"));
 
     // 3. 验证切换端点时原子 dispose() 旧控制台（关闭全部旧 SSE 流）并重建新实例
     const firstConsole = shell.getConsoleHandle();
@@ -553,7 +553,7 @@ test("Tauri 模式：启动自动发现本地端点、先注册托盘监听、�
     listeners.get("nerv://tray-action")?.({ payload: "stop-swarm" });
     await flushTicks();
     assert.deepEqual(stoppedCalls, [{ swarmId: "sw_desktop_1", authToken: "secret-tok-1" }]);
-    assert.ok(env.root.textAll().includes("v0.1.4"));
+    assert.ok(env.root.textAll().includes("v0.1.5"));
 
     // 6. 验证仅更新 Token 也会原子 dispose 旧控制台并带新 Token 重建
     await shell.setAuthToken("secret-tok-2");
@@ -600,7 +600,7 @@ test("浏览器降级模式：无 __TAURI__ 时直连 fetch 探活、401 鉴权�
 
     if (url.endsWith("/healthz")) {
       return new Response(
-        JSON.stringify({ ok: true, time: "2026-12-30T09:00:00Z", node_id: "local", version: "v0.1.4" }),
+        JSON.stringify({ ok: true, time: "2026-12-30T09:00:00Z", node_id: "local", version: "v0.1.5" }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }
@@ -611,7 +611,7 @@ test("浏览器降级模式：无 __TAURI__ 时直连 fetch 探活、401 鉴权�
       return new Response(
         JSON.stringify({
           node_id: "local",
-          version: "v0.1.4",
+          version: "v0.1.5",
           nodes: [],
           swarms: [
             {

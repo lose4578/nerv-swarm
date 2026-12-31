@@ -382,7 +382,7 @@ func buildInitializeResult(rawParams json.RawMessage, listChanged, exposePrompts
 		"capabilities":    caps,
 		"serverInfo": map[string]any{
 			"name":    "nerv-swarm",
-			"version": "0.1.4",
+			"version": "0.1.5",
 		},
 	}
 }

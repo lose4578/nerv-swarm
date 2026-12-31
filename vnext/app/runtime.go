@@ -32,7 +32,7 @@ import (
 )
 
 // Version 为 nerv-swarm 单二进制与 Headless 运行时版本号。
-const Version = "v0.1.4"
+const Version = "v0.1.5"
 
 const defaultArbiterEvalInterval = 30 * time.Second
 

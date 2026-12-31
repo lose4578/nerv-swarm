@@ -1,6 +1,6 @@
 [package]
 name = "nerv-desktop"
-version = "0.1.4"
+version = "0.1.5"
 description = "Nerv macOS 桌面端（Tauri v2）：原生状态栏托盘、本机 nerv-swarm serve 自动发现与控制台"
 authors = ["Nerv Project"]
 license = "Apache-2.0"
