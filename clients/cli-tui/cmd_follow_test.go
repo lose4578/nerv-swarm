@@ -810,3 +810,221 @@ func TestFollow_HydrationArbiterCompactedAndKilled(t *testing.T) {
 		t.Fatalf("预期至少触发 2 次 blocked:kind=question（预热升级 + arbiter 升级），实际 %d: %+v", blockedMsgs, frames)
 	}
 }
+
+// TestFollow_ArbiterPlaceholderResolvedByDifferentEscID 验证带非空 record_id 的 arbiter(escalate_human)
+// 在收到不同 id 的 escalation(resolved=true) 后能够正确解除 blocked 状态，不会永久锁死 OSC 7501。
+func TestFollow_ArbiterPlaceholderResolvedByDifferentEscID(t *testing.T) {
+	traceCh := make(chan string, 16)
+	eventsCh := make(chan string, 16)
+	traceReady := make(chan struct{})
+	eventsReady := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/swarms/sw-arb/agents/w3/trace":
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			flusher := w.(http.Flusher)
+			flusher.Flush()
+			close(traceReady)
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case frame := <-traceCh:
+					_, _ = io.WriteString(w, frame)
+					flusher.Flush()
+				}
+			}
+		case "/v1/swarms/sw-arb/events":
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			flusher := w.(http.Flusher)
+			flusher.Flush()
+			close(eventsReady)
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case frame := <-eventsCh:
+					_, _ = io.WriteString(w, frame)
+					flusher.Flush()
+				}
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var (
+		out    syncBuffer
+		errBuf bytes.Buffer
+	)
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- Run(context.Background(), []string{
+			"follow", "--swarm", "sw-arb", "--agent", "w3", "--addr", srv.URL, "--osc-status=on",
+		}, IOStreams{Out: &out, Err: &errBuf})
+	}()
+
+	<-traceReady
+	<-eventsReady
+
+	// 先完成一轮回合进入 done
+	traceCh <- "event: agent_state\ndata: {\"id\":\"ag-3\",\"name\":\"w3\",\"state\":\"working\",\"harness\":\"claude\"}\n\n"
+	traceCh <- "id: 1\nevent: trace\ndata: {\"seq\":1,\"kind\":\"turn_started\",\"turn_id\":\"t1\"}\n\n"
+	traceCh <- "id: 2\nevent: trace\ndata: {\"seq\":2,\"kind\":\"turn_done\",\"turn_id\":\"t1\"}\n\n"
+	out.waitFor(t, "✓ 回合完成", 3*time.Second)
+
+	// arbiter 带非空 record_id="ar-999" 触发 escalate_human → 进入 blocked
+	eventsCh <- "event: arbiter\ndata: {\"kind\":\"arbiter\",\"swarm_id\":\"sw-arb\",\"arbiter\":{\"record_id\":\"ar-999\",\"target_agent\":\"w3\",\"decision\":\"escalate_human\",\"reason\":\"需要确认发布方案\"}}\n\n"
+	out.waitFor(t, "需要确认发布方案", 3*time.Second)
+
+	// 收到不同 ID（esc-888）的 escalation(resolved=true) → 必须清掉占位条目并恢复为 done，随后新回合切到 working
+	eventsCh <- "event: escalation\ndata: {\"id\":\"esc-888\",\"swarm_id\":\"sw-arb\",\"target_agent\":\"w3\",\"resolved\":true}\n\n"
+	out.waitFor(t, "人工升级已消解", 3*time.Second)
+
+	traceCh <- "id: 3\nevent: trace\ndata: {\"seq\":3,\"kind\":\"turn_started\",\"turn_id\":\"t2\"}\n\n"
+	out.waitFor(t, "#t2", 3*time.Second)
+	traceCh <- "id: 4\nevent: trace\ndata: {\"seq\":4,\"kind\":\"turn_done\",\"turn_id\":\"t2\"}\n\n"
+	out.waitFor(t, "✓ 回合完成 #t2", 3*time.Second)
+
+	eventsCh <- "event: agent_state\ndata: {\"kind\":\"agent_state\",\"swarm_id\":\"sw-arb\",\"agent\":{\"id\":\"ag-3\",\"name\":\"w3\",\"state\":\"stopped\"}}\n\n"
+
+	select {
+	case code := <-doneCh:
+		if code != 0 {
+			t.Fatalf("退出码异常: %d stderr=%s", code, errBuf.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待退出超时")
+	}
+
+	frames := parseOSC7501Frames(t, out.String())
+	// 验证状态序列在 blocked 之后确实恢复了非 blocked（done → working → done）
+	blockedIdx := -1
+	for i, f := range frames {
+		if f["state"] == "blocked" && f["kind"] == "question" {
+			blockedIdx = i
+			break
+		}
+	}
+	if blockedIdx < 0 {
+		t.Fatalf("未观察到 blocked:kind=question 状态帧: %+v", frames)
+	}
+	recoveredDone := false
+	recoveredWorking := false
+	for _, f := range frames[blockedIdx+1:] {
+		if f["state"] == "blocked" {
+			t.Fatalf("升级消解后不应再保持或回到 blocked，实际帧序列: %+v", frames)
+		}
+		if f["state"] == "done" {
+			recoveredDone = true
+		}
+		if f["state"] == "working" {
+			recoveredWorking = true
+		}
+	}
+	if !recoveredDone || !recoveredWorking {
+		t.Fatalf("升级消解后未正确恢复为 done/working，blocked 后帧序列: %+v", frames[blockedIdx+1:])
+	}
+}
+
+// TestFollow_DualStreamBoardPostDedup 验证 /trace (board_post) 与 /events (message) 双流并发推送同一发帖时仅打印一次 [board ↑]，
+// 且不破坏纯 /trace 历史连续同文发帖与纯 /events 展示。
+func TestFollow_DualStreamBoardPostDedup(t *testing.T) {
+	traceCh := make(chan string, 16)
+	eventsCh := make(chan string, 16)
+	traceReady := make(chan struct{})
+	eventsReady := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/swarms/sw-dup/agents/w4/trace":
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			flusher := w.(http.Flusher)
+			flusher.Flush()
+			close(traceReady)
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case frame := <-traceCh:
+					_, _ = io.WriteString(w, frame)
+					flusher.Flush()
+				}
+			}
+		case "/v1/swarms/sw-dup/events":
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			flusher := w.(http.Flusher)
+			flusher.Flush()
+			close(eventsReady)
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case frame := <-eventsCh:
+					_, _ = io.WriteString(w, frame)
+					flusher.Flush()
+				}
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var (
+		out    syncBuffer
+		errBuf bytes.Buffer
+	)
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- Run(context.Background(), []string{
+			"follow", "--swarm", "sw-dup", "--agent", "w4", "--addr", srv.URL, "--osc-status=off",
+		}, IOStreams{Out: &out, Err: &errBuf})
+	}()
+
+	<-traceReady
+	<-eventsReady
+
+	traceCh <- "event: agent_state\ndata: {\"id\":\"ag-4\",\"name\":\"w4\",\"state\":\"working\",\"harness\":\"claude\"}\n\n"
+	out.waitFor(t, "━━━ w4", 3*time.Second)
+
+	// 场景 1：/trace board_post 先到，/events message 后到 → 仅打印 1 次
+	traceCh <- "id: 1\nevent: trace\ndata: {\"seq\":1,\"kind\":\"board_post\",\"text\":\"第一条双流发帖\"}\n\n"
+	out.waitFor(t, "第一条双流发帖", 3*time.Second)
+	eventsCh <- "id: 20\nevent: message\ndata: {\"kind\":\"message\",\"swarm_id\":\"sw-dup\",\"seq\":20,\"message\":{\"seq\":20,\"sender_name\":\"w4\",\"mentions\":[\"coordinator\"],\"text\":\"第一条双流发帖\"}}\n\n"
+
+	// 场景 2：/events message 先到，/trace board_post 后到 → 仅打印 1 次（含 #21）
+	eventsCh <- "id: 21\nevent: message\ndata: {\"kind\":\"message\",\"swarm_id\":\"sw-dup\",\"seq\":21,\"message\":{\"seq\":21,\"sender_name\":\"w4\",\"mentions\":[\"coordinator\"],\"summary\":\"第二条溢出摘要\",\"text\":\"超长原文\",\"spilled_uri\":\"artifact://abc\"}}\n\n"
+	out.waitFor(t, "第二条溢出摘要", 3*time.Second)
+	traceCh <- "id: 2\nevent: trace\ndata: {\"seq\":2,\"kind\":\"board_post\",\"text\":\"第二条溢出摘要\"}\n\n"
+
+	// 场景 3：纯 /trace 连续两条同文历史发帖（无 /events 配对）→ 必须保留打印 2 次，不得误吞
+	traceCh <- "id: 3\nevent: trace\ndata: {\"seq\":3,\"kind\":\"board_post\",\"text\":\"同源重复检查点\"}\n\n"
+	traceCh <- "id: 4\nevent: trace\ndata: {\"seq\":4,\"kind\":\"board_post\",\"text\":\"同源重复检查点\"}\n\n"
+	traceCh <- "id: 5\nevent: trace\ndata: {\"seq\":5,\"kind\":\"turn_done\",\"turn_id\":\"t1\"}\n\n"
+	out.waitFor(t, "✓ 回合完成", 3*time.Second)
+
+	eventsCh <- "event: agent_state\ndata: {\"kind\":\"agent_state\",\"swarm_id\":\"sw-dup\",\"agent\":{\"id\":\"ag-4\",\"name\":\"w4\",\"state\":\"stopped\"}}\n\n"
+
+	select {
+	case code := <-doneCh:
+		if code != 0 {
+			t.Fatalf("退出码异常: %d stderr=%s", code, errBuf.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待退出超时")
+	}
+
+	raw := out.String()
+	if got := strings.Count(raw, "第一条双流发帖"); got != 1 {
+		t.Fatalf("场景 1 双流发帖应去重为 1 次，实际出现 %d 次:\n%s", got, raw)
+	}
+	if got := strings.Count(raw, "第二条溢出摘要"); got != 1 {
+		t.Fatalf("场景 2 双流发帖应去重为 1 次，实际出现 %d 次:\n%s", got, raw)
+	}
+	if got := strings.Count(raw, "同源重复检查点"); got != 2 {
+		t.Fatalf("场景 3 纯 /trace 同源连续发帖不应误吞，预期 2 次实际 %d 次:\n%s", got, raw)
+	}
+}

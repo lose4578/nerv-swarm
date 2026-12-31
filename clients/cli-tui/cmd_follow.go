@@ -26,14 +26,16 @@ import (
 // 严禁导入 vnext/**、internal/**、pkg/**，保持 100% 纯标准库无头客户端边界。
 
 const (
-	followDefaultTail       = 100
-	followReconnectInitial  = 200 * time.Millisecond
-	followReconnectMax      = 5 * time.Second
-	followFrameChannelSize  = 128
-	followMaxToolArgsRunes  = 240
-	followMaxBoardBodyRunes = 320
-	followOSCMaxTitleBytes  = 120
-	followOSCMaxMsgBytes    = 512
+	followDefaultTail         = 100
+	followReconnectInitial    = 200 * time.Millisecond
+	followReconnectMax        = 5 * time.Second
+	followFrameChannelSize    = 128
+	followMaxToolArgsRunes    = 240
+	followMaxBoardBodyRunes   = 320
+	followOSCMaxTitleBytes    = 120
+	followOSCMaxMsgBytes      = 512
+	followSelfPostDedupWindow = 5 * time.Second
+	followSelfPostDedupLimit  = 32
 )
 
 // oscStatusMode 描述 OSC 7501 状态序列的输出策略。
@@ -377,6 +379,12 @@ func parseOSCStatusMode(raw string) (oscStatusMode, error) {
 
 // ---------- 会话状态机与并发 SSE 消费 ----------
 
+type recentBoardPost struct {
+	source   string
+	normBody string
+	at       time.Time
+}
+
 type followSession struct {
 	opts      followOptions
 	out       io.Writer
@@ -389,6 +397,7 @@ type followSession struct {
 	lastOSCFrame        string
 	lastTraceSeq        uint64
 	seenBoardMsgSeqs    map[int64]struct{}
+	recentSelfPosts     []recentBoardPost
 	pendingEscalations  map[string]vnextEscalationWire
 	agentState          string
 	inTurn              bool
@@ -776,6 +785,7 @@ func (s *followSession) handleSwarmHydration(detail *vnextSwarmDetailResponse) {
 		if !s.matchesEscalation(&esc) || esc.Resolved {
 			continue
 		}
+		delete(s.pendingEscalations, s.arbiterPlaceholderKey())
 		key := firstNonEmpty(esc.ID, "escalation-"+s.opts.agentName)
 		if _, exists := s.pendingEscalations[key]; !exists {
 			s.pendingEscalations[key] = esc
@@ -943,7 +953,11 @@ func (s *followSession) handleTraceEvent(ev followTraceEvent) {
 		s.writeLine(fmt.Sprintf("%s %s", s.palette.yellowBold("[compact]"), s.palette.dim(msg)))
 
 	case "board_post":
-		body := firstNonEmpty(compactSingleLine(ev.Text, followMaxBoardBodyRunes), "发布公告板消息")
+		normBody := compactSingleLine(ev.Text, followMaxBoardBodyRunes)
+		if s.dedupSelfBoardPost("trace", normBody, time.Now()) {
+			return
+		}
+		body := firstNonEmpty(normBody, "发布公告板消息")
 		s.writeLine(fmt.Sprintf("%s %s", s.palette.magentaBold("[board ↑]"), body))
 
 	case "turn_done":
@@ -1039,12 +1053,15 @@ func (s *followSession) handleBoardMessage(msg *vnextMessageWire) {
 	if msg.Seq > 0 {
 		s.seenBoardMsgSeqs[msg.Seq] = struct{}{}
 	}
+	normBody := compactSingleLine(firstNonEmpty(msg.Summary, msg.Text), followMaxBoardBodyRunes)
+	if isSender && s.dedupSelfBoardPost("events", normBody, time.Now()) {
+		return
+	}
 	if !s.headerPrinted {
 		s.printFallbackHeader()
 	}
 
-	body := firstNonEmpty(msg.Summary, msg.Text)
-	body = compactSingleLine(body, followMaxBoardBodyRunes)
+	body := normBody
 	if msg.SpilledURI != "" {
 		body = strings.TrimSpace(body + " [" + msg.SpilledURI + "]")
 	}
@@ -1094,6 +1111,45 @@ func (s *followSession) handleSwarmEvent(sw *vnextSwarmInfoWire) {
 	}
 }
 
+func (s *followSession) arbiterPlaceholderKey() string {
+	return "arbiter-" + strings.ToLower(strings.TrimSpace(s.opts.agentName))
+}
+
+// dedupSelfBoardPost 对 /trace (board_post) 与 /events (message) 双流并发推送的同一条本成员发帖做一次性跨流去重。
+// 同源重发或超出时间窗的历史回放不会互相吞掉，保留纯 /trace ?tail 回放与纯 /events 展示完整性。
+func (s *followSession) dedupSelfBoardPost(source, normBody string, now time.Time) bool {
+	if normBody == "" {
+		return false
+	}
+	kept := s.recentSelfPosts[:0]
+	matchedIdx := -1
+	for _, item := range s.recentSelfPosts {
+		if now.Sub(item.at) > followSelfPostDedupWindow {
+			continue
+		}
+		if matchedIdx < 0 && item.source != source && item.normBody == normBody {
+			matchedIdx = len(kept)
+		}
+		kept = append(kept, item)
+	}
+	s.recentSelfPosts = kept
+
+	if matchedIdx >= 0 {
+		s.recentSelfPosts = append(s.recentSelfPosts[:matchedIdx], s.recentSelfPosts[matchedIdx+1:]...)
+		return true
+	}
+
+	if len(s.recentSelfPosts) >= followSelfPostDedupLimit {
+		s.recentSelfPosts = s.recentSelfPosts[1:]
+	}
+	s.recentSelfPosts = append(s.recentSelfPosts, recentBoardPost{
+		source:   source,
+		normBody: normBody,
+		at:       now,
+	})
+	return false
+}
+
 func (s *followSession) handleArbiterEvent(arb *followArbiterEvent) {
 	if arb == nil {
 		return
@@ -1109,9 +1165,9 @@ func (s *followSession) handleArbiterEvent(arb *followArbiterEvent) {
 		reason,
 	))
 	if strings.EqualFold(decision, "escalate_human") {
-		key := firstNonEmpty(arb.RecordID, "arbiter-"+s.opts.agentName)
-		s.pendingEscalations[key] = vnextEscalationWire{
-			ID:          key,
+		placeholderKey := s.arbiterPlaceholderKey()
+		s.pendingEscalations[placeholderKey] = vnextEscalationWire{
+			ID:          firstNonEmpty(arb.RecordID, placeholderKey),
 			SwarmID:     s.opts.swarmID,
 			TargetAgent: s.opts.agentName,
 			Question:    firstNonEmpty(reason, "Fresh Arbiter 请求人工确认"),
@@ -1130,15 +1186,16 @@ func (s *followSession) handleEscalationEvent(esc *vnextEscalationWire) {
 		s.printFallbackHeader()
 	}
 	key := firstNonEmpty(esc.ID, "escalation-"+s.opts.agentName)
+	placeholderKey := s.arbiterPlaceholderKey()
 	if esc.Resolved {
 		delete(s.pendingEscalations, key)
-		// 若此前存在由 arbiter 事件生成的占位升级条目，也在真实升级消解后一并清理。
-		delete(s.pendingEscalations, "arbiter-"+s.opts.agentName)
+		// 统一清理 arbiter(escalate_human) 占位键，避免 record_id 与 escalation.id 不同导致 OSC 永久卡死在 blocked。
+		delete(s.pendingEscalations, placeholderKey)
 		s.writeLine(fmt.Sprintf("%s %s", s.palette.greenBold("[✓ 人工升级已消解]"), firstNonEmpty(esc.ID, esc.Question)))
 		s.syncOSC()
 		return
 	}
-	delete(s.pendingEscalations, "arbiter-"+s.opts.agentName)
+	delete(s.pendingEscalations, placeholderKey)
 	s.pendingEscalations[key] = *esc
 	s.printEscalationLine(*esc)
 	s.syncOSC()
