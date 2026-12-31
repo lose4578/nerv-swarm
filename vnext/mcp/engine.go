@@ -609,6 +609,22 @@ func (e *Engine) handleNervStart(ctx context.Context, call CallContext, args ner
 	if err := e.store.SaveAgent(ctx, coord); err != nil {
 		return nil, fmt.Errorf("注册主控成员失败: %w", err)
 	}
+	swCopy := swarm
+	e.bus.Publish(core.BusEvent{
+		Kind:        core.BusEventSwarm,
+		SwarmID:     swarm.ID,
+		Sender:      call.AgentName,
+		Swarm:       &swCopy,
+		PublishedAt: now,
+	})
+	coordCopy := coord
+	e.bus.Publish(core.BusEvent{
+		Kind:        core.BusEventAgentState,
+		SwarmID:     swarm.ID,
+		Sender:      call.AgentName,
+		Agent:       &coordCopy,
+		PublishedAt: now,
+	})
 
 	resp := map[string]any{
 		"swarm_id":       swarm.ID,
@@ -744,12 +760,28 @@ func (e *Engine) handleNervStop(ctx context.Context, call CallContext, args nerv
 		if err := e.store.SaveAgent(ctx, a); err != nil {
 			return nil, err
 		}
+		cp := a
+		e.bus.Publish(core.BusEvent{
+			Kind:        core.BusEventAgentState,
+			SwarmID:     swarm.ID,
+			Sender:      call.AgentName,
+			Agent:       &cp,
+			PublishedAt: now,
+		})
 	}
 	swarm.Status = core.SwarmStatusStopped
 	swarm.UpdatedAt = now
 	if err := e.store.SaveSwarm(ctx, swarm); err != nil {
 		return nil, err
 	}
+	swCopy := swarm
+	e.bus.Publish(core.BusEvent{
+		Kind:        core.BusEventSwarm,
+		SwarmID:     swarm.ID,
+		Sender:      call.AgentName,
+		Swarm:       &swCopy,
+		PublishedAt: now,
+	})
 	return map[string]any{
 		"swarm_id": swarm.ID,
 		"status":   swarm.Status,

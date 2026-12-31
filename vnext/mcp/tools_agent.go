@@ -711,6 +711,14 @@ func (e *Engine) handleAgentTitle(ctx context.Context, call CallContext, args ag
 	if err := e.store.SaveSwarm(ctx, swarm); err != nil {
 		return nil, err
 	}
+	swCopy := swarm
+	e.bus.Publish(core.BusEvent{
+		Kind:        core.BusEventSwarm,
+		SwarmID:     swarm.ID,
+		Sender:      call.AgentName,
+		Swarm:       &swCopy,
+		PublishedAt: swarm.UpdatedAt,
+	})
 	return map[string]any{
 		"swarm_id": swarm.ID,
 		"title":    swarm.Title,

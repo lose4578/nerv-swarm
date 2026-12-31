@@ -72,6 +72,14 @@ func (c *runtimeSwarmController) StartSwarm(ctx context.Context, actor core.Acto
 	if err := c.rt.store.SaveAgent(ctx, coord); err != nil {
 		return core.SwarmInfo{}, fmt.Errorf("注册主控成员失败: %w", err)
 	}
+	swCopy := sw
+	c.rt.bus.Publish(core.BusEvent{
+		Kind:        core.BusEventSwarm,
+		SwarmID:     sw.ID,
+		Sender:      "coordinator",
+		Swarm:       &swCopy,
+		PublishedAt: now,
+	})
 	c.rt.bus.Publish(core.BusEvent{
 		Kind:        core.BusEventAgentState,
 		SwarmID:     sw.ID,
@@ -125,6 +133,14 @@ func (c *runtimeSwarmController) StopSwarm(ctx context.Context, _ core.Actor, sw
 	if err := c.rt.store.SaveSwarm(ctx, sw); err != nil {
 		return core.SwarmInfo{}, fmt.Errorf("更新蜂群停止状态失败: %w", err)
 	}
+	swCopy := sw
+	c.rt.bus.Publish(core.BusEvent{
+		Kind:        core.BusEventSwarm,
+		SwarmID:     sw.ID,
+		Sender:      "coordinator",
+		Swarm:       &swCopy,
+		PublishedAt: now,
+	})
 	return sw, nil
 }
 

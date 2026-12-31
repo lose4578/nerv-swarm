@@ -251,6 +251,7 @@ type BusEventKind string
 const (
 	BusEventMessage    BusEventKind = "message"
 	BusEventAgentState BusEventKind = "agent_state"
+	BusEventSwarm      BusEventKind = "swarm"
 	BusEventDebate     BusEventKind = "debate"
 	BusEventArbiter    BusEventKind = "arbiter"
 	BusEventRoom       BusEventKind = "room"
@@ -279,6 +280,7 @@ type BusEvent struct {
 	Mentions    []string             `json:"mentions,omitempty"`
 	Message     *Message             `json:"message,omitempty"`
 	Agent       *AgentInfo           `json:"agent,omitempty"`
+	Swarm       *SwarmInfo           `json:"swarm,omitempty"`
 	Debate      *Debate              `json:"debate,omitempty"`
 	Arbiter     *ArbiterEventPayload `json:"arbiter,omitempty"`
 	Room        *Room                `json:"room,omitempty"`

@@ -509,7 +509,6 @@ func (t *footprintTracker) markSessionIDPersisted(swarmID, agentName, agentID, s
 type footprintStore struct {
 	core.Store
 	tracker          *footprintTracker
-	onSwarmSaved     func(core.SwarmInfo)
 	onAgentSaved     func(core.AgentInfo)
 	onMessageDone    func(core.Message)
 	resolveAgentNode func(agentID string) (string, bool)
@@ -649,16 +648,6 @@ func rebuildUsageSummary(base core.UsageSummary, turns map[string]*turnUsageStat
 	sum.AvgDurationMs = sum.TotalDurationMs / int64(sum.Turns)
 	sum.UsageCoverage = core.ComputeUsageCoverage(sum.Turns, sum.UsageReportedTurns)
 	return sum, true
-}
-
-func (s *footprintStore) SaveSwarm(ctx context.Context, swarm core.SwarmInfo) error {
-	if err := s.Store.SaveSwarm(ctx, swarm); err != nil {
-		return err
-	}
-	if s.onSwarmSaved != nil {
-		s.onSwarmSaved(swarm)
-	}
-	return nil
 }
 
 func (s *footprintStore) AppendMessage(ctx context.Context, msg core.Message) (core.Message, error) {

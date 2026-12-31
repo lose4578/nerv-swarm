@@ -150,6 +150,7 @@ type Runtime struct {
 	store        core.Store
 	rawBus       *core.MemoryBus
 	bus          *deliveryBus
+	traceHub     *core.TraceHub
 	delivery     *deliveryPump
 	wtAdapter    *WorktreeAdapter
 	worktree     core.WorktreeManager
@@ -257,6 +258,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		return nil, fmt.Errorf("初始化内存事件总线失败: %w", err)
 	}
 	bus := &deliveryBus{MemoryBus: rawBus}
+	traceHub := core.NewTraceHub(0)
 
 	wtAdapter := NewWorktreeAdapter(worktree.NewManager(cfg.WorktreeBaseDir))
 
@@ -346,6 +348,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		rawStore:             rawStore,
 		rawBus:               rawBus,
 		bus:                  bus,
+		traceHub:             traceHub,
 		wtAdapter:            wtAdapter,
 		worktree:             wtAdapter,
 		rawRunner:            rawRunner,
@@ -383,25 +386,11 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	if meshPool != nil {
 		resolveAgentNode = meshPool.PooledRunner().NodeOf
 	}
+	bus.onSwarmEvent = rt.handleSwarmEvent
 	baseStore := &footprintStore{
 		Store:            pool.Store(),
 		tracker:          tracker,
 		resolveAgentNode: resolveAgentNode,
-		onSwarmSaved: func(sw core.SwarmInfo) {
-			if rt.markSwarmSeen(sw.ID) {
-				if title := strings.TrimSpace(sw.Title); title != "" {
-					rt.logf("新建蜂群 swarm=%s title=%q work_dir=%s", sw.ID, title, sw.WorkDir)
-				} else {
-					rt.logf("新建蜂群 swarm=%s work_dir=%s", sw.ID, sw.WorkDir)
-				}
-			}
-			if sw.Status == core.SwarmStatusStopped && rt.delivery != nil {
-				rt.delivery.unregisterSwarm(sw.ID)
-			}
-			if rt.arbiter != nil && strings.TrimSpace(sw.Title) != "" {
-				rt.arbiter.SetSwarmGoal(sw.ID, sw.Title)
-			}
-		},
 		onAgentSaved: func(ag core.AgentInfo) {
 			if rt.runner != nil {
 				rt.runner.syncAgentMeta(ag)
@@ -438,6 +427,25 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		onAgentPosted: func(swarmID, agentName string, done bool) {
 			if rt.runner != nil {
 				rt.runner.markPosted(swarmID, agentName, done)
+			}
+		},
+		onBoardMessage: func(msg core.Message) {
+			if rt.traceHub == nil || rt.runner == nil {
+				return
+			}
+			if agentID, ok := rt.runner.agentIDFor(msg.SwarmID, msg.SenderName); ok {
+				text := msg.Text
+				if msg.Summary != "" {
+					text = msg.Summary
+				}
+				rt.traceHub.Publish(core.TraceEvent{
+					SwarmID:   msg.SwarmID,
+					AgentID:   agentID,
+					AgentName: msg.SenderName,
+					Kind:      core.TraceKindBoardPost,
+					Text:      text,
+					TS:        msg.CreatedAt,
+				})
 			}
 		},
 	}
@@ -588,6 +596,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	apiSrv, err := api.NewServer(api.Deps{
 		Store:              rt.store,
 		Bus:                bus,
+		TraceHub:           rt.traceHub,
 		Auth:               auth,
 		Authorizer:         authz,
 		SwarmController:    &runtimeSwarmController{rt: rt},
@@ -728,6 +737,9 @@ func (r *Runtime) Store() core.Store { return r.store }
 
 // Bus 返回零轮询事件总线。
 func (r *Runtime) Bus() core.EventBus { return r.bus }
+
+// TraceHub 返回与主事件总线物理隔离的旁路 Trace 汇聚中心。
+func (r *Runtime) TraceHub() *core.TraceHub { return r.traceHub }
 
 // Runner 返回经旁路观测封装的执行器接口。
 func (r *Runtime) Runner() core.Runner { return r.runner }
@@ -904,6 +916,28 @@ func (r *Runtime) markSwarmSeen(swarmID string) bool {
 	}
 	r.seenSwarms[id] = struct{}{}
 	return true
+}
+
+// handleSwarmEvent 统一消费 EventBus 上的 BusEventSwarm，收口运维日志、Arbiter 目标、投递槽位与旁路 Trace 清理。
+func (r *Runtime) handleSwarmEvent(sw core.SwarmInfo) {
+	if r.markSwarmSeen(sw.ID) {
+		if title := strings.TrimSpace(sw.Title); title != "" {
+			r.logf("新建蜂群 swarm=%s title=%q work_dir=%s", sw.ID, title, sw.WorkDir)
+		} else {
+			r.logf("新建蜂群 swarm=%s work_dir=%s", sw.ID, sw.WorkDir)
+		}
+	}
+	if sw.Status == core.SwarmStatusStopped {
+		if r.delivery != nil {
+			r.delivery.unregisterSwarm(sw.ID)
+		}
+		if r.traceHub != nil {
+			r.traceHub.CloseSwarm(sw.ID)
+		}
+	}
+	if r.arbiter != nil && strings.TrimSpace(sw.Title) != "" {
+		r.arbiter.SetSwarmGoal(sw.ID, sw.Title)
+	}
 }
 
 func (r *Runtime) logArbiterAlert(alert arbiter.Alert) {
@@ -1481,7 +1515,8 @@ func truncateContextText(s string, maxBytes int) string {
 // 配合 observingRunner 精准识别无发帖静默中止回合且对正常回合保持零额外消息噪音。
 type turnActivityStore struct {
 	core.Store
-	onAgentPosted func(swarmID, agentName string, done bool)
+	onAgentPosted  func(swarmID, agentName string, done bool)
+	onBoardMessage func(core.Message)
 }
 
 func (s *turnActivityStore) AppendMessage(ctx context.Context, msg core.Message) (core.Message, error) {
@@ -1489,8 +1524,13 @@ func (s *turnActivityStore) AppendMessage(ctx context.Context, msg core.Message)
 	if err != nil {
 		return core.Message{}, err
 	}
-	if s.onAgentPosted != nil && !strings.EqualFold(strings.TrimSpace(saved.SenderName), "system") {
-		s.onAgentPosted(saved.SwarmID, saved.SenderName, saved.Done)
+	if !strings.EqualFold(strings.TrimSpace(saved.SenderName), "system") {
+		if s.onAgentPosted != nil {
+			s.onAgentPosted(saved.SwarmID, saved.SenderName, saved.Done)
+		}
+		if s.onBoardMessage != nil {
+			s.onBoardMessage(saved)
+		}
 	}
 	return saved, nil
 }
@@ -1950,6 +1990,17 @@ func (o *observingRunner) sessionForAgent(agentID string) (core.SessionHandle, b
 	return ts.handle, true
 }
 
+func (o *observingRunner) agentIDFor(swarmID, agentName string) (string, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for id, ts := range o.sessions {
+		if ts.swarmID == swarmID && strings.EqualFold(ts.agentName, agentName) {
+			return id, true
+		}
+	}
+	return "", false
+}
+
 func (o *observingRunner) activeCount() int {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -2295,6 +2346,9 @@ func (o *observingRunner) startWatchingWithOptions(opts watchSessionOptions) {
 			case ev, ok := <-evCh:
 				if !ok || sessCtx.Err() != nil {
 					return
+				}
+				if o.rt.traceHub != nil {
+					o.rt.traceHub.Publish(core.TraceEventFromRunner(opts.swarmID, opts.agentName, agentID, ev))
 				}
 				switch ev.Kind {
 				case core.RunnerEventTurnStarted, core.RunnerEventTurnDone, core.RunnerEventUsage:

@@ -348,6 +348,10 @@ func cloneBusEvent(ev BusEvent) BusEvent {
 		}
 		cp.Agent = &a
 	}
+	if ev.Swarm != nil {
+		sw := *ev.Swarm
+		cp.Swarm = &sw
+	}
 	if ev.Debate != nil {
 		d := *ev.Debate
 		if len(d.ContextRefs) > 0 {

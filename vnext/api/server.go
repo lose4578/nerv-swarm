@@ -76,6 +76,12 @@ type PoolReader interface {
 	ListNodes(ctx context.Context) ([]core.PoolNode, error)
 }
 
+// TraceReader 定义按 (swarmID, agentName) 读取有界历史 Trace 与订阅实时 Trace 流的只读接口（*core.TraceHub 天然满足）。
+type TraceReader interface {
+	Tail(swarmID, agentName string, tail int, afterSeq uint64) []core.TraceEvent
+	Subscribe(swarmID, agentName string) (<-chan core.TraceEvent, func())
+}
+
 // PoolReaderFunc 允许直接使用函数适配 PoolReader。
 type PoolReaderFunc func(ctx context.Context) ([]core.PoolNode, error)
 
@@ -138,6 +144,7 @@ type EscalationByIDResolver interface {
 type Deps struct {
 	Store                   core.Store
 	Bus                     core.EventBus
+	TraceHub                TraceReader
 	Auth                    core.Authenticator
 	Authorizer              core.Authorizer
 	SwarmController         SwarmController
@@ -257,6 +264,7 @@ type MemorySearchResponse struct {
 type Server struct {
 	store              core.Store
 	bus                core.EventBus
+	traceHub           TraceReader
 	authMW             *AuthMiddleware
 	controller         SwarmController
 	worktreeDiff       WorktreeDiffReader
@@ -310,6 +318,10 @@ func NewServer(deps Deps) (*Server, error) {
 			return nil, fmt.Errorf("初始化默认事件总线失败: %w", err)
 		}
 	}
+	traceHub := deps.TraceHub
+	if traceHub == nil {
+		traceHub = core.NewTraceHub(0)
+	}
 
 	heartbeat := deps.SSEHeartbeat
 	if heartbeat == 0 {
@@ -338,6 +350,7 @@ func NewServer(deps Deps) (*Server, error) {
 	s := &Server{
 		store:              deps.Store,
 		bus:                bus,
+		traceHub:           traceHub,
 		authMW:             NewAuthMiddleware(deps.Auth, deps.Authorizer),
 		controller:         deps.SwarmController,
 		worktreeDiff:       deps.WorktreeDiff,
@@ -396,6 +409,9 @@ func (s *Server) buildHandler() http.Handler {
 	agentDiffResource := func(r *http.Request) string {
 		return "swarm:" + strings.TrimSpace(r.PathValue("id")) + ":agent:" + strings.TrimSpace(r.PathValue("name")) + ":diff"
 	}
+	agentTraceResource := func(r *http.Request) string {
+		return "swarm:" + strings.TrimSpace(r.PathValue("id")) + ":agent:" + strings.TrimSpace(r.PathValue("name")) + ":trace"
+	}
 	escalationResource := func(r *http.Request) string {
 		return "swarm:" + strings.TrimSpace(r.PathValue("id")) + ":escalation:" + strings.TrimSpace(r.PathValue("esc_id"))
 	}
@@ -443,6 +459,8 @@ func (s *Server) buildHandler() http.Handler {
 		s.authMW.WrapFunc(ActionEscalationsResolve, escalationResource, swarmIDFromPath, s.handleResolveEscalation))
 	mux.Handle("GET /v1/swarms/{id}/agents/{name}/diff",
 		s.authMW.WrapFunc(ActionAgentDiffRead, agentDiffResource, swarmIDFromPath, s.handleGetAgentDiff))
+	mux.Handle("GET /v1/swarms/{id}/agents/{name}/trace",
+		s.authMW.WrapFunc(ActionEventsSubscribe, agentTraceResource, swarmIDFromPath, s.handleAgentTrace))
 	mux.Handle("GET /v1/swarms/{id}/events",
 		s.authMW.WrapFunc(ActionEventsSubscribe, swarmResource, swarmIDFromPath, s.handleSwarmEvents))
 
@@ -672,6 +690,13 @@ func (s *Server) handleCreateSwarm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	swCopy := sw
+	s.bus.Publish(core.BusEvent{
+		Kind:        core.BusEventSwarm,
+		SwarmID:     sw.ID,
+		Swarm:       &swCopy,
+		PublishedAt: now,
+	})
 	s.bus.Publish(core.BusEvent{
 		Kind:        core.BusEventAgentState,
 		SwarmID:     sw.ID,
@@ -711,6 +736,13 @@ func (s *Server) handleStopSwarm(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, fmt.Errorf("更新蜂群停止状态失败: %w", err))
 		return
 	}
+	swCopy := sw
+	s.bus.Publish(core.BusEvent{
+		Kind:        core.BusEventSwarm,
+		SwarmID:     sw.ID,
+		Swarm:       &swCopy,
+		PublishedAt: sw.UpdatedAt,
+	})
 	writeJSON(w, http.StatusOK, SwarmResponse{Swarm: sw})
 }
 
@@ -773,20 +805,7 @@ func (s *Server) handleGetSwarm(w http.ResponseWriter, r *http.Request) {
 
 	agentViews := make([]AgentView, 0, len(agents))
 	for _, a := range agents {
-		if u, ok := usageByAgent[a.Name]; ok && u.Turns > 0 {
-			uCopy := u
-			a.Usage = &uCopy
-		}
-		view := AgentView{AgentInfo: a}
-		if s.shouldReadWorktreeDiff(a) {
-			diff, diffErr := s.worktreeDiff.DiffStat(ctx, a.WorkDir)
-			if diffErr == nil {
-				view.WorktreeDiff = &diff
-			} else if !errors.Is(diffErr, core.ErrNotFound) && !errors.Is(diffErr, core.ErrNotGitRepo) && !errors.Is(diffErr, os.ErrNotExist) {
-				view.WorktreeDiffError = diffErr.Error()
-			}
-		}
-		agentViews = append(agentViews, view)
+		agentViews = append(agentViews, s.buildAgentView(ctx, a, usageByAgent))
 	}
 
 	if debates == nil {
@@ -866,6 +885,23 @@ func (s *Server) handleGetAgentDiff(w http.ResponseWriter, r *http.Request) {
 		Truncated:  patch.Truncated,
 		Dirty:      patch.Dirty,
 	})
+}
+
+func (s *Server) buildAgentView(ctx context.Context, a core.AgentInfo, usageByAgent map[string]core.UsageSummary) AgentView {
+	if u, ok := usageByAgent[a.Name]; ok && u.Turns > 0 {
+		uCopy := u
+		a.Usage = &uCopy
+	}
+	view := AgentView{AgentInfo: a}
+	if s.shouldReadWorktreeDiff(a) {
+		diff, diffErr := s.worktreeDiff.DiffStat(ctx, a.WorkDir)
+		if diffErr == nil {
+			view.WorktreeDiff = &diff
+		} else if !errors.Is(diffErr, core.ErrNotFound) && !errors.Is(diffErr, core.ErrNotGitRepo) && !errors.Is(diffErr, os.ErrNotExist) {
+			view.WorktreeDiffError = diffErr.Error()
+		}
+	}
+	return view
 }
 
 func (s *Server) shouldReadWorktreeDiff(a core.AgentInfo) bool {

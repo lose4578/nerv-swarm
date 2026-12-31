@@ -24,8 +24,9 @@ const (
 // 之前同步采样 Engine.IsWaiting，彻底消除「wait 先唤醒归零计数 -> 投递泵慢半拍误判未等待」的竞态双投递。
 type deliveryBus struct {
 	*core.MemoryBus
-	pump    *deliveryPump
-	tracker *footprintTracker
+	pump         *deliveryPump
+	tracker      *footprintTracker
+	onSwarmEvent func(core.SwarmInfo)
 }
 
 func (b *deliveryBus) Publish(event core.BusEvent) {
@@ -38,6 +39,9 @@ func (b *deliveryBus) Publish(event core.BusEvent) {
 		event.Agent = &cp
 	}
 	b.MemoryBus.Publish(event)
+	if b.onSwarmEvent != nil && event.Kind == core.BusEventSwarm && event.Swarm != nil {
+		b.onSwarmEvent(*event.Swarm)
+	}
 }
 
 type deliveryTarget struct {

@@ -44,22 +44,24 @@ type StdioOptions struct {
 	AgentName        string
 	DefaultWorkDir   string
 	InitialSwarmID   string
-	StaticTools      bool          // 静态暴露全部 9 枚主控工具（适配不支持 list_changed 的宿主如 Codex）
+	StaticTools      bool                                       // 静态暴露全部 9 枚主控工具（适配不支持 list_changed 的宿主如 Codex）
 	MaxFrameBytes    int
-	ProgressInterval time.Duration // 可选覆写 wait 进度保活间隔（零值默认 DefaultStdioProgressInterval）
+	ProgressInterval time.Duration                              // 可选覆写 wait 进度保活间隔（零值默认 DefaultStdioProgressInterval）
+	OnSwarmChanged   func(prevSwarmID, nextSwarmID string)      // 可选：会话绑定的活跃 swarm_id 变更或退出清理时触发（仅 prev != next）
 }
 
 // StdioProxyConfig 配置将外部宿主 Stdio MCP 实时代理至唯一运行中的 nerv-swarm serve 实例的参数。
 type StdioProxyConfig struct {
-	BaseURL          string        // 运行中的 nerv-swarm serve 基地址（如 http://127.0.0.1:7620）
-	AuthToken        string        // 可选 Bearer / X-Nerv-Token 访问令牌
-	WorkDir          string        // 默认项目工作目录（在 nerv(start|attach) 未显式指定或传入相对 work_dir 时自动解析）
-	SwarmID          string        // 可选初始已附着蜂群 ID（非空时直接解锁 9 工具）
-	AgentName        string        // 可选调用者名称（默认 coordinator）
-	StaticTools      bool          // 静态暴露全部 9 枚主控工具（适配不支持 list_changed 的宿主如 Codex）
-	HTTPClient       *http.Client  // 可选自定义 HTTP 客户端（零值使用支持长阻塞 wait 且自动绕过回环代理的客户端）
-	MaxFrameBytes    int           // 可选单行帧上限（零值使用 DefaultStdioMaxFrameBytes）
-	ProgressInterval time.Duration // 可选覆写 wait 进度保活间隔（零值默认 DefaultStdioProgressInterval）
+	BaseURL          string                                     // 运行中的 nerv-swarm serve 基地址（如 http://127.0.0.1:7620）
+	AuthToken        string                                     // 可选 Bearer / X-Nerv-Token 访问令牌
+	WorkDir          string                                     // 默认项目工作目录（在 nerv(start|attach) 未显式指定或传入相对 work_dir 时自动解析）
+	SwarmID          string                                     // 可选初始已附着蜂群 ID（非空时直接解锁 9 工具）
+	AgentName        string                                     // 可选调用者名称（默认 coordinator）
+	StaticTools      bool                                       // 静态暴露全部 9 枚主控工具（适配不支持 list_changed 的宿主如 Codex）
+	HTTPClient       *http.Client                               // 可选自定义 HTTP 客户端（零值使用支持长阻塞 wait 且自动绕过回环代理的客户端）
+	MaxFrameBytes    int                                        // 可选单行帧上限（零值使用 DefaultStdioMaxFrameBytes）
+	ProgressInterval time.Duration                              // 可选覆写 wait 进度保活间隔（零值默认 DefaultStdioProgressInterval）
+	OnSwarmChanged   func(prevSwarmID, nextSwarmID string)      // 可选：会话绑定的活跃 swarm_id 变更或退出清理时触发（仅 prev != next）
 }
 
 // ServeStdioProxy 启动外部宿主 Stdio MCP 代理循环：
@@ -106,6 +108,7 @@ func ServeStdioProxy(ctx context.Context, r io.Reader, w io.Writer, cfg StdioPro
 		StaticTools:      cfg.StaticTools,
 		MaxFrameBytes:    cfg.MaxFrameBytes,
 		ProgressInterval: cfg.ProgressInterval,
+		OnSwarmChanged:   cfg.OnSwarmChanged,
 	})
 }
 
@@ -373,18 +376,37 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions
 
 	stdioCtx, stdioCancel := context.WithCancel(ctx)
 	var callWG sync.WaitGroup
-	defer func() {
-		stdioCancel()
-		callWG.Wait()
-	}()
 
 	var (
 		stateMu       sync.RWMutex
+		notifyMu      sync.Mutex
 		swarmID       = strings.TrimSpace(opts.InitialSwarmID)
 		unlocked      = swarmID != ""
 		staticTools   = opts.StaticTools
 		clientHarness = ""
 	)
+	// notifySwarmChange 串行化状态切换与外部回调，释放 stateMu 后再触发 OnSwarmChanged，确保严格因果序且零死锁。
+	notifySwarmChange := func(mutate func() (prev, next string)) {
+		notifyMu.Lock()
+		defer notifyMu.Unlock()
+		stateMu.Lock()
+		prev, next := mutate()
+		stateMu.Unlock()
+		if prev != next && opts.OnSwarmChanged != nil {
+			opts.OnSwarmChanged(prev, next)
+		}
+	}
+
+	defer func() {
+		stdioCancel()
+		callWG.Wait()
+		notifySwarmChange(func() (string, string) {
+			prev := swarmID
+			swarmID = ""
+			unlocked = false
+			return prev, ""
+		})
+	}()
 	currentState := func() (sid string, isUnlocked, isStatic bool, harness string) {
 		stateMu.RLock()
 		sid, isUnlocked, isStatic, harness = swarmID, unlocked, staticTools, clientHarness
@@ -434,19 +456,24 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions
 		if err != nil {
 			return "", err
 		}
+		if err := callCtx.Err(); err != nil {
+			return "", err
+		}
 		nextID := extractSwarmID(res)
 		if nextID == "" {
 			return "", fmt.Errorf("自动附着未返回有效 swarm_id")
 		}
-		stateMu.Lock()
-		if swarmID == "" {
-			swarmID = nextID
-			unlocked = true
-		} else {
-			nextID = swarmID
-		}
-		stateMu.Unlock()
-		return nextID, nil
+		var resolved string
+		notifySwarmChange(func() (string, string) {
+			prev := swarmID
+			if swarmID == "" {
+				swarmID = nextID
+				unlocked = true
+			}
+			resolved = swarmID
+			return prev, swarmID
+		})
+		return resolved, nil
 	}
 
 	br := bufio.NewReaderSize(r, 64*1024)
@@ -626,25 +653,29 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions
 				switch strings.ToLower(strings.TrimSpace(na.Action)) {
 				case "start", "attach":
 					if nextID := extractSwarmID(result); nextID != "" {
-						stateMu.Lock()
-						swarmID = nextID
-						if !unlocked {
-							unlocked = true
-							if !staticTools {
-								emitListChanged = true
+						notifySwarmChange(func() (string, string) {
+							prev := swarmID
+							swarmID = nextID
+							if !unlocked {
+								unlocked = true
+								if !staticTools {
+									emitListChanged = true
+								}
 							}
-						}
-						stateMu.Unlock()
+							return prev, swarmID
+						})
 					}
 				case "stop":
-					stateMu.Lock()
-					wasUnlocked := unlocked
-					unlocked = false
-					swarmID = ""
-					if wasUnlocked && !staticTools {
-						emitListChanged = true
-					}
-					stateMu.Unlock()
+					notifySwarmChange(func() (string, string) {
+						prev := swarmID
+						wasUnlocked := unlocked
+						unlocked = false
+						swarmID = ""
+						if wasUnlocked && !staticTools {
+							emitListChanged = true
+						}
+						return prev, ""
+					})
 				}
 
 				if err := writeLine(rpcSuccessResponse(req.ID, mcpToolSuccessResult(result))); err != nil {
