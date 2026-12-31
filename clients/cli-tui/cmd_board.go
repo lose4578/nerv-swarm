@@ -197,11 +197,25 @@ func runBoardCLI(ctx context.Context, args []string, ioStreams IOStreams) error 
 	if len(args) > 0 {
 		switch args[0] {
 		case "-h", "--help", "help":
+			if args[0] == "help" && len(args) > 1 {
+				switch args[1] {
+				case "follow":
+					printFollowUsage(ioStreams.Out)
+					return nil
+				case "api":
+					printAPIUsage(ioStreams.Out)
+					return nil
+				}
+			}
 			printBoardUsage(ioStreams.Out)
 			return nil
 		case "-v", "--version", "version":
 			_, err := fmt.Fprintf(ioStreams.Out, "nerv-board %s\n", Version)
 			return err
+		case "follow":
+			return runFollowCLI(ctx, args[1:], ioStreams)
+		case "api":
+			return runAPICLI(ctx, args[1:], ioStreams)
 		}
 	}
 
@@ -359,6 +373,12 @@ func printBoardUsage(w io.Writer) {
 
 用法:
   nerv-board [选项]
+  nerv-board follow --swarm <id> --agent <name> [选项]
+  nerv-board api <METHOD> <PATH> [选项]
+
+子命令:
+  follow              实时跟看单个成员的 Trace 流、关联公告板消息并输出 OSC 7501 状态
+  api                 通用回环 HTTP API 透传（支持 GET|POST|PATCH|DELETE 与 --data）
 
 选项:
   --addr <url>        nerv-swarm HTTP 服务地址
