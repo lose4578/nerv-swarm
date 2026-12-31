@@ -263,14 +263,14 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		if err := probeServeHealthz(ctx, endpoint); err != nil {
 			return fmt.Errorf("无法附着指定的 nerv-swarm serve 地址 %s: %w", endpoint, err)
 		}
-		return serveMCPProxy(ctx, stdin, stdout, endpoint, strings.TrimSpace(*token), resolvedWorkDir, *staticTools)
+		return serveMCPProxy(ctx, stdin, stdout, stderr, endpoint, strings.TrimSpace(*token), resolvedWorkDir, *staticTools)
 	}
 
 	// 2. 自动探测 <dataDir>/serve.addr 并绕过本机代理探活 /healthz；命中则共享唯一 serve 控制面。
 	if discovered, ok := readServeAddrFile(filepath.Join(resolvedDataDir, serveAddrFilename)); ok {
 		endpoint := normalizeHTTPBaseURL(discovered)
 		if probeServeHealthz(ctx, endpoint) == nil {
-			return serveMCPProxy(ctx, stdin, stdout, endpoint, strings.TrimSpace(*token), resolvedWorkDir, *staticTools)
+			return serveMCPProxy(ctx, stdin, stdout, stderr, endpoint, strings.TrimSpace(*token), resolvedWorkDir, *staticTools)
 		}
 	}
 
@@ -299,25 +299,29 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		_ = rt.Close(closeCtx)
 	}()
 
-	if *staticTools {
-		return mcp.ServeStdio(ctx, stdin, stdout, mcp.StdioOptions{
-			Engine:         rt.Engine(),
-			DefaultWorkDir: resolvedWorkDir,
-			StaticTools:    true,
-		})
-	}
-	return rt.ServeStdio(ctx, stdin, stdout)
+	onSwarmChanged, cleanupHerdr := attachHerdrBridge(rt.BaseURL(), "", stderr)
+	defer cleanupHerdr()
+
+	return mcp.ServeStdio(ctx, stdin, stdout, mcp.StdioOptions{
+		Engine:         rt.Engine(),
+		DefaultWorkDir: resolvedWorkDir,
+		StaticTools:    *staticTools,
+		OnSwarmChanged: onSwarmChanged,
+	})
 }
 
-func serveMCPProxy(ctx context.Context, stdin io.Reader, stdout io.Writer, baseURL, authToken, workDir string, staticTools bool) error {
+func serveMCPProxy(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, baseURL, authToken, workDir string, staticTools bool) error {
 	httpClient := newLoopbackSafeHTTPClient(0)
 	defer httpClient.CloseIdleConnections()
+	onSwarmChanged, cleanupHerdr := attachHerdrBridge(baseURL, authToken, stderr)
+	defer cleanupHerdr()
 	return mcp.ServeStdioProxy(ctx, stdin, stdout, mcp.StdioProxyConfig{
-		BaseURL:     baseURL,
-		AuthToken:   authToken,
-		WorkDir:     workDir,
-		StaticTools: staticTools,
-		HTTPClient:  httpClient,
+		BaseURL:        baseURL,
+		AuthToken:      authToken,
+		WorkDir:        workDir,
+		StaticTools:    staticTools,
+		HTTPClient:     httpClient,
+		OnSwarmChanged: onSwarmChanged,
 	})
 }
 
