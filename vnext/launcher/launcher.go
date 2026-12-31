@@ -381,6 +381,23 @@ func (s *managedSession) emitDelta(turnID, text string) {
 	}
 }
 
+func (s *managedSession) emitToolCall(turnID, toolName, toolArgs, errStr string) {
+	name := strings.TrimSpace(toolName)
+	if name == "" {
+		return
+	}
+	s.emitEvent(core.RunnerEvent{
+		Kind:       core.RunnerEventToolCall,
+		AgentID:    s.req.AgentID,
+		Harness:    s.req.Harness,
+		TurnID:     turnID,
+		ToolName:   name,
+		ToolArgs:   strings.TrimSpace(toolArgs),
+		Error:      strings.TrimSpace(errStr),
+		ObservedAt: time.Now(),
+	}, false)
+}
+
 func (s *managedSession) emitUsage(turnID string, ev core.RunnerEvent) {
 	ev.Kind, ev.AgentID, ev.Harness, ev.TurnID = core.RunnerEventUsage, s.req.AgentID, s.req.Harness, turnID
 	if ev.ObservedAt.IsZero() {

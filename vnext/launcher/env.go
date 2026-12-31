@@ -9,7 +9,10 @@ import (
 	"strings"
 )
 
-var requiredLoopbackNoProxy = []string{"127.0.0.1", "localhost", "::1"}
+var (
+	requiredLoopbackNoProxy = []string{"127.0.0.1", "localhost", "::1"}
+	herdrHostEnvKeys        = []string{"HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"}
+)
 
 // HarnessEnvSpec 描述单个 Harness 的进程级环境变量隔离与代理覆写规则。
 type HarnessEnvSpec struct {
@@ -66,12 +69,14 @@ func cloneHarnessEnvMap(src map[string]HarnessEnvSpec) map[string]HarnessEnvSpec
 }
 
 // buildProcessEnv 基于 os.Environ() 组装子进程环境：
-// 优先级 os.Environ() < globalExtra < customEnv < metaEnv < HarnessEnv(真正 delete Unset -> Set) < reqEnv，
+// 先剥离父终端 Herdr 专属环境变量（HC_TERMINAL_ID / HC_TERMINAL_SOCKET / HC_SCOPE），
+// 再按优先级 base < globalExtra < customEnv < metaEnv < HarnessEnv(真正 delete Unset -> Set) < reqEnv 叠加，
 // 并强制保障 NO_PROXY / no_proxy 包含 127.0.0.1,localhost,::1。
 func buildProcessEnv(base []string, globalExtra, customEnv, metaEnv map[string]string, harnessSpec HarnessEnvSpec, reqEnv map[string]string) []string {
 	if base == nil {
 		base = os.Environ()
 	}
+	base = stripHerdrEnv(base)
 	envMap := make(map[string]string, len(base)+16)
 	for _, entry := range base {
 		if k, v, ok := strings.Cut(entry, "="); ok && k != "" {
@@ -125,6 +130,19 @@ func mergeLoopbackNoProxy(existing string) string {
 		}
 	}
 	return strings.Join(out, ",")
+}
+
+// stripHerdrEnv 清理父终端 Herdr 专属环境变量，防止独立 MCP 模式下子 Worker 误认宿主终端或触发递归挂载。
+func stripHerdrEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || slices.Contains(herdrHostEnvKeys, k) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 // stripAntigravityEnv 清理父进程 ANTIGRAVITY_* 环境变量，并剔除 PATH 中的 plugin_cli_shims 目录。

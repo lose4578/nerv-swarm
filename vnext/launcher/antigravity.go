@@ -22,6 +22,13 @@ type acpConfigOpt struct {
 	CurrentValue string `json:"currentValue"`
 }
 
+type acpToolCallState struct {
+	name       string
+	emitted    bool
+	hasArgs    bool
+	emittedErr bool
+}
+
 // runAntigravityTurn 纯标准库极薄单回合/续聊 ACP 客户端：
 // 隔离 --gemini-dir + 只读复制 OAuth 凭据，清理 ANTIGRAVITY_* 与 plugin_cli_shims，零权限代理与沙盒拦截。
 func runAntigravityTurn(ctx context.Context, s *managedSession, in turnExecInput) error {
@@ -67,6 +74,7 @@ func runAntigravityTurn(ctx context.Context, s *managedSession, in turnExecInput
 	reader := bufio.NewReaderSize(stdout, 64*1024)
 	var nextID int64
 	sawUsage := false
+	toolCalls := make(map[string]*acpToolCallState)
 	callRPC := func(method string, params any) (json.RawMessage, error) {
 		nextID++
 		raw, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": nextID, "method": method, "params": params})
@@ -99,7 +107,7 @@ func runAntigravityTurn(ctx context.Context, s *managedSession, in turnExecInput
 				continue
 			}
 			if env.Method == "session/update" {
-				if handleACPUpdate(s, in.turnID, env.Params) {
+				if handleACPUpdate(s, in.turnID, env.Params, toolCalls) {
 					sawUsage = true
 				}
 				continue
@@ -248,14 +256,22 @@ func seedAntigravityOAuthCreds(isoDir, homeOverride string) {
 	}
 }
 
-func handleACPUpdate(s *managedSession, turnID string, params json.RawMessage) bool {
+func handleACPUpdate(s *managedSession, turnID string, params json.RawMessage, toolCalls map[string]*acpToolCallState) bool {
 	var p struct {
 		Update struct {
-			SessionUpdate string `json:"sessionUpdate"`
-			Used          int64  `json:"used"`
-			Size          int64  `json:"size"`
-			InputTokens   int64  `json:"inputTokens"`
-			OutputTokens  int64  `json:"outputTokens"`
+			SessionUpdate string          `json:"sessionUpdate"`
+			ToolCallID    string          `json:"toolCallId"`
+			Name          string          `json:"name"`
+			Title         string          `json:"title"`
+			Kind          string          `json:"kind"`
+			Status        string          `json:"status"`
+			Used          int64           `json:"used"`
+			Size          int64           `json:"size"`
+			InputTokens   int64           `json:"inputTokens"`
+			OutputTokens  int64           `json:"outputTokens"`
+			RawInput      json.RawMessage `json:"rawInput"`
+			Args          json.RawMessage `json:"args"`
+			RawOutput     json.RawMessage `json:"rawOutput"`
 			Content       struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
@@ -270,6 +286,59 @@ func handleACPUpdate(s *managedSession, turnID string, params json.RawMessage) b
 		if p.Update.Content.Type == "" || p.Update.Content.Type == "text" {
 			s.emitDelta(turnID, p.Update.Content.Text)
 		}
+	case "tool_call", "tool_call_update":
+		u := p.Update
+		callID := strings.TrimSpace(u.ToolCallID)
+		var st *acpToolCallState
+		if callID != "" && toolCalls != nil {
+			st = toolCalls[callID]
+			if st == nil {
+				st = &acpToolCallState{}
+				toolCalls[callID] = st
+			}
+		}
+		prevName := ""
+		if st != nil {
+			prevName = st.name
+		}
+		name := firstNonEmpty(u.Name, prevName, u.Title, u.Kind)
+		if st != nil && firstNonEmpty(u.Name, prevName, u.Title) != "" {
+			st.name = firstNonEmpty(u.Name, prevName, u.Title)
+		}
+		args := firstNonEmpty(compactToolArgs(u.RawInput), compactToolArgs(u.Args))
+		hasRealArgs := args != "" && args != "{}"
+		status := strings.ToLower(strings.TrimSpace(u.Status))
+		var errStr string
+		if status == "failed" || status == "error" {
+			errStr = firstNonEmpty(compactToolArgs(u.RawOutput), "tool_call "+status)
+		}
+		if name == "" {
+			if !hasRealArgs && errStr == "" {
+				return false
+			}
+			name = firstNonEmpty(callID, "acp_tool")
+		}
+		if st != nil {
+			if errStr != "" {
+				if st.emittedErr {
+					return false
+				}
+				st.emitted, st.emittedErr = true, true
+				s.emitToolCall(turnID, name, args, errStr)
+				return false
+			}
+			if (status == "cancelled" || status == "canceled" || status == "aborted") && !st.emitted && !hasRealArgs {
+				return false
+			}
+			if st.emitted && (st.hasArgs || !hasRealArgs) {
+				return false
+			}
+			st.emitted = true
+			if hasRealArgs {
+				st.hasArgs = true
+			}
+		}
+		s.emitToolCall(turnID, name, args, errStr)
 	case "usage_update":
 		inTok := p.Update.Used
 		if inTok == 0 {
