@@ -303,7 +303,10 @@ func runCodexTurn(ctx context.Context, s *managedSession, in turnExecInput, rlim
 		args = append(args, "-c", fmt.Sprintf("mcp_servers.nerv_agent.url=%q", in.mcpURL))
 	}
 	args = append(args, in.prompt)
-	return runCommandLines(ctx, "codex", in.binary, args, in.workDir, in.env, s.bindProc, func(line []byte) string {
+	// codex exec --json 在单回合内会为工具前解说与最终回复各自产出一条 item.completed(agent_message)；
+	// 仅保留最终一条作为本回合输出，避免“我会先查源码...”类中间解说污染 debate 立场与摘要。
+	var lastAgentMsg string
+	err := runCommandLines(ctx, "codex", in.binary, args, in.workDir, in.env, s.bindProc, func(line []byte) string {
 		var ev struct {
 			Type     string `json:"type"`
 			ThreadID string `json:"thread_id"`
@@ -338,9 +341,15 @@ func runCodexTurn(ctx context.Context, s *managedSession, in turnExecInput, rlim
 						text += c.Text
 					}
 				}
-				s.emitDelta(in.turnID, text)
+				if strings.TrimSpace(text) != "" {
+					lastAgentMsg = text
+				}
 			}
 		case "turn.completed":
+			if lastAgentMsg != "" {
+				s.emitDelta(in.turnID, lastAgentMsg)
+				lastAgentMsg = ""
+			}
 			if u := ev.Usage; u != nil && u.InputTokens >= 0 && u.CachedInputTokens >= 0 && u.OutputTokens >= 0 && (u.InputTokens > 0 || u.OutputTokens > 0) {
 				cached := min(u.CachedInputTokens, u.InputTokens)
 				s.emitUsage(in.turnID, core.RunnerEvent{
@@ -356,6 +365,10 @@ func runCodexTurn(ctx context.Context, s *managedSession, in turnExecInput, rlim
 		}
 		return ""
 	})
+	if err == nil && lastAgentMsg != "" {
+		s.emitDelta(in.turnID, lastAgentMsg)
+	}
+	return err
 }
 
 func codexConfigHasMCPServer(env []string, serverName string) bool {

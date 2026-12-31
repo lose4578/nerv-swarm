@@ -34,8 +34,8 @@ func TestSchemaBudgetsToolCountsAndDeterminism(t *testing.T) {
 			maxTokens: mcp.MaxWorkerTokens,
 		},
 		mcp.RoleCoordinator: {
-			tools:     []string{"agent", "post", "read", "wait", "recall", "room", "forum", "debate"},
-			forbidden: []string{"nerv", "verdict"},
+			tools:     []string{"nerv", "agent", "post", "read", "wait", "recall", "room", "forum", "debate"},
+			forbidden: []string{"verdict"},
 			maxTokens: mcp.MaxCoordinatorTokens,
 		},
 		mcp.RoleArbiter: {
@@ -177,9 +177,7 @@ func TestCanonicalStaticCoordinatorToolsListJSONAndToolCountConsistency(t *testi
 	if err := json.Unmarshal(raw3, &parsed); err != nil {
 		t.Fatalf("解析静态主控工具列表失败: %v", err)
 	}
-	wantStaticSpecs := make([]mcp.ToolSpec, 0, len(preTools)+len(coordTools))
-	wantStaticSpecs = append(wantStaticSpecs, preTools...)
-	wantStaticSpecs = append(wantStaticSpecs, coordTools...)
+	wantStaticSpecs := coordTools
 	assertWireJSONMatchesSpecs(t, "static_coordinator", raw3, wantStaticSpecs)
 
 	wantNames := make([]string, 0, len(wantStaticSpecs))

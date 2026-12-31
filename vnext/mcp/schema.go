@@ -1,4 +1,4 @@
-// Package mcp 实现 NERV vNext 单一甜点 MCP 执行内核（1 → 7 / 8 / 2 工具面）、
+// Package mcp 实现 NERV vNext 单一甜点 MCP 执行内核（1 → 9 / 7 / 2 工具面）、
 // 确定性静态冻结 Schema 与契约守卫、受管静态 HTTP 端点池及外部宿主 Stdio 传输层。
 // 本包仅依赖 Go 标准库、vnext/core 与 vnext/skills。
 package mcp
@@ -23,7 +23,8 @@ const (
 	RolePreSwarm EndpointRole = "pre_swarm"
 	// RoleWorker 为受管 Worker / Verifier 的 7 工具静态端点。
 	RoleWorker EndpointRole = "worker"
-	// RoleCoordinator 为主控协调员的 8 工具端点（Worker 7 工具 + debate）。
+	// RoleCoordinator 为主控协调员的 9 工具端点（nerv + Worker 7 工具 + debate），
+	// 保留 nerv 使支持 list_changed 的宿主（如 Claude Code）启群后仍可正常调用 nerv(status|stop)。
 	RoleCoordinator EndpointRole = "coordinator"
 	// RoleArbiter 为 Fresh Arbiter 的 2 工具纯只读端点（recall + verdict）。
 	RoleArbiter EndpointRole = "arbiter"
@@ -88,7 +89,7 @@ var (
 		RoleArbiter,
 	}
 	frozenEndpoints            = initFrozenEndpoints()
-	staticCoordinatorToolsJSON = marshalCanonicalToolsList(append(preSwarmTools(), coordinatorTools()...))
+	staticCoordinatorToolsJSON = marshalCanonicalToolsList(coordinatorTools())
 )
 
 func initFrozenEndpoints() map[EndpointRole]frozenEndpoint {
@@ -197,7 +198,7 @@ func CanonicalToolsListJSON(role EndpointRole) ([]byte, error) {
 	return bytes.Clone(ep.canonJSON), nil
 }
 
-// CanonicalStaticCoordinatorToolsListJSON 返回静态主控模式按确定性字节序冻结的 9 工具列表 JSON（nerv + coordinatorTools，防御性拷贝）。
+// CanonicalStaticCoordinatorToolsListJSON 返回静态主控模式按确定性字节序冻结的 9 工具列表 JSON（与 RoleCoordinator 一致，防御性拷贝）。
 func CanonicalStaticCoordinatorToolsListJSON() ([]byte, error) {
 	return bytes.Clone(staticCoordinatorToolsJSON), nil
 }
@@ -229,19 +230,21 @@ func MaxTokensForRole(role EndpointRole) (int, error) {
 	return ep.maxTokens, nil
 }
 
-func preSwarmTools() []ToolSpec {
-	return []ToolSpec{
-		{
-			Name:        "nerv",
-			Description: fmt.Sprintf("启停或附着蜂群；start/attach后解锁%d工具", len(coordinatorTools())),
-			Properties: []ToolProperty{
-				{Name: "action", Type: "string", Description: "操作类型", Enum: []string{"start", "attach", "status", "stop"}},
-				{Name: "title", Type: "string", Description: "蜂群标题"},
-				{Name: "work_dir", Type: "string", Description: "工作目录(默认当前)"},
-			},
-			Required: []string{"action"},
+func nervToolSpec(totalCoordTools int) ToolSpec {
+	return ToolSpec{
+		Name:        "nerv",
+		Description: fmt.Sprintf("启停或附着蜂群；start/attach后解锁%d工具", totalCoordTools),
+		Properties: []ToolProperty{
+			{Name: "action", Type: "string", Description: "操作类型", Enum: []string{"start", "attach", "status", "stop"}},
+			{Name: "title", Type: "string", Description: "蜂群标题"},
+			{Name: "work_dir", Type: "string", Description: "工作目录(默认当前)"},
 		},
+		Required: []string{"action"},
 	}
+}
+
+func preSwarmTools() []ToolSpec {
+	return []ToolSpec{nervToolSpec(len(workerTools()) + 2)}
 }
 
 func recallToolSpec() ToolSpec {
@@ -354,8 +357,8 @@ func workerTools() []ToolSpec {
 }
 
 func coordinatorTools() []ToolSpec {
-	tools := workerTools()
-	tools = append(tools, ToolSpec{
+	collab := workerTools()
+	collab = append(collab, ToolSpec{
 		Name:        "debate",
 		Description: "异步异构盲评合议(<1s返回running，完结自动@coordinator+artifact://)",
 		Properties: []ToolProperty{
@@ -367,6 +370,9 @@ func coordinatorTools() []ToolSpec {
 		},
 		Required: []string{"topic"},
 	})
+	tools := make([]ToolSpec, 0, len(collab)+1)
+	tools = append(tools, nervToolSpec(len(collab)+1))
+	tools = append(tools, collab...)
 	return tools
 }
 

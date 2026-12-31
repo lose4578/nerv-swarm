@@ -54,7 +54,7 @@ type StdioProxyConfig struct {
 	BaseURL          string        // 运行中的 nerv-swarm serve 基地址（如 http://127.0.0.1:7620）
 	AuthToken        string        // 可选 Bearer / X-Nerv-Token 访问令牌
 	WorkDir          string        // 默认项目工作目录（在 nerv(start|attach) 未显式指定或传入相对 work_dir 时自动解析）
-	SwarmID          string        // 可选初始已附着蜂群 ID（非空时直接解锁 8 工具）
+	SwarmID          string        // 可选初始已附着蜂群 ID（非空时直接解锁 9 工具）
 	AgentName        string        // 可选调用者名称（默认 coordinator）
 	StaticTools      bool          // 静态暴露全部 9 枚主控工具（适配不支持 list_changed 的宿主如 Codex）
 	HTTPClient       *http.Client  // 可选自定义 HTTP 客户端（零值使用支持长阻塞 wait 且自动绕过回环代理的客户端）
@@ -65,7 +65,7 @@ type StdioProxyConfig struct {
 // ServeStdioProxy 启动外部宿主 Stdio MCP 代理循环：
 // 未启群前默认仅暴露冻结的 1 工具 nerv（静态模式或 Codex 宿主则直接暴露 9 工具）；
 // 通过唯一 nerv-swarm serve 的 /mcp/coordinator 执行 nerv(start|attach) 获取 swarm_id 后在动态模式推送
-// notifications/tools/list_changed 解锁 8 工具，后续全部工具调用实时透传至同一 serve 实例，
+// notifications/tools/list_changed 解锁 9 工具（保留 nerv 以便随时调用 status/stop），后续全部工具调用实时透传至同一 serve 实例，
 // 彻底根除 nerv-swarm mcp 与 nerv-swarm serve 的双脑割裂。
 func ServeStdioProxy(ctx context.Context, r io.Reader, w io.Writer, cfg StdioProxyConfig) error {
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
@@ -333,7 +333,7 @@ func canonicalRequestID(raw json.RawMessage) string {
 }
 
 // ServeStdio 启动按行收发的 JSON-RPC 2.0 外部宿主 Stdio MCP 循环：
-// 动态模式未建群时仅暴露 1 工具 nerv，成功执行 nerv(start|attach) 后推送 notifications/tools/list_changed 解锁 8 工具；
+// 动态模式未建群时仅暴露 1 工具 nerv，成功执行 nerv(start|attach) 后推送 notifications/tools/list_changed 解锁 9 工具（保留 nerv）；
 // 静态模式（StaticTools=true 或 Codex 宿主）直接暴露 9 工具并在无 swarmID 时透明自动附着当前目录活跃蜂群；
 // nerv 保持同步执行以确保状态与通知因果顺序，其余 tools/call 在独立 goroutine 并发派发并支持 notifications/cancelled 即时取消。
 func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, opts StdioOptions) error {

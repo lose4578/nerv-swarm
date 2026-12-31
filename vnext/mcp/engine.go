@@ -435,10 +435,9 @@ func (e *Engine) markMemberSeqsSeen(swarmID, agentName string, seqs []int64) {
 	e.onMemberSeqsSeen(sid, name, seqs)
 }
 
-// isToolCallPermitted 统一裁决端点角色是否允许调用指定工具：
-// 除角色静态工具集外，允许 Coordinator 端点继续调用 nerv(start|attach|status|stop)，不改变静态 tools/list Schema。
+// isToolCallPermitted 统一裁决端点角色是否允许调用指定工具（直接对齐角色静态工具集）。
 func isToolCallPermitted(role EndpointRole, toolName string) bool {
-	return IsToolAllowed(role, toolName) || (role == RoleCoordinator && toolName == "nerv")
+	return IsToolAllowed(role, toolName)
 }
 
 // ProjectIDForWorkDir 基于规范化工作目录推导确定性项目隔离 ID，使同仓库多蜂群共享项目活记忆。

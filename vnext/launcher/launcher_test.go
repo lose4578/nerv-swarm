@@ -129,7 +129,12 @@ func runTestHelperProcess(mode string) int {
 			tid = "codex-fork-thr-2"
 		}
 		fmt.Printf(`{"type":"thread.started","thread_id":%q}`+"\n", tid)
-		// 输出超 100KB 单行 JSON，验证彻底摆脱 bufio.Scanner 64KB 截断陷阱
+		// 先输出一条工具调用前的中间解说，再输出超 100KB 最终答复，验证仅采纳最终 agent_message 且无 64KB 截断
+		commentaryJSON, _ := json.Marshal(map[string]any{
+			"type": "item.completed",
+			"item": map[string]any{"id": "i0", "type": "agent_message", "text": "INTERMEDIATE_COMMENTARY_SHOULD_BE_DROPPED"},
+		})
+		fmt.Println(string(commentaryJSON))
 		bigText := "codex-" + tid + ":" + strings.Repeat("A", 100*1024)
 		itemJSON, _ := json.Marshal(map[string]any{
 			"type": "item.completed",
@@ -565,19 +570,22 @@ func TestCodexSpawnResumeForkConfigTomlAndRLimit(t *testing.T) {
 	evCh, _ := l.Events(ctx, h)
 	evs := collectTurnEvents(t, evCh, "", 5*time.Second)
 
-	var deltaLen int
+	var deltaBuf strings.Builder
 	var usageEv *core.RunnerEvent
 	for _, ev := range evs {
 		if ev.Kind == core.RunnerEventOutputDelta {
-			deltaLen += len(ev.Text)
+			deltaBuf.WriteString(ev.Text)
 		}
 		if ev.Kind == core.RunnerEventUsage {
 			cp := ev
 			usageEv = &cp
 		}
 	}
-	if deltaLen < 100*1024 {
-		t.Fatalf("超长 100KB NDJSON 行读取被截断，实际长度=%d", deltaLen)
+	if deltaBuf.Len() < 100*1024 {
+		t.Fatalf("超长 100KB NDJSON 行读取被截断，实际长度=%d", deltaBuf.Len())
+	}
+	if strings.Contains(deltaBuf.String(), "INTERMEDIATE_COMMENTARY_SHOULD_BE_DROPPED") {
+		t.Fatalf("Codex 工具前中间解说不得混入最终输出，实际前缀=%q", deltaBuf.String()[:80])
 	}
 	if usageEv == nil || usageEv.BillableInputTokens != 400 || usageEv.CacheReadTokens != 600 || usageEv.BillableOutputTokens != 120 {
 		t.Fatalf("Codex 原生用量换算异常: %+v", usageEv)

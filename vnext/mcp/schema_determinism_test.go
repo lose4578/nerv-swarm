@@ -55,9 +55,8 @@ func TestSchemaReSerializationDeterminism(t *testing.T) {
 			}
 		}
 
-		// 同步校验静态主控 9 工具列表（nerv + coordinatorTools）的直接重新序列化确定性。
-		staticTools := append(preSwarmTools(), coordinatorTools()...)
-		freshStatic := marshalCanonicalToolsList(staticTools)
+		// 同步校验静态主控 9 工具列表（与 coordinatorTools 一致）的直接重新序列化确定性。
+		freshStatic := marshalCanonicalToolsList(coordinatorTools())
 		if !json.Valid(freshStatic) {
 			t.Fatalf("第 %d 次重新序列化静态主控工具列表产出非法 JSON: %s", i+1, freshStatic)
 		}

@@ -321,7 +321,7 @@ func TestStdioPreSwarmUnlockFlowAndCustomClient(t *testing.T) {
 		}
 		sumCoord := sha256.Sum256(frames[5].Result)
 		if hex.EncodeToString(sumCoord[:]) != coordDigest {
-			t.Fatalf("解锁后 tools/list 必须匹配 RoleCoordinator 8 工具 Golden SHA-256")
+			t.Fatalf("解锁后 tools/list 必须匹配 RoleCoordinator 9 工具 Golden SHA-256")
 		}
 		if frames[6].Error != nil || frames[7].Error != nil {
 			t.Fatalf("解锁后 post/read 应成功执行")
@@ -704,7 +704,7 @@ func TestHTTPCoordinatorNervWhitelistAndGoldenSchema(t *testing.T) {
 	srv := httptest.NewServer(mcp.NewHTTPHandler(eng))
 	defer srv.Close()
 
-	// 1. /mcp/coordinator 的 tools/list 仍严格保持 6 工具冻结 Schema 与 Golden SHA-256。
+	// 1. /mcp/coordinator 的 tools/list 保持 9 工具冻结 Schema（含 nerv）与 Golden SHA-256，确保解锁后仍可调用 nerv(status|stop)。
 	_, listBody := postJSONRPC(t, srv.URL+mcp.PathCoordinator, map[string]string{
 		mcp.HeaderRole: "coordinator",
 	}, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
@@ -715,8 +715,8 @@ func TestHTTPCoordinatorNervWhitelistAndGoldenSchema(t *testing.T) {
 	if hex.EncodeToString(sum[:]) != wantDigest {
 		t.Fatalf("/mcp/coordinator tools/list Golden SHA-256 不得漂移")
 	}
-	if strings.Contains(string(listResp.Result), `"name":"nerv"`) {
-		t.Fatalf("/mcp/coordinator 静态 6 工具列表不得暴露 nerv")
+	if !strings.Contains(string(listResp.Result), `"name":"nerv"`) {
+		t.Fatalf("/mcp/coordinator 9 工具列表必须保留 nerv 以便调用 nerv(status|stop)")
 	}
 
 	// 2. 通过 HTTP /mcp/coordinator 调 nerv(start) / nerv(status) / nerv(attach) / nerv(stop) 全部放行。

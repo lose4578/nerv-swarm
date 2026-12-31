@@ -33,7 +33,7 @@ disable-model-invocation: true
 持久化会话上下文随回合单调膨胀，需结合 `agent(status)` 的 `ContextFootprint`（`owned_scope`/`touched_paths`/`active_channels` × `age_turns`/`error_streak`/`health`：`FRESH | WARM | AGING | STALE`）：
 - **同切片或强重叠 + `FRESH / WARM`**：直接 `@name` 复用 `waiting` 成员，或用 `fork_from` 承接上下文；
 - **无关新切片，或进入 `AGING / STALE`**：白纸新开 `spawn`，防无关噪音与上下文腐化拖慢推演。
-- **`fork_from` 以回包 `fork_mode` 为准**：仅同驱动 `claude`/`opencode` 支持原生 `native_session`，其余均退化为 `ground_truth_handoff`。
+- **`fork_from` 以回包 `fork_mode` 为准**：仅同驱动 `claude`/`codex` 支持原生 `native_session`，其余均退化为 `ground_truth_handoff`。
 - **旁路腐化监测**：停滞、连错或高水位时运行时按需拉起一次性只读 **Fresh Arbiter** 查地面真相，换血前自动快照脏 worktree；收到 `escalate_human` 时由你向用户澄清。
 
 ## 4. 四条反直觉系统红线
