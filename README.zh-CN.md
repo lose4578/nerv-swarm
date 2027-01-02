@@ -35,7 +35,7 @@
 
 ## 为什么是 nerv-swarm
 
-- **单窗口干净对话，零轮询事件唤醒蜂群** — 人类只需在一个窗口下达目标与验收结果；后台由模型通过极简 MCP 原语（`1 → 8/7/2`）动态派活与合议，发完活直接 `wait` 零消耗休眠（默认 5m + MCP `notifications/progress` 协议保活，遇 `@` 或任意成员结单秒级唤醒），彻底杜绝轮询烧 Token。
+- **单窗口干净对话，零轮询事件唤醒蜂群** — 人类只需在一个窗口下达目标与验收结果；后台由模型通过极简 MCP 原语（`1 → 9/7/2`）动态派活与合议，发完活直接 `wait` 零消耗休眠（默认 5m + MCP `notifications/progress` 协议保活，遇 `@` 或任意成员结单秒级唤醒），彻底杜绝轮询烧 Token。
 - **8 套原生 Harness × 跨机协作，零行为干预** — 原生驱动 `claude`、`codex`、`antigravity`、`opencode`、`acp`、`pi`、`dsh` 与 `sdk`，多机靠嵌入式 NATS LeafNode 一行入网。**绝不劫持个人 MCP、记忆、工具发现与原生 Auto-Compact**。
 - **Clean Context Economy（干净上下文经济）** — 每位 Worker 拥有隔离 Git Worktree 与仅其所需的干净上下文；超 `4 KB` 产物自动溢出为 SHA-256 归档按需召回，跨会话经验沉淀在 CJK FTS5 项目活记忆中。
 - **Fresh Arbiter 自监督 + 逐级管理升格** — 遇到异常退出、空转或上下文腐化时，按需拉起空白上下文的独立只读裁判，基于 Git 客观真相裁决（继续 / 纠偏 / 带快照换人 / 按 `Helper → Parent → Coordinator` 逐级向上升格，不写死人工阻塞卡点）。
@@ -132,14 +132,16 @@ make build && make install
 
 ## 渐进式 MCP 原语
 
-按阶段与角色静态冻结最小工具面，由 CI Token 硬预算与 Golden SHA-256 守卫零膨胀。
+按阶段与角色暴露最小工具面，由 CI Token 硬预算、工具数与确定性序列化守卫。
 
 | 阶段 / 角色 | 工具数 | 暴露原语 | L1 硬预算 |
 | :--- | :---: | :--- | :---: |
 | **未启群** (`pre_swarm`) | `1` | `nerv` | ≤ 250 tok |
-| **Coordinator** | `8` | `agent` · `post` · `read` · `wait` · `recall` · `room` · `forum` · `debate` | ≤ 1650 tok |
-| **Worker / Verifier** | `7` | `agent` · `post` · `read` · `wait` · `recall` · `room` · `forum` | ≤ 1450 tok |
-| **Fresh Arbiter** | `2` | `recall` · `verdict` | ≤ 350 tok |
+| **Coordinator** | `9` | `nerv` · `agent` · `post` · `read` · `wait` · `recall` · `room` · `forum` · `debate` | ≤ 2050 tok |
+| **Worker / Verifier** | `7` | `agent` · `post` · `read` · `wait` · `recall` · `room` · `forum` | ≤ 1850 tok |
+| **Fresh Arbiter** | `2` | `recall` · `verdict` | ≤ 450 tok |
+
+动态主控初始仅暴露 `nerv`，启群后解锁全部 9 个工具，保留 `nerv` 用于状态查询与停止蜂群；静态主控模式从一开始即暴露 9 个工具。
 
 > **零轮询长休眠唤醒：** `wait` 默认 5 分钟零消耗休眠（支持 `timeout_sec` 1–1800 与环境变量 `NERV_SWARM_WAIT_TIMEOUT_SEC`），阻塞期间每 15 秒推送标准 MCP `notifications/progress` 协议保活，遇 `@name` 或任意 Worker 结单（`done=true`）即刻唤醒。
 
@@ -150,13 +152,19 @@ make build && make install
 | Harness | 协议 / 形态 | 关键能力 |
 | :--- | :--- | :--- |
 | **`claude`** | `claude` (`stream-json`) | 原生会话分叉（`--resume --fork-session`）、推理强度与细粒度权限 |
-| **`codex`** | `codex` (`app-server`) | 联动 Worktree 沙箱根、自动检测并按需抬升 `RLIMIT_AS` 软限 |
+| **`codex`** | `codex exec --json` | 原生会话分叉（`exec fork`）、恢复（`exec resume`），自动检测并按需抬升 `RLIMIT_AS` 软限 |
 | **`antigravity`** | `agy acp --stdio` | 隔离 `--gemini-dir` 零改动宿主配置、`session/new` 原生透传 MCP |
-| **`opencode`** | `opencode` (HTTP + SSE) | 原生会话分叉（`POST /session/{id}/fork`）与多模型切换 |
+| **`opencode`** | `opencode run --format json` | 会话恢复（`--session`）与多模型切换；分叉使用新会话上下文交接 |
 | **`acp`** | 通用 Zed ACP (`--stdio`) | 适配任意标准 ACP 服务端 |
 | **`pi`** | `pi --mode rpc` | NDJSON RPC 与宿主扩展双形态，支持原生 `steer` / `abort` |
 | **`dsh`** | `dsh --profile acp` | ACP 托管与插件桥接双形态 |
 | **`sdk`** | 自定义 Worker 二进制 | 标准协议接口，便于接入自研或脚本化 Agent |
+
+**会话分叉：** `agent(spawn, fork_from=...)` 仅在同后端（`claude` 或 `codex`）且源 Session ID 可用时使用 `native_session`，否则新建会话并注入 `ground_truth_handoff`。以回包 `fork_mode` 为准；上下文交接不会继承原生会话历史。
+
+**Codex 权限：** 托管的 Codex 启动器使用 `--dangerously-bypass-approvals-and-sandbox`。Git Worktree 用于隔离并发编辑，并非 Codex 文件系统沙箱，也不会提供 Codex 审批提示；请在受信任且适当隔离的环境中运行托管 Agent。
+
+> **v0.1.5 文档勘误：** 原始发布包附带的 README 尚未包含这些更正。以上工具数、启动协议与分叉行为均对应已发布的 v0.1.5 代码，二进制文件未变更。
 
 ---
 

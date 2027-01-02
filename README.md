@@ -35,7 +35,7 @@
 
 ## Why nerv-swarm
 
-- **One Clean Chat, Zero-Polling Swarm** — Give goals and review deliverables in a single conversation. Behind the scenes, models orchestrate via minimal MCP primitives (`1 → 8/7/2`) and sleep at zero token cost via `wait` (5m default with MCP `notifications/progress` keepalive; instant wake on `@mention` or worker completion) — zero polling loops, zero hardcoded workflows.
+- **One Clean Chat, Zero-Polling Swarm** — Give goals and review deliverables in a single conversation. Behind the scenes, models orchestrate via minimal MCP primitives (`1 → 9/7/2`) and sleep at zero token cost via `wait` (5m default with MCP `notifications/progress` keepalive; instant wake on `@mention` or worker completion) — zero polling loops, zero hardcoded workflows.
 - **8 Native Harnesses, Zero Interference** — Natively drives `claude`, `codex`, `antigravity`, `opencode`, `acp`, `pi`, `dsh`, and `sdk` across machines via embedded NATS LeafNode. Never hijacks personal MCP servers, memories, tool discovery, or native auto-compact.
 - **Clean Context Economy** — Every worker gets an isolated Git worktree and only the context it needs. Outputs `>4 KB` auto-spill to SHA-256 artifacts for on-demand recall; shared knowledge lives in CJK-ready FTS5 project memory.
 - **Fresh Arbiter & Hierarchical Escalation** — On crash, stall, or context rot, a blank-slate read-only Arbiter judges from Git ground truth (`continue` / `nudge` / `replace` / escalate up `Helper → Parent → Coordinator`) — never hardcoding human blockers.
@@ -132,14 +132,16 @@ make build && make install
 
 ## MCP Primitives
 
-Tools are disclosed progressively by stage and role — keeping every model's schema surface minimal and deterministic (enforced by CI token budgets and Golden SHA-256).
+Tools are disclosed progressively by stage and role — keeping every model's schema surface minimal and deterministic (enforced by CI token budgets, tool counts and deterministic serialization).
 
 | Stage / Role | Tools | Primitives | L1 Budget |
 | :--- | :---: | :--- | :---: |
 | **Pre-swarm** | `1` | `nerv` | ≤ 250 tok |
-| **Coordinator** | `8` | `agent` · `post` · `read` · `wait` · `recall` · `room` · `forum` · `debate` | ≤ 1650 tok |
-| **Worker / Verifier** | `7` | `agent` · `post` · `read` · `wait` · `recall` · `room` · `forum` | ≤ 1450 tok |
-| **Fresh Arbiter** | `2` | `recall` · `verdict` | ≤ 350 tok |
+| **Coordinator** | `9` | `nerv` · `agent` · `post` · `read` · `wait` · `recall` · `room` · `forum` · `debate` | ≤ 2050 tok |
+| **Worker / Verifier** | `7` | `agent` · `post` · `read` · `wait` · `recall` · `room` · `forum` | ≤ 1850 tok |
+| **Fresh Arbiter** | `2` | `recall` · `verdict` | ≤ 450 tok |
+
+The dynamic coordinator starts with `nerv` only, then exposes all nine tools on swarm start; `nerv` remains available for status and stop. Static coordinator mode exposes all nine from the start.
 
 > **Zero-Polling Event Wakeup:** `wait` sleeps up to `300s` by default (`timeout_sec`: `1–1800`, overridable via `NERV_SWARM_WAIT_TIMEOUT_SEC`), keeps MCP stdio hosts alive with `notifications/progress` every 15s, and wakes immediately on `@mention` or any worker `done=true`.
 
@@ -150,13 +152,19 @@ Tools are disclosed progressively by stage and role — keeping every model's sc
 | Harness | Transport | Highlights |
 | :--- | :--- | :--- |
 | **`claude`** | `claude` (`stream-json`) | Native session fork (`--resume --fork-session`), effort control, fine-grained permissions |
-| **`codex`** | `codex` (`app-server`) | Linked worktree sandbox roots, automatic `RLIMIT_AS` soft-limit raising |
+| **`codex`** | `codex exec --json` | Native session fork (`exec fork`), resume (`exec resume`), automatic `RLIMIT_AS` soft-limit raising |
 | **`antigravity`** | `agy acp --stdio` | Isolated `--gemini-dir` (untouched host config), native MCP passthrough |
-| **`opencode`** | `opencode` (HTTP + SSE) | Native session fork (`POST /session/{id}/fork`), multi-model switching |
+| **`opencode`** | `opencode run --format json` | Session resume (`--session`), model switching; fork uses a fresh-session handoff |
 | **`acp`** | Generic Zed ACP (`--stdio`) | Compatible with any standard ACP agent server |
 | **`pi`** | `pi --mode rpc` | NDJSON RPC & host extension support, native `steer` / `abort` |
 | **`dsh`** | `dsh --profile acp` | Managed ACP and bridge execution |
 | **`sdk`** | Custom Worker binary | Standard protocol interface for in-house or scripted agents |
+
+**Session forks:** `agent(spawn, fork_from=...)` uses `native_session` only for the same backend (`claude` or `codex`) with an available source session ID. Otherwise it starts a fresh session with `ground_truth_handoff`. The returned `fork_mode` is authoritative; a handoff does not inherit the native conversation history.
+
+**Codex permissions:** the managed Codex launcher passes `--dangerously-bypass-approvals-and-sandbox`. Git worktrees separate concurrent edits; they do not provide Codex filesystem sandboxing or approval prompts. Run managed agents only in an appropriately isolated, trusted environment.
+
+> **v0.1.5 documentation erratum:** The README files bundled in the original release archives predate these corrections. The tool counts, launcher transports, and fork behavior above describe the shipped v0.1.5 code; the binaries are unchanged.
 
 ---
 
